@@ -90,6 +90,19 @@ fn reads_variables() {
     assert!(crate::knobs(&[]).is_ok());
     assert!(crate::read().asks.is_none());
     assert_eq!(crate::read().host_lanes, 8);
+    assert!(s.p2p && !s.p2p_seed);
+    unsafe {
+        std::env::set_var("TESSERA_NO_P2P", "1");
+        std::env::set_var("TESSERA_P2P_SEED", "1");
+    }
+    assert!(crate::knobs(&[]).is_ok() && !crate::read().p2p && crate::read().p2p_seed);
+    unsafe {
+        std::env::remove_var("TESSERA_NO_P2P");
+        std::env::remove_var("TESSERA_P2P_SEED");
+    }
+    assert!(crate::knobs(&[]).is_ok() && crate::read().p2p && !crate::read().p2p_seed);
+    crate::apply_p2p(true, true);
+    assert!(crate::knobs(&[]).is_ok() && !crate::read().p2p && crate::read().p2p_seed);
 }
 
 #[test]
@@ -152,4 +165,19 @@ fn parses_attic_lenders() {
             PathBuf::from(Attic::DEFAULT_KEY_FILE),
         )))
     );
+}
+
+#[test]
+fn parses_p2p_settings() {
+    let (p, s, vars) = (crate::parse_p2p, crate::parse_p2p_seed, crate::env_vars());
+    assert!(p(None, None) && p(Some("1"), None) && !p(Some("1"), Some("1")) && !s(None));
+    for v in ["1", "true", "on", "yes"] {
+        assert!(!p(None, Some(v)) && s(Some(v)));
+    }
+    for v in ["0", "false", "off"] {
+        assert!(p(None, Some(v)) && !p(Some(v), None) && !s(Some(v)));
+    }
+    for w in ["TESSERA_NO_P2P", "TESSERA_P2P", "TESSERA_P2P_SEED"] {
+        assert!(vars.iter().any(|v| v == w));
+    }
 }

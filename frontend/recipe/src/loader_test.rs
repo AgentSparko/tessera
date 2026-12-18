@@ -1,5 +1,8 @@
 use crate::Files;
-use crate::loader::{File, Held, find_entry, release_requests, request_name, snapshot, verified};
+use crate::loader::{
+    File, Held, Target, find_entry, release_requests, request_name, snapshot, snapshot_target,
+    verified,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -385,4 +388,82 @@ fn held_runs_verify() {
     let all = held(Some(vec![(0, 10)]), Vec::new());
     assert!(!verified(&file, Some(&all), &[(0, 1)]));
     assert!(!verified(&file, None, &[(0, 1)]));
+}
+
+#[test]
+fn p2p_snapshot_fallback() {
+    let v2 = "12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (mag_cat, mag_rec) = (
+        format!("magnet:?xt=urn:btmh:{v2}&dn=p2p-m"),
+        format!("magnet:?xt=urn:btmh:{}", v2.to_ascii_uppercase()),
+    );
+    let dir = tessera_testkit::scratch(&format!("{}-loader-p2p", std::process::id()));
+    let files = [
+        ("config.json", b"{}".to_vec()),
+        ("model.safetensors", safetensors("0", &["w"])),
+    ];
+    store(&dir, &files);
+    // Clear manifest commit to mirror peer-to-peer catalog entries.
+    let man_path = dir.join("manifests/m/main.json");
+    let raw = std::fs::read_to_string(&man_path).unwrap();
+    std::fs::write(&man_path, raw.replace(COMMIT, "")).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cat = json!({"models": [{"name": "m", "revision": "main", "source": {"type": "p2p", "magnet": mag_cat}}]}).to_string();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let mut r = BufReader::new(&mut s);
+            let (mut line, mut len) = (String::new(), 0usize);
+            r.read_line(&mut line).unwrap();
+            let target = line.split(' ').nth(1).unwrap_or_default().to_string();
+            let mut h = String::new();
+            while r.read_line(&mut h).unwrap() > 0 && !h.trim().is_empty() {
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap();
+                }
+                h.clear();
+            }
+            r.read_exact(&mut vec![0; len]).unwrap();
+            let out = if target == "/catalog" {
+                cat.clone()
+            } else {
+                r#"{"state":"ready","revision":"main"}"#.into()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 X\r\nContent-Length: {}\r\n\r\n{out}",
+                out.len()
+            );
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let loader = ModelLoader {
+        addr,
+        store: dir.clone(),
+        token: Some("t".into()),
+        #[cfg(windows)]
+        owner: None,
+        model: None,
+    };
+    let (p, want) = (Progress::default(), dir.join("models/m/main"));
+    let run = |t| snapshot_target(&loader, t, None, None, None, WHOLE, &p);
+    let hub = |p2p| Target::Hub {
+        repo: "org/x",
+        revision: COMMIT,
+        magnet: Some(&mag_rec),
+        magnet_revision: None,
+        p2p,
+    };
+    assert_eq!(
+        run(Target::Magnet {
+            magnet: &mag_rec,
+            revision: Some("main")
+        })
+        .unwrap(),
+        want
+    );
+    assert_eq!(run(hub(true)).unwrap(), want);
+    assert!(run(hub(false)).is_err());
 }

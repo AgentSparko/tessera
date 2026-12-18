@@ -499,7 +499,8 @@ impl Session {
         if entry.stays || allow_replace {
             return replace(&knobs, &args).map(|()| Value::Bool(true));
         }
-        let (origin, words) = source::split(&args)?;
+        let (origin, p2p, words) = source::split_flags(&args)?;
+        tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
         let rest = words.get(entry.words().len()..).unwrap_or_default();
         let mut out = Both {
             print: super::terminal(),

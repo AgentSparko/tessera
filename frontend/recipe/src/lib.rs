@@ -21,6 +21,9 @@ mod live_test;
 mod loader;
 #[cfg(test)]
 mod loader_test;
+mod magnet;
+#[cfg(test)]
+mod magnet_test;
 mod manifest;
 pub mod profile;
 #[cfg(test)]
@@ -47,7 +50,7 @@ pub use tessera_engine::progress;
 pub use tuned::tuned_toml;
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tessera_engine::progress::Progress;
 
@@ -76,7 +79,7 @@ pub enum Error {
     Draft(String),
     #[error("recipe v2: {0}")]
     V2(String),
-    #[error("weights need exactly one of path or hf")]
+    #[error("weights need path, hf, or magnet (not path with remote sources)")]
     Weights,
     #[error("no cache directory: set TESSERA_RECIPES")]
     NoCache,
@@ -90,12 +93,21 @@ pub struct Weights {
     pub path: Option<PathBuf>,
     /// `owner/name@commit` on Hugging Face.
     pub hf: Option<String>,
+    /// Peer-to-peer magnet URI for the weights.
+    #[serde(default)]
+    pub magnet: Option<String>,
+    /// Optional revision label for peer-to-peer weights.
+    #[serde(default)]
+    pub revision: Option<String>,
     /// One weight file inside the repository or directory.
     pub file: Option<String>,
     /// More `owner/name@commit` repositories, each passed to serve
     /// as `--<name> <dir>`.
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+    /// Companion peer-to-peer magnet URIs, keyed by extra name.
+    #[serde(default)]
+    pub extra_magnets: BTreeMap<String, String>,
     /// The expert width an exlr8 release is fetched at.
     pub width: Option<u32>,
 }
@@ -255,18 +267,41 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<PathBuf, Error> {
+        self.weights_with_settings(files, cache, token, progress, None)
+    }
+
+    /// Resolves weights using `settings` or global frontend settings.
+    pub(crate) fn weights_with_settings(
+        &self,
+        files: Files,
+        cache: Option<&Path>,
+        token: Option<&str>,
+        progress: &Progress,
+        settings: Option<&tessera_engine::Settings>,
+    ) -> Result<PathBuf, Error> {
         if let Some(file) = &self.weights.file
             && (file.is_empty() || !safe_path(file))
         {
             return Err(Error::Source(file.into(), "unsafe weight file path"));
         }
-        let dir = match (&self.weights.path, &self.weights.hf) {
-            (Some(path), None) => self.dir.join(path),
-            (None, Some(hf)) => {
+        let dir = match (&self.weights.path, &self.weights.hf, &self.weights.magnet) {
+            (Some(path), None, None) => self.dir.join(path),
+            (None, hf, magnet) if hf.is_some() || magnet.is_some() => {
+                let loaded;
+                let active = match settings {
+                    Some(s) => s,
+                    None => {
+                        loaded = tessera_frontend_settings::read();
+                        &loaded
+                    }
+                };
                 let manifest = self.serve.get("manifest").and_then(toml::Value::as_str);
-                hub::snapshot(
-                    hf,
-                    cache.ok_or(Error::NoCache)?,
+                magnet::snapshot_remote(
+                    &self.name,
+                    hf.as_deref(),
+                    magnet.as_deref(),
+                    self.weights.revision.as_deref(),
+                    cache,
                     token,
                     progress,
                     self.weights.width,
@@ -274,6 +309,7 @@ impl Recipe {
                     self.weights.file.as_deref(),
                     self.drafts(),
                     files,
+                    active,
                 )?
             }
             _ => return Err(Error::Weights),
@@ -302,16 +338,41 @@ impl Recipe {
         token: Option<&str>,
         progress: &Progress,
     ) -> Result<Vec<(String, PathBuf)>, Error> {
+        self.extras_with_settings(files, cache, token, progress, None)
+    }
+
+    /// Fetches companion extras using `settings` or global frontend settings.
+    pub(crate) fn extras_with_settings(
+        &self,
+        files: Files,
+        cache: Option<&Path>,
+        token: Option<&str>,
+        progress: &Progress,
+        settings: Option<&tessera_engine::Settings>,
+    ) -> Result<Vec<(String, PathBuf)>, Error> {
+        let mut names = BTreeSet::new();
+        names.extend(self.weights.extra.keys().map(String::as_str));
+        names.extend(self.weights.extra_magnets.keys().map(String::as_str));
         let mut flags = Vec::new();
-        for (name, spec) in &self.weights.extra {
+        for name in names {
             if self.serve_sets(name) {
                 continue;
             }
-            let cache = cache.ok_or(Error::NoCache)?;
+            let loaded;
+            let active = match settings {
+                Some(s) => s,
+                None => {
+                    loaded = tessera_frontend_settings::read();
+                    &loaded
+                }
+            };
             // Extras are fetched whole, drafter included.
             let manifest = self.companion_manifest(name);
-            let dir = hub::snapshot(
-                spec, cache, token, progress, None, manifest, None, true, files,
+            let hf = self.weights.extra.get(name).map(String::as_str);
+            let magnet = self.weights.extra_magnets.get(name).map(String::as_str);
+            let dir = magnet::snapshot_remote(
+                name, hf, magnet, None, cache, token, progress, None, manifest, None, true, files,
+                active,
             )?;
             flags.push((format!("--{}", name.replace('_', "-")), dir));
         }
@@ -537,15 +598,24 @@ pub(crate) fn safe_extras(extra: &BTreeMap<String, String>) -> bool {
         .all(|(k, spec)| REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()) && live::pin(spec))
 }
 
+/// Whether `[weights.extra_magnets]` keys and magnet URIs are safe remotely.
+pub(crate) fn safe_extra_magnets(extra_magnets: &BTreeMap<String, String>) -> bool {
+    extra_magnets.iter().all(|(k, uri)| {
+        REMOTE_EXTRA.contains(&k.replace('-', "_").as_str()) && uri.starts_with("magnet:?")
+    })
+}
+
 /// Rejects disallowed scripts, serve, or extra weights remotely.
 pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
     let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
     let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
     let extras_ok = safe_extras(&recipe.weights.extra)
-        && recipe
-            .profile
-            .values()
-            .all(|p| p.weights.as_ref().is_none_or(|w| safe_extras(&w.extra)));
+        && safe_extra_magnets(&recipe.weights.extra_magnets)
+        && recipe.profile.values().all(|p| {
+            p.weights
+                .as_ref()
+                .is_none_or(|w| safe_extras(&w.extra) && safe_extra_magnets(&w.extra_magnets))
+        });
     if has_script
         || !extras_ok
         || !allowed(&recipe.serve)

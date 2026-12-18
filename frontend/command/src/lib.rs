@@ -38,12 +38,12 @@ mod transcribe;
 mod tune;
 mod version;
 
-use source::{Stop, split};
+use source::Stop;
 use std::process::ExitCode;
 pub use tessera_engine::configure_heap;
 use tessera_tasks::task::Shown;
 
-const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--recipe-overlay <path | git+<url>#<commit>>] [--variant <name>] [--component <name>=<rung>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>
+const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindling:<model>[:<backend>][:<N>x][@<ref>]>] [--profile <name>] [--recipe-overlay <path | git+<url>#<commit>>] [--variant <name>] [--component <name>=<rung>] [--model <dir | hf:<owner>/<name>[@<revision>]>] [--no-p2p] [--p2p-seed] <verb>
   [--yes] [--max-tokens <n>] <prompt>...
                  answer one prompt. With no model flag, the default model may
                  pick a command for it instead, and asks first on a terminal.
@@ -51,6 +51,8 @@ const USAGE: &str = "usage: tesserax [--recipe <dir | git+<url>#<commit> | kindl
   <command>      run one of the commands below
   task <task>    run one of the tasks below on the model
   mcp            serve the commands and tasks as MCP tools on stdin and stdout
+  --no-p2p       Disable peer-to-peer downloads
+  --p2p-seed     Opt in to seeding verified peer-to-peer files
   --version      print version, commit, target and GPU features
   --cli-json     print the commands, flags and words as JSON";
 
@@ -65,7 +67,7 @@ fn views(given: &[String]) -> bool {
     if given.first().map(String::as_str) == Some("teleport") {
         return !teleport::runs_remote(&given[1..]);
     }
-    let Ok((_, args)) = split(given) else {
+    let Ok((_, args)) = source::split(given) else {
         return false;
     };
     let Some(verb) = args.first() else {
@@ -115,7 +117,8 @@ fn run(given: &[String]) -> Result<(), Stop> {
     if given.first().map(String::as_str) == Some("teleport") {
         return teleport::run(&given[1..], &mut *task::terminal());
     }
-    let (origin, args) = split(given)?;
+    let (origin, p2p, args) = source::split_flags(given)?;
+    tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
     let Some((verb, rest)) = args.split_first() else {
         return Err(Stop::Usage);
     };

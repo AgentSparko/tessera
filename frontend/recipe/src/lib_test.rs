@@ -173,3 +173,69 @@ fn drafts_follow_serve() {
     let miss = Recipe::read(Path::new("/no-such/m.toml")).unwrap_err();
     assert!(!miss.to_string().contains("m.toml/recipe.toml"), "{miss}");
 }
+
+#[test]
+fn p2p_weights() {
+    let mag = "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&dn=demo";
+    let ext = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=clip";
+    let txt = format!(
+        "name=\"p2p\"\n[weights]\nmagnet=\"{mag}\"\nrevision=\"v1\"\nextra_magnets={{clip=\"{ext}\"}}\n"
+    );
+    let r = Recipe::parse(&txt, Path::new("/r/recipe.toml")).unwrap();
+    assert_eq!(
+        (r.weights.magnet.as_deref(), r.weights.revision.as_deref()),
+        (Some(mag), Some("v1"))
+    );
+    assert!(r.weights.extra_magnets["clip"] == ext && crate::check_remote(&r, "git+x").is_ok());
+
+    let p = &Progress::default();
+    let cfg = |p2p| tessera_engine::Settings {
+        p2p,
+        model_loader: None,
+        ..Default::default()
+    };
+    for (p2p, want) in [
+        (false, crate::magnet::P2P_DISABLED),
+        (true, crate::magnet::P2P_NEEDS_LOADER),
+    ] {
+        let s = cfg(p2p);
+        let w = r
+            .weights_with_settings(crate::Files::Whole, None, None, p, Some(&s))
+            .unwrap_err();
+        let e = r
+            .extras_with_settings(crate::Files::Whole, None, None, p, Some(&s))
+            .unwrap_err();
+        assert!(
+            w.to_string().contains(want) && e.to_string().contains(want),
+            "{w} / {e}"
+        );
+    }
+    let mut bad = r.clone();
+    bad.weights.path = Some(PathBuf::from("local"));
+    assert!(matches!(
+        bad.weights_with_settings(crate::Files::Whole, None, None, p, Some(&cfg(true))),
+        Err(Error::Weights)
+    ));
+    for (k, v) in [("kernel_cache", ext), ("clip", "https://example.com/m")] {
+        let mut b = r.clone();
+        b.weights.extra_magnets.insert(k.into(), v.into());
+        assert!(crate::check_remote(&b, "git+x").is_err(), "{k}");
+    }
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let cache = tessera_testkit::scratch("dual-source-hf-cache");
+    let cached = cache.join("hf/org/m").join(commit);
+    std::fs::create_dir_all(&cached).unwrap();
+    std::fs::write(cached.join(".complete"), b"").unwrap();
+    let dual = Recipe::parse(
+        &format!("name=\"d\"\n[weights]\nhf=\"org/m@{commit}\"\nmagnet=\"{mag}\"\n"),
+        Path::new("/r/r.toml"),
+    )
+    .unwrap();
+    for p2p in [true, false] {
+        assert_eq!(
+            dual.weights_with_settings(crate::Files::Whole, Some(&cache), None, p, Some(&cfg(p2p)))
+                .unwrap(),
+            cached
+        );
+    }
+}

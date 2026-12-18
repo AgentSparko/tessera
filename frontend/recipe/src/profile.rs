@@ -167,9 +167,15 @@ pub struct WeightsOverride {
     #[serde(default)]
     pub hf: Option<String>,
     #[serde(default)]
+    pub magnet: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
     pub file: Option<String>,
     #[serde(default)]
     pub extra: BTreeMap<String, String>,
+    #[serde(default)]
+    pub extra_magnets: BTreeMap<String, String>,
     #[serde(default)]
     pub width: Option<u32>,
 }
@@ -462,12 +468,24 @@ fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
         if over.hf.is_none() {
             base.hf = None;
         }
+        if over.magnet.is_none() {
+            base.magnet = None;
+        }
     }
     if over.hf.is_some() {
         base.hf = over.hf.clone();
         if over.path.is_none() {
             base.path = None;
         }
+    }
+    if over.magnet.is_some() {
+        base.magnet = over.magnet.clone();
+        if over.path.is_none() {
+            base.path = None;
+        }
+    }
+    if over.revision.is_some() {
+        base.revision = over.revision.clone();
     }
     if over.file.is_some() {
         base.file = over.file.clone();
@@ -477,6 +495,9 @@ fn merge_weights(base: &mut Weights, over: &WeightsOverride) {
     }
     for (k, v) in &over.extra {
         base.extra.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &over.extra_magnets {
+        base.extra_magnets.insert(k.clone(), v.clone());
     }
 }
 
@@ -555,6 +576,12 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
     if let Some(hf) = &recipe.weights.hf {
         weights.insert("hf".into(), toml::Value::String(hf.clone()));
     }
+    if let Some(magnet) = &recipe.weights.magnet {
+        weights.insert("magnet".into(), toml::Value::String(magnet.clone()));
+    }
+    if let Some(revision) = &recipe.weights.revision {
+        weights.insert("revision".into(), toml::Value::String(revision.clone()));
+    }
     if let Some(file) = &recipe.weights.file {
         weights.insert("file".into(), toml::Value::String(file.clone()));
     }
@@ -567,6 +594,13 @@ pub(crate) fn effective_toml(recipe: &Recipe) -> Result<String, Error> {
             extra.insert(k.clone(), toml::Value::String(v.clone()));
         }
         weights.insert("extra".into(), toml::Value::Table(extra));
+    }
+    if !recipe.weights.extra_magnets.is_empty() {
+        let mut extra_magnets = toml::Table::new();
+        for (k, v) in &recipe.weights.extra_magnets {
+            extra_magnets.insert(k.clone(), toml::Value::String(v.clone()));
+        }
+        weights.insert("extra_magnets".into(), toml::Value::Table(extra_magnets));
     }
     root.insert("weights".into(), toml::Value::Table(weights));
     if let Some(lower) = &recipe.lower {

@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use tessera_engine::{Asks, Attic, Backend, Memory, ModelLoader, Pick, Reads, Settings};
 
@@ -143,6 +144,12 @@ struct Env {
     mentat_port: Option<u16>,
     /// Optional mentat join timeout in seconds.
     mentat_timeout: Option<u64>,
+    /// Disable peer-to-peer downloads when truthy (`1`/`true`/`on`).
+    no_p2p: Option<String>,
+    /// Enable or disable peer-to-peer downloads (`0`/`false`/`off` disables).
+    p2p: Option<String>,
+    /// Opt in to seeding verified peer-to-peer files when truthy (`1`/`true`/`on`).
+    p2p_seed: Option<String>,
 }
 
 /// Mentat cluster settings from `TESSERA_MENTAT*` variables.
@@ -264,6 +271,12 @@ static DS41_BOS_GUARD: RwLock<Option<String>> = RwLock::new(None);
 
 /// Mentat cluster overrides from `TESSERA_MENTAT*`.
 static MENTAT: RwLock<Option<MentatEnv>> = RwLock::new(None);
+
+/// CLI `--no-p2p` override applied over environment settings.
+static CLI_NO_P2P: AtomicBool = AtomicBool::new(false);
+
+/// CLI `--p2p-seed` override applied over environment settings.
+static CLI_P2P_SEED: AtomicBool = AtomicBool::new(false);
 
 /// `TESSERA_` variables, with any knobs over them.
 pub fn read() -> Settings {
@@ -486,6 +499,9 @@ fn parse(knobs: &[(String, String)]) -> Settings {
         legacy_knobs,
         vision_path: env.vision_path,
         model_loader: model_loader(&var),
+        p2p: !CLI_NO_P2P.load(Ordering::Acquire)
+            && parse_p2p(env.p2p.as_deref(), env.no_p2p.as_deref()),
+        p2p_seed: CLI_P2P_SEED.load(Ordering::Acquire) || parse_p2p_seed(env.p2p_seed.as_deref()),
         ..Settings::default()
     };
     settings.set_toolkit_homes(toolkit_homes);
@@ -566,6 +582,53 @@ pub fn apply_reads(settings: &mut Settings, reads: Option<Reads>, threads: Optio
         settings.read_threads = Some(threads);
         set_read_threads(Some(threads));
     }
+}
+
+/// Applies CLI `--no-p2p` and `--p2p-seed` overrides.
+pub fn apply_p2p(no_p2p: bool, p2p_seed: bool) {
+    if !no_p2p && !p2p_seed {
+        return;
+    }
+    if no_p2p {
+        CLI_NO_P2P.store(true, Ordering::Release);
+    }
+    if p2p_seed {
+        CLI_P2P_SEED.store(true, Ordering::Release);
+    }
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(settings) = current.as_mut() {
+        if no_p2p {
+            settings.p2p = false;
+        }
+        if p2p_seed {
+            settings.p2p_seed = true;
+        }
+    }
+}
+
+/// Parses a boolean toggle (`1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no`).
+fn parse_bool(var: &str, value: &str) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => true,
+        "0" | "false" | "off" | "no" => false,
+        _ => panic!("{var}={value}: want 1/true/on or 0/false/off"),
+    }
+}
+
+/// Parses `TESSERA_P2P` and `TESSERA_NO_P2P`. Default is true.
+fn parse_p2p(p2p: Option<&str>, no_p2p: Option<&str>) -> bool {
+    if no_p2p.is_some_and(|v| parse_bool("TESSERA_NO_P2P", v)) {
+        return false;
+    }
+    match p2p {
+        Some(v) => parse_bool("TESSERA_P2P", v),
+        None => true,
+    }
+}
+
+/// Parses `TESSERA_P2P_SEED` (`false` by default).
+fn parse_p2p_seed(p2p_seed: Option<&str>) -> bool {
+    p2p_seed.is_some_and(|v| parse_bool("TESSERA_P2P_SEED", v))
 }
 
 /// Parses a weight read mode name.

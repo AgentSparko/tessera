@@ -192,6 +192,9 @@ function applyRecipePatch(recipe, patch) {
         if (k === "weights" && isObj(recipe.weights?.extra) && Object.keys(recipe.weights.extra).length === 0) {
           delete recipe.weights.extra;
         }
+        if (k === "weights" && isObj(recipe.weights?.extra_magnets) && Object.keys(recipe.weights.extra_magnets).length === 0) {
+          delete recipe.weights.extra_magnets;
+        }
         if (isObj(recipe[k]) && Object.keys(recipe[k]).length === 0) {
           delete recipe[k];
         }

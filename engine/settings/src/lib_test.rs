@@ -33,4 +33,5 @@ fn only_fills_one_backend() {
             assert_eq!(text[other] == "text", other == backend);
         }
     }
+    assert!(crate::Settings::default().p2p && !crate::Settings::default().p2p_seed);
 }

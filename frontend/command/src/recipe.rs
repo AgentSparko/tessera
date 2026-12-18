@@ -225,7 +225,10 @@ fn recipe_fields(r: &Recipe) -> Result<(Value, Value, Value, Value, Vec<String>)
     let weights = json!({
         "path": r.weights.path,
         "hf": r.weights.hf,
+        "magnet": r.weights.magnet,
+        "revision": r.weights.revision,
         "extra": r.weights.extra,
+        "extra_magnets": r.weights.extra_magnets,
         "width": r.weights.width,
     });
     Ok((weights, lower, serve, config, flags))

@@ -495,33 +495,38 @@ pub(crate) fn snapshot(
     draft: bool,
     files: Files,
 ) -> Result<PathBuf, Error> {
-    let refuse = || Error::Source(spec.into(), "hf weights are owner/name@<commit>");
-    let (repo, commit) = spec.split_once('@').ok_or_else(refuse)?;
-    if !pinned(commit) {
-        return Err(refuse());
-    }
-    if let Some(name) = manifest
-        && (name.is_empty() || name.contains('/') || !safe_path(name))
-    {
-        return Err(Error::Source(spec.into(), "unsafe manifest name"));
-    }
-    if let Some(target) = file
-        && (target.is_empty() || !safe_path(target))
-    {
-        return Err(Error::Source(spec.into(), "unsafe weight file path"));
-    }
-    let loader = tessera_frontend_settings::read().model_loader;
-    if let Some(loader) = loader {
-        return crate::loader::snapshot(
-            &loader,
-            (repo, commit),
-            width,
-            manifest,
-            file,
-            (files, draft),
-            progress,
-        );
-    }
+    let settings = tessera_frontend_settings::read();
+    crate::magnet::snapshot_remote(
+        spec,
+        Some(spec),
+        None,
+        None,
+        Some(cache),
+        token,
+        progress,
+        width,
+        manifest,
+        file,
+        draft,
+        files,
+        &settings,
+    )
+}
+
+/// Direct Hugging Face Hub download into `cache`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn snapshot_hub_direct(
+    spec: &str,
+    (repo, commit): (&str, &str),
+    cache: &Path,
+    token: Option<&str>,
+    progress: &Progress,
+    width: Option<u32>,
+    manifest: Option<&str>,
+    file: Option<&str>,
+    draft: bool,
+    files: Files,
+) -> Result<PathBuf, Error> {
     let marker = match (file, manifest, width) {
         (Some(target), _, _) => file_marker(target),
         (None, Some(name), _) => format!(".complete.{name}"),

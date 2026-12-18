@@ -348,6 +348,18 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
         if weights.get("path").is_some_and(|v| !v.is_null()) {
             return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
         }
+        if let Some(magnet) = weights.get("magnet")
+            && !magnet.is_null()
+            && !magnet.as_str().is_some_and(|s| s.starts_with("magnet:?"))
+        {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
+        if let Some(revision) = weights.get("revision")
+            && !revision.is_null()
+            && revision.as_str().is_none()
+        {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
         if let Some(extra) = weights.get("extra").and_then(Value::as_object) {
             let mut parsed = BTreeMap::new();
             for (k, v) in extra {
@@ -360,6 +372,21 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
                 parsed.insert(k.clone(), s.to_string());
             }
             if !crate::safe_extras(&parsed) {
+                return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+            }
+        }
+        if let Some(extra_magnets) = weights.get("extra_magnets").and_then(Value::as_object) {
+            let mut parsed = BTreeMap::new();
+            for (k, v) in extra_magnets {
+                if v.is_null() {
+                    continue;
+                }
+                let Some(s) = v.as_str() else {
+                    return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+                };
+                parsed.insert(k.clone(), s.to_string());
+            }
+            if !crate::safe_extra_magnets(&parsed) {
                 return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
             }
         }

@@ -142,4 +142,46 @@ fn v2_runtime() {
             .name,
         "old"
     );
+
+    // v2 weights propagate magnet, revision, and extra_magnets.
+    let mag =
+        "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let (draft, clip) = (
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98",
+    );
+    let p2p_model = json!({
+        "schema": "2.0.0", "kind": "model",
+        "model": {"id": "p2p", "native_max_model_len": 131072, "min_context": 32768, "target_context": 65536, "max_slots": 4},
+        "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1024}},
+        "components": [{"name": "spec", "ladder": [{"name": "draft", "weights": {"extra_magnets": {"draft": draft}}, "size": {"device_bytes": 1000000}}]}],
+        "variants": [{"name": "k4", "default": true, "weights": {"magnet": mag, "revision": "v1", "extra_magnets": {"clip": clip}}, "size": {"device_bytes": 10000000}}]
+    });
+    let p2p_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "p2p", "overlays": {"cuda": {"weights": {"revision": "v2", "extra_magnets": {"clip": null}}}}});
+    let bad_ov = json!({"schema": "2.0.0", "kind": "overlays", "model_id": "p2p", "overlays": {"cuda": {"weights": {"magnet": "http://bad"}}}});
+    assert!(check_overlay(&p2p_ov, "git+x").is_ok() && check_overlay(&bad_ov, "git+x").is_err());
+    let pb = crate::v2::Bundle {
+        model: p2p_model,
+        overlays: vec![crate::v2::OverlayDoc {
+            doc: p2p_ov,
+            remote: true,
+        }],
+        dir: dir.clone(),
+        remote: true,
+        source: "kindling:p2p".into(),
+        spec_backend: None,
+        spec_count: None,
+    };
+    let pr = resolve(&pb, &[], &m1, &Ask::default())
+        .unwrap()
+        .recipe
+        .unwrap();
+    assert_eq!(
+        (pr.weights.magnet.as_deref(), pr.weights.revision.as_deref()),
+        (Some(mag), Some("v2"))
+    );
+    assert!(
+        !pr.weights.extra_magnets.contains_key("clip")
+            && pr.weights.extra_magnets["draft"] == draft
+    );
 }

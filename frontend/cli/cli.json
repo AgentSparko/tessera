@@ -26,6 +26,14 @@
       "takes": true
     },
     {
+      "flag": "--no-p2p",
+      "takes": false
+    },
+    {
+      "flag": "--p2p-seed",
+      "takes": false
+    },
+    {
       "flag": "--yes",
       "takes": false
     },
@@ -2628,7 +2636,10 @@
     "TESSERA_MENTAT_SHAPE",
     "TESSERA_MENTAT_TIMEOUT",
     "TESSERA_NAMES",
+    "TESSERA_NO_P2P",
     "TESSERA_NVRTC",
+    "TESSERA_P2P",
+    "TESSERA_P2P_SEED",
     "TESSERA_PROFILE",
     "TESSERA_READS",
     "TESSERA_READ_THREADS",

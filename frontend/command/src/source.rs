@@ -339,10 +339,26 @@ pub(crate) fn router_origin(value: &str) -> Result<Origin, Stop> {
     Ok(origin)
 }
 
+/// Top-level peer-to-peer CLI flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct P2pFlags {
+    pub no_p2p: bool,
+    pub p2p_seed: bool,
+}
+
 /// Splits out the model flags, up to `--`.
 pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
+    let (origin, _, rest) = split_flags(given)?;
+    Ok((origin, rest))
+}
+
+/// Splits out model and peer-to-peer flags, up to `--`.
+pub(crate) fn split_flags(
+    given: &[String],
+) -> Result<(Option<Origin>, P2pFlags, Vec<String>), Stop> {
     let (mut recipe, mut model, mut profile) = (None, None, None);
     let mut select = V2Select::default();
+    let mut p2p = P2pFlags::default();
     let mut rest = Vec::new();
     let mut args = given.iter();
     while let Some(arg) = args.next() {
@@ -350,6 +366,14 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
             rest.push(arg.clone());
             rest.extend(args.by_ref().cloned());
             break;
+        }
+        if arg == "--no-p2p" {
+            p2p.no_p2p = true;
+            continue;
+        }
+        if arg == "--p2p-seed" {
+            p2p.p2p_seed = true;
+            continue;
         }
         let pre_slots = arg == "--slots" && rest.is_empty();
         let top = matches!(
@@ -431,7 +455,7 @@ pub fn split(given: &[String]) -> Result<(Option<Origin>, Vec<String>), Stop> {
         (Some(o), None) | (None, Some(o)) => Some(o),
         (None, None) => None,
     };
-    Ok((origin, rest))
+    Ok((origin, p2p, rest))
 }
 
 /// Parses one `--component <name>=<rung>` flag value.
@@ -809,10 +833,9 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let early = matches!(unwrap_profile(&self.origin).0, Origin::Recipe(_))
-            && self
-                .recipe
-                .as_ref()
-                .is_some_and(|r| r.weights.hf.is_some() || !r.profile.is_empty());
+            && self.recipe.as_ref().is_some_and(|r| {
+                r.weights.hf.is_some() || r.weights.magnet.is_some() || !r.profile.is_empty()
+            });
         if early {
             self.files = Files::Headers;
             crate::size::preflight(self.one(&flags[..end])?)?;
@@ -832,7 +855,8 @@ impl Source {
             return self.one(rest);
         };
         let mut options = self.one(&rest[..at])?;
-        let (origin, flags) = split(&rest[at + 1..])?;
+        let (origin, p2p, flags) = split_flags(&rest[at + 1..])?;
+        tessera_frontend_settings::apply_p2p(p2p.no_p2p, p2p.p2p_seed);
         let more = Source::open(origin, self.progress.clone())?;
         let mut more = more.options(&flags)?;
         let further = std::mem::take(&mut more.also);

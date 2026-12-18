@@ -252,3 +252,38 @@ fn tiers_follow_ram() {
         assert_eq!(r.weights.hf, Some(format!("o/m@{tier}")), "{gib}");
     }
 }
+
+#[test]
+fn profile_p2p_weights() {
+    let m1 =
+        "magnet:?xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let m2 =
+        "magnet:?xt=urn:btmh:1220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let e1 = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111";
+    let e2 = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222";
+    let hf = "org/m@0123456789abcdef0123456789abcdef01234567";
+    let text = format!(
+        "name=\"p\"\n[weights]\nmagnet=\"{m1}\"\nrevision=\"v1\"\nextra_magnets={{clip=\"{e1}\"}}\n\
+         [profile.dual.weights]\nhf=\"{hf}\"\nmagnet=\"{m2}\"\nrevision=\"v2\"\nextra_magnets={{draft=\"{e2}\"}}\n\
+         [profile.local.weights]\npath=\"local/w\"\n"
+    );
+    let base = Recipe::parse(&text, Path::new("/r/recipe.toml")).unwrap();
+    let dual = base.apply_profile("dual").unwrap();
+    assert_eq!(
+        (
+            dual.weights.hf.as_deref(),
+            dual.weights.magnet.as_deref(),
+            dual.weights.revision.as_deref()
+        ),
+        (Some(hf), Some(m2), Some("v2"))
+    );
+    assert!(dual.weights.extra_magnets["clip"] == e1 && dual.weights.extra_magnets["draft"] == e2);
+    let reparsed = Recipe::parse(&dual.effective_toml().unwrap(), Path::new("/r/e.toml")).unwrap();
+    assert_eq!(reparsed.weights, dual.weights);
+    let local = base.apply_profile("local").unwrap();
+    assert!(
+        local.weights.path == Some("local/w".into())
+            && local.weights.hf.is_none()
+            && local.weights.magnet.is_none()
+    );
+}

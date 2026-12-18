@@ -277,6 +277,10 @@ pub struct Settings {
     pub vision_path: Option<PathBuf>,
     /// The local model-loader that fetches hub weights, if any.
     pub model_loader: Option<ModelLoader>,
+    /// Whether peer-to-peer weight downloads are enabled.
+    pub p2p: bool,
+    /// Whether verified peer-to-peer files may be seeded.
+    pub p2p_seed: bool,
 }
 
 /// A model-loader local API and the store it fills.
@@ -329,6 +333,8 @@ impl Default for Settings {
             legacy_knobs: Vec::new(),
             vision_path: None,
             model_loader: None,
+            p2p: true,
+            p2p_seed: false,
         }
     }
 }

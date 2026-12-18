@@ -1,5 +1,6 @@
 use crate::source::{
-    Origin, Source, kindling_arch, kindling_bytes, peers_count, router_origin, split,
+    Origin, P2pFlags, Source, kindling_arch, kindling_bytes, peers_count, router_origin, split,
+    split_flags,
 };
 use tessera_engine::progress::Progress;
 
@@ -182,4 +183,15 @@ fn v2_flags_override() {
         (opts.max_model_len, opts.kv_cache_tokens),
         (131072, Some(262144))
     );
+}
+
+#[test]
+fn splits_p2p_flags() {
+    let (o, p, r) = split_flags(&words(&["--no-p2p", "--recipe", "gemma-4-e4b", "fetch"])).unwrap();
+    assert!(matches!(o, Some(Origin::Builtin("gemma-4-e4b"))) && p.no_p2p && !p.p2p_seed);
+    assert_eq!(r, ["fetch"]);
+    let (_, p, r) = split_flags(&words(&["--p2p-seed", "serve", "--no-p2p"])).unwrap();
+    assert!(p.no_p2p && p.p2p_seed && r == ["serve"]);
+    let (_, p, r) = split_flags(&words(&["serve", "--", "--no-p2p", "--p2p-seed"])).unwrap();
+    assert!(p == P2pFlags::default() && r == ["serve", "--", "--no-p2p", "--p2p-seed"]);
 }
