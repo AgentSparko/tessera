@@ -1,22 +1,21 @@
 //! Which launch takes picked trellis matmuls on each backend.
 
+use PickPost::*;
 use tessera_codegen::trellis::{INPUT_SIDE, alloc_mixed, packed};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::Act;
-use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
+use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Weight, lower};
 use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::{
-    any_gpu, asked, assert_cos, codes, gpu_runs, logits, m5_max, run_on, tuned,
+    any_gpu, asked, assert_cos, codes, gpu_runs, m5_max, run_on, tuned,
 };
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
-use tessera_trace::{
-    DType, Dim, DimExpr, Embed, EntryKind, Graph, Linears, Model, Role, TensorType, Vector, Weights,
-};
+use tessera_testkit::graphs::{PICK_CAP, PickPost, TrellisPick, trellis_pick};
+use tessera_trace::Graph;
 
 const RULE: &str = "picked_trellis_metal";
 const MIXED: &str = "tm_pickmix_pmcgx_t";
@@ -27,19 +26,11 @@ const INP: usize = 256;
 const OUT: usize = 256;
 const COUNT: usize = 4;
 
-#[derive(Weights)]
-struct Set {
-    #[shape(Experts, Hidden, Ffn)]
-    codes: Linears,
-    #[shape(Experts, Hidden)]
-    su: Embed,
-    #[shape(Experts, Ffn)]
-    sv: Embed,
-    #[shape(Ffn)]
-    signs: Vector,
-}
-
-const CAP: f32 = 3.5;
+const CAP: f32 = PICK_CAP;
+/// Picked posts, in the order the tests number them.
+const POSTS: [PickPost; 8] = [
+    Plain, Signs, Gated, Softcap, Swing, Relu2, Clamp, ClampGated,
+];
 
 /// Picked experts graph. `post`: 0..=7.
 fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -> Graph {
@@ -50,73 +41,21 @@ fn picked_graph_experts(count: usize, rotated: bool, post: u32, repeat: usize) -
 fn picked_graph_sized(
     io: [usize; 2],
     count: usize,
-    rotated: bool,
+    turned: bool,
     post: u32,
     repeat: usize,
 ) -> Graph {
-    let mut dims = vec![
-        Dim::bounded(Rows, 256),
-        Dim::fixed(Hidden, io[0] as u64),
-        Dim::fixed(Ffn, io[1] as u64),
-        Dim::fixed(Experts, count as u64),
-    ];
-    if repeat > 1 {
-        dims.push(Dim::fixed(TopK, repeat as u64));
-    }
-    let m = Model::new(dims);
-    let set: Set = tessera_trace::declare(&m);
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let id_ty = if repeat > 1 {
-        TensorType::new([Rows, TopK], DType::U32)
-    } else {
-        TensorType::new([Rows], DType::U32)
-    };
-    let gate_ty = if repeat > 1 {
-        TensorType::new([Rows, TopK, Ffn], DType::F32)
-    } else {
-        TensorType::new([Rows, Ffn], DType::F32)
-    };
-    let fwd = EntryKind::Forward;
-    let (x, ids, extra) = if matches!(post, 2 | 4 | 7) {
-        let [x, ids, g] = m.entry(fwd, [logits(x_ty), logits(id_ty), logits(gate_ty)]);
-        (x, ids, Some(g))
-    } else {
-        let [x, ids] = m.entry(fwd, [logits(x_ty), logits(id_ty)]);
-        (x, ids, None)
-    };
-    let x_in = if repeat > 1 {
-        x.reshape(vec![Rows.into(), DimExpr::Const(1), Hidden.into()])
-            .expand(1, TopK)
-    } else {
-        x
-    };
-    let codes = m.pick(&set.codes, &ids);
-    let mut out = match rotated {
-        true => {
-            let turned = x_in.mul(&m.embed(&ids, &set.su)).hadamard(128);
-            let product = turned.matmul_rows(&codes).hadamard(128);
-            product.mul(&m.embed(&ids, &set.sv))
-        }
-        false => x_in.matmul_rows(&codes),
-    };
-    match post {
-        1 => out = out.mul_vector(&set.signs),
-        2 => out = out.act(Act::Silu).mul(extra.as_ref().unwrap()),
-        3 => out = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP),
-        4 => {
-            let half = out.scale(CAP.recip()).act(Act::Tanh).scale(CAP * 0.5);
-            let swung = half.mul(&out.scale(0.5).act(Act::Tanh));
-            out = half.add(&swung).mul(extra.as_ref().unwrap());
-        }
-        5 => {
-            let r = out.act(Act::Relu);
-            out = r.mul(&r);
-        }
-        6 => out = out.min(CAP).max(-CAP),
-        7 => out = out.min(CAP).act(Act::Silu).mul(extra.as_ref().unwrap()),
-        _ => {}
-    }
-    m.finish([(Role::Logits, &out)])
+    let [k, n, experts, top_k] = [io[0], io[1], count, repeat].map(|v| v as u64);
+    let post = POSTS[post as usize];
+    trellis_pick(&TrellisPick {
+        experts,
+        top_k,
+        k,
+        n,
+        max_rows: 256,
+        turned,
+        post,
+    })
 }
 
 /// Rows on picked experts. `post` scales rotated rows by signs.
@@ -229,17 +168,6 @@ fn grouped_decode_select() {
         let want = Shape::grid(((m * 8) as usize, OUT / 128), 256);
         assert_eq!(launch.shape, want, "tight max_pick_tiles for m={m}");
     }
-    let plain = picked_graph_experts(128, false, 0, 8);
-    for (g, form, m, want) in [
-        (&mix, "trellis_mix_pmcgx", 1, ONE_MIX),
-        (&mix, "trellis_mix_pmcgx", 32, PF16),
-        (&mix, "trellis_k3_pmcgx", 8, GRP),
-        (&plain, "trellis_k3_pmcgx", 8, GRP_GEN),
-        (&plain, "trellis_mix_pmcgx", 4, GRP_GEN),
-    ] {
-        let got = entries(&plan_rows(g, form, m, apple()));
-        assert_eq!(got, want, "{form} m={m}");
-    }
     // Capped grouped decode below prefill rows takes split-K.
     let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
     let dev = Device::guess(&host()).on(apple()).pinned(pins);
@@ -251,16 +179,6 @@ fn grouped_decode_select() {
     let red = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
     let a = red.kernel.launches(red).remove(0).args;
     assert_eq!((a[10].u32(), a[11].u32()), (Some(7), Some(CAP.to_bits())));
-}
-
-#[test]
-fn other_backends_skip() {
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        for form in ["trellis_mix_pmcgx", "trellis_k3_pmcgx"] {
-            let plan = plan(&picked(true, true), form, asked(backend, arch));
-            assert!(entries(&plan).is_empty(), "{backend} {form}");
-        }
-    }
 }
 
 /// Packs `count` expert matrices, mixed or uniform.

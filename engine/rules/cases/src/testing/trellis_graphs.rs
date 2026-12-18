@@ -3,7 +3,7 @@
 use super::trellis::{live_cuda, push_weight};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, DType, Dim, F16, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType, View,
+    Act, DType, Dim, Graph, NodeId, Op, PathSeg, Port, Role, Row, Stage, TensorType, View,
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, named};
@@ -27,10 +27,8 @@ fn push_row(g: &mut Graph, stage: Stage, args: Vec<NodeId>, ty: TensorType) -> N
 /// Packs a random rotated `trellis_k4_rot` weight and reference tensor.
 fn make_tr_weight(k: usize, n: usize, side: u32, rng: &mut Noise) -> (Vec<u8>, Tensor) {
     let tr_form = named("trellis_k4_rot").unwrap();
-    let entries: Vec<u8> = (0..n * k / 2).map(|_| (rng.word() & 0xFF) as u8).collect();
-    let mut bytes = trellis::packed(k, n, side, &entries);
-    let scales = (0..k + n).flat_map(|i| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes());
-    bytes.extend(scales);
+    let mut bytes = trellis::drawn(16, [1, n, k], side, &mut || rng.word());
+    bytes.extend(trellis::turn_scales(k, n));
     let w = Tensor::f32(vec![n, k], tr_form.unpack_all(&bytes));
     (bytes, w)
 }

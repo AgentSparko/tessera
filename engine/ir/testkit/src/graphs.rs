@@ -20,13 +20,17 @@ pub use crate::mixers::{
 };
 pub use crate::narrow::{Narrow, NarrowEpi, narrow};
 pub use crate::norm_gate::{NormGate, PostGateNorm, norm_gate, post_gate_norm};
-pub use crate::picked::{PickedRows, picked_ffn, picked_rows, push_picked_entry, push_typed};
+pub use crate::picked::{
+    PICK_CAP, PickPost, PickedRows, PickedTrellis, TrellisPick, TurnPost, TurnedLinear, picked_ffn,
+    picked_rows, picked_trellis, picked_trellis_spec, push_picked_entry, push_typed, trellis_pick,
+    turned_linear,
+};
 pub use crate::route::{Bias, Gates, Route, WideTopK, route, wide_top_k};
 pub use crate::shared_mlp::{MlpPart, SharedMlp, shared_mlp};
 use tessera_graph::DimName::*;
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, DimName, Entry, Graph, Node, NodeId, Op, Output, PathSeg, Port,
-    Role, Row, Select, Shape, Stage, TensorType, View,
+    Role, Row, Stage, TensorType,
 };
 use tessera_trace::{
     Act, Embed, EntryKind, Linear, Linears, Mask, Model, Norm, Pairs, Taps, Vector, Weights,
@@ -775,166 +779,6 @@ pub fn with_stage(mut g: Graph, stage: Stage, extra_ty: Option<TensorType>) -> G
     }
     let out = push_node(&mut g, Op::Row(Row(vec![stage])), args, ty);
     g.entries[0].outputs[0].node = out;
-    g
-}
-
-/// Picked trellis expert matmul, rotated or plain, with post-op.
-pub fn picked_trellis(dims: [u64; 4], turned: bool, repeat: bool, post: u32) -> Graph {
-    let [experts, top_k, inp, out] = dims;
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 2048)]);
-    let row = DimExpr::from(Rows);
-    let tk = DimExpr::Const(top_k);
-    let k_d = DimExpr::Const(inp);
-    let n_d = DimExpr::Const(out);
-    let x_ty = if repeat {
-        TensorType::new(vec![row.clone(), k_d.clone()], DType::F32)
-    } else {
-        TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32)
-    };
-    let ids_ty = TensorType::new(vec![row.clone(), tk.clone()], DType::U32);
-    let mut inputs = vec![
-        Port {
-            role: Role::Logits,
-            ty: x_ty.clone(),
-        },
-        Port {
-            role: Role::Tokens,
-            ty: ids_ty.clone(),
-        },
-    ];
-    let x_in = push_node(&mut g, Op::Input { entry: 0, port: 0 }, Vec::new(), x_ty);
-    let ids_in = push_node(&mut g, Op::Input { entry: 0, port: 1 }, Vec::new(), ids_ty);
-    let x_exp = if repeat && turned {
-        let rsh = push_node(
-            &mut g,
-            Op::View(View::Reshape(Shape(vec![
-                row.clone(),
-                DimExpr::Const(1),
-                k_d.clone(),
-            ]))),
-            vec![x_in],
-            TensorType::new(
-                vec![row.clone(), DimExpr::Const(1), k_d.clone()],
-                DType::F32,
-            ),
-        );
-        push_node(
-            &mut g,
-            Op::View(View::Expand {
-                axis: 1,
-                to: tk.clone(),
-            }),
-            vec![rsh],
-            TensorType::new(vec![row.clone(), tk.clone(), k_d.clone()], DType::F32),
-        )
-    } else {
-        x_in
-    };
-    let add_w = |g: &mut Graph, name: &str, shape: Vec<DimExpr>| {
-        let id = g.weights.len() as u32;
-        let ty = TensorType::new(shape, DType::F32);
-        g.weights.push(tessera_graph::Weight {
-            path: vec![PathSeg::Field(name.into())],
-            ty: ty.clone(),
-        });
-        push_node(g, Op::Weight(id), Vec::new(), ty)
-    };
-    let ex = DimExpr::Const(experts);
-    let w = add_w(&mut g, "w", vec![ex.clone(), n_d.clone(), k_d.clone()]);
-    let w_pick = push_node(
-        &mut g,
-        Op::Select(Select::Gather),
-        vec![w, ids_in],
-        TensorType::new(
-            vec![row.clone(), tk.clone(), n_d.clone(), k_d.clone()],
-            DType::F32,
-        ),
-    );
-    let out_ty = TensorType::new(vec![row.clone(), tk.clone(), n_d.clone()], DType::F32);
-    let mut cur = if turned {
-        let su = add_w(&mut g, "su", vec![ex.clone(), k_d.clone()]);
-        let sv = add_w(&mut g, "sv", vec![ex, n_d.clone()]);
-        let su_ty = TensorType::new(vec![row.clone(), tk.clone(), k_d], DType::F32);
-        let su_p = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![su, ids_in],
-            su_ty.clone(),
-        );
-        let xs = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![x_exp, su_p],
-            su_ty.clone(),
-        );
-        let xr = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-            vec![xs],
-            su_ty,
-        );
-        let mm = push_node(&mut g, Op::Matmul, vec![xr, w_pick], out_ty.clone());
-        let yr = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Hadamard { block: 128 }])),
-            vec![mm],
-            out_ty.clone(),
-        );
-        let sv_p = push_node(
-            &mut g,
-            Op::Select(Select::Gather),
-            vec![sv, ids_in],
-            out_ty.clone(),
-        );
-        push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![yr, sv_p],
-            out_ty.clone(),
-        )
-    } else {
-        push_node(&mut g, Op::Matmul, vec![x_exp, w_pick], out_ty.clone())
-    };
-    if post == 1 {
-        let s_out = add_w(&mut g, "signs_out", vec![n_d]);
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![cur, s_out],
-            out_ty,
-        );
-    } else if post == 2 {
-        inputs.push(Port {
-            role: Role::Logits,
-            ty: out_ty.clone(),
-        });
-        let extra = push_node(
-            &mut g,
-            Op::Input { entry: 0, port: 2 },
-            Vec::new(),
-            out_ty.clone(),
-        );
-        let act = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Silu)])),
-            vec![cur],
-            out_ty.clone(),
-        );
-        cur = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Mul])),
-            vec![act, extra],
-            out_ty,
-        );
-    }
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs,
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: cur,
-        }],
-    });
     g
 }
 

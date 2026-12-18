@@ -1,7 +1,7 @@
 //! Dense Metal trellis decode, prefill, and Hadamard fusion parity.
 
 use tessera_codegen::trellis::{INPUT_SIDE, packed};
-use tessera_graph::DimName::{Ffn, Hidden, Rows};
+use tessera_graph::DimName::{Hidden, Rows};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
@@ -9,64 +9,33 @@ use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
 use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::trellis::entries;
 use tessera_rule_cases::testing::{
-    any_gpu, assert_cos, codes, logits, m4_pro, m5_max, mock_platform, run_on, tuned,
+    any_gpu, assert_cos, codes, logits, mock_platform, run_on, tuned,
 };
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::picked_trellis;
+use tessera_testkit::graphs::{TurnPost, TurnedLinear, turned_linear};
 use tessera_trace::{
     Act, DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Vector, Weights,
 };
 
 const RULE: &str = "trellis_metal";
-const PICKED_RULE: &str = "picked_trellis_metal";
 const INP: usize = 256;
 const OUT: usize = 128;
 
-#[derive(Weights)]
-struct DenseWeights {
-    #[shape(Hidden, Ffn)]
-    w: Linear,
-    #[shape(Hidden)]
-    su: Vector,
-    #[shape(Ffn)]
-    sv: Vector,
-}
+use TurnPost::*;
+/// Dense posts, in the order the tests number them.
+const POSTS: [TurnPost; 9] = [
+    Plain, Signs, Bare, Shift, PlainBias, Gelu, GeluTanh, Residual, Geglu,
+];
 
-/// 0/4 plain, 1..3/5..7 rotated modes with epilogue checks.
 fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 128),
-        Dim::fixed(Hidden, inp as u64),
-        Dim::fixed(Ffn, out as u64),
-    ]);
-    let w: DenseWeights = tessera_trace::declare(&m);
-    let ty = TensorType::new([Rows, Hidden], DType::F32);
-    let [x] = m.entry(EntryKind::Forward, [logits(ty)]);
-    if mode == 0 || mode == 4 {
-        let mm = x.matmul(&w.w);
-        let y = if mode == 4 { mm.add_vector(&w.sv) } else { mm };
-        return m.finish([(Role::Logits, &y)]);
-    }
-    let src = if mode == 8 {
-        x.act(Act::GeluTanh).mul(&x)
-    } else {
-        x.clone()
-    };
-    let turned = src
-        .mul_vector(&w.su)
-        .hadamard(128)
-        .matmul(&w.w)
-        .hadamard(128);
-    let y = match mode {
-        1 | 8 => turned.mul_vector(&w.sv),
-        3 => turned.add_vector(&w.sv),
-        5 => turned.mul_vector(&w.sv).add_vector(&w.sv).act(Act::Gelu),
-        6 => turned.mul_vector(&w.sv).act(Act::GeluTanh),
-        7 => turned.mul_vector(&w.sv).add(&x),
-        _ => turned,
-    };
-    m.finish([(Role::Logits, &y)])
+    let (k, n) = (inp as u64, out as u64);
+    turned_linear(&TurnedLinear {
+        k,
+        n,
+        max_rows: 128,
+        post: POSTS[mode as usize],
+    })
 }
 
 fn dense_graph(mode: u8) -> Graph {
@@ -185,70 +154,11 @@ fn metal_dev(arch: &str, rule: &str, specs: &[&str]) -> Device {
     )
 }
 
-/// Dense entries for `g` on apple9 with `specs`.
-fn dense_at(g: &Graph, rows: u64, specs: &[&str]) -> Vec<&'static str> {
-    let dev = metal_dev("apple9", RULE, specs);
-    entries(&lower(g, 0, &[(Rows, rows)], &dev).unwrap(), |r| r == RULE)
-}
-
 fn dense_splits(plan: &Plan) -> usize {
     plan.steps
         .iter()
         .find(|s| s.rule == RULE && s.kernel.name() == "trellis_reduce")
         .map_or(1, |s| s.kernel.sizes()[2])
-}
-
-#[test]
-fn dense_takes_tensor_ops() {
-    let g = dense_graph_shape(1, 2048, 2048);
-    for (tx, form, want) in [
-        (true, "trellis_k4", "tm_densetx_mcg"),
-        (true, "trellis_k3_pmcgx", "tm_densetx_pmcgx"),
-        (true, "trellis_k2_mul1", "tm_densetx_mul1"),
-        (true, "trellis_k4_pmul1x", "tm_densetx_pmul1x"),
-        (true, "trellis_k3_pmul1x_f16", "tm_densetx_pmul1xf16"),
-        (true, "trellis_k6_mul1_f16", "tm_densetx_mul1f16"),
-        (false, "trellis_k4", "tm_mcg_k4_pf64"),
-        (false, "trellis_k2p5_pmul1x_f16", "tm_pmul1xf16_k2p5_pf64"),
-        (false, "trellis_k6_mul1_f16", "tm_m1f_any_pf64"),
-    ] {
-        let mut d = Device::guess(&host()).on(if tx { m5_max() } else { m4_pro(false) });
-        d = d
-            .favoring(RULE)
-            .pinned(Pins::default().pin("w", named(form).unwrap()));
-        let p = lower(&g, 0, &[(Rows, 128)], &d).unwrap();
-        let want_entries: Vec<&str> = if tx {
-            vec!["tm_turn_in_pf", want]
-        } else {
-            vec!["tm_turn_in_pf", want, "tm_reduce"]
-        };
-        assert_eq!(entries(&p, |r| r == RULE), want_entries, "{form}");
-        assert_eq!(p.steps.iter().any(|s| s.kernel.needs().tensor_ops), tx);
-    }
-    let g4k = dense_graph_shape(1, 4096, 4096);
-    let f6 = named("trellis_k6_mul1_f16").unwrap();
-    let pf = "tm_turn_in_pf";
-    let (t16, t32) = ("tm_densetx16_mul1f16", "tm_densetx32_mul1f16");
-    let tx_cases: &[(u64, &str, &[&str])] = &[
-        (12, "", &[pf, t16]),
-        (32, "", &[pf, t16]),
-        (48, "", &[pf, t32]),
-        (32, "trellis_metal:tx_tile_goal=1", &[pf, t32]),
-        (
-            12,
-            "trellis_metal:tx_min_rows=64",
-            &["tm_m1f_any_pf16", "tm_reduce"],
-        ),
-    ];
-    for &(rows, spec, want) in tx_cases {
-        let mut d = Device::guess(&host()).on(m5_max()).favoring(RULE);
-        d = d.pinned(Pins::default().pin("w", f6));
-        if !spec.is_empty() {
-            d.knobs.parse(spec).unwrap();
-        }
-        let p = lower(&g4k, 0, &[(Rows, rows)], &d).unwrap();
-        assert_eq!(entries(&p, |r| r == RULE), want);
-    }
 }
 
 #[test]
@@ -262,17 +172,6 @@ fn knobs_override_dense_schedule() {
     let goal = "trellis_metal:split_goal=128";
     assert_eq!(splits(&[goal]), 8);
     assert_eq!(splits(&[goal, "trellis_metal:split_cap=16"]), 16);
-    // mid_rows=24 keeps pf16 at m=24 across rotated and unscaled modes.
-    for mode in [1u8, 2] {
-        let g = dense_graph(mode);
-        let pf32 = ["tm_turn_in_pf", "tm_pmcgx_k3_pf32"];
-        assert_eq!(dense_at(&g, 24, &[]), pf32);
-        let mid = dense_at(&g, 24, &["trellis_metal:mid_rows=24"]);
-        assert_eq!(mid, ["tm_pmcgx_k3_pf16"]);
-        // pf32_max_rows=64 keeps pf32 at m=48 instead of pf64.
-        assert_eq!(dense_at(&g, 48, &[]), ["tm_turn_in_pf", "tm_pmcgx_k3_pf64"]);
-        assert_eq!(dense_at(&g, 48, &["trellis_metal:pf32_max_rows=64"]), pf32);
-    }
     // Residual add at m=1 must not fuse as bias.
     let g_res = dense_graph_shape(7, OUT, OUT);
     let dev = metal_dev("apple9", RULE, &[]);
@@ -281,64 +180,8 @@ fn knobs_override_dense_schedule() {
 }
 
 #[test]
-fn knobs_override_picked_schedule() {
-    let g = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
-    let pick = |rows: u64, specs: &[&str]| {
-        let dev = metal_dev("apple9", PICKED_RULE, specs);
-        let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-        entries(&plan, |r| r == PICKED_RULE)
-    };
-    let turned = |k| ["tm_pick_group", "tm_pick_turn_x", k];
-    let p = "picked_trellis_metal";
-    assert_eq!(pick(4, &[]), ["tm_pickmix_pmcgx_t"]);
-    let g4 = format!("{p}:group_min_rows=4");
-    assert_eq!(pick(4, &[&g4]), ["tm_pick_group", "tm_pickgrp_pmcgx_t"]);
-    let pf16 = [
-        g4.as_str(),
-        "picked_trellis_metal:pf_min_rows=8",
-        "picked_trellis_metal:pf_density=1",
-    ];
-    assert_eq!(pick(4, &pf16), turned("tm_pickmix_pf16_pmcgx_t"));
-    assert_eq!(pick(100, &[]), turned("tm_pickmix_pf32_pmcgx_t"));
-    let bm32 = format!("{p}:pf_bm32_per_expert=32");
-    let bm64 = format!("{p}:pf_bm64_per_expert=20");
-    assert_eq!(pick(100, &[&bm32]), turned("tm_pickmix_pf16_pmcgx_t"));
-    assert_eq!(pick(100, &[&bm64]), turned("tm_pickmix_pf64_pmcgx_t"));
-}
-
-#[test]
 fn knobs_scoped_rows_chip() {
-    let g_dense = dense_graph(1);
-    let k_dense = [
-        "trellis_metal:mid_rows=24,rows=24,chip=apple9",
-        "trellis_metal:pf32_max_rows=64,rows=48,chip=apple9",
-    ];
-    let dense_on = |arch: &str, rows: u64| {
-        let dev = metal_dev(arch, RULE, &k_dense);
-        entries(&lower(&g_dense, 0, &[(Rows, rows)], &dev).unwrap(), |r| {
-            r == RULE
-        })
-    };
     let pf32 = ["tm_turn_in_pf", "tm_pmcgx_k3_pf32"];
-    assert_eq!(dense_on("apple9", 24), ["tm_pmcgx_k3_pf16"]);
-    assert_eq!(dense_on("apple8", 24), pf32);
-    assert_eq!(dense_on("apple9", 20), pf32);
-    assert_eq!(dense_on("apple9", 48), pf32);
-    assert_eq!(dense_on("apple8", 48), [pf32[0], "tm_pmcgx_k3_pf64"]);
-    let g_pick = picked_trellis([8, 2, INP as u64, OUT as u64], true, false, 0);
-    let pick_at = |arch: &str, rows: u64, spec: &str| {
-        let dev = metal_dev(arch, PICKED_RULE, &[spec]);
-        let plan = lower(&g_pick, 0, &[(Rows, rows)], &dev).unwrap();
-        entries(&plan, |r| r == PICKED_RULE)
-    };
-    let k_pick = "picked_trellis_metal:group_min_rows=4,rows=4,chip=apple9";
-    let grp = ["tm_pick_group", "tm_pickgrp_pmcgx_t"];
-    assert_eq!(pick_at("apple9", 4, k_pick), grp);
-    assert_eq!(pick_at("apple8", 4, k_pick), ["tm_pickmix_pmcgx_t"]);
-    assert_eq!(pick_at("apple9", 5, k_pick), ["tm_pickmix_pmcgx_t"]);
-    // Expert-row count (8) must not match plan Rows (4).
-    let k_local = "picked_trellis_metal:group_min_rows=4,rows=8,chip=apple9";
-    assert_eq!(pick_at("apple9", 4, k_local), ["tm_pickmix_pmcgx_t"]);
     // Both dense paths scope by plan Rows (48 vs 24).
     let s48 = "trellis_metal:mid_rows=24,rows=48,chip=apple9";
     let s24 = "trellis_metal:mid_rows=24,rows=24,chip=apple9";

@@ -177,17 +177,12 @@ pub fn pack_form(
     rng: &mut Noise,
 ) -> Vec<u8> {
     let [experts, inp, out] = dims;
+    let word = &mut || rng.word();
     let Some(ws) = widths else {
         let (k2, _) = trellis::parse_form_half(fname).unwrap();
-        let len = experts * out * inp * k2 as usize / 16;
-        let bytes: Vec<u8> = (0..len).map(|_| rng.word() as u8).collect();
-        return trellis::packed(inp, out, side, &bytes);
+        return trellis::drawn(2 * k2, [experts, out, inp], side, word);
     };
-    let (mut buf, offs) = trellis::alloc_mixed(inp, out, side, ws);
-    for (&off, &k) in offs.iter().zip(ws) {
-        buf[off..off + inp * out * k as usize / 8].fill_with(|| rng.word() as u8);
-    }
-    buf
+    trellis::drawn_mixed([out, inp], side, ws, word)
 }
 
 /// `pack_form`, with cycled widths for a mixed form.

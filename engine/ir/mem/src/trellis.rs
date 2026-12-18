@@ -638,6 +638,16 @@ impl<const K4: u32> Form for Trellis<K4> {
     fn element_bytes(&self) -> f64 {
         f64::from(K4) / 32.0
     }
+    /// Random codes. A rotated matrix appends its scales.
+    fn draw(&self, shape: &[usize], word: &mut dyn FnMut() -> u32) -> Option<Vec<u8>> {
+        let (dims, side) = draw_dims(shape, word)?;
+        let mut bytes = drawn(K4, dims, side, word);
+        if self.rotated {
+            (dims[0] == 1).then_some(())?;
+            bytes.extend(turn_scales(dims[2], dims[1]));
+        }
+        Some(bytes)
+    }
     /// A rotated element needs the whole matrix decoded.
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
         if self.rotated {
@@ -727,6 +737,35 @@ pub fn alloc_packed(inp: usize, out: usize, side: u32, body: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; HEAD + body];
     bytes[..HEAD].copy_from_slice(&Shape { inp, out, side }.write());
     bytes
+}
+
+/// `count` matrices of `out` by `inp` codes from `word`.
+pub fn drawn(
+    k4: u32,
+    [count, out, inp]: [usize; 3],
+    side: u32,
+    word: &mut dyn FnMut() -> u32,
+) -> Vec<u8> {
+    let body: Vec<u8> = (0..count * out * inp * k4 as usize / 32)
+        .map(|_| word() as u8)
+        .collect();
+    packed(inp, out, side, &body)
+}
+
+/// A rotated matrix's `suh` and `svh`, as f16.
+pub fn turn_scales(inp: usize, out: usize) -> Vec<u8> {
+    let scale = |i: usize| F16::from(0.75 + (i % 7) as f32 / 8.0).0.to_le_bytes();
+    (0..inp + out).flat_map(scale).collect()
+}
+
+/// A shape as `[count, out, inp]`, and a drawn side.
+fn draw_dims(shape: &[usize], word: &mut dyn FnMut() -> u32) -> Option<([usize; 3], u32)> {
+    let dims = match *shape {
+        [count, out, inp] => [count, out, inp],
+        [out, inp] => [1, out, inp],
+        _ => return None,
+    };
+    Some((dims, [1, INPUT_SIDE][(word() & 1) as usize]))
 }
 
 /// All trellis forms: quarter-bits `k4 = 4K`, tag, `form_kind`.

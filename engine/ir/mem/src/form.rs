@@ -55,6 +55,11 @@ pub trait Form: Sync {
         true
     }
 
+    /// Valid bytes for `shape` from `word`, where floats cannot pack.
+    fn draw(&self, _shape: &[usize], _word: &mut dyn FnMut() -> u32) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Elements that share one scale, decoded together.
     fn block(&self) -> usize {
         1

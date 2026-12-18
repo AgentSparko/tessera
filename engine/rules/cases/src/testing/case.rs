@@ -10,12 +10,13 @@ use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
     AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
-    NormGate, PartialQ, PickedRows, PostGateNorm, QsaAttend, QsaIndex, RmsMix, Route, Routed,
-    SharedMlp, SplitMla, SsmScan, Swiglu, WideTopK, absorbed_q, attend, attn_res, conv_rows,
-    conv_whole, delta_rule, dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper,
-    lightning, listed, matmul, mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows,
-    post_gate_norm, qsa_attend, qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp,
-    split_mla, ssm_scan, swiglu, wide_top_k,
+    NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, RmsMix,
+    Route, Routed, SharedMlp, SplitMla, SsmScan, Swiglu, TrellisPick, TurnedLinear, WideTopK,
+    absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule, dflash_conv, gate_blend,
+    gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul, mla_kv, multi, narrow,
+    near, norm_gate, partial_q, picked_rows, picked_trellis_spec, post_gate_norm, qsa_attend,
+    qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, ssm_scan, swiglu,
+    trellis_pick, turned_linear, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -128,6 +129,9 @@ pub enum Graph {
     DflashConv(DflashConv),
     DeltaRule(DeltaRule),
     SsmScan(SsmScan),
+    TurnedLinear(TurnedLinear),
+    TrellisPick(TrellisPick),
+    PickedTrellis(PickedTrellis),
 }
 
 /// The device the pick check lowers for.
@@ -254,6 +258,9 @@ impl Graph {
             Graph::DflashConv(spec) => dflash_conv(spec),
             Graph::DeltaRule(spec) => delta_rule(spec),
             Graph::SsmScan(spec) => ssm_scan(spec),
+            Graph::TurnedLinear(spec) => turned_linear(spec),
+            Graph::TrellisPick(spec) => trellis_pick(spec),
+            Graph::PickedTrellis(spec) => picked_trellis_spec(spec),
         }
     }
 
@@ -344,6 +351,9 @@ impl Graph {
             Graph::DflashConv(spec) => sizeless!(spec, sized, max_picks; max_rows),
             Graph::DeltaRule(spec) => sizeless!(spec, sized, seqs, context; max_rows),
             Graph::SsmScan(spec) => sizeless!(spec, sized, seqs, context; max_rows),
+            Graph::TurnedLinear(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::TrellisPick(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::PickedTrellis(spec) => sizeless!(spec, sized, k, n),
         }
     }
 }

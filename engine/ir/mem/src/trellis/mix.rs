@@ -125,6 +125,12 @@ impl Form for TrellisMix {
     fn element_bytes(&self) -> f64 {
         0.5
     }
+    /// Random codes at widths 2, 3 and 4 in turn.
+    fn draw(&self, shape: &[usize], word: &mut dyn FnMut() -> u32) -> Option<Vec<u8>> {
+        let ([count, out, inp], side) = draw_dims(shape, word)?;
+        let widths: Vec<u32> = (0..count).map(|m| [2, 3, 4][m % 3]).collect();
+        Some(drawn_mixed([out, inp], side, &widths, word))
+    }
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {
         let shape = Shape::read(bytes);
         let (col, row) = (index / shape.inp, index % shape.inp);
@@ -203,6 +209,20 @@ pub fn alloc_mixed(inp: usize, out: usize, side: u32, widths: &[u32]) -> (Vec<u8
         bytes[row + 8..row + 12].copy_from_slice(&k.to_le_bytes());
     }
     (bytes, at)
+}
+
+/// A mixed set of codes from `word`, at `widths` bits.
+pub fn drawn_mixed(
+    [out, inp]: [usize; 2],
+    side: u32,
+    widths: &[u32],
+    word: &mut dyn FnMut() -> u32,
+) -> Vec<u8> {
+    let (mut bytes, at) = alloc_mixed(inp, out, side, widths);
+    for (&off, &k) in at.iter().zip(widths) {
+        bytes[off..off + inp * out * k as usize / 8].fill_with(|| word() as u8);
+    }
+    bytes
 }
 
 /// The mixed-width forms for `$each`, each with its `form_kind`.

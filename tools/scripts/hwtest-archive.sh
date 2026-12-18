@@ -40,8 +40,8 @@ case "$backend" in
         filter="$common_filter | package(tessera-intel-linear)"
         ;;
     metal)
-        set -- "$@" -p tessera-metal-kernels -p tessera-metal-attention -p tessera-metal-linear
-        filter="$common_filter | binary_id(tessera-metal-kernels::cases_test) | binary_id(tessera-metal-attention::cases_test) | binary_id(tessera-metal-linear::cases_test)"
+        set -- "$@" -p tessera-metal-kernels -p tessera-metal-attention -p tessera-metal-linear -p tessera-metal-trellis
+        filter="$common_filter | binary_id(tessera-metal-kernels::cases_test) | binary_id(tessera-metal-attention::cases_test) | binary_id(tessera-metal-linear::cases_test) | binary_id(tessera-metal-trellis::cases_test)"
         ;;
     *)
         echo "hwtest-archive: unknown backend '$backend'" >&2

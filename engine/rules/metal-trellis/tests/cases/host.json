@@ -1,0 +1,47 @@
+[
+  {
+    "name": "host_k3_pmcgx_signs",
+    "graph": {"turned_linear": {"k": 256, "n": 128, "max_rows": 128, "post": "signs"}},
+    "sizes": {"Rows": 3},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmcgx"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "lanes_bf16"},
+    "tol": {"abs": 0.001, "peak": 0.002}
+  },
+  {
+    "name": "host_k4_plain",
+    "graph": {"turned_linear": {"k": 256, "n": 128, "max_rows": 128, "post": "plain"}},
+    "sizes": {"Rows": 3},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k4"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "lanes_bf16"},
+    "tol": {"abs": 0.001, "peak": 0.002}
+  },
+  {
+    "name": "host_mix_pmcgx_picked",
+    "graph": {"trellis_pick": {"experts": 4, "top_k": 2, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "sizes": {"Rows": 3},
+    "platform": "host",
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_mix_pmcgx"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"kernel": "picked_bf16"},
+    "tol": {"abs": 0.001, "peak": 0.002}
+  }
+]

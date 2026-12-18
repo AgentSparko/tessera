@@ -298,10 +298,17 @@ fn feed(case: &Case, g: &Graph) -> Result<Feeds, String> {
     };
     for (w, t) in g.weights.iter().zip(weights_with(g, &mut noise, spread)) {
         let form = pins.form(&w.path);
-        if !form.packs() {
-            return Err(format!("form {} cannot pack floats", form.name()));
-        }
-        let raw = form.pack(floats(&t)?);
+        // Codes that cannot pack floats are drawn as bytes.
+        let raw = match form.packs() {
+            true => form.pack(floats(&t)?),
+            false => form.draw(&t.shape, &mut || noise.word()).ok_or_else(|| {
+                format!(
+                    "form {} cannot pack floats or draw {:?}",
+                    form.name(),
+                    t.shape
+                )
+            })?,
+        };
         ws.push(Tensor::f32(t.shape.to_vec(), form.unpack_all(&raw)));
         packed.push((form, raw));
     }
