@@ -24,6 +24,9 @@ constexpr u32 DS41_SMX8_THREADS = 256u;
 #ifndef DS41_SMX8_TC128_BLK
 #define DS41_SMX8_TC128_BLK 2
 #endif
+#ifndef DS41_SMX8_EARLY
+#define DS41_SMX8_EARLY 0
+#endif
 constexpr u32 DS41_SMX8_TC32_THREADS = 128u;
 
 static __device__ __forceinline__ float smx8_e8m0(u32 eb) {
@@ -118,7 +121,9 @@ static __device__ __forceinline__ void smx8_lanes_run(
             if (lane < tail_lanes) d1 = smx8_ld_cs4_safe(wa, base_o + 512ull + (u64(lane) << 4u), w_end);
         };
         uint4 p0, p1;
-        fetch512(0u, p0, p1);
+        if (DS41_SMX8_EARLY && chunks > 0u) fetch512(0u, p0, p1);
+        TESSERA_PDL();
+        if (!DS41_SMX8_EARLY && chunks > 0u) fetch512(0u, p0, p1);
         for (u32 ch = 0u; ch < chunks; ch++) {
             reinterpret_cast<uint4*>(buf32)[lane] = p0;
             if (lane < tail_lanes) reinterpret_cast<uint4*>(buf32)[32u + lane] = p1;
@@ -171,7 +176,10 @@ static __device__ __forceinline__ void smx8_lanes_run(
             return smx8_ld_v4(src);
         };
         u32 rem = 0u, n_ch = 0u, nrem = 0u, nn_ch = 0u;
-        uint4 pf = fetch_ch(0u, rem, n_ch);
+        uint4 pf = make_uint4(0u, 0u, 0u, 0u);
+        if (DS41_SMX8_EARLY && chunks > 0u) pf = fetch_ch(0u, rem, n_ch);
+        TESSERA_PDL();
+        if (!DS41_SMX8_EARLY && chunks > 0u) pf = fetch_ch(0u, rem, n_ch);
         for (u32 ch = 0u; ch < chunks; ch++) {
             if (lane < n_ch) reinterpret_cast<uint4*>(buf32)[lane] = pf;
             __syncwarp();
@@ -196,6 +204,7 @@ static __device__ __forceinline__ void smx8_lanes_run(
             __syncwarp();
         }
     } else {
+        TESSERA_PDL();
         for (u32 i = lane << 3u; i < k; i += 256u) {
             u32 g = i >> 5u, off = i & 31u;
             const u8* blk = wr + u64(g) * 33ull;
@@ -223,7 +232,6 @@ static __device__ __forceinline__ void smx8_lanes_run(
     extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_BLK) void NAME(           \
         const mma::x_t* x, const u8* w, mma::y_t* out, u32 len, u32 rows, u32 n, u32 k, u32 block, \
         u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {                         \
-        TESSERA_PDL();                                                                             \
         smx8_lanes_run<MT>(x, w, out, len, rows, n, k, block, first, col_step, x_bs, x_rs, o_bs,   \
                            o_rs);                                                                  \
     }
@@ -394,9 +402,13 @@ static __device__ __forceinline__ void smx8_tc16_run(
     u32 nchunks = k >> 9u;
     uint4 cur[5];
     const u8* w_base = wb + u64(r_base) * step;
+    if (!DS41_SMX8_EARLY) TESSERA_PDL();
+    if (nchunks > 0u) {
 #pragma unroll
-    for (u32 r = 0u; r < 4u; r++) cur[r] = smx8_ld_ev4(w_base + u64(r) * step + l16, pol);
-    if (lane < 4u) cur[4] = smx8_ld_ev4(w_base + u64(lane) * step + 512ull, pol);
+        for (u32 r = 0u; r < 4u; r++) cur[r] = smx8_ld_ev4(w_base + u64(r) * step + l16, pol);
+        if (lane < 4u) cur[4] = smx8_ld_ev4(w_base + u64(lane) * step + 512ull, pol);
+    }
+    if (DS41_SMX8_EARLY) TESSERA_PDL();
 #pragma unroll 1
     for (u32 ch = 0u; ch < nchunks; ch++) {
         u32 buf = ch & 1u;
@@ -441,13 +453,11 @@ static __device__ __forceinline__ void smx8_tc16_run(
 extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC16_BLK) void ds41_stacked_mx8_tc8(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    TESSERA_PDL();
     smx8_tc16_run<1u>(x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs);
 }
 extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC16_BLK) void ds41_stacked_mx8_tc16(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
-    TESSERA_PDL();
     smx8_tc16_run<2u>(x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs);
 }
 

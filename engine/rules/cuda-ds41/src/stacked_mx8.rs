@@ -53,7 +53,7 @@ tessera_lower::knob_table! {
     load = smx8_load,
     load_key = load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
-        (self.x_stride, self.o_stride, self.tc_tile, self.min_blocks, self.x_bf16, self.y_bf16),
+        (self.x_stride, self.o_stride, self.tc_tile, self.min_blocks, self.x_bf16, self.y_bf16, self.early),
     )),
     pdl,
     unproven,
@@ -73,6 +73,7 @@ struct StackedMx8 {
     min_blocks: Option<u32>,
     x_bf16: bool,
     y_bf16: bool,
+    early: bool,
 }
 
 fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
@@ -128,12 +129,15 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
             (e, "DS41_SMX8_BLK")
         }
     };
-    let defs = io_defs(
-        k.min_blocks.map(|v| (blk, v as usize)),
-        k.x_bf16,
-        k.y_bf16,
-        false,
-    );
+    let mut base: Vec<(&str, usize)> = k
+        .min_blocks
+        .map(|v| (blk, v as usize))
+        .into_iter()
+        .collect();
+    if k.early {
+        base.push(("DS41_SMX8_EARLY", 1));
+    }
+    let defs = io_defs(base, k.x_bf16, k.y_bf16, false);
     smx8_source_with(entry, defs)
 }
 
@@ -352,6 +356,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         min_blocks,
         x_bf16,
         y_bf16,
+        early: tree.weighed(leaf),
     };
     Some(vec![Draft::new(kern, [x, leaf], len)])
 }
