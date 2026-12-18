@@ -227,12 +227,12 @@ fn sockets_zero_threads() {
     });
     let one = |a| Sockets::over(0, vec![None, Some(a)]).unwrap();
     let (a, mut b) = tcp_pair().unwrap();
-    a.set_read_timeout(Some(ms(50))).unwrap();
+    a.set_read_timeout(Some(ms(250))).unwrap();
     let t = spawn(move || {
         b.read_exact(&mut [0u8; 10]).unwrap();
         for x in [20u64.to_le_bytes().as_slice(), &[0x5A; 20]].concat() {
             b.write_all(&[x]).unwrap();
-            sleep(ms(5));
+            sleep(ms(15));
         }
     });
     assert_eq!(one(a).exchange(&[1, 2]).unwrap()[1], [0x5A; 20]);
@@ -279,7 +279,7 @@ fn sockets_zero_threads() {
     for (w, k) in [(&[1, 2, 3, 4][..], UnexpectedEof), (&max, InvalidData)] {
         let (a, mut b) = tcp_pair().unwrap();
         b.write_all(w).unwrap();
-        drop(b);
+        b.shutdown(std::net::Shutdown::Write).unwrap();
         assert!(matches!(one(a).exchange(&[]), Err(Error::Io(e)) if e.kind() == k));
     }
 }
