@@ -436,3 +436,33 @@ pub fn read_dev_cols(
     }
     Ok(out)
 }
+
+/// Copies device rows into `dst` and pads tail to `pad_to`.
+pub fn copy_pad_rows(
+    runner: &mut dyn Run,
+    dst: tessera_lower::Slot,
+    src: u64,
+    (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
+) -> Result<(), Error> {
+    let rb = width * 4;
+    runner.copy_from(dst, dst_row * rb, src, rows * rb)?;
+    let (tail, mut have) = (dst_row + rows - 1, 1usize);
+    if pad_to > tail + 1 {
+        let addr = runner
+            .address(dst)
+            .ok_or(tessera_run::Error::Unaddressed(0))?
+            + (tail * rb) as u64;
+        while tail + have < pad_to {
+            let chunk = have.min(pad_to - tail - have);
+            runner.copy_from(dst, (tail + have) * rb, addr, chunk * rb)?;
+            have += chunk;
+        }
+    }
+    Ok(())
+}
+
+/// Result of starting a sliced tap prefill step.
+pub enum TapsSlice {
+    Done(TapsBuf),
+    Pending(Box<tessera_run::SlicedPlan>),
+}

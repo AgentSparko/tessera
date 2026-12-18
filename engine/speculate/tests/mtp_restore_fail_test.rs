@@ -65,9 +65,15 @@ impl Hooks for FaultHooks<'_> {
         fn words(&self) -> Option<usize>;
         fn edits_fit(&self, n: usize) -> bool;
         fn stateful(&self) -> bool;
+        fn exact_tail_reusable(&self) -> bool;
+        fn exact_tail_slack(&self) -> usize;
         fn tap_width(&self) -> Option<usize>;
         fn draft_taps(&self) -> Result<usize, Error>;
         fn draft_vocab_cap(&self) -> Option<usize>;
+        fn vocab_width(&self) -> Option<usize>;
+        fn moe_shape(&self) -> Option<(usize, usize)>;
+        fn has_ple(&self) -> bool;
+        fn has_tree_verify(&self) -> bool;
         fn rank(&self) -> Option<u32>;
         fn lanes(&self) -> Option<&Lanes>;
         fn lanes_mut(&mut self) -> Option<&mut Lanes>;
@@ -99,6 +105,9 @@ impl Hooks for FaultHooks<'_> {
         fn prefill_pick(&mut self, rows: &[Row], sampler: &mut Sampler) -> Result<(u32, TapsBuf), Error>;
         fn logits_local(&mut self, rows: &[Row], picks: &[u32], taps: bool, peek: bool) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error>;
         fn launch_local(&mut self, rows: &[Row], picks: &[u32], head: Head, taps: bool, peek: bool) -> Result<(Vec<u32>, Option<TapsBuf>), Error>;
+        fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), Error>;
+        fn agree_sums_bytes(&mut self, bytes: &[u8]) -> Result<bool, Error>;
+        fn agree_sums_prep(&mut self, res: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
     }
     fn copy_kept_pages(
         &mut self,

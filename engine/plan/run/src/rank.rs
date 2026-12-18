@@ -1,7 +1,5 @@
 //! One process's rank of a plan, over a transport.
-
 mod run_impl;
-
 use crate::{DirectStage, Error, Run, SplitSum};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -12,8 +10,7 @@ use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_sli
 use tessera_engine_settings::Settings;
 use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, ReduceScatter};
 use tessera_lower::{Launching, Plan, Step};
-use tessera_mem::{DType, Tensor};
-
+use tessera_mem::DType;
 /// Parameters for a fused all-reduce, residual add, and RMS norm.
 #[derive(Clone, Copy, Debug)]
 pub struct AddNorm {
@@ -33,7 +30,6 @@ pub struct AddNorm {
     pub save_bf16: bool,
     pub ar_round_bf16: bool,
 }
-
 /// Parameters for a fused all-reduce and hyper-connection post-mix.
 #[derive(Clone, Copy, Debug)]
 pub struct HcPostSum {
@@ -49,7 +45,6 @@ pub struct HcPostSum {
     pub wire: DType,
     pub io_bf16: bool,
 }
-
 /// Parameters for a reduce-scatter or contiguous row gather.
 #[derive(Clone, Copy, Debug)]
 pub struct SliceOp {
@@ -61,7 +56,6 @@ pub struct SliceOp {
     pub wire: DType,
     pub bf16: bool,
 }
-
 /// Parameters for an uneven row-major all-gather.
 #[derive(Clone, Copy, Debug)]
 pub struct GatherOp<'a> {
@@ -73,7 +67,6 @@ pub struct GatherOp<'a> {
     pub rows: usize,
     pub bf16: bool,
 }
-
 /// A sum or gather across ranks between two device addresses.
 pub trait Sum {
     /// Queues `len` floats as `wire` parts. Zero starts the grid.
@@ -193,13 +186,11 @@ pub trait Sum {
         Ok(None)
     }
 }
-
 /// Aborts a capture cleanly on error or host-fallback gather.
 pub enum Capture {
     Err(Error),
     Split(usize),
 }
-
 impl Capture {
     pub fn into_error(self) -> Error {
         match self {
@@ -208,19 +199,16 @@ impl Capture {
         }
     }
 }
-
 impl From<tessera_gpukit::Error> for Capture {
     fn from(e: tessera_gpukit::Error) -> Self {
         Self::Err(e.into())
     }
 }
-
 impl From<Error> for Capture {
     fn from(e: Error) -> Self {
         Self::Err(e)
     }
 }
-
 /// A device runner that captures crossing steps in one graph.
 pub trait RankRun: Run {
     fn can_graph(&self, steps: Range<usize>) -> bool;
@@ -260,19 +248,16 @@ pub trait RankRun: Run {
     }
     fn retain(&mut self);
 }
-
 /// Unpinned sums' wire: `setting`, else `grid`'s, else F32 for host.
 pub fn sum_wire(setting: Option<DType>, grid: Option<&dyn Sum>) -> DType {
     setting.unwrap_or_else(|| grid.map_or(DType::F32, |g| g.wire()))
 }
-
 /// The wire dtype of all-reduce `step`.
 pub fn wire(step: &Step) -> DType {
     step.kernel
         .wire()
         .expect("an all-reduce step has a wire dtype")
 }
-
 /// Fails if `grid` cannot carry a wire of `plan`.
 fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
     let Some(grid) = grid else {
@@ -287,7 +272,6 @@ fn carried(plan: &Plan, grid: Option<&dyn Sum>) -> Result<(), Error> {
     }
     Ok(())
 }
-
 /// Queues one crossing step on `grid`. False means host fallback.
 pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result<bool, Error> {
     let (src, dst) = (step.reads[0], step.write);
@@ -358,12 +342,10 @@ pub fn grid_cross(step: &Step, from: u64, to: u64, grid: &mut dyn Sum) -> Result
         _ => Ok(false),
     }
 }
-
 enum Inner {
     Plain(Box<dyn Run>),
     Device(Box<dyn RankRun>),
 }
-
 impl Inner {
     fn run(&self) -> &dyn Run {
         match self {
@@ -371,7 +353,6 @@ impl Inner {
             Self::Device(r) => r.as_ref(),
         }
     }
-
     fn run_mut(&mut self) -> &mut dyn Run {
         match self {
             Self::Plain(r) => r.as_mut(),
@@ -379,7 +360,6 @@ impl Inner {
         }
     }
 }
-
 fn check_rank<T: Transport>(plan: &Plan, transport: &T) -> Result<(), Error> {
     let fits = plan.ranks.max(1) == transport.ranks() && plan.rank == transport.rank();
     if !fits {
@@ -392,7 +372,6 @@ fn check_rank<T: Transport>(plan: &Plan, transport: &T) -> Result<(), Error> {
     }
     Ok(())
 }
-
 /// One rank: its runner and its way to the others.
 pub struct Rank<T: Transport> {
     runner: Inner,
@@ -410,7 +389,6 @@ pub struct Rank<T: Transport> {
     /// Cached cluster check for whether any rank is integrated.
     any_integrated: Option<bool>,
 }
-
 impl<T: Transport> Drop for Rank<T> {
     fn drop(&mut self) {
         // Stop any live persistent grid before dropping device buffers.
@@ -429,7 +407,6 @@ impl<T: Transport> Drop for Rank<T> {
         }
     }
 }
-
 impl<T: Transport> Rank<T> {
     /// A runner for the transport's rank of `plan`.
     pub fn open(plan: Plan, settings: &Settings, transport: T) -> Result<Self, Error> {
@@ -464,13 +441,11 @@ impl<T: Transport> Rank<T> {
         let runner = runner.expect("the host opener takes every plan");
         Ok(Self::new(runner, transport))
     }
-
     /// A ranked runner that sums on the device of `runner`.
     pub fn with_runner(runner: Box<dyn RankRun>, transport: T) -> Result<Self, Error> {
         check_rank(runner.plan(), &transport)?;
         Ok(Self::new(Inner::Device(runner), transport))
     }
-
     fn new(runner: Inner, transport: T) -> Self {
         Self {
             runner,
@@ -483,7 +458,6 @@ impl<T: Transport> Rank<T> {
             any_integrated: None,
         }
     }
-
     /// Runs the sums through `grid` from now on.
     pub fn with_grid(mut self, mut grid: Option<Box<dyn Sum>>) -> Result<Self, Error> {
         carried(self.runner.run().plan(), grid.as_deref())?;
@@ -493,12 +467,10 @@ impl<T: Transport> Rank<T> {
         self.grid = grid;
         Ok(self)
     }
-
     /// Whether sums run on the device.
     pub fn on_device(&self) -> bool {
         self.grid.is_some()
     }
-
     /// One crossing step through the persistent grid.
     fn grid_step(&mut self, i: usize, step: &Step) -> Result<bool, Error> {
         let at = |slot| self.runner.run().address(slot).ok_or(Error::Unaddressed(i));
@@ -506,7 +478,6 @@ impl<T: Transport> Rank<T> {
         let grid = self.grid.as_mut().expect("a grid");
         grid_cross(step, from, to, grid.as_mut())
     }
-
     /// Runs `steps` with crossing steps inside device graphs.
     fn submit_graphed(&mut self, steps: Range<usize>, wait: bool) -> Result<bool, Error> {
         let Inner::Device(dev) = &mut self.runner else {
@@ -577,7 +548,6 @@ impl<T: Transport> Rank<T> {
         }
         Ok(true)
     }
-
     /// Runs a plain span, pausing the grid on cold capture.
     fn run_span(&mut self, span: Range<usize>, wait: bool) -> Result<(), Error> {
         if let (Inner::Device(dev), Some(grid)) = (&mut self.runner, self.grid.as_deref_mut()) {
@@ -588,111 +558,8 @@ impl<T: Transport> Rank<T> {
             false => self.runner.run_mut().queue(span),
         }
     }
-
-    /// Runs one crossing step over host transport.
-    fn host_cross(&mut self, step: &Step) -> Result<(), Error> {
-        match step.kernel.name() {
-            AllGather::NAME | GatherRows::NAME => self.gather(step),
-            ReduceScatter::NAME => {
-                let start = step.kernel.sizes()[0];
-                let end = start.checked_add(step.write.len).ok_or(Error::RankOrder)?;
-                self.exchange_sum(step, "reduce_scatter", Some(start..end))
-            }
-            _ => self.exchange_sum(step, "all_reduce", None),
-        }
-    }
-
-    /// A host sum or reduce-scatter. Profiling waits first.
-    fn exchange_sum(
-        &mut self,
-        step: &Step,
-        tag: &str,
-        slice: Option<Range<usize>>,
-    ) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let dtype = part.dtype();
-        let mut at = self.lap(&format!("{tag}: read"), start);
-        if self.base().profile.is_some() {
-            self.transport.exchange(&[])?;
-            at = self.lap(&format!("{tag}: wait"), at);
-        }
-        let parts = self.transport.exchange(part.bytes())?;
-        at = self.lap(&format!("{tag}: transfer"), at);
-        let elem = dtype.bytes();
-        let expected = part.bytes().len();
-        if elem == 0 || !expected.is_multiple_of(elem) || parts.iter().any(|p| p.len() != expected)
-        {
-            return Err(Error::RankOrder);
-        }
-        let count = expected / elem;
-        let parts: Vec<Vec<f32>> = parts
-            .iter()
-            .map(|p| {
-                Tensor::from_bytes(vec![count], dtype, p)
-                    .view()
-                    .to_f32()
-                    .expect("floats")
-            })
-            .collect();
-        let wire = wire(step);
-        let iter = parts.iter().map(Vec::as_slice);
-        let sum = match slice {
-            Some(range) => {
-                if range.end > count || range.len() != step.write.len {
-                    return Err(Error::RankOrder);
-                }
-                summed_slice(iter, range, |x| wire.round(x))
-            }
-            None => {
-                if count != step.write.len {
-                    return Err(Error::RankOrder);
-                }
-                summed(iter, |x| wire.round(x))
-            }
-        };
-        let sum = match step.write.form.name() {
-            "bf16" => {
-                let raw: Vec<u8> = sum
-                    .into_iter()
-                    .flat_map(|x| tessera_graph::Bf16::from(x).0.to_le_bytes())
-                    .collect();
-                Tensor::from_bytes(vec![step.write.len], DType::Bf16, &raw)
-            }
-            _ => Tensor::f32(vec![step.write.len], sum),
-        };
-        self.runner.run_mut().write(step.write, sum.view())?;
-        self.lap(&format!("{tag}: sum"), at);
-        self.lap(tag, start);
-        Ok(())
-    }
-
-    /// Host gather of rank rows, or of contiguous owned rows.
-    fn gather(&mut self, step: &Step) -> Result<(), Error> {
-        let start = Instant::now();
-        let part = self.runner.run().read(step.reads[0])?;
-        let parts = self.transport.exchange(part.bytes())?;
-        let all = step.kernel.name() == AllGather::NAME;
-        let rows = if all { step.kernel.sizes()[0] } else { 1 };
-        let elem = part.dtype().bytes();
-        let unit = rows.checked_mul(elem).filter(|&u| u > 0);
-        let fits = unit.is_some_and(|u| parts.iter().all(|p| p.len().is_multiple_of(u)));
-        let total: usize = parts.iter().map(Vec::len).sum();
-        if !fits || step.write.len.checked_mul(elem) != Some(total) {
-            return Err(Error::RankOrder);
-        }
-        let (joined, name) = match all {
-            true => (gathered(&parts, rows), "all_gather"),
-            false => (gathered_rows(&parts), "gather_rows"),
-        };
-        let whole = Tensor::from_bytes(vec![step.write.len], part.dtype(), &joined);
-        self.runner.run_mut().write(step.write, whole.view())?;
-        self.lap(name, start);
-        Ok(())
-    }
-
     /// Notes the seconds since `from` as `name`. Returns now.
-    fn lap(&mut self, name: &str, from: Instant) -> Instant {
+    pub(super) fn lap(&mut self, name: &str, from: Instant) -> Instant {
         let now = Instant::now();
         self.note(name, (now - from).as_secs_f64());
         now
@@ -724,9 +591,10 @@ impl<T: Transport> Rank<T> {
                 continue;
             }
             let step = step.clone();
+            let host_only = self.grid.is_none() || !matches!(self.runner, Inner::Device(_));
             self.run_span(from..i, !(self.grid.is_some() && !timed))?;
             from = i + 1;
-            let ran = if self.grid.is_some() {
+            let ran = if !host_only {
                 let start = timed.then(Instant::now);
                 let ok = self.grid_step(i, &step)?;
                 if ok
@@ -766,7 +634,13 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
     fn agree_replan(&mut self, res: Result<(), Error>) -> Result<(), Error> {
-        if !self.ever_staged || self.transport.ranks() <= 1 {
+        if !self.ever_staged {
+            return res;
+        }
+        self.agree_outcome(res)
+    }
+    pub(super) fn agree_outcome(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        if self.transport.ranks() <= 1 {
             return res;
         }
         let tag = match &res {
@@ -774,11 +648,25 @@ impl<T: Transport> Rank<T> {
             Err(Error::OverBudget { .. }) => 1,
             Err(_) => 2,
         };
-        let votes = self.transport.exchange(&[tag])?;
-        if votes.iter().all(|v| v.first() == Some(&0)) {
+        let mut msg = run_impl::vote_frame(tag);
+        let mut votes = self.transport.exchange(&msg)?;
+        let mut drained = false;
+        for _ in 0..4 {
+            if votes.iter().all(|v| run_impl::is_vote(v)) {
+                break;
+            }
+            drained = true;
+            msg = run_impl::vote_frame(2);
+            votes = self.transport.exchange(&msg)?;
+        }
+        if !votes.iter().all(|v| run_impl::is_vote(v)) {
+            return Err(Error::RankOrder);
+        }
+        let last = msg.len() - 1;
+        if !drained && votes.iter().all(|v| v[last] == 0) {
             return res;
         }
-        if votes.iter().any(|v| v.first() == Some(&2)) {
+        if drained || votes.iter().any(|v| v[last] == 2) {
             return match res {
                 Err(e) if !matches!(e, Error::OverBudget { .. }) => Err(e),
                 _ => Err(Error::RankOrder),
@@ -792,7 +680,29 @@ impl<T: Transport> Rank<T> {
             }),
         }
     }
-
+    pub(super) fn agree_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        if self.transport.ranks() <= 1 {
+            return Ok((v, v));
+        }
+        let votes = self.transport.exchange(&v.to_le_bytes())?;
+        let (mut lo, mut hi) = (u64::MAX, 0u64);
+        for raw in votes {
+            let arr: [u8; 8] = raw.try_into().map_err(|_| Error::RankOrder)?;
+            let x = u64::from_le_bytes(arr);
+            (lo, hi) = (lo.min(x), hi.max(x));
+        }
+        Ok((lo, hi))
+    }
+    pub(super) fn agree_bytes(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        if self.transport.ranks() <= 1 {
+            return Ok(true);
+        }
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.push(1);
+        buf.extend_from_slice(bytes);
+        let vs = self.exchange_data(&buf)?;
+        Ok(vs.iter().all(|v| v.as_slice() == buf.as_slice()))
+    }
     fn pause_if(&mut self, when: bool) -> Result<(), Error> {
         if when && let Some(g) = &mut self.grid {
             g.pause()?;
@@ -800,7 +710,6 @@ impl<T: Transport> Rank<T> {
         Ok(())
     }
 }
-
 macro_rules! fwd_sum {
     ($($in:tt).+; pdl $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&mut self, $($a: $t),*) -> $r { let mut g = self.$($in).+.borrow_mut(); g.set_pdl(self.pdl); g.$f($($a),*) }
@@ -812,7 +721,6 @@ macro_rules! fwd_sum {
         fn $f(&self, $($a: $t),*) -> $r { self.$($in).+.borrow().$f($($a),*) }
     };
 }
-
 /// One transport shared by target and drafter in alternation.
 pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
 impl Transport for SharedTransport {
@@ -820,7 +728,6 @@ impl Transport for SharedTransport {
     fwd_sum!(0; ref ranks() -> u32);
     fwd_sum!(0; mut exchange(mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error>);
 }
-
 /// One persistent sum grid shared by target and drafter.
 pub struct SharedSum {
     inner: Rc<RefCell<Box<dyn Sum>>>,
@@ -828,7 +735,6 @@ pub struct SharedSum {
     dirty: Cell<bool>,
     dirty_count: Rc<Cell<usize>>,
 }
-
 impl SharedSum {
     /// Shares `grid` across `N` callers, tracking scratch reclamation.
     pub fn share<const N: usize>(grid: Box<dyn Sum>) -> [Box<dyn Sum>; N] {
@@ -843,7 +749,6 @@ impl SharedSum {
             }) as Box<dyn Sum>
         })
     }
-
     /// Stops counting this share's scratch as in use.
     fn clean(&self) {
         if self.dirty.replace(false) {
@@ -852,13 +757,11 @@ impl SharedSum {
         }
     }
 }
-
 impl Drop for SharedSum {
     fn drop(&mut self) {
         self.clean();
     }
 }
-
 impl Sum for SharedSum {
     fn set_pdl(&mut self, on: bool) {
         self.pdl = on;

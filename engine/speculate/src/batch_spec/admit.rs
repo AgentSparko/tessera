@@ -1,14 +1,17 @@
 //! Whether a batch takes one more request.
 
-use super::{Admitted, BatchMtp, PrefillPhase, SeqMode};
-use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, pick_waiting};
+use super::{Admitted, BatchMtp, PrefillPhase, PrefillSeq, SeqMode, notify_kept};
+use crate::batch_dual::grow_admit_pool;
+use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, Error, pick_waiting};
 pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
+use tessera_speculate_core::follow::{replay_mtp_admit, sync_adopt};
+use tessera_speculate_core::mode::Mode;
 
 impl BatchMtp<'_> {
     /// Admits waiting requests, coalescing shared cold prefixes.
-    pub(crate) fn admit_coalesced(&mut self) -> Vec<Admitted> {
+    pub(crate) fn admit_coalesced(&mut self) -> Result<Vec<Admitted>, Error> {
         if self.active.iter().any(|s| s.seq.cancelled) || self.has_paused() || self.has_sliced() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out: Vec<Admitted> = Vec::new();
         let (reuse, exact) = (self.can_reuse(), self.exact());
@@ -53,8 +56,8 @@ impl BatchMtp<'_> {
             let mut ok = |pool, ex| !paged || c.admit.admit(Ask::of(pool, busy, ex));
             let (picked, need) = pick_waiting(q, &ls, cuts, cfg, reuse, &mut ok);
             let Some((idx, ad, _)) = picked else {
-                if need > 0 && pregrow {
-                    let _ = self.grow_kv_pool(need, false);
+                if need > 0 && pregrow && out.is_empty() {
+                    grow_admit_pool(&mut self.core, self.draft.drafter, need, !busy)?;
                     pregrow = false;
                     continue;
                 }
@@ -64,6 +67,127 @@ impl BatchMtp<'_> {
             out.push(self.core.pop_admitted(idx, ad.slot, ad));
             (start, pregrow) = (idx, true);
         }
-        out
+        Ok(out)
+    }
+
+    /// Starts prefill for `admitted`. Retires all on error.
+    pub(super) fn admit_all(
+        &mut self,
+        admitted: Vec<Admitted>,
+        follower: bool,
+    ) -> Result<(), Error> {
+        if let Err(e) = self.join() {
+            for r in admitted.into_iter().filter(|_| !follower) {
+                self.core.retire(r.slot, Vec::new(), None);
+            }
+            return Err(e);
+        }
+        let solo_admit = self.draft.dual.is_some()
+            && !self.can_batch_dflash()
+            && self.draft.mode.solo(self.flight(), admitted.len());
+        let (can_reuse, exact) = (self.can_reuse(), self.exact());
+        let mut pending = admitted.into_iter();
+        // Early answers retire after every restore reads its source.
+        let mut done = Vec::new();
+        while let Some(mut item) = pending.next() {
+            let reuse = can_reuse
+                && !self.core.target.has_slot_visual(item.slot)
+                && item.request.prompt_logprobs.is_none();
+            let mut owned = !follower;
+            let res =
+                if (item.guided || item.request.guide.is_some() || item.request.min_tokens > 0)
+                    && self.draft.dual.is_some()
+                {
+                    Err(Error::Guided)
+                } else {
+                    replay_mtp_admit(
+                        self.core.kept.as_mut(),
+                        self.core.target,
+                        (item.slot, &item.request.tokens, item.adopt.skip),
+                        (follower, reuse, exact),
+                    )
+                    .and_then(|r| {
+                        if let Some(r) = r {
+                            item.adopt = r;
+                        }
+                        owned = true;
+                        let (t, ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
+                        let s = self.restore_store_mtp(item.slot, t, ad.skip, reuse)?;
+                        let r = (self.draft.snaps).adopt(self.core.target, item.slot, ad, &t[..s]);
+                        sync_adopt(self.core.target, r).map(|()| s)
+                    })
+                };
+            let skip = match res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.draft.snaps.take(item.slot);
+                    done.into_iter()
+                        .for_each(|s| self.core.drop_admit(s, follower));
+                    if owned {
+                        self.core.drop_admit(item.slot, follower);
+                    }
+                    for r in pending.filter(|_| !follower) {
+                        self.core.retire(r.slot, Vec::new(), None);
+                    }
+                    return Err(e);
+                }
+            };
+            notify_kept(&mut item.sink, skip);
+            let (guided, sampler, emitted, cancelled, early) = match crate::guided_wire::sync_admit(
+                self.core.target,
+                item.guided,
+                &mut item.request,
+                &mut item.sink,
+                self.core.max_ctx,
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = self.draft.snaps.take(item.slot);
+                    done.into_iter()
+                        .for_each(|s| self.core.drop_admit(s, follower));
+                    self.core.drop_admit(item.slot, follower);
+                    for r in pending.filter(|_| !follower) {
+                        self.core.retire(r.slot, Vec::new(), None);
+                    }
+                    return Err(e);
+                }
+            };
+            if early.is_some() || (self.core.target.rank().is_none() && cancelled) {
+                done.push(item.slot);
+                continue;
+            }
+            let n = item.request.tokens.len();
+            let item_solo = solo_admit && guided.is_none();
+            let win = item_solo
+                .then(|| self.draft.dual.as_ref()?.dflash.sliding_window())
+                .flatten();
+            let drop_before = if item_solo {
+                win.map_or(skip, |w| n.saturating_sub(w).max(skip))
+            } else if self.can_batch_dflash() {
+                skip + self.initial_df_base(n.saturating_sub(skip))
+            } else {
+                skip
+            };
+            let mut seq = PrefillSeq::fresh(
+                item.slot,
+                item.request,
+                item.sink,
+                (skip, drop_before),
+                if item_solo {
+                    PrefillPhase::SoloDual
+                } else {
+                    PrefillPhase::Fresh
+                },
+            );
+            seq.d.sampler = guided.is_some().then_some(sampler);
+            seq.d.guided = guided;
+            seq.d.emitted = emitted;
+            seq.d.cancelled = cancelled;
+            self.prefilling.push_back(seq);
+        }
+        for slot in done {
+            self.retire_slot(slot, Vec::new(), 0);
+        }
+        Ok(())
     }
 }

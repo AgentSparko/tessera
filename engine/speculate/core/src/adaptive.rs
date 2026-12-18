@@ -2,6 +2,7 @@
 
 use crate::spec_len::MAX_K;
 use std::collections::HashMap;
+use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::row_bucket;
 
 const ALPHA: f64 = 0.25;
@@ -187,6 +188,39 @@ pub struct ModeTokens {
 impl ModeTokens {
     pub fn is_empty(&self) -> bool {
         self.backticks.is_empty() && self.tool_open.is_empty() && self.tool_close.is_empty()
+    }
+
+    /// Encodes mode token sets deterministically for rank broadcast.
+    pub fn encode(&self, w: &mut Writer) {
+        let mut entries: Vec<(u32, &str)> = self
+            .backticks
+            .iter()
+            .map(|(&id, s)| (id, s.as_str()))
+            .collect();
+        entries.sort_unstable_by_key(|&(id, _)| id);
+        w.u32(entries.len() as u32);
+        for (id, s) in entries {
+            w.u32(id).bytes(s.as_bytes());
+        }
+        w.u32s(&self.tool_open).u32s(&self.tool_close);
+    }
+
+    /// Decodes mode token sets sent by rank 0.
+    pub fn decode(r: &mut Reader) -> Option<Self> {
+        let n = r.u32()? as usize;
+        let mut backticks = HashMap::with_capacity(n.min(4096));
+        for _ in 0..n {
+            let id = r.u32()?;
+            let text = std::str::from_utf8(r.bytes()?).ok()?.to_owned();
+            backticks.insert(id, text);
+        }
+        let tool_open = r.u32s()?;
+        let tool_close = r.u32s()?;
+        Some(Self {
+            backticks,
+            tool_open,
+            tool_close,
+        })
     }
 }
 
@@ -510,6 +544,62 @@ fn update_rates(
             let target = (g[j] + lead).clamp(0.0, 1.0);
             c[j] += ALPHA * (target - c[j]);
             g[j] += GLOBAL_DRIFT * (g[drafted - 1] - g[j]);
+        }
+    }
+}
+
+/// Allocates per-slot draft lengths from adaptive rates and logprobs.
+pub fn alloc_batch_drafts(
+    adaptive: &mut BatchAdaptive,
+    fixed: (usize, usize, f64),
+    items: &[(&SlotRates, &crate::spec_len::SpecLen, usize, Option<&[f32]>)],
+) -> Vec<usize> {
+    let conds: Vec<Option<Vec<f64>>> = items
+        .iter()
+        .map(|&(_, spec, avail, lp)| {
+            let lps = lp?;
+            Some(
+                (1..=avail)
+                    .map(|j| spec.cond(j, lps.get(j - 1).copied()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let asks: Vec<SlotAsk<'_>> = items
+        .iter()
+        .zip(&conds)
+        .map(|(&(rates, _, avail, _), cond)| SlotAsk {
+            rates,
+            avail,
+            cond: cond.as_deref(),
+        })
+        .collect();
+    adaptive.alloc_drafts(fixed, &asks)
+}
+
+/// Builds a batch adaptive tracker from a `SpecLen` cost model.
+pub fn init_adaptive(sl: &crate::spec_len::SpecLen, moe: Option<(usize, usize)>) -> BatchAdaptive {
+    let c = &sl.cost;
+    BatchAdaptive::new(sl.max_k(), (c.base_ms, c.per_row_ms, c.draft_round_ms), moe)
+}
+
+/// Slices a row range out of host or device taps.
+pub fn taps_slice(
+    buf: &tessera_engine_hooks::TapsBuf,
+    row_off: usize,
+    rows: usize,
+    width: usize,
+) -> tessera_engine_hooks::TapsIn<'_> {
+    match buf {
+        tessera_engine_hooks::TapsBuf::Device { addr, .. } => {
+            tessera_engine_hooks::TapsIn::Device {
+                addr: *addr + (row_off * width * 4) as u64,
+                rows,
+                stride: 0,
+            }
+        }
+        tessera_engine_hooks::TapsBuf::Host(v) => {
+            tessera_engine_hooks::TapsIn::Host(&v[row_off * width..(row_off + rows) * width])
         }
     }
 }

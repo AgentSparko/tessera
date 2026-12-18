@@ -1,7 +1,7 @@
 //! Load-aware MTP draft depth for batched rounds.
 
 use super::mode::Mode;
-use super::{BatchMtp, DraftJob, SpecLen, admit};
+use super::{BatchMtp, DraftJob, SpecLen};
 use crate::spec_len::SpecStats;
 use std::time::Instant;
 use tessera_speculate_core::spec_len::ProbeHold;
@@ -17,7 +17,7 @@ impl BatchMtp<'_> {
 
     /// Sets spare KV rows kept before admitting another request.
     pub fn with_admit_headroom(mut self, rows: usize) -> Self {
-        self.core.admit = Box::new(admit::Headroom { rows });
+        self.core.set_headroom(rows);
         self
     }
 
@@ -75,16 +75,16 @@ impl BatchMtp<'_> {
     pub(crate) fn draft_surviving(
         &mut self,
         jobs: &[DraftJob],
-        raw_taps: &tessera_engine_hooks::TapsBuf,
+        raw_taps: &mut tessera_engine_hooks::TapsBuf,
         rows_len: usize,
         survivors: usize,
         depths: &[usize],
         hold: ProbeHold,
     ) -> Result<(f64, Vec<usize>, bool), tessera_engine_hooks::Error> {
-        if let Some(peer) = &self.draft.dual
-            && self.draft.mode.tail(survivors + self.prefilling.len())
-        {
-            let d_all = self.read_dual_d_taps(raw_taps, rows_len)?;
+        if self.draft.dual.is_some() && self.draft.mode.tail(survivors + self.prefilling.len()) {
+            let read = self.read_dual_d_taps(raw_taps, rows_len);
+            let d_all = tessera_speculate_core::follow::sync_adopt(self.core.target, read)?;
+            let peer = self.draft.peer();
             for job in jobs {
                 let seq = &mut self.active[job.active_idx];
                 peer.push_rows(
@@ -105,10 +105,11 @@ impl BatchMtp<'_> {
             jobs.iter().map(|j| j.committed.len()),
             cap,
         ) {
-            let (ex, kp) =
+            let chunk =
                 self.apply_batch_mtp(&jobs[r.clone()], raw_taps, &depths[r], hold, false, |j| {
                     (j.active_idx, j.job())
-                })?;
+                });
+            let (ex, kp) = tessera_speculate_core::follow::sync_adopt(self.core.target, chunk)?;
             executed.extend(ex);
             kept.extend(kp);
         }

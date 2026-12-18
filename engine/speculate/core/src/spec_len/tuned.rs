@@ -29,7 +29,19 @@ impl SpecLen {
             out.max_k = k.min(self.max_k);
         }
         match knob("spec", "draft_mode").unwrap_or(0) {
-            0 | 1 => {
+            2 => {
+                out.length = FIXED;
+                out.allow_zero = false;
+                out.conf_prior = false;
+                out.levels = LENGTHS[FIXED].levels(out.max_k);
+            }
+            3 => {
+                out.length = ADAPTIVE;
+                out.conf_prior = true;
+                out.allow_zero = true;
+                out = out.with_fine_levels();
+            }
+            _ => {
                 if out.max_k != self.max_k {
                     let filtered: Vec<usize> = self
                         .levels
@@ -44,33 +56,25 @@ impl SpecLen {
                     };
                 }
             }
-            2 => {
-                out.length = FIXED;
-                out.allow_zero = false;
-                out.conf_prior = false;
-                out.levels = LENGTHS[FIXED].levels(out.max_k);
-            }
-            3 => {
-                out.length = ADAPTIVE;
-                out.conf_prior = true;
-                out.allow_zero = true;
-                out = out.with_fine_levels();
-            }
-            other => unreachable!("spec:draft_mode {other} outside knob range 0..=3"),
         }
-        out.lp_scale_milli =
-            knob("spec", "lp_scale").unwrap_or(self.lp_scale_milli as usize) as u32;
+        out.lp_scale_milli = knob("spec", "lp_scale")
+            .unwrap_or(self.lp_scale_milli as usize)
+            .clamp(250, 4000) as u32;
         if let Some(prior) = knob("spec", "cal_prior") {
             out.prior = prior as f64 / 1000.0;
         }
         if let Some(decay) = knob("spec", "cal_pos_decay") {
             out.pos_decay = decay as f64 / 1000.0;
         }
-        let smin = knob("spec", "skip_min").unwrap_or(self.skip.min).max(1);
-        let smax = knob("spec", "skip_max").unwrap_or(self.skip.max).max(smin);
+        let smin = knob("spec", "skip_min")
+            .unwrap_or(self.skip.min)
+            .clamp(1, 64);
+        let smax = knob("spec", "skip_max")
+            .unwrap_or(self.skip.max)
+            .clamp(smin, 256);
         let streak = knob("spec", "zero_streak")
             .unwrap_or(usize::from(self.skip.zero_streak))
-            .max(1) as u8;
+            .clamp(1, 64) as u8;
         out.skip = SkipCfg {
             min: smin,
             max: smax,

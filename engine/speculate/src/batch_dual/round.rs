@@ -18,6 +18,7 @@ use tessera_engine_hooks::{
 };
 use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
+use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_core::spec_len::LoadDepth;
 
 /// One admitted prompt in chunked prefill.
@@ -60,7 +61,7 @@ pub struct RoundEnd<'r, J> {
     pub started: Instant,
     pub verify_ms: f64,
     pub jobs: Vec<J>,
-    pub taps: &'r TapsBuf,
+    pub taps: &'r mut TapsBuf,
     pub host: Host,
     pub finished: &'r [bool],
 }
@@ -106,11 +107,11 @@ pub trait SlotDraft<'a>: Sized {
     fn parked(&self) -> usize {
         0
     }
-    /// Resizes any paged drafter pool alongside the target.
-    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
-        Ok(target)
-    }
-    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted>;
+    /// Grows target and paged drafter KV pools.
+    fn grow_pool(r: &mut Round<'a, Self>, min_pages: usize, required: bool) -> Res<bool>;
+    /// Shrinks idle target and paged drafter KV pools.
+    fn shrink_pool(r: &mut Round<'a, Self>) -> Res<()>;
+    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Res<Vec<Admitted>>;
     /// Starts prefill for each admitted answer.
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()>;
     /// Runs one prefill step. Gives the rows it fed.
@@ -165,8 +166,8 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     fn tail_split(_r: &Round<'a, Self>) -> usize {
         0
     }
-    /// Grows KV pages for `rows` and drafter rows to `ends`.
-    fn grow(r: &mut Round<'a, Self>, rows: &[Row], ends: &[(u32, usize)]) -> Res<()>;
+    /// Grows KV pages for `rows`.
+    fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()>;
     /// Runs the target. Gives `None` after a plain fill.
     fn launch(
         r: &mut Round<'a, Self>,
@@ -175,7 +176,7 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     ) -> Res<Option<Launched>>;
     fn sampler(r: &Round<'a, Self>, request: &Request) -> Sampler;
     /// Gives the drafter one prompt chunk.
-    fn feed(r: &mut Round<'a, Self>, s: &Packed<Self::Pre>, taps: Option<&TapsBuf>) -> Res<()>;
+    fn feed(r: &mut Round<'a, Self>, s: &Packed<Self::Pre>, taps: Option<&mut TapsBuf>) -> Res<()>;
     /// Adds a prefilled answer to `r.active`.
     fn activate(
         r: &mut Round<'a, Self>,
@@ -208,7 +209,12 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         taps: &TapsBuf,
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
-    fn draft(r: &mut Round<'a, Self>, jobs: Vec<Self::Job>, taps: &TapsBuf, host: Host) -> Res<()>;
+    fn draft(
+        r: &mut Round<'a, Self>,
+        jobs: Vec<Self::Job>,
+        taps: &mut TapsBuf,
+        host: Host,
+    ) -> Res<()>;
     /// Gives the draft job of an ending slot.
     fn ended(_r: &Round<'a, Self>, _v: (usize, &Verified)) -> Res<Option<Self::Job>> {
         Ok(None)
@@ -216,6 +222,8 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     /// Drafts the round jobs and records the round time.
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, Self::Job>) -> Res<()>;
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize);
+    /// Retires an unseated slot on a non-retryable error.
+    fn drop_slot(r: &mut Round<'a, Self>, slot: u32);
 }
 
 /// Continuous batch of answers over drafter `D`.
@@ -250,6 +258,7 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     /// Configures tokenizer markers for code and tool mode tracking.
     pub fn with_mode_tokens(mut self, tokens: ModeTokens) -> Self {
         self.cfg.adaptive.set_tokens(tokens);
+        self.cfg.spec_sync = true;
         self
     }
 
@@ -363,6 +372,22 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         Some((act, d))
     }
 
+    /// Retires an unseated prefill slot after a non-retryable error.
+    pub(crate) fn drop_prefill_slot(&mut self, slot: u32) {
+        D::drop_slot(self, slot);
+    }
+
+    fn drop_prefill_rem(
+        &mut self,
+        slot: u32,
+        iter: impl Iterator<Item = PackedSlice<Prefill<D::Pre>>>,
+    ) {
+        self.drop_prefill_slot(slot);
+        for rem in iter {
+            self.drop_prefill_slot(rem.seq.slot);
+        }
+    }
+
     /// Runs one packed prefill chunk and starts finished prompts.
     pub fn prefill_round(&mut self) -> Result<usize, Error> {
         let tail = D::tail_split(self);
@@ -384,11 +409,20 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
         );
-        let ends: Vec<_> = packed
-            .iter()
-            .map(|s| (s.seq.slot, s.pos0 + s.len))
-            .collect();
-        D::grow(self, &rows, &ends)?;
+        if let Err(err) = D::grow(self, &rows) {
+            let retryable = matches!(
+                err,
+                Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
+            );
+            for s in packed.into_iter().rev() {
+                if retryable {
+                    self.prefilling.push_front(s.seq);
+                } else {
+                    self.drop_prefill_slot(s.seq.slot);
+                }
+            }
+            return Err(err);
+        }
         hint_prefill_ple(
             self.core.target,
             (&packed, !self.prefilling.is_empty()),
@@ -396,19 +430,48 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             |s, next_pos| yoco_tail_split(s.request.tokens.len(), s.start_pos, next_pos, split_cfg),
             |s| (s.slot, &s.request.tokens),
         );
-        let Some((ids, taps, mut logits)) = D::launch(self, &rows, &packed)? else {
-            for mut s in packed {
-                D::feed(self, &s, None)?;
+        let launched = D::launch(self, &rows, &packed);
+        let launched = match tessera_speculate_core::follow::sync_adopt(self.core.target, launched)
+        {
+            Ok(out) => out,
+            Err(err) => {
+                for s in packed {
+                    self.drop_prefill_slot(s.seq.slot);
+                }
+                return Err(err);
+            }
+        };
+        let Some((ids, mut taps, mut logits)) = launched else {
+            let mut iter = packed.into_iter();
+            while let Some(mut s) = iter.next() {
+                let fed = D::feed(self, &s, None);
+                if let Err(err) = tessera_speculate_core::follow::sync_adopt(self.core.target, fed)
+                {
+                    self.drop_prefill_rem(s.seq.slot, iter);
+                    return Err(err);
+                }
                 s.seq.pos = s.pos0 + s.len;
                 self.prefilling.push_back(s.seq);
             }
             return Ok(rows.len());
         };
+        if let Err(err) = agree_taps(self.core.target, &mut taps, self.cfg.tap_width) {
+            for s in packed {
+                self.drop_prefill_slot(s.seq.slot);
+            }
+            return Err(err);
+        }
         let (mut pick_i, mut jobs, mut host) = (0usize, Vec::new(), None);
-        for mut s in packed {
+        let mut iter = packed.into_iter();
+        while let Some(mut s) = iter.next() {
             let end = s.pos0 + s.len;
             if end < s.seq.request.tokens.len() {
-                D::feed(self, &s, Some(&taps))?;
+                let fed = D::feed(self, &s, Some(&mut taps));
+                if let Err(err) = tessera_speculate_core::follow::sync_adopt(self.core.target, fed)
+                {
+                    self.drop_prefill_rem(s.seq.slot, iter);
+                    return Err(err);
+                }
                 s.seq.pos = end;
                 self.prefilling.push_back(s.seq);
                 continue;
@@ -422,13 +485,30 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 None => (ids[pick_i], None),
             };
             pick_i += 1;
+            if let Err(err) = agree_sums_u32s(self.core.target, &[anchor]) {
+                self.drop_prefill_rem(s.seq.slot, iter);
+                return Err(err);
+            }
             let at = (s.pos0, s.off, s.len);
             if let Some((act, pre)) = self.accept(s.seq, sampler, (anchor, lp)) {
-                jobs.extend(D::activate(self, act, pre, at, &taps, &mut host)?);
+                let act_slot = act.slot;
+                let res = D::activate(self, act, pre, at, &taps, &mut host);
+                match tessera_speculate_core::follow::sync_adopt(self.core.target, res) {
+                    Ok(job) => jobs.extend(job),
+                    Err(err) => {
+                        if !self.active.iter().any(|a| a.seq.slot == act_slot) {
+                            self.drop_prefill_slot(act_slot);
+                        }
+                        for rem in iter {
+                            self.drop_prefill_slot(rem.seq.slot);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
         if !jobs.is_empty() {
-            D::draft(self, jobs, &taps, host)?;
+            D::draft(self, jobs, &mut taps, host)?;
         }
         Ok(rows.len())
     }
@@ -442,11 +522,24 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     pub fn admit_each(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
         // Early answers retire after every restore reads its source.
         let mut done = Vec::new();
-        for item in admitted {
+        let mut pending = admitted.into_iter();
+        while let Some(item) = pending.next() {
             let slot = item.slot;
-            match D::admit_one(self, item, follower)? {
-                Some(p) => self.prefilling.push_back(p),
-                None => done.push(slot),
+            match D::admit_one(self, item, follower) {
+                Ok(Some(p)) => self.prefilling.push_back(p),
+                Ok(None) => done.push(slot),
+                Err(err) => {
+                    for s in done {
+                        self.core.drop_admit(s, follower);
+                    }
+                    if !follower {
+                        self.core.retire(slot, Vec::new(), None);
+                        for r in pending {
+                            self.core.retire(r.slot, Vec::new(), None);
+                        }
+                    }
+                    return Err(err);
+                }
             }
         }
         for slot in done {
@@ -462,6 +555,10 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 s.seq.drafts.truncate(bcap.saturating_sub(1));
             }
         }
+        agree_slot_drafts(
+            self.core.target,
+            self.active.iter().map(|s| s.seq.draft_spec()),
+        )?;
         let max_ctx = self.core.max_ctx;
         let cap = self.core.prefill_chunk.min(max_ctx);
         let total_rows: usize = self
@@ -474,12 +571,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         }
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, max_ctx, |s| &s.seq);
-            let ends: Vec<_> = self
-                .active
-                .iter()
-                .map(|s| (s.seq.slot, s.seq.start))
-                .collect();
-            match D::grow(self, &rows, &ends) {
+            match D::grow(self, &rows) {
                 Ok(()) => break (rows, spans, picks),
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull))
                     if D::trim(self) => {}
@@ -488,15 +580,17 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         };
         let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
         let started = Instant::now();
-        let (mut out, raw_taps) = if armed {
+        let step = if armed {
             let draft = &mut self.draft;
             let mut cb = |addr| D::on_taps(draft, addr);
             self.core
                 .target
-                .verify_rows_on_taps(&rows, &picks, Some(&mut cb))?
+                .verify_rows_on_taps(&rows, &picks, Some(&mut cb))
         } else {
-            self.core.target.step_verify_rows(&rows, &picks)?
+            self.core.target.step_verify_rows(&rows, &picks)
         };
+        let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
+        agree_taps(self.core.target, &mut raw_taps, self.cfg.tap_width)?;
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
         let mut checked = Vec::with_capacity(s_count);
@@ -520,26 +614,30 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 &v.committed,
             );
             D::verified(item, &v);
+            agree_sums_u32s(self.core.target, &[self.core.hash, u32::from(v.fin)])?;
             match v.fin {
                 true => {
                     finished[i] = true;
-                    jobs.extend(D::ended(self, (i, &v))?);
+                    let ended = D::ended(self, (i, &v));
+                    jobs.extend(tessera_speculate_core::follow::sync_adopt(
+                        self.core.target,
+                        ended,
+                    )?);
                 }
                 false => checked.push((i, v, df_k)),
             }
         }
-        self.core.target.commit_rows(&keep)?;
+        let committed = self.core.target.commit_rows(&keep);
+        tessera_speculate_core::follow::sync_adopt(self.core.target, committed)?;
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
         if spans.iter().any(|&(_, k)| k > 0) && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
         for (i, v, df_k) in checked {
-            jobs.extend(D::after_verify(
-                self,
-                (i, &v, df_k),
-                &mut out,
-                &raw_taps,
-                &mut host,
+            let job = D::after_verify(self, (i, &v, df_k), &mut out, &raw_taps, &mut host);
+            jobs.extend(tessera_speculate_core::follow::sync_adopt(
+                self.core.target,
+                job,
             )?);
         }
         let end = RoundEnd {
@@ -547,7 +645,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             started,
             verify_ms,
             jobs,
-            taps: &raw_taps,
+            taps: &mut raw_taps,
             host,
             finished: &finished,
         };
@@ -702,9 +800,9 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         r: &mut Round<'a, D>,
         seq: Prefill<D::Pre>,
         rows: &[Row],
-        end: usize,
+        _end: usize,
     ) -> Res<Option<Prefill<D::Pre>>> {
-        D::grow(r, rows, &[(seq.slot, end)])?;
+        D::grow(r, rows)?;
         Ok(Some(seq))
     }
     fn retire(r: &mut Round<'a, D>, seq: Prefill<D::Pre>, end: usize) {
@@ -714,7 +812,7 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         r: &mut Round<'a, D>,
         seq: Prefill<D::Pre>,
         (pos0, len): (usize, usize),
-        taps: Option<TapsBuf>,
+        mut taps: Option<TapsBuf>,
     ) -> Res<Prefill<D::Pre>> {
         let mut slice = PackedSlice {
             seq,
@@ -722,7 +820,7 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
             off: 0,
             len,
         };
-        D::feed(r, &slice, taps.as_ref())?;
+        D::feed(r, &slice, taps.as_mut())?;
         slice.seq.pos = pos0 + len;
         Ok(slice.seq)
     }
@@ -737,9 +835,9 @@ impl<'a, D: RoundDraft<'a>> PromptLpHost<'a, D> for RoundHost {
         let (anchor, lp) = sampler.draw_lp(logits, None, &[], seq.request.logprobs);
         let mut host = None;
         if let Some((act, pre)) = r.accept(seq, sampler, (anchor, lp)) {
-            let taps = taps.expect("taps requested");
+            let mut taps = taps.expect("taps requested");
             if let Some(job) = D::activate(r, act, pre, (pos0, 0, len), &taps, &mut host)? {
-                D::draft(r, vec![job], &taps, host)?;
+                D::draft(r, vec![job], &mut taps, host)?;
             }
         }
         Ok(())

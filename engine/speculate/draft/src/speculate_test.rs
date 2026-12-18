@@ -285,6 +285,7 @@ fn drafter_embed_parity() {
 #[test]
 fn d2t_selector_runs() {
     use tessera_engine_hooks::gumbel::{GumbelKey, decode_logits, decode_logits_mapped};
+    use tessera_engine_hooks::{Error, TapsIn};
     let mut sc = tessera_engine_hooks::sample::Sampling::default();
     (sc.temperature, sc.top_p, sc.seed) = (0.9, 0.95, Some(77));
     let key = GumbelKey {
@@ -314,27 +315,15 @@ fn d2t_selector_runs() {
         top_k: 4,
         svd_rank: None,
     });
-    let mut dr = loaded(
-        &tessera_models::dflash::stepper::<()>(&cfg),
-        32,
-        4,
-        13,
-        &Settings::default(),
-    );
+    let dg = tessera_models::dflash::stepper::<()>(&cfg);
+    let mut dr = loaded(&dg, 32, 4, 13, &Settings::default());
     let map: Vec<u32> = (0..16).map(|i| i * 3 + 1).collect();
     dr.set_d2t(map.clone()).unwrap();
     let (w, wants) = (dr.tap_width(), dr.draft_wants());
     let taps = vec![0.1f32; 4 * w];
     for anc in [4u32, 60u32] {
         let out = dr
-            .run_taps(
-                0,
-                anc,
-                4,
-                0,
-                tessera_engine_hooks::TapsIn::Host(&taps),
-                wants,
-            )
+            .run_taps(0, anc, 4, 0, TapsIn::Host(&taps), wants)
             .unwrap();
         let (toks, lp) = dr.read_draft(&out).unwrap();
         assert!(
@@ -343,4 +332,8 @@ fn d2t_selector_runs() {
                 && toks.iter().all(|t| map.contains(t))
         );
     }
+    assert!(matches!(dr.d2t.remap(&mut [16u32]), Err(Error::Rows)));
+    let empty = tessera_graph::Graph::new(Vec::new());
+    let mut dm = crate::launch::D2tMap::new(&empty);
+    assert!(matches!(dm.set(vec![0], &empty), Err(Error::Rows)));
 }

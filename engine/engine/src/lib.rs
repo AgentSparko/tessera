@@ -18,8 +18,8 @@ pub(crate) use tessera_engine_forward::probe::launch_of;
 use tessera_engine_forward::retune::Loaded;
 use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
-use tessera_graph::DimName::{Candidates, Context, EditWords, Segments, Seqs, VocabWords};
-use tessera_lower::{Cache, Device, PEEK};
+use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
+use tessera_lower::{Cache, Device};
 use tessera_run::{Run, open};
 use tessera_run_device as _;
 
@@ -127,7 +127,7 @@ pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;
 
 /// Row width of `entry`'s `role` output, if any.
-fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
+pub(crate) fn width(g: &Graph, entry: usize, role: Role) -> Option<usize> {
     let out = g.entries[entry].outputs.iter().find(|o| o.role == role)?;
     let last = g.node(out.node).ty.shape.0.last()?;
     last.value(&g.dims, &|_| None).map(|n| n as usize)
@@ -180,6 +180,7 @@ pub struct Engine {
     vocab: Option<usize>,
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
+    control_broken: bool,
     /// Active profiling mode, dynamic or periodic.
     profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
@@ -431,6 +432,7 @@ impl Engine {
             taps,
             vocab,
             control: None,
+            control_broken: false,
             profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
                 every,
                 done: 0,
@@ -554,7 +556,7 @@ impl Engine {
     pub(crate) fn read_floats(&mut self, slot: Slot, len: usize) -> Result<Vec<f32>, Error> {
         let raw = self.runner.read(slot)?;
         let floats = raw.floats().map_err(tessera_run::Error::from)?;
-        Ok(floats[..len].to_vec())
+        floats.get(..len).map(<[f32]>::to_vec).ok_or(Error::Scores)
     }
 
     /// One launch of `rows`: likeliest tokens and tapped states.
@@ -562,11 +564,19 @@ impl Engine {
         let width = self.taps.ok_or(Error::Taps)?;
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         let wants = Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]);
-        let outputs = self.run(rows, &all, Head::Full(None), wants)?;
-        let mut ids = self.runner.ids(outputs[0])?;
-        ids.truncate(rows.len());
-        let taps = self.read_floats(outputs[1], rows.len() * width)?;
-        self.report();
+        let mut taps = Vec::new();
+        let ids = self.bounded_picks(rows, &all, 0, |e, c, l, idx| {
+            let outputs = e.run(c, l, Head::Full(None), wants)?;
+            let mut ids = e.runner.ids(outputs[0])?;
+            ids.truncate(c.len());
+            let chunk = e.read_floats(outputs[1], c.len() * width)?;
+            e.report();
+            match idx {
+                None => taps = chunk,
+                Some(_) => taps.extend_from_slice(&chunk),
+            }
+            Ok(ids)
+        })?;
         Ok((ids, taps))
     }
 
@@ -706,154 +716,25 @@ impl Engine {
         slices: usize,
         on_taps: Option<(usize, tessera_engine_hooks::TapCb<'_>)>,
     ) -> Result<tessera_run::SliceOut, Error> {
-        self.check_launch(rows, picks, &head)?;
         self.require_synced()?;
+        let checked = self.check_launch(rows, picks, &head);
+        self.agree_prep(checked)?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
-        let (mut sizes, [filled, wanted]) = self.sized(rows, picks);
         // A stateful verify leaves its state for `commit`.
         let peek = self.stateful && peek;
-        let entry = self.entry(&head)?;
-        let ins = &self.graph.entries[entry].inputs;
-        self.verified = peek.then(|| target::Verified {
-            rows: rows.len(),
-            filled,
-            solo: rows.iter().all(|r| r.slot == 0),
-            stale: false,
-            slots_port: ins.iter().position(|p| p.role == Role::Slots),
-            slots: rows.iter().map(|r| r.slot).collect(),
-        });
-        if peek {
-            sizes.push((PEEK, 1));
-        }
-        let allow = entry == self.full && !peek;
-        let graph = ranks::pick_graph(
-            (&self.graph, &self.owned, &self.split, &self.split_owned),
-            &self.device,
-            allow,
-            filled,
-            &mut sizes,
-        );
-        let is = |v: &ranks::Variant| v.as_ref().is_some_and(|(g, _)| std::ptr::eq(graph, g));
-        let chunks = match (!self.can_zigzag() || peek, is(&self.split_owned)) {
-            (true, _) => 0,
-            (false, true) => 2,
-            (false, false) => usize::from(is(&self.owned)),
+        let built = self.build_sliced_feeds(rows, picks, head, wants, peek);
+        let (mut s, filled) = self.agree_prep(built)?;
+        self.verified = s.verified.take();
+        let graph = match s.graph {
+            1 => &self.owned.as_ref().expect("owned").0,
+            2 => &self.split.as_ref().expect("split").0,
+            3 => &self.split_owned.as_ref().expect("split_owned").0,
+            _ => &self.graph,
         };
-        let page = self.lanes.as_ref().map_or(8, |l| l.page);
-        // Padded launches keep order, so copies stay adjacent.
-        let order = if chunks > 0
-            && filled == rows.len()
-            && ranks::pool_aligned(rows, self.zigzag_ratio)
-            && ranks::order_free(graph, entry, wants)
-        {
-            ranks::zigzag_order(
-                filled,
-                chunks,
-                self.device.division().ranks(),
-                page,
-                self.zigzag_ratio,
-            )
-        } else {
-            None
-        };
-        // The last row fills out. Its last copy writes.
-        let row_at = |i: usize| rows[i.min(rows.len() - 1)];
-        let column = |of: fn(&Row) -> u32| {
-            let data = match &order {
-                Some((perm, _)) => perm.iter().map(|&i| of(&row_at(i))).collect(),
-                None => (0..filled).map(|i| of(&row_at(i))).collect(),
-            };
-            Tensor::u32(vec![filled], data)
-        };
-        let (mut masks, mut listed, mut edits) = match head {
-            Head::Full(masks) => (masks, None, None),
-            Head::Sparse(ids, k) => (None, Some((ids, k)), None),
-            Head::Edited(masks, packed, k) => (Some(masks), None, Some((packed, k))),
-        };
-        let mut feeds = Vec::new();
-        let mut ple_feeds = Vec::new();
-        for port in &self.graph.entries[entry].inputs {
-            let feed = match port.role {
-                Role::Tokens => column(|r| r.token),
-                Role::Positions => column(|r| r.position),
-                Role::Slots => column(|r| r.slot),
-                Role::Picks => {
-                    let map = |p: u32| match &order {
-                        Some((_, inv)) => inv.get(p as usize).copied().unwrap_or(p),
-                        None => p,
-                    };
-                    let tail = picks.last().copied().map(map).unwrap_or_else(|| map(0));
-                    let picked = picks
-                        .iter()
-                        .copied()
-                        .map(map)
-                        .chain(std::iter::repeat(tail));
-                    Tensor::u32(vec![wanted], picked.take(wanted).collect())
-                }
-                Role::Allowed => {
-                    let words = self.words.ok_or(Error::Mask)?;
-                    // Unmasked and filler picks allow everything.
-                    let mut bits = masks.take().unwrap_or_default();
-                    bits.resize(wanted * words, u32::MAX);
-                    let Some((packed, k)) = edits.take() else {
-                        feeds.push(Tensor::u32(vec![wanted, words], bits));
-                        continue;
-                    };
-                    // Each pick's edits follow its mask words.
-                    let mut row = Vec::with_capacity(wanted * (words + 3 * k));
-                    for p in 0..wanted {
-                        row.extend_from_slice(&bits[p * words..(p + 1) * words]);
-                        match packed.get(p * 3 * k..(p + 1) * 3 * k) {
-                            Some(mine) => row.extend_from_slice(mine),
-                            None => pack(&[], k, &mut row),
-                        }
-                    }
-                    sizes.retain(|(name, _)| *name != EditWords);
-                    sizes.push((EditWords, 3 * k as u64));
-                    Tensor::u32(vec![wanted, words + 3 * k], row)
-                }
-                Role::Candidates => {
-                    let (mut ids, k) = listed.take().ok_or(Error::Scores)?;
-                    // Filler picks repeat the last pick's list.
-                    let last = ids[ids.len() - k..].to_vec();
-                    while ids.len() < wanted * k {
-                        ids.extend_from_slice(&last);
-                    }
-                    sizes.push((Candidates, k as u64));
-                    Tensor::u32(vec![wanted, k], ids)
-                }
-                role @ Role::Ple => {
-                    if self.ple.is_none() {
-                        return Err(Error::Port { entry, role });
-                    }
-                    ple_feeds.push(feeds.len());
-                    Tensor::f32(vec![], Vec::new())
-                }
-                Role::Mrope | Role::Visual | Role::VisualMask => {
-                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
-                    if port.role == Role::Mrope
-                        && let Some(t) = self.bounded_mrope(filled, perm)
-                    {
-                        t
-                    } else {
-                        visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, perm)
-                    }
-                }
-                Role::FramePositions | Role::SlotBias => {
-                    let perm = order.as_ref().map(|(p, _)| p.as_slice());
-                    self.bounded_feed(port.role, filled, perm)?
-                }
-                role => return Err(Error::Port { entry, role }),
-            };
-            feeds.push(feed);
-        }
-        if masks.is_some() || edits.is_some() {
-            return Err(Error::Mask);
-        }
-        let ple_own = ple::owned_slice(&self.device, graph, entry, &ple_feeds, filled);
-        let inv = order.as_ref().map(|(_, i)| i.as_slice());
-        if !ple_feeds.is_empty()
+        let ple_own = ple::owned_slice(&self.device, graph, s.entry, &s.ple_feeds, filled);
+        let inv = s.order.as_ref().map(|(_, i)| i.as_slice());
+        if !s.ple_feeds.is_empty()
             && (rows.len() > 1 || self.plans.len() == 0)
             && let Some(ple) = &mut self.ple
             && !ple.is_busy()
@@ -861,32 +742,44 @@ impl Engine {
             ple.warm_rows_inv(rows, ple_own, inv);
         }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
-        let start = Instant::now();
-        let (plan, bound) = self.plans.wanting_shared(
-            graph,
-            entry,
-            wants,
-            &sizes,
-            &[Context, Segments],
-            &self.device,
-        )?;
-        let lowered = Instant::now();
-        let outputs: Vec<_> = plan.outputs.iter().map(|o| o.slot).collect();
-        let tables = (plan.table, plan.index_table);
-        self.runner.replan_shared(plan)?;
-        let planned = Instant::now();
-        self.upload_tables(tables)?;
-        self.runner.bind_all(&bound);
-        let ple_dt = self.feed_with_ple(&ple_feeds, rows, filled, ple_own, inv, &mut feeds)?;
-        let fed = Instant::now();
-        self.start_ple_hint(entry, &ple_feeds, wants, peek);
-        let out = match on_taps {
-            Some((idx, cb)) => {
-                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)?;
-                tessera_run::SliceOut::Done(outputs)
+        let (start, v) = (Instant::now(), &[Context, Segments]);
+        let p = self
+            .plans
+            .wanting_shared(graph, s.entry, wants, &s.sizes, v, &self.device);
+        let (plan, bound) = self.agree_prep(p.map_err(Error::from))?;
+        let (lowered, outputs, tables) = (
+            Instant::now(),
+            plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),
+            (plan.table, plan.index_table),
+        );
+        let prep = (|| -> Result<_, Error> {
+            self.runner.replan_shared(plan)?;
+            let planned = Instant::now();
+            if let Some((idx, _)) = &on_taps {
+                let s = *outputs.get(*idx).ok_or(Error::Rows)?;
+                let w = self.taps.ok_or(Error::Taps)?;
+                let (_, dev_ok) = target::tap_fits(s, rows.len(), w)?;
+                if s.form.name() == "f32" && !dev_ok {
+                    return Err(Error::Rows);
+                }
             }
-            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)?,
+            self.upload_tables(tables)?;
+            self.runner.bind_all(&bound);
+            let ple_dt =
+                self.feed_with_ple(&s.ple_feeds, rows, filled, ple_own, inv, &mut s.feeds)?;
+            Ok((planned, ple_dt, Instant::now()))
+        })();
+        let (planned, ple_dt, fed) = self.agree_prep(prep)?;
+        self.start_ple_hint(s.entry, &s.ple_feeds, wants, peek);
+        let ran = match on_taps {
+            Some((idx, cb)) => {
+                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
+                    .map(|()| tessera_run::SliceOut::Done(outputs))
+            }
+            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, slices)
+                .map_err(Error::from),
         };
+        let out = self.agree_prep(ran)?;
         let ran = Instant::now();
         for (name, dt) in [
             ("engine: plan", planned - start),
@@ -916,6 +809,11 @@ impl Engine {
             trim_heap();
         }
         Ok(())
+    }
+
+    /// Rejects control exchanges after an earlier failed visual round.
+    pub(crate) fn check_control(&self) -> Result<(), Error> {
+        (!self.control_broken).then_some(()).ok_or(Error::Wire)
     }
 
     /// Decodes greedily after `request.tokens`, one event per token.

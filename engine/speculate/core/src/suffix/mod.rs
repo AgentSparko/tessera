@@ -762,6 +762,11 @@ impl SuffixState {
         if self.suf_k > 0 { self.mtp_k.min(k) } else { k }
     }
 
+    /// Returns `(model_k, suffix_k)` of the active draft list.
+    pub fn draft_split(&self) -> (usize, usize) {
+        (self.mtp_k, self.suf_k)
+    }
+
     /// Splits verified counts into drafter and suffix parts.
     pub fn split_counts(&self, k: usize, accepted: usize) -> ((usize, usize), (usize, usize)) {
         let acc = accepted.min(k);

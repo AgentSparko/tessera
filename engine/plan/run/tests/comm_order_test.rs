@@ -3,13 +3,14 @@
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
-use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
+use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Val, Value, assign, assign_waves, schedule, schedule_waves,
+    Home, KernelRef, Op, Plan, Selected, Slot, Step, Val, Value, assign, assign_waves, schedule,
+    schedule_waves,
 };
 use tessera_mem::DType;
 use tessera_run::testing::{all_reduce, host, op as base_op, value};
-use tessera_run::{Error as RunError, Loopback, Rank, Run};
+use tessera_run::{Base, Error as RunError, Loopback, Rank, RankRun, Run, Sum};
 
 fn single_cross(
     rank: u32,
@@ -473,4 +474,342 @@ fn unpack_scratch_bounded() {
             plan.scratch()
         );
     }
+}
+
+struct PairLink(
+    u32,
+    std::sync::mpsc::Sender<Vec<u8>>,
+    std::sync::mpsc::Receiver<Vec<u8>>,
+);
+impl Transport for PairLink {
+    fn rank(&self) -> u32 {
+        self.0
+    }
+    fn ranks(&self) -> u32 {
+        2
+    }
+    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        let err = || CommError::Link("closed".into());
+        self.1.send(part.to_vec()).map_err(|_| err())?;
+        let peer = self.2.recv().map_err(|_| err())?;
+        let (a, b) = (part.to_vec(), peer);
+        Ok(if self.0 == 0 { vec![a, b] } else { vec![b, a] })
+    }
+}
+
+struct FailRun {
+    inner: Box<dyn Run>,
+    flags: [bool; 4],
+    split_at: Option<usize>,
+}
+
+macro_rules! fwd_fail {
+    (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+    };
+    (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
+        fn $f(&self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+    };
+}
+
+impl Run for FailRun {
+    fwd_fail!(ref base() -> &Base);
+    fwd_fail!(mut base_mut() -> &mut Base);
+    fwd_fail!(mut replan(p: &Plan) -> Result<(), RunError>);
+    fwd_fail!(mut repeat(s: usize, t: usize) -> Result<f64, RunError>);
+    fwd_fail!(ref device() -> String);
+    fwd_fail!(ref platform() -> tessera_gpukit::Platform);
+    fwd_fail!(ref precision() -> tessera_codegen::Precision);
+    fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
+        if self.flags[0] {
+            Err(RunError::NoGrids)
+        } else {
+            self.inner.submit(s)
+        }
+    }
+    fn read(&self, s: Slot) -> Result<Tensor, RunError> {
+        if self.flags[1] {
+            Err(RunError::NoGrids)
+        } else {
+            self.inner.read(s)
+        }
+    }
+    fn address(&self, s: Slot) -> Option<u64> {
+        self.flags[3].then(|| 0x1000 + u64::from(s.buffer) * 256)
+    }
+}
+
+impl RankRun for FailRun {
+    fn can_graph(&self, _: std::ops::Range<usize>) -> bool {
+        self.flags[2]
+    }
+    fn refresh_with(&mut self, _: Option<&mut (dyn Sum + 'static)>) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn replan_with(
+        &mut self,
+        p: &Plan,
+        _: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), RunError> {
+        self.inner.replan(p)
+    }
+    fn run_with(
+        &mut self,
+        s: std::ops::Range<usize>,
+        _: bool,
+        _: bool,
+        _: &mut (dyn Sum + 'static),
+    ) -> Result<Option<usize>, RunError> {
+        if self.flags[0] {
+            return Err(RunError::NoGrids);
+        }
+        if let Some(at) = self.split_at.take() {
+            return Ok(Some(at));
+        }
+        self.inner.submit(s).map(|()| None)
+    }
+    fn finish_device(&self) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn retain(&mut self) {}
+}
+
+struct DeclineGrid(bool);
+impl Sum for DeclineGrid {
+    fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn gather(&mut self, _: u64, _: u64, _: usize, _: usize, _: usize) -> Result<bool, RunError> {
+        Ok(false)
+    }
+    fn capturable(&self) -> bool {
+        self.0
+    }
+}
+
+fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Plan {
+    let mk = |k, r, w, c| Op {
+        rule: "t",
+        covers: vec![NodeId(c)],
+        ..base_op(k, vec![r], w)
+    };
+    let s = Selected {
+        values: vec![
+            value(in_n, Home::Input(0)),
+            value(in_n, Home::Temp),
+            value(out_n, Home::Temp),
+        ],
+        ops: vec![
+            mk(KernelRef::new(Map::plain(Vec::new())), Val(0), Val(1), 1),
+            mk(cross, Val(1), Val(2), 2),
+        ],
+        inputs: vec![Val(0)],
+        outputs: vec![(Val(2), vec![out_n])],
+        ranks: 2,
+        rank,
+        ..Selected::default()
+    };
+    assign(&s, &[0, 1])
+}
+
+fn fail_rank(p: Plan, l: PairLink, flags: [bool; 4], split_at: Option<usize>) -> Rank<PairLink> {
+    let inner = tessera_run::open(p, &host()).unwrap();
+    let r = Rank::with_runner(
+        Box::new(FailRun {
+            inner,
+            flags,
+            split_at,
+        }),
+        l,
+    )
+    .unwrap();
+    if flags[3] {
+        r.with_grid(Some(Box::new(DeclineGrid(flags[2])))).unwrap()
+    } else {
+        r
+    }
+}
+
+fn check_abort(steps: usize, r: &mut Rank<PairLink>, want_order: bool) {
+    let ran = r.submit(0..steps);
+    if want_order {
+        assert!(matches!(r.agree_prep(ran), Err(RunError::RankOrder)));
+    } else {
+        assert!(matches!(ran, Err(RunError::NoGrids)));
+        assert!(matches!(r.agree_prep(ran), Err(RunError::NoGrids)));
+    }
+    r.agree_prep(Ok(())).unwrap();
+}
+
+fn pair_links() -> (PairLink, PairLink) {
+    let ((tx0, rx1), (tx1, rx0)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    (PairLink(0, tx0, rx0), PairLink(1, tx1, rx1))
+}
+
+#[test]
+fn tp_precross_abort() {
+    for prof in [false, true] {
+        for fail in [true, false] {
+            let (l0, l1) = pair_links();
+            let (p0, p1) = (
+                two_step_cross(0, 8, 8, all_reduce(8)),
+                two_step_cross(1, 8, 8, all_reduce(8)),
+            );
+            let h = std::thread::spawn(move || {
+                let mut r1 = Rank::open(p1, &host(), l1).unwrap();
+                r1.profiling(prof);
+                let v = Tensor::f32(vec![8], vec![1.0; 8]);
+                r1.feed(&[v.view()]).unwrap();
+                check_abort(r1.plan().steps.len(), &mut r1, true);
+            });
+            let mut r0 = fail_rank(p0, l0, [fail, !fail, false, false], None);
+            r0.profiling(prof);
+            let v = Tensor::f32(vec![8], vec![1.0; 8]);
+            r0.feed(&[v.view()]).unwrap();
+            check_abort(r0.plan().steps.len(), &mut r0, false);
+            h.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn tp_grid_abort() {
+    let ag = || {
+        KernelRef::new(AllGather {
+            len: 8,
+            rows: 1,
+            bf16: false,
+            widths: Vec::new(),
+        })
+    };
+    for g in [false, true] {
+        let (l0, l1) = pair_links();
+        let (p0, p1) = (two_step_cross(0, 4, 8, ag()), two_step_cross(1, 4, 8, ag()));
+        let h = std::thread::spawn(move || {
+            let mut r1 = fail_rank(p1, l1, [false, false, g, true], g.then_some(1));
+            let v = Tensor::f32(vec![4], vec![2.0; 4]);
+            r1.feed(&[v.view()]).unwrap();
+            check_abort(2, &mut r1, true);
+        });
+        let mut r0 = fail_rank(p0, l0, [true, false, g, true], None);
+        check_abort(2, &mut r0, false);
+        h.join().unwrap();
+    }
+}
+
+struct CapLink<T>(T, usize);
+impl<T: Transport> Transport for CapLink<T> {
+    fn rank(&self) -> u32 {
+        self.0.rank()
+    }
+    fn ranks(&self) -> u32 {
+        self.0.ranks()
+    }
+    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
+        if part.len() > self.1 {
+            return Err(CommError::Fit("cap".into()));
+        }
+        self.0.exchange(part)
+    }
+}
+
+fn cross_step(kernel: KernelRef, rule: &'static str, read: Slot, write: Slot) -> Step {
+    Step {
+        kernel,
+        rule,
+        site: None,
+        reads: vec![read],
+        write,
+        also: Vec::new(),
+        covers: vec![NodeId(0)],
+        lane: 1,
+        table: None,
+        index_table: None,
+        zone: 0,
+    }
+}
+
+#[test]
+fn tp_rank_fit_u32() {
+    let ag_plan = |rank, in_len, out_len| Plan {
+        id: Plan::fresh(),
+        rank,
+        ranks: 2,
+        buffers: vec![in_len * 4, out_len * 4],
+        zones: vec![0, 0],
+        steps: vec![cross_step(
+            KernelRef::new(AllGather {
+                len: out_len,
+                rows: 1,
+                bf16: false,
+                widths: Vec::new(),
+            }),
+            "all_gather",
+            Slot::floats(0, in_len),
+            Slot::floats(1, out_len),
+        )],
+        ..Plan::default()
+    };
+    let (l0, l1) = pair_links();
+    let (c0, c1) = (CapLink(l0, 16), CapLink(l1, 16));
+    let (p0, p1) = (ag_plan(0, 8, 12), ag_plan(1, 4, 12));
+    let h = std::thread::spawn(move || {
+        let mut r1 = Rank::open(p1, &host(), c1).unwrap();
+        r1.write(
+            Slot::floats(0, 4),
+            Tensor::f32(vec![4], vec![1.0; 4]).view(),
+        )
+        .unwrap();
+        let ran = r1.submit(0..1);
+        assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
+        r1.agree_prep(Ok(())).unwrap();
+    });
+    let mut r0 = Rank::open(p0, &host(), c0).unwrap();
+    r0.write(
+        Slot::floats(0, 8),
+        Tensor::f32(vec![8], vec![1.0; 8]).view(),
+    )
+    .unwrap();
+    let ran = r0.submit(0..1);
+    assert!(matches!(
+        r0.agree_prep(ran),
+        Err(RunError::Comm(CommError::Fit(_)))
+    ));
+    r0.agree_prep(Ok(())).unwrap();
+    h.join().unwrap();
+    // Non-float U32 AllReduce aborts cleanly.
+    let u32_plan = |rank| Plan {
+        id: Plan::fresh(),
+        rank,
+        ranks: 2,
+        buffers: vec![16, 16],
+        zones: vec![0, 0],
+        steps: vec![cross_step(
+            KernelRef::new(AllReduce {
+                len: 4,
+                wire: DType::F32,
+                bf16: false,
+            }),
+            "all_reduce",
+            Slot {
+                form: tessera_lower::form::U32_FORM,
+                ..Slot::floats(0, 4)
+            },
+            Slot::floats(1, 4),
+        )],
+        ..Plan::default()
+    };
+    let (u0, u1) = pair_links();
+    let (p0, p1) = (u32_plan(0), u32_plan(1));
+    let h = std::thread::spawn(move || {
+        let mut r1 = Rank::open(p1, &host(), u1).unwrap();
+        let ran = r1.submit(0..1);
+        assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
+        r1.agree_prep(Ok(())).unwrap();
+    });
+    let mut r0 = Rank::open(p0, &host(), u0).unwrap();
+    let ran = r0.submit(0..1);
+    assert!(matches!(r0.agree_prep(ran), Err(RunError::RankOrder)));
+    r0.agree_prep(Ok(())).unwrap();
+    h.join().unwrap();
 }

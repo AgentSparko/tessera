@@ -1,7 +1,7 @@
 //! DFlash speculative decoding over a target and drafter.
 
 use crate::batch_spec::tuned::draft_temp_cap_of;
-use crate::solo::SoloKept;
+use crate::solo::{SoloKept, check_solo_pair, solo_local_bad};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
@@ -26,8 +26,11 @@ pub struct Speculate<'a> {
 impl<'a> Speculate<'a> {
     /// Pairs a tapped target engine with its DFlash drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut Drafter) -> Result<Self, Error> {
-        if target.tap_width().ok_or(Error::Taps)? != drafter.tap_width() {
-            return Err(Error::Rows);
+        if target.rank().is_none() {
+            check_solo_pair(target, drafter.tap_width(), None, None, false)?;
+            if solo_local_bad(target, drafter.paged_unmanaged()) {
+                return Err(Error::Rows);
+            }
         }
         let spec = SpecLen::fixed(drafter.max_draft_k(false))
             .with_cost(CostModel::dflash())

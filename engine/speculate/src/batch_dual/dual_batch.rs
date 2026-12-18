@@ -15,6 +15,9 @@ use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{Error, TapsBuf, TapsIn, TokenLogprob};
 use tessera_speculate_core::adaptive::{Mode, SlotRates};
+use tessera_speculate_core::follow::{
+    agree_dual_round, agree_slot_drafts, agree_sums_u32s, sync_adopt,
+};
 use tessera_speculate_draft::{MtpJob, TapJob, flush_mtp};
 
 /// Per-sequence DFlash + MTP state during multi-slot dual decoding.
@@ -171,7 +174,7 @@ struct DualTaps<'r> {
     raw: &'r TapsBuf,
     host: Option<&'r [f32]>,
     widths: (usize, usize),
-    runner: &'r dyn tessera_run::Run,
+    target: &'r mut dyn tessera_engine_hooks::Hooks,
     staged: Option<Vec<(usize, Vec<f32>)>>,
 }
 
@@ -195,10 +198,30 @@ impl ChunkTaps<DualDfJob> for DualTaps<'_> {
         };
         for job in chunk {
             let (off, rows) = (job.tap_row_off, job.commit);
-            let mt = read_cols_at(self.runner, self.raw, off, rows, d_w + m_w, d_w, m_w)?;
+            let mt = read_cols_at(
+                self.target.runner(),
+                self.raw,
+                off,
+                rows,
+                d_w + m_w,
+                d_w,
+                m_w,
+            )?;
             staged.push((job.active_idx, mt));
         }
         Ok(())
+    }
+
+    fn sync_min(&mut self, code: usize) -> Result<usize, Error> {
+        if self.target.rank().is_some() {
+            self.target.sync_min(code)
+        } else {
+            Ok(code)
+        }
+    }
+
+    fn sync<U>(&mut self, res: Result<U, Error>) -> Result<U, Error> {
+        sync_adopt(self.target, res)
     }
 }
 
@@ -268,30 +291,57 @@ impl BatchMtp<'_> {
                     }
                     return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let retryable = matches!(e, Error::Kept(tessera_kv::Error::TierFull));
+                    for s in packed.into_iter().rev() {
+                        if retryable {
+                            self.prefilling.push_front(s.seq);
+                        } else {
+                            self.drop_prefill_slot(s.seq.slot);
+                        }
+                    }
+                    return Err(e);
+                }
             }
         };
-        let (ids, raw_taps) =
-            run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len())?;
+        let launched =
+            run_prefill_taps(self.core.target, &rows, &packed, |s| s.request.tokens.len());
+        let (ids, raw_taps) = match sync_adopt(self.core.target, launched) {
+            Ok(out) => out,
+            Err(e) => {
+                for s in packed {
+                    self.drop_prefill_slot(s.seq.slot);
+                }
+                return Err(e);
+            }
+        };
         let p = self.draft.peer();
         let (d_w, m_w, block, draft_ctx) = (p.d_width, p.m_width, p.block, p.draft_ctx);
         let total = d_w + m_w;
         let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
         let mut pick_i = 0usize;
         let mut jobs = Vec::new();
-        for mut s in packed {
+        let mut iter = packed.into_iter();
+        while let Some(mut s) = iter.next() {
             let n = s.seq.request.tokens.len();
             let end = s.pos0 + s.len;
             if end < n {
                 let shifted = &s.seq.request.tokens[s.pos0 + 1..end + 1];
-                self.run_mtp_prefill_chunk(
+                let mtp = self.run_mtp_prefill_chunk(
                     s.seq.slot,
                     s.pos0 as u32,
                     shifted,
                     &raw_taps,
                     s.off,
                     (d_w, m_w),
-                )?;
+                );
+                if let Err(e) = sync_adopt(self.core.target, mtp) {
+                    self.drop_prefill_slot(s.seq.slot);
+                    for rem in iter {
+                        self.drop_prefill_slot(rem.seq.slot);
+                    }
+                    return Err(e);
+                }
                 s.seq.d.mtp_valid = end;
                 if end > s.seq.d.drop_before && end - s.seq.d.drop_before + block <= draft_ctx {
                     let start = s.pos0.max(s.seq.d.drop_before);
@@ -305,13 +355,21 @@ impl BatchMtp<'_> {
                         total,
                     );
                     let peer = self.draft.peer_mut();
-                    peer.dflash.ingest_prefill_taps(
+                    let ing = peer.dflash.ingest_prefill_taps_synced(
+                        self.core.target,
                         s.seq.slot,
                         s.seq.request.tokens[end],
                         end - s.seq.d.drop_before,
                         start - s.seq.d.drop_before,
                         taps_in,
-                    )?;
+                    );
+                    if let Err(e) = sync_adopt(self.core.target, ing) {
+                        self.drop_prefill_slot(s.seq.slot);
+                        for rem in iter {
+                            self.drop_prefill_slot(rem.seq.slot);
+                        }
+                        return Err(e);
+                    }
                     s.seq.d.d_ctx_pos = end - s.seq.d.drop_before;
                 }
                 s.seq.pos = end;
@@ -319,19 +377,33 @@ impl BatchMtp<'_> {
             } else {
                 let anchor = ids[pick_i];
                 pick_i += 1;
+                if let Err(e) = agree_sums_u32s(self.core.target, &[anchor]) {
+                    self.drop_prefill_slot(s.seq.slot);
+                    for rem in iter {
+                        self.drop_prefill_slot(rem.seq.slot);
+                    }
+                    return Err(e);
+                }
                 if s.len > 1 {
                     let shifted = &s.seq.request.tokens[s.pos0 + 1..n];
-                    self.run_mtp_prefill_chunk(
+                    let mtp = self.run_mtp_prefill_chunk(
                         s.seq.slot,
                         s.pos0 as u32,
                         shifted,
                         &raw_taps,
                         s.off,
                         (d_w, m_w),
-                    )?;
+                    );
+                    if let Err(e) = sync_adopt(self.core.target, mtp) {
+                        self.drop_prefill_slot(s.seq.slot);
+                        for rem in iter {
+                            self.drop_prefill_slot(rem.seq.slot);
+                        }
+                        return Err(e);
+                    }
                     s.seq.d.mtp_valid = n - 1;
                 }
-                let last_m = read_cols_at(
+                let cols = read_cols_at(
                     self.core.target.runner(),
                     &raw_taps,
                     s.off + s.len - 1,
@@ -339,7 +411,17 @@ impl BatchMtp<'_> {
                     total,
                     d_w,
                     m_w,
-                )?;
+                );
+                let last_m = match sync_adopt(self.core.target, cols) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.drop_prefill_slot(s.seq.slot);
+                        for rem in iter {
+                            self.drop_prefill_slot(rem.seq.slot);
+                        }
+                        return Err(e);
+                    }
+                };
                 let sampler = Sampler::of(&s.seq.request);
                 if let Some(job) = self.accept_dual_prefill(
                     s.seq,
@@ -378,20 +460,59 @@ impl BatchMtp<'_> {
             span(&mut rows, seq.slot, seq.pos, [seq.request.tokens[seq.pos]]);
         }
         let picks: Vec<u32> = (0..rows.len() as u32).collect();
-        self.ensure_pages(&rows)?;
-        let (mut logits, vocab, raw_taps) =
-            self.core.target.logits_local(&rows, &picks, true, false)?;
+        if let Err(e) = self.ensure_pages(&rows) {
+            let retryable = matches!(
+                e,
+                Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
+            );
+            for s in ready.into_iter().rev() {
+                if retryable {
+                    self.prefilling.push_front(s);
+                } else {
+                    self.drop_prefill_slot(s.slot);
+                }
+            }
+            return Err(e);
+        }
+        let launched = self.core.target.logits_local(&rows, &picks, true, false);
+        let (mut logits, vocab, raw_taps) = match sync_adopt(self.core.target, launched) {
+            Ok(out) => out,
+            Err(e) => {
+                for s in ready {
+                    self.drop_prefill_slot(s.slot);
+                }
+                return Err(e);
+            }
+        };
         let raw_taps = raw_taps.expect("taps were asked for");
         let (d_w, m_w) = (self.draft.peer().d_width, self.draft.peer().m_width);
         let total = d_w + m_w;
         let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
         let mut jobs = Vec::with_capacity(ready.len());
-        for (i, seq) in ready.into_iter().enumerate() {
+        let mut iter = ready.into_iter().enumerate();
+        while let Some((i, seq)) = iter.next() {
             let pos0 = seq.pos;
             let mut sampler = Sampler::of(&seq.request);
             let top_n = seq.request.logprobs;
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
-            let last_m = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w)?;
+            if let Err(e) = agree_sums_u32s(self.core.target, &[anchor.0]) {
+                self.drop_prefill_slot(seq.slot);
+                for (_, rem) in iter {
+                    self.drop_prefill_slot(rem.slot);
+                }
+                return Err(e);
+            }
+            let cols = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w);
+            let last_m = match sync_adopt(self.core.target, cols) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.drop_prefill_slot(seq.slot);
+                    for (_, rem) in iter {
+                        self.drop_prefill_slot(rem.slot);
+                    }
+                    return Err(e);
+                }
+            };
             if let Some(job) = self.accept_dual_prefill(seq, pos0, sampler, anchor, i, 1, last_m) {
                 jobs.push(job);
             }
@@ -467,6 +588,10 @@ impl BatchMtp<'_> {
 
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
+        agree_slot_drafts(
+            self.core.target,
+            self.active.iter().map(|s| s.seq.draft_spec()),
+        )?;
         let (rows, spans, picks) = loop {
             let (rows, spans, picks) = verify_rows(&self.active, self.core.max_ctx, |s| &s.seq);
             match self.ensure_pages(&rows) {
@@ -481,7 +606,8 @@ impl BatchMtp<'_> {
         };
         let s_count = self.active.len();
         let t0 = Instant::now();
-        let (mut out, raw_taps) = self.core.target.step_verify_rows(&rows, &picks)?;
+        let step = self.core.target.step_verify_rows(&rows, &picks);
+        let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
         let lead = crate::is_lead(&*self.core.target);
         if lead && spans.iter().any(|&(_, k)| k > 0) {
             SpecStats::record_verify_ms(t0.elapsed().as_secs_f64() * 1e3);
@@ -603,17 +729,43 @@ impl BatchMtp<'_> {
                 }
             }
         }
+        let df_sig: Vec<_> = df_jobs
+            .iter()
+            .map(|j| {
+                (
+                    [j.active_idx, j.d_old, j.d_new, j.commit],
+                    j.anchor,
+                    j.committed.as_slice(),
+                )
+            })
+            .collect();
+        let mtp_sig: Vec<_> = mtp_jobs
+            .iter()
+            .map(|j| {
+                (
+                    [j.active_idx, j.old_start, j.new_start, j.commit, j.avail],
+                    j.committed.as_slice(),
+                )
+            })
+            .collect();
+        agree_dual_round(
+            self.core.target,
+            self.core.hash,
+            &finished,
+            &df_sig,
+            &flush_to_mtp,
+            &mtp_sig,
+        )?;
         // Consume raw_taps for DFlash before MTP unembed replans target.
         let draft_t0 = Instant::now();
         let (df_raw, staged_m) = if !df_jobs.is_empty() {
             let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
-            let runner = self.core.target.runner();
             let p = self.draft.peer_mut();
             let mut taps = DualTaps {
                 raw: &raw_taps,
                 host: host_d.as_deref(),
                 widths: (d_w, m_w),
-                runner,
+                target: self.core.target,
                 staged: Some(Vec::with_capacity(df_jobs.len())),
             };
             let raw = run_dflash_chunks(p.dflash, (p.draft_ctx, p.block), &df_jobs, &mut taps)?;
@@ -622,10 +774,11 @@ impl BatchMtp<'_> {
             (None, Vec::new())
         };
         for idx in flush_to_mtp {
-            self.flush_df_mtp(idx)?;
+            self.flush_df_mtp(idx, Some(&mut raw_taps))?;
         }
         if !mtp_jobs.is_empty() {
-            self.run_dual_mtp_jobs(&mtp_jobs, &raw_taps)?;
+            let m = self.run_dual_mtp_jobs(&mtp_jobs, &mut raw_taps);
+            sync_adopt(self.core.target, m)?;
         }
         if lead && (!df_jobs.is_empty() || !mtp_jobs.is_empty()) {
             SpecStats::record_draft_ms(draft_t0.elapsed().as_secs_f64() * 1e3);
@@ -673,13 +826,13 @@ impl BatchMtp<'_> {
                 df.m_tokens.len() >= cap
             };
             if need_flush {
-                self.flush_df_mtp(job.active_idx)?;
+                self.flush_df_mtp(job.active_idx, None)?;
             }
         }
         // Write pending MTP rows so the kept prefix holds them.
         if self.core.kept.is_some() {
             for idx in (0..s_count).filter(|&i| finished[i]) {
-                self.flush_df_mtp(idx)?;
+                self.flush_df_mtp(idx, None)?;
             }
         }
         for s in retire_finished(&mut self.active, &finished) {
@@ -688,7 +841,7 @@ impl BatchMtp<'_> {
         Ok(())
     }
 
-    fn flush_df_mtp(&mut self, idx: usize) -> Result<(), Error> {
+    fn flush_df_mtp(&mut self, idx: usize, live_taps: Option<&mut TapsBuf>) -> Result<(), Error> {
         let (slot, start) = (self.active[idx].seq.slot, self.active[idx].seq.start);
         let (ms, toks, taps) = {
             let df = self.active[idx].d.mode.df_mut();
@@ -704,21 +857,26 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         if self.draft.drafter.lanes().is_some() {
-            self.ensure_slot_pages(slot, ms as usize + toks.len())?;
+            self.ensure_slot_pages(slot, ms as usize + toks.len(), live_taps)?;
         }
-        flush_mtp(
+        let fl = flush_mtp(
             self.core.target,
             self.draft.drafter,
             (slot, ms),
             (&toks, &taps),
             self.core.prefill_chunk,
             false,
-        )?;
+        );
+        sync_adopt(self.core.target, fl)?;
         self.active[idx].d.mtp_valid = ms as usize + toks.len();
         Ok(())
     }
 
-    fn run_dual_mtp_jobs(&mut self, jobs: &[DualDfJob], raw_taps: &TapsBuf) -> Result<(), Error> {
+    fn run_dual_mtp_jobs(
+        &mut self,
+        jobs: &[DualDfJob],
+        raw_taps: &mut TapsBuf,
+    ) -> Result<(), Error> {
         let depths: Vec<usize> = jobs.iter().map(|j| self.draft.depth.min(j.avail)).collect();
         if depths.iter().all(|&d| d == 0) {
             return Ok(());
@@ -751,13 +909,12 @@ impl BatchMtp<'_> {
         }
         let lead = crate::is_lead(&*self.core.target);
         let t0 = Instant::now();
-        let runner = self.core.target.runner();
         let p = self.draft.peer_mut();
         let mut taps = DualTaps {
             raw: raw_taps,
             host: host_d,
             widths: (p.d_width, p.m_width),
-            runner,
+            target: self.core.target,
             staged: None,
         };
         let raw = run_dflash_chunks(p.dflash, (p.draft_ctx, p.block), jobs, &mut taps)?;
@@ -804,14 +961,12 @@ impl BatchMtp<'_> {
                 let k = s.seq.drafts.len().min(s.seq.room(self.core.max_ctx));
                 fixed_rows += 1 + k;
                 fixed_slots += 1;
-                let e = if let SeqMode::BatchDf(df) = &s.d.mode {
-                    if df.selector.use_mtp() {
+                let e = match &s.d.mode {
+                    SeqMode::BatchDf(df) if df.selector.use_mtp() => {
                         df.selector.mtp.ratio(k, None, k).0
-                    } else {
-                        peer.adaptive.expected_slot(&df.rates, k)
                     }
-                } else {
-                    1.0
+                    SeqMode::BatchDf(df) => peer.adaptive.expected_slot(&df.rates, k),
+                    _ => 1.0,
                 };
                 fixed_inv += 1.0 / e.max(1.0);
             }

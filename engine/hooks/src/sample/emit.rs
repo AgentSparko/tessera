@@ -142,6 +142,7 @@ pub fn emit_prompt_lps(
 
 /// Returns `(chosen_logprob, top_n_desc)` via stable log-softmax.
 pub fn top_logprobs(logits: &[f32], id: u32, top_n: usize) -> (f32, Vec<(u32, f32)>) {
+    let top_n = top_n.min(logits.len());
     let mut max = f32::NEG_INFINITY;
     let mut best: Vec<(u32, f32)> = Vec::with_capacity(top_n);
     for (idx, &v) in logits.iter().enumerate() {

@@ -482,7 +482,7 @@ fn two_visual_preempt() {
 }
 
 #[test]
-fn headless_shared_preempt_spill() {
+fn mtp_headless_spill() {
     let (paged, page, ctx) = tight_paged(3, 3);
     let mut t_cfg = mla_cfg(true, 128);
     (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (3, ctx as u64);

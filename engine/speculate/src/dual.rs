@@ -1,6 +1,8 @@
 //! Online dual-drafter selection combining DFlash and native MTP.
 
-use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
+use crate::solo::{
+    Prefilled, SoloDraft, SpecReq, run_solo, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
+};
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::spec_entry;
 use std::sync::Arc;
@@ -9,6 +11,9 @@ use switch::{DWELL, SWITCHES};
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn};
 use tessera_speculate_core::adaptive::{Mode, ModeState, ModeTokens};
+use tessera_speculate_core::follow::{
+    agree_solo_proposal, agree_sums_flag, agree_sums_u32s, sync_adopt,
+};
 use tessera_speculate_draft::{Drafter, MtpDrafter, draft_mtp, flush_mtp};
 
 mod switch;
@@ -284,25 +289,28 @@ impl DualSelector {
     pub(crate) fn encode(&self, w: &mut Writer) {
         self.dflash.encode(w);
         self.mtp.encode(w);
-        w.u32(self.dwell as u32)
+        w.u64(self.dwell as u64)
             .f64(self.margin)
-            .u32(self.probe_every as u32)
-            .u32(self.switch as u32);
+            .u64(self.probe_every as u64)
+            .u64(self.switch as u64);
+        self.tokens.encode(w);
     }
 
     /// Decodes static selector settings sent by rank 0.
     pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
         let dflash = SpecLen::decode(r)?;
         let mtp = SpecLen::decode(r)?;
-        let dwell = r.u32()? as usize;
+        let dwell = usize::try_from(r.u64()?).ok()?;
         let margin = r.f64()?;
-        let probe_every = r.u32()? as usize;
-        let switch = r.u32()? as usize;
+        let probe_every = usize::try_from(r.u64()?).ok()?;
+        let switch = usize::try_from(r.u64()?).ok()?;
         SWITCHES.get(switch)?;
+        let tokens = ModeTokens::decode(r)?;
         let mut selector = Self::new(dflash, mtp)
             .with_dwell(dwell)
             .with_margin(margin)
-            .with_probe(probe_every);
+            .with_probe(probe_every)
+            .with_mode_tokens(tokens);
         selector.switch = switch;
         Some(selector)
     }
@@ -343,6 +351,7 @@ impl DualSelector {
 pub(crate) use tessera_engine_hooks::{read_dev_cols, split_taps};
 
 pub(crate) fn run_dflash(
+    target: &mut dyn Hooks,
     dflash: &mut Drafter,
     slot: u32,
     anchor: u32,
@@ -352,8 +361,17 @@ pub(crate) fn run_dflash(
 ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
     let d_slot = if dflash.slots() > 1 { slot } else { 0 };
     let wants = dflash.draft_wants();
-    let outputs = dflash.run_taps(d_slot, anchor, start, ctx_pos, TapsIn::Host(pending), wants)?;
-    dflash.read_draft(&outputs)
+    let outputs = dflash.run_taps_synced(
+        target,
+        d_slot,
+        anchor,
+        start,
+        ctx_pos,
+        TapsIn::Host(pending),
+        wants,
+    )?;
+    let read = dflash.read_draft(&outputs);
+    tessera_speculate_core::follow::agree_target_prep(target, read)
 }
 
 /// Step limits and position for one dual-drafter round.
@@ -420,12 +438,14 @@ impl DualState {
 
     fn step_dflash(
         &mut self,
+        target: &mut dyn Hooks,
         dflash: &mut Drafter,
         slot: u32,
         anchor: u32,
         d_start: usize,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
         let out = run_dflash(
+            target,
             dflash,
             slot,
             anchor,
@@ -478,20 +498,30 @@ impl DualState {
         let d_start = step.start - self.d_base;
         let can_dflash = step.start + block <= step.max_ctx && d_start + block <= dflash.context();
         let (use_mtp, switched) = self.selector.decide_next(can_dflash);
+        let use_mtp = agree_sums_flag(target, use_mtp)?;
         self.round_mtp = use_mtp;
         self.switched = switched;
         self.last_mtp_d1 = None;
         let (d_w, m_w) = (dflash.tap_width(), mtp.hidden());
         let total = d_w + m_w;
+        let is_dev = matches!(live, Some((TapsBuf::Device { .. }, _)));
+        let all_dev = if live.is_some() && target.rank().is_some() {
+            target.sync_min(usize::from(is_dev))? == 1
+        } else {
+            is_dev
+        };
         if !use_mtp {
             let mut mtp_valid = None;
-            let probe_mtp = self.selector.should_probe_mtp();
+            let probe_mtp = agree_sums_flag(target, self.selector.should_probe_mtp())?;
             let live_dev = match live {
-                Some((TapsBuf::Device { slot, addr, .. }, commit)) if self.d_pending.is_empty() => {
+                Some((TapsBuf::Device { slot, addr, .. }, commit))
+                    if all_dev && self.d_pending.is_empty() =>
+                {
                     Some((slot, addr, commit))
                 }
                 Some((taps, commit)) => {
-                    let raw = taps.into_host(target.runner(), total)?;
+                    let raw = taps.into_host(target.runner(), total).map_err(Error::from);
+                    let raw = tessera_speculate_core::follow::sync_adopt(target, raw)?;
                     let (dt, mt) = split_taps(&raw, commit, d_w, m_w);
                     self.d_pending.extend_from_slice(&dt);
                     self.m_taps.extend_from_slice(&mt);
@@ -508,31 +538,40 @@ impl DualState {
                         stride: total,
                     };
                     let d_slot = if dflash.slots() > 1 { step.slot } else { 0 };
-                    let out = dflash.run_taps(
+                    let out = dflash.run_taps_synced(
+                        target,
                         d_slot,
                         step.anchor,
                         d_start,
                         self.d_ctx_pos,
                         inp,
                         wants,
-                    )?;
+                    );
+                    let out = tessera_speculate_core::follow::sync_adopt(target, out)?;
                     self.d_ctx_pos = d_start;
-                    let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w)?;
+                    let mt = read_dev_cols(target.runner(), slot, commit, total, d_w, m_w);
+                    let mt = tessera_speculate_core::follow::sync_adopt(target, mt)?;
                     self.m_taps.extend_from_slice(&mt);
-                    dflash.read_draft(&out)?
+                    let rd = dflash.read_draft(&out);
+                    tessera_speculate_core::follow::sync_adopt(target, rd)?
                 }
-                None => self.step_dflash(dflash, step.slot, step.anchor, d_start)?,
+                None => {
+                    let sd = self.step_dflash(target, dflash, step.slot, step.anchor, d_start);
+                    tessera_speculate_core::follow::sync_adopt(target, sd)?
+                }
             };
             if probe_mtp {
                 let (ms, toks, taps) = self.take_mtp(step.start);
-                self.last_mtp_d1 = flush_mtp(
+                let fl = flush_mtp(
                     target,
                     mtp,
                     (step.slot, ms),
                     (&toks, &taps),
                     step.chunk,
                     true,
-                )?;
+                );
+                self.last_mtp_d1 = tessera_speculate_core::follow::sync_adopt(target, fl)?;
+                agree_sums_u32s(target, self.last_mtp_d1.as_slice())?;
                 mtp_valid = Some(ms as usize + toks.len());
             }
             let k = self.selector.dflash.choose(
@@ -546,16 +585,19 @@ impl DualState {
         }
         let live_mtp = match live {
             Some((taps @ TapsBuf::Device { slot, .. }, commit))
-                if self.m_taps.is_empty()
+                if all_dev
+                    && self.m_taps.is_empty()
                     && self.m_tokens.len() == commit
                     && commit <= step.chunk =>
             {
-                let dt = read_dev_cols(target.runner(), slot, commit, total, 0, d_w)?;
+                let dt = read_dev_cols(target.runner(), slot, commit, total, 0, d_w);
+                let dt = tessera_speculate_core::follow::sync_adopt(target, dt)?;
                 self.d_pending.extend_from_slice(&dt);
                 Some(taps)
             }
             Some((taps, commit)) => {
-                let raw = taps.into_host(target.runner(), total)?;
+                let raw = taps.into_host(target.runner(), total).map_err(Error::from);
+                let raw = tessera_speculate_core::follow::sync_adopt(target, raw)?;
                 let (dt, mt) = split_taps(&raw, commit, d_w, m_w);
                 self.d_pending.extend_from_slice(&dt);
                 self.m_taps.extend_from_slice(&mt);
@@ -563,14 +605,16 @@ impl DualState {
             }
             None => None,
         };
-        if self.selector.should_probe(can_dflash) {
-            let (probe, lp) = self.step_dflash(dflash, step.slot, step.anchor, d_start)?;
+        if agree_sums_flag(target, self.selector.should_probe(can_dflash))? {
+            let sd = self.step_dflash(target, dflash, step.slot, step.anchor, d_start);
+            let (probe, lp) = tessera_speculate_core::follow::sync_adopt(target, sd)?;
+            agree_solo_proposal(target, 3, &probe, &[], lp.as_deref().unwrap_or(&[]))?;
             self.selector.start_probe(probe, lp);
         }
         let (ms, toks, taps) = self.take_mtp(step.start);
         let avail = step.depth.min(self.selector.mtp.max_k()).min(step.room);
         if let Some(dev_taps) = live_mtp {
-            let (drafts, lp) = draft_mtp(
+            let dm = draft_mtp(
                 target,
                 mtp,
                 &self.selector.mtp,
@@ -582,23 +626,25 @@ impl DualState {
                 step.start,
                 avail,
                 None,
-            )?;
+            );
+            let (drafts, lp) = tessera_speculate_core::follow::sync_adopt(target, dm)?;
             self.last_lp = lp;
             return Ok((drafts, Some(step.start)));
         }
         let split = toks.len().saturating_sub(step.chunk);
         if split > 0 {
-            flush_mtp(
+            let fl = flush_mtp(
                 target,
                 mtp,
                 (step.slot, ms),
                 (&toks[..split], &taps[..split * m_w]),
                 step.chunk,
                 false,
-            )?;
+            );
+            tessera_speculate_core::follow::sync_adopt(target, fl)?;
         }
         let tail_taps = TapsBuf::Host(taps[split * m_w..].to_vec());
-        let (drafts, lp) = draft_mtp(
+        let dm = draft_mtp(
             target,
             mtp,
             &self.selector.mtp,
@@ -610,7 +656,8 @@ impl DualState {
             step.start,
             avail,
             None,
-        )?;
+        );
+        let (drafts, lp) = tessera_speculate_core::follow::sync_adopt(target, dm)?;
         self.last_lp = lp;
         Ok((drafts, Some(step.start)))
     }
@@ -687,15 +734,13 @@ impl<'a> DualSpeculate<'a> {
         mtp: &'a mut MtpDrafter,
         depth: usize,
     ) -> Result<Self, Error> {
-        if depth == 0 {
-            return Err(Error::Rows);
-        }
-        let width = target.draft_taps()?;
-        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
-            return Err(Error::Stateful);
-        }
-        if width != dflash.tap_width() + mtp.hidden() {
-            return Err(Error::Rows);
+        if target.rank().is_none() {
+            let w = dflash.tap_width() + mtp.hidden();
+            let need = depth.max(dflash.draft_k());
+            crate::solo::check_solo_pair(target, w, Some(depth), Some(need), true)?;
+            if solo_local_bad(target, dflash.paged_unmanaged() || mtp.solo_unmanaged()) {
+                return Err(Error::Rows);
+            }
         }
         let d_len = SpecLen::fixed(dflash.draft_k()).with_cost(CostModel::dual_dflash());
         let m_len = SpecLen::fixed(depth)
@@ -723,10 +768,7 @@ spec_entry!(
     DualSpeculate<'a>,
     DualSelector,
     selector,
-    |s, target, req, sel, emit| {
-        let sel = sel.with_shared_tokens(Arc::clone(&s.selector.tokens));
-        run_dual_req(target, s.dflash, s.mtp, s.depth, req, sel, emit)
-    }
+    |s, target, req, sel, emit| run_dual_req(target, s.dflash, s.mtp, s.depth, req, sel, emit)
 );
 
 fn run_dual_req(
@@ -740,12 +782,17 @@ fn run_dual_req(
 ) -> Result<SpecStats, Error> {
     let (d_width, m_width) = (dflash.tap_width(), mtp.hidden());
     let win = dflash.sliding_window();
+    let (lim, bad_t) = (solo_max_ctx(target), solo_target_unmanaged(target));
+    let mapped = dflash.agree_solo_cfg(target, lim, bad_t)?;
+    let max_ctx = mtp.map_solo_cap(target, mapped, bad_t, depth)?;
+    let need = depth.max(dflash.draft_k());
+    crate::solo::check_solo_pair(target, d_width + m_width, Some(depth), Some(need), true)?;
     let mut solo = DualSolo {
         block: dflash.block(),
         d_width,
         m_width,
         total: d_width + m_width,
-        max_ctx: target.context().min(mtp.context()),
+        max_ctx,
         d_ctx: dflash.context(),
         drop_before: win.map_or(0, |w| req.request.tokens.len().saturating_sub(w)),
         depth,
@@ -787,7 +834,8 @@ impl SoloDraft for DualSolo<'_> {
         let (dflash, mtp) = (&mut *self.dflash, &mut *self.mtp);
         let (block, d_width, m_width, total) = (self.block, self.d_width, self.m_width, self.total);
         let (max_ctx, d_ctx, drop_before) = (self.max_ctx, self.d_ctx, self.drop_before);
-        let raw = taps.into_host(target.runner(), total)?;
+        let raw = taps.into_host(target.runner(), total);
+        let raw = sync_adopt(target, raw)?;
         let (d_taps, m_taps) = split_taps(&raw, len, d_width, m_width);
         let end = pos + len;
         if end > drop_before && (prompt.len() - drop_before) + block <= d_ctx {
@@ -797,7 +845,7 @@ impl SoloDraft for DualSolo<'_> {
                 TapsIn::Host(&d_taps[skip * d_width..]),
                 dflash.draft_wants(),
             );
-            dflash.run_taps(0, prompt[end], d_end, d_pos, in_t, w)?;
+            dflash.run_taps_synced(target, 0, prompt[end], d_end, d_pos, in_t, w)?;
         }
         if prompt.len() <= max_ctx {
             let shifted = &prompt[pos + 1..end + 1];
@@ -820,7 +868,8 @@ impl SoloDraft for DualSolo<'_> {
         let drop_before = self.drop_before;
         let selector = self.selector.take().expect("init runs once per request");
         let len = prompt.len() - pos;
-        let raw = at.taps.into_host(target.runner(), total)?;
+        let raw = at.taps.into_host(target.runner(), total);
+        let raw = sync_adopt(target, raw)?;
         let (d_all, m_taps) = split_taps(&raw, len, d_width, m_width);
         let skip = drop_before.saturating_sub(pos);
         let (d_pending, d_ctx_pos) = (d_all[skip * d_width..].to_vec(), pos + skip - drop_before);
@@ -871,7 +920,8 @@ impl SoloDraft for DualSolo<'_> {
     ) -> Result<(), Error> {
         let (dflash, d_width, m_width) = (&mut *self.dflash, self.d_width, self.m_width);
         let total = self.total;
-        let raw = block_taps.into_host(target.runner(), total)?;
+        let raw = block_taps.into_host(target.runner(), total);
+        let raw = sync_adopt(target, raw)?;
         let (d_taps, m_taps) = split_taps(&raw, commit, d_width, m_width);
         if !st.selector.use_mtp() {
             crate::spec_loop::ttt_observe_solo(

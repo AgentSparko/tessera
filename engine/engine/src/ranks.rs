@@ -1,8 +1,8 @@
 //! An engine as one rank of several.
 
 use crate::kept::Kept;
-use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt, VisualSpan};
-use tessera_engine_comm::{Backed, HostPool, Reader, Transport, Writer};
+use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
+use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
 use tessera_graph::{Bf16, Graph};
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
@@ -11,6 +11,7 @@ use tessera_run::{Profile, Ranks, Run};
 
 use tessera_engine_forward::variants;
 
+use crate::kv_pool::{decode_visual, encode_visual};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
     ProfileCarry, ProfileMode, Variant, bucket_ranks, build_owned, build_split, graph_row_cap,
@@ -72,6 +73,7 @@ impl Engine {
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
         }
+        self.check_control()?;
         if let Some(control) = self.control.as_mut() {
             control.exchange(&[1]).map_err(tessera_run::Error::from)?;
         }
@@ -101,23 +103,41 @@ impl Engine {
             if told.is_empty() {
                 return Ok(None);
             }
-            let t = hooks::decode_launch(&told).ok_or(Error::Wire)?;
-            self.check_launch(&t.rows, &t.picks, &t.head)?;
-            self.check_state_ops(&t.state_ops)?;
-            if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
-                lanes.apply(&t.patches);
-            }
-            if !t.copies.is_empty() {
-                self.ensure_kept_plan()?;
-                for &(page, copy, sparse) in &t.copies {
-                    if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
-                        return Err(Error::RowPlace);
+            let prep = (|| -> Result<_, Error> {
+                self.require_synced()?;
+                let t = hooks::decode_launch(&told).ok_or(Error::Wire)?;
+                self.check_launch(&t.rows, &t.picks, &t.head)?;
+                self.check_state_ops(&t.state_ops)?;
+                if let (Some(lanes), false) = (&mut self.lanes, t.patches.is_empty()) {
+                    lanes.apply(&t.patches);
+                }
+                if !t.copies.is_empty() {
+                    self.ensure_kept_plan()?;
+                    for &(page, copy, sparse) in &t.copies {
+                        if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
+                            return Err(Error::RowPlace);
+                        }
                     }
                 }
+                self.replay_state_ops(&t.state_ops)?;
+                self.follow_bounded(&t.rows)?;
+                Ok(t)
+            })();
+            let t = match prep {
+                Ok(t) => t,
+                Err(e) => {
+                    if let Some(b) = &mut self.bounded {
+                        b.active_frame_pos.clear();
+                    }
+                    return self.agree_prep(Err(e));
+                }
+            };
+            if let Err(e) = self.run(&t.rows, &t.picks, t.head, t.wants) {
+                if let Some(b) = &mut self.bounded {
+                    b.active_frame_pos.clear();
+                }
+                return Err(e);
             }
-            self.replay_state_ops(&t.state_ops)?;
-            self.follow_bounded(&t.rows)?;
-            self.run(&t.rows, &t.picks, t.head, t.wants)?;
             self.commit_bounded(&t.rows);
             self.report();
         }
@@ -162,6 +182,7 @@ impl Engine {
 
     /// Every rank's verdict on a tune. The first refusal wins.
     pub fn agree(&mut self, mine: Result<(), String>) -> Result<Result<(), String>, Error> {
+        self.check_control()?;
         let Some(control) = self.control.as_mut() else {
             return Ok(mine);
         };
@@ -177,6 +198,7 @@ impl Engine {
 
     /// Hands `mine` to every rank. Gives each rank's bytes.
     pub fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+        self.check_control()?;
         let Some(control) = self.control.as_mut() else {
             return Ok(vec![mine.to_vec()]);
         };
@@ -217,8 +239,9 @@ impl Engine {
                     *x = f32::from(Bf16::from(*x));
                 }
             }
-            let msg = encode_visual(slot, visual.as_ref());
-            let _ = self.round(&msg);
+            if self.round(&encode_visual(slot, visual.as_ref())).is_err() {
+                return;
+            }
         }
         self.set_slot_visual_local(slot, visual);
     }
@@ -279,11 +302,13 @@ impl Engine {
 
     /// One exchange. Rank 0 prints its held profile.
     pub(crate) fn round(&mut self, mine: &[u8]) -> Result<Vec<u8>, Error> {
+        self.check_control()?;
         self.sync_owned_attn()?;
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
         };
-        let mut parts = control.exchange(mine).map_err(tessera_run::Error::from)?;
+        let mut parts = crate::owned::exchange_or_abort(&mut **control, mine)
+            .inspect_err(|_| self.control_broken = true)?;
         if control.rank() == 0 {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(p)));
         }
@@ -644,6 +669,7 @@ impl Engine {
             }
             _ => runner.open_host_kv(pages, page, by),
         };
+        self.check_control()?;
         if self.control.as_ref().is_none_or(|c| c.ranks() <= 1) {
             return Ok(open(&mut self.runner, Backed::Own)? != HostPool::None);
         }
@@ -799,6 +825,7 @@ impl Engine {
 
     /// Exchanges the minimum of `value` across all ranks.
     pub(crate) fn sync_min(&mut self, value: usize) -> Result<usize, Error> {
+        self.check_control()?;
         let mine = value as u32;
         if self.control.is_none() {
             return Ok(value);
@@ -806,6 +833,37 @@ impl Engine {
         let parts = self.exchange(&mine.to_le_bytes())?;
         let f = |p: Vec<u8>| p.try_into().ok().map(u32::from_le_bytes);
         Ok(parts.into_iter().filter_map(f).fold(mine, u32::min) as usize)
+    }
+
+    /// Agrees preparation outcomes across ranks on the sum transport.
+    pub(crate) fn agree_prep<T>(&mut self, res: Result<T, Error>) -> Result<T, Error> {
+        let local = match &res {
+            Ok(_) => Ok(()),
+            Err(Error::Run(tessera_run::Error::OverBudget { planned, budget })) => {
+                Err(tessera_run::Error::OverBudget {
+                    planned: *planned,
+                    budget: *budget,
+                })
+            }
+            Err(_) => Err(tessera_run::Error::RankOrder),
+        };
+        match self.runner.agree_prep(local) {
+            Ok(()) => res,
+            Err(e @ tessera_run::Error::OverBudget { .. }) => match res {
+                Err(local_err @ Error::Run(tessera_run::Error::OverBudget { .. })) => {
+                    Err(local_err)
+                }
+                _ => Err(Error::Run(e)),
+            },
+            Err(e) => match res {
+                Err(local_err)
+                    if !matches!(local_err, Error::Run(tessera_run::Error::OverBudget { .. })) =>
+                {
+                    Err(local_err)
+                }
+                _ => Err(Error::Run(e)),
+            },
+        }
     }
 
     /// Loads `count` KV pages past `vram` into `pages`.
@@ -833,7 +891,7 @@ impl Engine {
 const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;
-const SET_VISUAL: u32 = 3;
+pub(crate) const SET_VISUAL: u32 = 3;
 const TUNE: u32 = 4;
 pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
@@ -846,69 +904,4 @@ enum Heard {
     Launch(Vec<u8>),
     /// The ask of a recipe change.
     Tune(Vec<u8>),
-}
-
-/// Encodes a `SET_VISUAL` control message with BF16 embeddings.
-pub(crate) fn encode_visual(slot: u32, visual: Option<&VisualPrompt>) -> Vec<u8> {
-    let Some(v) = visual else {
-        let mut w = Writer(Vec::with_capacity(12));
-        w.u32(SET_VISUAL).u32(slot).u32(0);
-        return w.0;
-    };
-    let cap = 20 + v.spans.len() * 24 + v.embeddings.len() * 2;
-    let mut w = Writer(Vec::with_capacity(cap));
-    w.u32(SET_VISUAL)
-        .u32(slot)
-        .u32(1)
-        .u32(v.hidden as u32)
-        .u32(v.spans.len() as u32);
-    for s in &v.spans {
-        w.u32(s.pos)
-            .u32(s.len)
-            .u32(s.embed_off)
-            .u32(s.grid_h)
-            .u32(s.grid_w)
-            .u32(s.row_stride);
-    }
-    w.u32(v.embeddings.len() as u32);
-    for &x in &v.embeddings {
-        w.raw(&Bf16::from(x).0.to_le_bytes());
-    }
-    w.0
-}
-
-/// Decodes a `SET_VISUAL` payload past its tag.
-pub(crate) fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)> {
-    let mut r = Reader(bytes);
-    let slot = r.u32()?;
-    if r.u32()? == 0 {
-        return Some((slot, None));
-    }
-    let hidden = r.u32()? as usize;
-    let n_spans = r.u32()? as usize;
-    let mut spans = Vec::with_capacity(n_spans);
-    for _ in 0..n_spans {
-        spans.push(VisualSpan {
-            pos: r.u32()?,
-            len: r.u32()?,
-            embed_off: r.u32()?,
-            grid_h: r.u32()?,
-            grid_w: r.u32()?,
-            row_stride: r.u32()?,
-        });
-    }
-    let n_emb = r.u32()? as usize;
-    let raw = r.take(n_emb.checked_mul(2)?)?;
-    let mut embeddings = Vec::with_capacity(n_emb);
-    for pair in raw.as_chunks::<2>().0 {
-        embeddings.push(f32::from(Bf16(u16::from_le_bytes(*pair))));
-    }
-    Some((
-        slot,
-        Some(VisualPrompt {
-            embeddings,
-            hidden,
-            spans,
-        }),
-    ))
 }

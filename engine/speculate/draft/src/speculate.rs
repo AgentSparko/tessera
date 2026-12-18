@@ -1,7 +1,7 @@
 //! DFlash drafter: cached runner, plans and draft reads.
 
 use crate::DraftProbe;
-use crate::launch::{D2tMap, ttt_note_launch, ttt_read_batch};
+use crate::launch::{D2tMap, PackedTap, ttt_note_launch, ttt_read_batch};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tessera_engine_comm::Transport;
@@ -16,9 +16,8 @@ use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
 use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_run::SharedSum;
-use tessera_run::{Error as RunError, Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
-use tessera_speculate_core::dfly::fill_d2d;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
 /// Raw KFly lattice `(k, candidates, scores)` for solo slot 0.
@@ -47,7 +46,11 @@ pub struct DraftCore {
 pub(crate) const VARY: [tessera_graph::DimName; 2] = [Context, Segments];
 
 impl DraftCore {
-    fn init_sizes(graph: &Graph, slots: usize, rows: u64) -> Vec<(tessera_graph::DimName, u64)> {
+    pub(crate) fn init_sizes(
+        graph: &Graph,
+        slots: usize,
+        rows: u64,
+    ) -> Vec<(tessera_graph::DimName, u64)> {
         let mut s = vec![
             (Seqs, slots as u64),
             (Rows, rows),
@@ -125,23 +128,15 @@ impl DraftCore {
         let Some(lanes) = &self.lanes else {
             return Ok(0);
         };
-        let (cur, page) = (lanes.pages(), lanes.page);
+        let cur = lanes.pages();
         let new_pages = target_pages.clamp(self.min_pool_pages, self.max_pool_pages);
         if new_pages == cur {
             return Ok(cur);
         }
-        let old = self.device.clone();
-        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
-        self.plans.clear();
-        let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
-        let res = self
-            .plans
-            .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
-            .map(|(p, _)| p)
-            .map_err(Error::from)
-            .and_then(|p| Ok(self.runner.replan_shared(p)?));
+        let (old, planned) = self.plan_resize_pool(new_pages);
+        let res = planned.and_then(|p| Ok(self.runner.replan_shared(p)?));
         if let Err(e) = res {
-            (self.device, _) = (old, self.plans.clear());
+            self.restore_device(old);
             return Err(e);
         }
         if let Some(lanes) = &mut self.lanes {
@@ -149,17 +144,6 @@ impl DraftCore {
         }
         tessera_run::trim_heap();
         Ok(new_pages)
-    }
-
-    pub(crate) fn exec_tap(
-        &mut self,
-        feeds: &[Option<Tensor>],
-        d2d: &[D2dCopy],
-        sizes: &[(tessera_graph::DimName, u64)],
-        wants: Wants,
-        wait: bool,
-    ) -> Result<Vec<Slot>, Error> {
-        self.exec_entry(0, feeds, d2d, sizes, wants, wait)
     }
 
     pub(crate) fn ensure_solo_pool(&mut self, ctx: usize) -> Result<(), Error> {
@@ -175,6 +159,7 @@ impl DraftCore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn exec_entry(
         &mut self,
         entry: usize,
@@ -184,74 +169,7 @@ impl DraftCore {
         wants: Wants,
         wait: bool,
     ) -> Result<Vec<Slot>, Error> {
-        if let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) {
-            self.ensure_solo_pool(ctx as usize)?;
-        }
-        if wait {
-            self.maybe_trim_pressure()?;
-        }
-        let (plan, bound) =
-            self.plans
-                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
-        let (outputs, inputs, table) = (
-            plan.outputs.iter().map(|o| o.slot).collect(),
-            plan.inputs.clone(),
-            plan.table,
-        );
-        self.runner.replan_shared(plan)?;
-        if let (Some(table), Some(lanes)) = (table, self.lanes.as_mut()) {
-            for (offset, bytes) in lanes.take_dirty() {
-                self.runner.held_mut().upload_at(table, offset, &bytes)?;
-            }
-        }
-        self.runner.bind_all(&bound);
-        if feeds.len() != inputs.len() {
-            return Err(RunError::InputCount.into());
-        }
-        // Host writes run before queued D2D copies.
-        for (at, (slot, feed)) in inputs.iter().copied().zip(feeds).enumerate() {
-            match feed {
-                Some(tensor) => {
-                    if tensor.len() != slot.len || tensor.dtype() != slot.form.dtype() {
-                        return Err(RunError::InputShape(at).into());
-                    }
-                    self.runner.write(slot, tensor.view())?;
-                }
-                None if d2d.iter().any(|c| c.input == at) => {}
-                None => return Err(RunError::InputShape(at).into()),
-            }
-        }
-        for &copy in d2d {
-            let slot = *inputs
-                .get(copy.input)
-                .ok_or(RunError::InputShape(copy.input))?;
-            let plain4 = slot.form.block() == 1 && slot.form.bytes(1) == 4;
-            let need = copy.pad_to.max(copy.dst_row + copy.rows) * copy.width;
-            if !plain4 || need > slot.len {
-                return Err(RunError::InputShape(copy.input).into());
-            }
-            fill_d2d(&mut *self.runner, slot, copy)?;
-        }
-        let range = 0..self.runner.plan().steps.len();
-        if wait {
-            self.runner.submit(range)?;
-        } else {
-            self.runner.queue(range)?;
-        }
-        self.launches += 1;
-        if let Some(every) = self.profile
-            && every > 0
-            && self.launches.is_multiple_of(every)
-            && let Some(p) = self.runner.take_profile()
-            && self.runner.plan().rank == 0
-        {
-            eprintln!(
-                "{} profile of {every} launches:\n{}",
-                self.label,
-                p.report(every)
-            );
-        }
-        Ok(outputs)
+        self.exec_entry_with(None, entry, feeds, d2d, sizes, wants, wait)
     }
 
     pub(crate) fn peak_bytes(&self, wants: Wants, block: usize, pre: Option<usize>) -> u64 {
@@ -288,6 +206,22 @@ macro_rules! draft_methods {
                 self.core.runner.held().total()
             }
         }
+    };
+    (@solo $ty:ty) => {
+        impl $ty {
+            /// Whether paged KV uses tiers or split pools.
+            pub fn solo_unmanaged(&self) -> bool {
+                self.core.solo_unmanaged()
+            }
+        }
+    };
+    ($ty:ty, solo) => {
+        draft_methods!($ty);
+        draft_methods!(@solo $ty);
+    };
+    ($ty:ty, full, solo) => {
+        draft_methods!($ty, full);
+        draft_methods!(@solo $ty);
     };
     ($ty:ty, full) => {
         draft_methods!($ty);
@@ -353,6 +287,15 @@ pub struct TapJob<'a> {
 }
 
 impl Drafter {
+    /// Mutable runner handle for device tap staging.
+    pub fn runner_mut(&mut self) -> &mut dyn Run {
+        &mut *self.core.runner
+    }
+
+    /// Whether paged KV needs external page mapping.
+    pub fn paged_unmanaged(&self) -> bool {
+        self.core.paged_unmanaged()
+    }
     /// Returns the name of the backend device running this drafter.
     pub fn device(&self) -> String {
         self.core.runner.device()
@@ -426,7 +369,8 @@ impl Drafter {
         let mut comm = (ple_sums.ranks() > 1).then_some(ple_sums);
         let run = |plan| open_rank(plan, settings, run_sums, grid);
         let cfg = (graph, context, block, mask_token, recipe, settings);
-        let mut out = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run)?;
+        let res = Self::placed(cfg.0, cfg.1, cfg.2, cfg.3, cfg.4, cfg.5, Some(&place), run);
+        let mut out = crate::launch::agree_open_rank(comm.as_mut(), res, Self::open_sig)?;
         agree_ple_mode(
             comm.as_mut(),
             out.ple.active(),
@@ -634,11 +578,6 @@ impl Drafter {
         self.stage_cap
     }
 
-    /// Mutable runner handle for device tap staging.
-    pub fn runner_mut(&mut self) -> &mut dyn Run {
-        &mut *self.core.runner
-    }
-
     pub fn note_stage(&mut self, (d2d, host): (u64, u64)) {
         self.stage_d2d += d2d;
         self.stage_host += host;
@@ -646,6 +585,16 @@ impl Drafter {
 
     pub fn drop_stage(&mut self, slot: u32) {
         let _ = self.core.runner.tap_stage(TapStageOp::Drop { slot });
+    }
+
+    /// Paged KV lanes of the drafter, if paged.
+    pub fn lanes(&self) -> Option<&Lanes> {
+        self.core.lanes.as_ref()
+    }
+
+    /// Upper bound on drafter physical KV pool pages.
+    pub fn max_pool_pages(&self) -> usize {
+        self.core.max_pool_pages
     }
 
     pub(crate) fn tap_bucket(block: usize, n: usize, max_rows: usize) -> usize {
@@ -737,7 +686,7 @@ impl Drafter {
             .ok_or(Error::Rows)?;
         let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
         let mut cands = self.core.runner.ids(c_slot)?;
-        self.d2t.remap(&mut cands);
+        self.d2t.remap(&mut cands)?;
         let raw = self.core.runner.read(s_slot)?;
         let scores = raw.floats().map_err(tessera_run::Error::from)?;
         let want_c = n.checked_mul(k).ok_or(Error::Rows)?;
@@ -772,9 +721,17 @@ impl Drafter {
                 .ok_or(Error::Rows)?;
             let s_slot = self.slot_by_role(outputs, Role::Taps).ok_or(Error::Rows)?;
             let mut cands = self.core.runner.ids(c_slot)?;
-            self.d2t.remap(&mut cands);
+            self.d2t.remap(&mut cands)?;
             let raw = self.core.runner.read(s_slot)?;
             let scores = raw.floats().map_err(tessera_run::Error::from)?;
+            let want_c = count
+                .checked_mul(n)
+                .and_then(|x| x.checked_mul(k))
+                .ok_or(Error::Rows)?;
+            let want_s = want_c.checked_mul(k).ok_or(Error::Rows)?;
+            if cands.len() < want_c || scores.len() < want_s {
+                return Err(Error::Rows);
+            }
             return Ok(decode_lattice(&cands, scores, n, k, keys));
         }
         let probs = if self.has_conf
@@ -819,7 +776,11 @@ impl Drafter {
             .slot_by_role(outputs, Role::Tokens)
             .ok_or(Error::Rows)?;
         let mut ids = self.core.runner.ids(t_slot)?;
-        self.d2t.remap(&mut ids);
+        self.d2t.remap(&mut ids)?;
+        let want = count.checked_mul(n).ok_or(Error::Rows)?;
+        if ids.len() < want || probs.as_ref().is_some_and(|p| p.len() < want) {
+            return Err(Error::Rows);
+        }
         Ok((0..count)
             .map(|i| {
                 (
@@ -830,8 +791,11 @@ impl Drafter {
             .collect())
     }
 
-    pub fn run_taps(
+    /// Runs one tap job, voting across ranks before submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_taps_synced(
         &mut self,
+        target: &mut dyn tessera_engine_hooks::Hooks,
         slot: u32,
         anchor: u32,
         start: usize,
@@ -847,18 +811,25 @@ impl Drafter {
             taps,
             gumbel: None,
         };
-        self.run_taps_batch(&[job], wants)
+        let packed = self.pack_taps_batch(&[job], wants);
+        let mut target = Some(target);
+        let packed = crate::launch::sync_prep(&mut target, packed)?;
+        if let Some(t) = target.filter(|t| t.rank().is_some()) {
+            let mut sync = |c| t.sync_min(c);
+            self.exec_taps_batch(packed, Some(&mut sync))
+        } else {
+            self.exec_taps_batch(packed, None)
+        }
     }
 
-    pub fn run_taps_batch(
+    pub(crate) fn pack_taps_batch(
         &mut self,
         jobs: &[TapJob<'_>],
         wants: Wants,
-    ) -> Result<Vec<Slot>, Error> {
+    ) -> Result<PackedTap, Error> {
         if jobs.is_empty() || jobs.len() > self.core.slots {
             return Err(Error::Rows);
         }
-        self.drain_overlap()?;
         let (mut total_new, mut max_end, mut max_start) = (0usize, 0usize, 0usize);
         for job in jobs {
             let n_new = job.start.checked_sub(job.ctx_pos).ok_or(Error::RowPlace)?;
@@ -879,7 +850,6 @@ impl Drafter {
             return Err(Error::RowPlace);
         }
         let filled = Self::tap_bucket(self.block, total_new, max_rows);
-        let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width)?;
         let (total_blk, kv_len) = (jobs.len() * self.block, filled + jobs.len() * self.block);
         let (mut kv_pos, mut kv_slots) = (Vec::with_capacity(kv_len), Vec::with_capacity(kv_len));
         for job in jobs {
@@ -909,6 +879,8 @@ impl Drafter {
         let ple = self
             .ple
             .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
+        self.drain_overlap()?;
+        let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width)?;
         let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
         let mut feeds = Vec::with_capacity(9);
         feeds.extend([
@@ -933,15 +905,39 @@ impl Drafter {
             (Segments, jobs.len() as u64),
             (Picks, jobs.len() as u64),
         ];
-        let slots = self.core.exec_tap(&feeds, &d2d, &sizes, wants, true)?;
+        let pairs = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
+        Ok(PackedTap {
+            feeds,
+            d2d,
+            sizes,
+            wants,
+            pairs,
+            total_new: total_new as u64,
+            max_start,
+        })
+    }
+
+    pub(crate) fn exec_taps_batch(
+        &mut self,
+        packed: PackedTap,
+        sync: Option<&mut dyn FnMut(usize) -> Result<usize, Error>>,
+    ) -> Result<Vec<Slot>, Error> {
+        let slots = self.core.exec_entry_with(
+            sync,
+            0,
+            &packed.feeds,
+            &packed.d2d,
+            &packed.sizes,
+            packed.wants,
+            true,
+        )?;
         self.last_entry = 0;
-        self.last_wants = wants;
+        self.last_wants = packed.wants;
         if self.ttt.active() {
-            let pairs: Vec<(u32, u32)> = jobs.iter().map(|j| (j.slot, j.anchor)).collect();
-            ttt_note_launch(&mut self.ttt, &self.core.graph, wants, &pairs);
+            ttt_note_launch(&mut self.ttt, &self.core.graph, packed.wants, &packed.pairs);
         }
-        self.tap_rows += total_new as u64;
-        self.max_tap_end = self.max_tap_end.max(max_start);
+        self.tap_rows += packed.total_new;
+        self.max_tap_end = self.max_tap_end.max(packed.max_start);
         Ok(slots)
     }
 }

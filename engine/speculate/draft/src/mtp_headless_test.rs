@@ -1,5 +1,5 @@
 use crate::mtp_draft::{MtpDrafter, MtpJob, draft_mtp, draft_mtp_batch};
-use crate::mtp_headless::{draft_batch_headless, read_last_ext};
+use crate::mtp_headless::{draft_batch_headless, read_last_ext, split_tail_prefill};
 use crate::spec_len::{CostModel, ProbeHold, SpecLen};
 use crate::speculate::Drafter;
 use tessera_engine::testing::{
@@ -397,4 +397,67 @@ fn mistral5_headless_mtp() {
     let (cf, tf) = (cfg.clone(), taps.clone());
     assert_eq!(on_two(move |l| go(&cf, tf.clone(), Some(l))), want);
     assert_eq!(want.len(), 3);
+}
+
+#[test]
+fn split_prep_tp2() {
+    let mut cfg = cfg_mla();
+    cfg.stack.taps = vec![cfg.stack.layers - 1];
+    let tg = mla::stepper::<mla::Moe>(&cfg);
+    let mg = mtp::stepper::<mla::Moe>(&mtp::config(&cfg, false));
+    let hidden = cfg.stack.hidden as usize;
+    let taps = noise_taps(163, 3 * hidden);
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let (tg1, mg1, taps1) = (tg.clone(), mg.clone(), taps.clone());
+    let f = std::thread::spawn(move || {
+        let (tw1, mw1) = (
+            weights(&tg1, &mut Noise(151)),
+            weights(&mg1, &mut Noise(157)),
+        );
+        let (mut t, mut d) =
+            ranked_pair((tg1, mg1), (&tw1, &mw1), 24, (Box::new(s1), Box::new(c1)));
+        // Force a rank-local replan OverBudget before submit.
+        d.core.runner.base_mut().budget = Some(1);
+        split_tail_prefill(
+            &mut t,
+            &mut d,
+            0,
+            0,
+            vec![1, 2, 3],
+            TapsBuf::Host(taps1),
+            hidden,
+        )
+        .err()
+    });
+    let (tw, mw) = (weights(&tg, &mut Noise(151)), weights(&mg, &mut Noise(157)));
+    let (mut t, mut d) = ranked_pair((tg, mg), (&tw, &mw), 24, (Box::new(s0), Box::new(c0)));
+    let e0 = split_tail_prefill(
+        &mut t,
+        &mut d,
+        0,
+        0,
+        vec![1, 2, 3],
+        TapsBuf::Host(taps),
+        hidden,
+    )
+    .err();
+    let e1 = f.join().unwrap();
+    assert!(
+        matches!(
+            e0,
+            Some(tessera_engine_hooks::Error::Run(
+                tessera_run::Error::OverBudget { .. }
+            ))
+        ),
+        "expected agreed OverBudget on rank 0, got {e0:?}"
+    );
+    assert!(
+        matches!(
+            e1,
+            Some(tessera_engine_hooks::Error::Run(
+                tessera_run::Error::OverBudget { .. }
+            ))
+        ),
+        "expected agreed OverBudget on rank 1, got {e1:?}"
+    );
 }

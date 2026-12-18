@@ -353,15 +353,30 @@ impl Engine {
     pub(crate) fn bounded_feed(
         &self,
         role: Role,
+        rows: usize,
         filled: usize,
         order: Option<&[usize]>,
     ) -> Result<Tensor, Error> {
         let b = self.bounded.as_ref().ok_or(Error::Rows)?;
+        if role == Role::FramePositions && b.active_frame_pos.len() != rows {
+            return Err(Error::Rows);
+        }
         b.feed_port(role, self.slots, filled, order)
     }
 
-    pub(crate) fn bounded_mrope(&self, filled: usize, order: Option<&[usize]>) -> Option<Tensor> {
-        self.bounded.as_ref()?.feed_mrope(filled, order)
+    pub(crate) fn bounded_mrope(
+        &self,
+        rows: usize,
+        filled: usize,
+        order: Option<&[usize]>,
+    ) -> Result<Option<Tensor>, Error> {
+        let Some(b) = &self.bounded else {
+            return Ok(None);
+        };
+        if b.plan.uses_mrope && b.active_frame_pos.len() != rows {
+            return Err(Error::Rows);
+        }
+        Ok(b.feed_mrope(filled, order))
     }
 
     fn fill_chunk(&mut self, chunk: &[Row]) -> Result<(), Error> {
@@ -397,13 +412,20 @@ impl Engine {
             let b = self.bounded.as_mut().ok_or(Error::Rows)?;
             let end = b.prepare_chunk(self.runner.as_mut(), rows, cur, self.ring_chunk)?;
             let (local, idx) = chunk_picks(picks, cur, end);
-            if local.is_empty() {
-                self.fill_chunk(&rows[cur..end])?;
+            let res = if local.is_empty() {
+                self.fill_chunk(&rows[cur..end])
             } else {
-                let vals = pick(self, &rows[cur..end], &local, Some(&idx))?;
-                for (&k, val) in idx.iter().zip(vals) {
-                    out[k] = val;
+                pick(self, &rows[cur..end], &local, Some(&idx)).map(|vals| {
+                    for (&k, val) in idx.iter().zip(vals) {
+                        out[k] = val;
+                    }
+                })
+            };
+            if let Err(err) = res {
+                if let Some(b) = &mut self.bounded {
+                    b.active_frame_pos.clear();
                 }
+                return Err(err);
             }
             if let Some(b) = &mut self.bounded {
                 b.commit_chunk(&rows[cur..end]);

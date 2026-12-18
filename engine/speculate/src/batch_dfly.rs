@@ -6,14 +6,14 @@ use tessera_engine_hooks::{
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
-use tessera_speculate_core::follow::drop_follower_row;
+use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 
 use crate::batch_dual::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use crate::batch_dual::{
-    DualCfg, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages, run_prefill_taps,
-    taps_slice,
+    DualCfg, admit_kept_queue, dual_ensure_pages, dual_ensure_slot_pages, dual_shrink_pool,
+    finish_admit_grow, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::{CostModel, DflyDrafter, SpecLen, SpecStats, dfly_ring_slack};
@@ -24,13 +24,6 @@ tessera_engine_settings::declare_metric!(DFLY_ROUNDS in DFLY_METRICS = Counter "
 tessera_engine_settings::declare_metric!(DFLY_DRAFTED in DFLY_METRICS = Counter "tessera:dfly_drafted_total", "DFly2 draft tokens proposed.");
 tessera_engine_settings::declare_metric!(DFLY_ACCEPTED in DFLY_METRICS = Counter "tessera:dfly_accepted_total", "DFly2 draft tokens accepted.");
 tessera_engine_settings::declare_metric!(DFLY_EMITTED in DFLY_METRICS = Counter "tessera:dfly_emitted_total", "DFly2 tokens emitted (accepted + bonus).");
-
-fn mrope_delta(req: &Request) -> i32 {
-    let p_len = req.tokens.len() as u32;
-    req.visual
-        .as_ref()
-        .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32)
-}
 
 pub struct DflyJob {
     active_idx: usize,
@@ -61,8 +54,13 @@ pub struct Dfly<'a> {
 pub type BatchDfly<'a> = Round<'a, Dfly<'a>>;
 
 impl Dfly<'_> {
-    fn step(&mut self, seqs: &[DflySeq<'_>], wants: Wants) -> Res<Vec<Vec<u32>>> {
-        let out = self.drafter.step_batch(seqs, wants, true)?;
+    fn step(
+        &mut self,
+        target: &mut dyn Hooks,
+        seqs: &[DflySeq<'_>],
+        wants: Wants,
+    ) -> Res<Vec<Vec<u32>>> {
+        let out = self.drafter.step_batch_synced(target, seqs, wants, true)?;
         let (block, context) = (self.drafter.draft_k() + 1, self.drafter.context());
         for s in seqs {
             let slot = s.slot as usize;
@@ -79,13 +77,17 @@ impl Dfly<'_> {
 
     fn save_snap(r: &mut BatchDfly<'_>, slot: u32, (end, n): (usize, usize)) -> Res<()> {
         let on = Self::exact(r);
-        r.draft.snaps.save(on, r.core.target, slot, (end, n))
+        let res = r.draft.snaps.save(on, r.core.target, slot, (end, n));
+        sync_adopt(r.core.target, res)
     }
 
     /// Feeds the kept verify rows. Drafts at most `avail` tokens.
     fn job(r: &BatchDfly<'_>, (i, v): (usize, &Verified), avail: usize) -> Option<DflyJob> {
         let item = &r.active[i];
-        if item.seq.start + r.draft.drafter.draft_k() >= r.core.max_ctx {
+        let anchor_pos = v.old_start + v.keep_n;
+        if r.draft.fed[item.seq.slot as usize] != v.old_start
+            || anchor_pos + r.draft.drafter.draft_k() >= r.core.max_ctx
+        {
             return None;
         }
         Some(DflyJob {
@@ -95,7 +97,7 @@ impl Dfly<'_> {
             ctx_len: v.keep_n,
             tap_row_off: v.off,
             anchor_row: v.keep_n - 1,
-            anchor_pos: (v.old_start + v.keep_n) as u32,
+            anchor_pos: anchor_pos as u32,
             mrope_delta: item.d,
             bonus_tok: item.seq.anchor,
             avail,
@@ -121,19 +123,26 @@ impl Dfly<'_> {
         r.core.retire(slot, history, exact);
     }
 
-    fn ensure_slot_pages(
+    fn try_slot_pages(
         r: &mut BatchDfly<'_>,
-        ends: impl Iterator<Item = (u32, usize)>,
-    ) -> Result<(), Error> {
+        slot: u32,
+        anchor_pos: usize,
+        live_taps: Option<(&mut TapsBuf, usize)>,
+    ) -> Result<bool, Error> {
+        let need = anchor_pos + r.draft.drafter.draft_k() + 1;
+        if need > r.core.max_ctx {
+            return Ok(false);
+        }
         if r.draft.drafter.lanes().is_none() {
-            return Ok(());
+            return Ok(true);
         }
-        let block = r.draft.drafter.draft_k() + 1;
-        for (slot, end) in ends {
-            let need = (end + block).min(r.core.max_ctx);
-            dual_ensure_slot_pages(&mut r.core, r.draft.drafter, slot, need)?;
+        match dual_ensure_slot_pages(&mut r.core, r.draft.drafter, slot, need, live_taps) {
+            Ok(()) => Ok(true),
+            Err(Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 }
 
@@ -152,14 +161,15 @@ impl<'a> SlotDraft<'a> for Dfly<'a> {
         p.request.fast_greedy()
     }
 
-    fn resize_peer(&mut self, target: usize) -> Result<usize, Error> {
-        match self.drafter.lanes().is_some() {
-            true => self.drafter.resize_kv_pool(target),
-            false => Ok(target),
-        }
+    fn grow_pool(r: &mut BatchDfly<'a>, min_pages: usize, required: bool) -> Res<bool> {
+        finish_admit_grow(&mut r.core, r.draft.drafter, min_pages, required)
     }
 
-    fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Vec<Admitted> {
+    fn shrink_pool(r: &mut BatchDfly<'a>) -> Res<()> {
+        dual_shrink_pool(&mut r.core, r.draft.drafter)
+    }
+
+    fn admit_local(r: &mut BatchDfly<'a>, busy: bool) -> Res<Vec<Admitted>> {
         admit_kept_queue(&mut r.core, r.draft.drafter, busy, r.reuse)
     }
 
@@ -198,11 +208,39 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         target: &'a mut dyn Hooks,
         drafter: &'a mut DflyDrafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)> {
-        if drafter.draft_k() > target.exact_tail_slack() {
-            return Err(Error::Stateful);
-        }
+        let local = if drafter.draft_k() > target.exact_tail_slack() {
+            Err(Error::Stateful)
+        } else {
+            let tap_ok = match target.tap_width() {
+                None => Err(Error::Taps),
+                Some(w) if w != drafter.tap_width() => Err(Error::Rows),
+                Some(_) => Ok(()),
+            };
+            tap_ok.and_then(|()| {
+                let no_tier = target.lanes().is_none_or(|l| !l.tiered())
+                    && drafter.lanes().is_none_or(|l| !l.tiered());
+                let ok = no_tier
+                    && match (target.lanes(), drafter.lanes()) {
+                        (Some(tl), Some(dl)) => tl.page == dl.page && dl.pages() >= tl.pages(),
+                        (None, Some(dl)) => !dl.shared(),
+                        _ => true,
+                    };
+                ok.then_some(()).ok_or(Error::Rows)
+            })
+        };
         let ring = dfly_ring_slack(drafter);
         let slack = target.exact_tail_slack().min(ring);
+        let peer = [
+            drafter.slots(),
+            drafter.context(),
+            drafter.draft_k(),
+            ring,
+            drafter.mask_token() as usize,
+            drafter.kv_width(),
+            drafter.tap_width(),
+        ];
+        let shape = tessera_speculate_core::follow::pool_shape(peer, [0; 11]);
+        crate::batch_dual::check_ranked_pool(target, drafter, shape, local)?;
         // Exact reuse needs slack for one block past the tail.
         let tail = match target.exact_tail_reusable() {
             true => drafter.draft_k() < slack,
@@ -235,9 +273,8 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         usize::from(Self::exact(r)) * EXACT_TAIL_SPLIT
     }
 
-    fn grow(r: &mut BatchDfly<'a>, rows: &[Row], ends: &[(u32, usize)]) -> Res<()> {
-        dual_ensure_pages(&mut r.core, r.draft.drafter, rows)?;
-        Self::ensure_slot_pages(r, ends.iter().copied())
+    fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {
+        dual_ensure_pages(&mut r.core, r.draft.drafter, rows)
     }
 
     fn launch(
@@ -265,34 +302,39 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         Sampler::of(request)
     }
 
-    fn feed(r: &mut BatchDfly<'a>, s: &Packed<i32>, taps: Option<&TapsBuf>) -> Res<()> {
+    fn feed(r: &mut BatchDfly<'a>, s: &Packed<i32>, taps: Option<&mut TapsBuf>) -> Res<()> {
         let Some(taps) = taps else {
             return Ok(());
         };
         let end = s.pos0 + s.len;
         Self::save_snap(r, s.seq.slot, (end, s.seq.request.tokens.len()))?;
-        if s.seq.request.tokens.len() <= r.core.max_ctx && s.len > 0 {
-            let seq = DflySeq {
-                slot: s.seq.slot,
-                ctx_start: s.pos0 as u32,
-                ctx_len: s.len,
-                taps: taps_slice(taps, s.off, s.len, r.cfg.tap_width),
-                anchor_row: s.len - 1,
-                anchor_pos: (end - 1) as u32,
-                mrope_delta: s.seq.d,
-                bonus_tok: r.draft.drafter.mask_token(),
-            };
-            r.draft.step(&[seq], Wants::NONE)?;
+        let slot = s.seq.slot as usize;
+        if r.draft.fed[slot] == s.pos0 && s.seq.request.tokens.len() <= r.core.max_ctx && s.len > 0
+        {
+            let tap_w = r.cfg.tap_width;
+            if Self::try_slot_pages(r, s.seq.slot, end, Some((taps, tap_w)))? {
+                let seq = DflySeq {
+                    slot: s.seq.slot,
+                    ctx_start: s.pos0 as u32,
+                    ctx_len: s.len,
+                    taps: taps_slice(taps, s.off, s.len, tap_w),
+                    anchor_row: s.len - 1,
+                    anchor_pos: end as u32,
+                    mrope_delta: s.seq.d,
+                    bonus_tok: r.draft.drafter.mask_token(),
+                };
+                r.draft.step(r.core.target, &[seq], Wants::NONE)?;
+            }
         }
         Ok(())
     }
 
     fn activate(
         r: &mut BatchDfly<'a>,
-        mut act: ActiveSeq,
+        act: ActiveSeq,
         mdelta: i32,
         (pos0, off, len): At,
-        taps: &TapsBuf,
+        _taps: &TapsBuf,
         _host: &mut Host,
     ) -> Res<Option<DflyJob>> {
         Self::save_snap(r, act.slot, (act.start, act.start))?;
@@ -301,67 +343,93 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         let spec = r.cfg.spec_len.fresh();
         let mut rates = r.cfg.adaptive.new_slot();
         rates.scan(r.cfg.adaptive.tokens(), &[act.anchor]);
-        if avail > 0 && act.start + draft_k < r.core.max_ctx {
-            let seq = DflySeq {
+        let active_idx = r.active.len();
+        let job = (avail > 0
+            && r.draft.fed[act.slot as usize] == pos0
+            && act.start + draft_k < r.core.max_ctx)
+            .then_some(DflyJob {
+                active_idx,
                 slot: act.slot,
                 ctx_start: pos0 as u32,
                 ctx_len: len,
-                taps: taps_slice(taps, off, len, r.cfg.tap_width),
+                tap_row_off: off,
                 anchor_row: len - 1,
                 anchor_pos: act.start as u32,
                 mrope_delta: mdelta,
                 bonus_tok: act.anchor,
-            };
-            let wants = r.draft.drafter.draft_wants();
-            let t0 = Instant::now();
-            let mut drafts = r.draft.step(&[seq], wants)?.pop().unwrap_or_default();
-            if crate::is_lead(&*r.core.target) {
-                SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
-            }
-            let k = spec.choose(None, avail, drafts.len());
-            drafts.truncate(k);
-            act.drafts = drafts;
-        }
+                avail,
+            });
         r.active.push(Slot {
             seq: act,
             spec,
             rates,
             d: mdelta,
         });
-        Ok(None)
+        Ok(job)
     }
 
-    fn draft(r: &mut BatchDfly<'a>, jobs: Vec<DflyJob>, taps: &TapsBuf, _host: Host) -> Res<()> {
-        let wants = r.draft.drafter.draft_wants();
+    fn draft(
+        r: &mut BatchDfly<'a>,
+        jobs: Vec<DflyJob>,
+        taps: &mut TapsBuf,
+        _host: Host,
+    ) -> Res<()> {
         let tap_w = r.cfg.tap_width;
-        let seqs: Vec<DflySeq<'_>> = jobs
-            .iter()
-            .map(|job| DflySeq {
-                slot: job.slot,
-                ctx_start: job.ctx_start,
-                ctx_len: job.ctx_len,
-                taps: taps_slice(taps, job.tap_row_off, job.ctx_len, tap_w),
-                anchor_row: job.anchor_row,
-                anchor_pos: job.anchor_pos,
-                mrope_delta: job.mrope_delta,
-                bonus_tok: job.bonus_tok,
-            })
-            .collect();
-        let t0 = Instant::now();
-        let batched = r.draft.step(&seqs, wants)?;
-        if crate::is_lead(&*r.core.target) {
-            SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+        let mut run = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if Self::try_slot_pages(r, job.slot, job.anchor_pos as usize, Some((taps, tap_w)))? {
+                run.push(job);
+            }
         }
-        for (job, mut drafts) in jobs.iter().zip(batched) {
-            let item = &mut r.active[job.active_idx];
-            let k = item.spec.choose(None, job.avail, drafts.len());
-            drafts.truncate(k);
-            item.seq.drafts = drafts;
+        if run.is_empty() {
+            return Ok(());
+        }
+        let (wants, cap, mut at) = (r.draft.drafter.draft_wants(), r.draft.drafter.context(), 0);
+        while at < run.len() {
+            let (mut end, mut sum) = (at, 0usize);
+            while end < run.len() && (end == at || sum + run[end].ctx_len <= cap) {
+                sum += run[end].ctx_len;
+                end += 1;
+            }
+            let slice = &run[at..end];
+            let seqs: Vec<DflySeq<'_>> = slice
+                .iter()
+                .map(|job| DflySeq {
+                    slot: job.slot,
+                    ctx_start: job.ctx_start,
+                    ctx_len: job.ctx_len,
+                    taps: taps_slice(taps, job.tap_row_off, job.ctx_len, tap_w),
+                    anchor_row: job.anchor_row,
+                    anchor_pos: job.anchor_pos,
+                    mrope_delta: job.mrope_delta,
+                    bonus_tok: job.bonus_tok,
+                })
+                .collect();
+            let t0 = Instant::now();
+            let res = r.draft.step(r.core.target, &seqs, wants);
+            let batched = sync_adopt(r.core.target, res)?;
+            if crate::is_lead(&*r.core.target) {
+                SpecStats::record_draft_ms(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            for (job, mut drafts) in slice.iter().zip(batched) {
+                let item = &mut r.active[job.active_idx];
+                let k = item.spec.choose(None, job.avail, drafts.len());
+                drafts.truncate(k);
+                item.seq.drafts = drafts;
+            }
+            at = end;
         }
         Ok(())
     }
     fn free(r: &mut BatchDfly<'a>, slot: u32, history: Vec<u32>, _peak: usize) {
         Self::free_slot(r, slot, history);
+    }
+
+    fn drop_slot(r: &mut BatchDfly<'a>, slot: u32) {
+        r.draft.fed[slot as usize] = 0;
+        r.draft.peak[slot as usize] = 0;
+        let _ = r.draft.snaps.take(slot);
+        r.core.retire(slot, Vec::new(), None);
     }
 
     fn admit_one(
@@ -370,27 +438,40 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         follower: bool,
     ) -> Res<Option<Prefill<i32>>> {
         let tokens = &item.request.tokens;
-        let mut adopt = std::mem::take(&mut item.adopt);
+        let adopt = std::mem::take(&mut item.adopt);
         let exact = Self::exact(r);
-        if follower && let Some(kept) = &mut r.core.kept {
-            let ok =
-                r.reuse && item.request.visual.is_none() && item.request.prompt_logprobs.is_none();
-            let limit = usize::from(ok) * tokens.len().saturating_sub(1);
-            let mine = kept
-                .admit_any(tokens, limit, (exact, 0))
-                .ok_or(Error::RowPlace)?;
-            if (mine.slot, mine.skip) != (item.slot, adopt.skip) {
-                return Err(drop_follower_row(kept, &mut *r.core.target, mine.slot));
-            }
-            adopt = mine;
-        }
+        let ok = r.reuse
+            && !r.core.target.has_slot_visual(item.slot)
+            && item.request.prompt_logprobs.is_none();
+        let limit = usize::from(ok) * tokens.len().saturating_sub(1);
+        let adopt = replay_admit_any(
+            r.core.kept.as_mut(),
+            &mut *r.core.target,
+            (item.slot, tokens, limit, adopt),
+            (follower, exact),
+        )?;
         // The store keeps target rows only.
-        let skip = (r.core).restore_store(item.slot, &tokens[..adopt.skip], adopt.skip)?;
-        (r.draft.snaps).adopt(r.core.target, item.slot, adopt, &tokens[..skip])?;
+        let skip = match (r.core).restore_store(item.slot, &tokens[..adopt.skip], adopt.skip) {
+            Ok(s) => s,
+            Err(err) => {
+                if follower {
+                    r.core.drop_follower(item.slot);
+                }
+                return Err(err);
+            }
+        };
+        let adopted = (r.draft.snaps).adopt(r.core.target, item.slot, adopt, &tokens[..skip]);
+        if let Err(err) = sync_adopt(&mut *r.core.target, adopted) {
+            let _ = r.draft.snaps.take(item.slot);
+            if follower {
+                r.core.drop_follower(item.slot);
+            }
+            return Err(err);
+        }
         r.draft.fed[item.slot as usize] = skip;
         r.draft.peak[item.slot as usize] = skip;
         notify_kept(&mut item.sink, skip);
-        let d = mrope_delta(&item.request);
+        let d = item.mrope_delta;
         Ok(Some(Prefill {
             slot: item.slot,
             request: item.request,

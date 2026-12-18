@@ -1,14 +1,12 @@
 use crate::sample::{Sampling, check_top, exp_f32};
 use crate::{Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
-
 const LIMIT: ThinkLimit = ThinkLimit {
     open: TokenSeq::one(1),
     close: TokenSeq::one(2),
     budget: 3,
     inside: false,
 };
-
 /// `exp_f32` keeps within one ulp of `e^x`.
 #[test]
 fn exp_f32_within_ulp() {
@@ -23,38 +21,37 @@ fn exp_f32_within_ulp() {
         assert!(err <= ulp, "x {x}: off by {} ulp", err / ulp);
     }
 }
-
 #[test]
 fn top_logprobs_sorted() {
+    use crate::sample::top_logprobs;
     let logits = [1.0f32, 3.0, 2.0, f32::NEG_INFINITY];
-    let (chosen, top) = crate::sample::top_logprobs(&logits, 2, 3);
+    let (chosen, top) = top_logprobs(&logits, 2, 3);
+    assert_eq!(top_logprobs(&logits, 2, usize::MAX).1.len(), 3);
     let max = 3.0f64;
     let lse = max + ((1.0 - max).exp() + 1.0 + (2.0 - max).exp()).ln();
     assert!((chosen - (2.0 - lse) as f32).abs() < 1e-5);
     assert_eq!(top.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2, 0]);
 }
-
 /// Follower ranks decode thinking limits, phase, and logprobs.
 #[test]
 fn think_crosses_ranks() {
-    let phase = Some(ThinkPhase {
-        open: TokenSeq::one(1),
-        close: TokenSeq::one(2),
-        inside: true,
-    });
-    let multi_open = TokenSeq::from_slice(&[10, 11, 12]).unwrap();
-    let multi_close = TokenSeq::from_slice(&[20, 11, 12]).unwrap();
+    let mk_phase = |open, close| {
+        Some(ThinkPhase {
+            open,
+            close,
+            inside: true,
+        })
+    };
+    let phase = mk_phase(TokenSeq::one(1), TokenSeq::one(2));
+    let mo = TokenSeq::from_slice(&[10, 11, 12]).unwrap();
+    let mc = TokenSeq::from_slice(&[20, 11, 12]).unwrap();
     let multi_limit = Some(ThinkLimit {
-        open: multi_open,
-        close: multi_close,
+        open: mo,
+        close: mc,
         budget: 64,
         inside: true,
     });
-    let multi_phase = Some(ThinkPhase {
-        open: multi_open,
-        close: multi_close,
-        inside: true,
-    });
+    let multi_phase = mk_phase(mo, mc);
     for (think, think_phase, think_temperature, logprobs, prompt_logprobs) in [
         (Some(LIMIT), phase, Some(0.9), Some(0), Some(0)),
         (multi_limit, multi_phase, Some(0.6), Some(2), Some(3)),
@@ -96,7 +93,6 @@ fn think_crosses_ranks() {
         p4.is_last && !p4.need_gen && p4.pick_n > 0 && p4.scored() == 0 && p4.picks().is_empty()
     );
 }
-
 /// Device picks off a normal logit take the host argmax.
 #[test]
 fn device_top_falls_back() {

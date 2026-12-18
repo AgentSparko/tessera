@@ -909,8 +909,6 @@ fn fresh_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    nanos
-        ^ NEXT
-            .fetch_add(1, AtomicOrdering::Relaxed)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    let step = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+    nanos ^ step.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }

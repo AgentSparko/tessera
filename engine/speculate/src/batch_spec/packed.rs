@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{EXACT_TAIL_SPLIT, Error, Request, Row, TapsBuf, prompt_tail_split};
 use tessera_lower::Wants;
+use tessera_speculate_core::follow::agree_sums_u32s;
 use tessera_speculate_core::spec_len::ProbeHold;
 use tessera_speculate_draft::MtpJob;
 
@@ -106,7 +107,7 @@ impl BatchMtp<'_> {
         self.ensure_pages(&rows)?;
         let n_of = |s: &PrefillSeq| s.request.tokens.len();
         // Sampled or logprob answers pick their anchor on the host.
-        let (ids, taps, logits) = if packed
+        let (ids, mut taps, logits) = if packed
             .iter()
             .any(|s| ends(s) && !s.seq.request.fast_greedy())
         {
@@ -152,7 +153,7 @@ impl BatchMtp<'_> {
                 return Err(e);
             }
         }
-        self.accept_packed(finals, &ids, logits, &taps, ended)
+        self.accept_packed(finals, &ids, logits, &mut taps, ended)
     }
 
     /// Starts packed answers and drafts for all in one batch.
@@ -161,7 +162,7 @@ impl BatchMtp<'_> {
         finals: Vec<(PrefillSeq, usize, usize)>,
         ids: &[u32],
         mut logits: Option<(Vec<f32>, usize)>,
-        taps: &TapsBuf,
+        taps: &mut TapsBuf,
         ended: &mut Vec<u32>,
     ) -> Result<(), Error> {
         let (exact, width) = (self.exact(), self.draft.drafter.hidden());
@@ -176,6 +177,7 @@ impl BatchMtp<'_> {
                 }
                 None => (ids[i], None),
             };
+            agree_sums_u32s(self.core.target, &[anchor])?;
             let (mut act, _, done) = self.accept_mtp(seq, sampler, (anchor, lp));
             let avail = if self.core.draft_off {
                 0
@@ -273,13 +275,13 @@ impl<'a> PromptLpHost<'a, Mtp<'a>> for MtpHost {
         taps: Option<TapsBuf>,
     ) -> Result<(), Error> {
         let mut ended = Vec::new();
-        let taps = taps.expect("taps requested");
+        let mut taps = taps.expect("taps requested");
         let vocab = last_logits.len();
         r.accept_packed(
             vec![(seq, len - 1, 0)],
             &[],
             Some((last_logits.to_vec(), vocab)),
-            &taps,
+            &mut taps,
             &mut ended,
         )
     }

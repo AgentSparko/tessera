@@ -26,3 +26,11 @@ pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
 #[doc(hidden)]
 pub use batch_dual::round::SlotDraft;
 pub(crate) use tessera_speculate_core::is_lead;
+
+#[doc(hidden)]
+pub use batch_dual::{
+    KeptPeer, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
+    grow_admit_pool,
+};
+#[doc(hidden)]
+pub use batch_spec::BatchCore;

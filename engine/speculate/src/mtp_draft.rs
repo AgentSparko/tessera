@@ -2,7 +2,10 @@
 
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
-use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
+use crate::solo::{
+    Prefilled, SoloDraft, SpecReq, check_solo_pair, run_solo, solo_local_bad, solo_max_ctx,
+    solo_target_unmanaged,
+};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
@@ -27,12 +30,11 @@ impl<'a> MtpSpeculate<'a> {
         drafter: &'a mut MtpDrafter,
         depth: usize,
     ) -> Result<Self, Error> {
-        if depth == 0 {
-            return Err(Error::Rows);
-        }
-        let width = target.tap_width().ok_or(Error::Taps)?;
-        if width != drafter.hidden() {
-            return Err(Error::Rows);
+        if target.rank().is_none() {
+            check_solo_pair(target, drafter.hidden(), Some(depth), None, false)?;
+            if solo_local_bad(target, drafter.solo_unmanaged()) {
+                return Err(Error::Rows);
+            }
         }
         let spec = SpecLen::fixed(depth)
             .with_cost(CostModel::mtp())
@@ -83,9 +85,12 @@ fn run_mtp_req(
     let scfg = policy
         .suffix
         .when(!req.guided && req.request.min_tokens == 0);
+    let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
+    let max_ctx = drafter.map_solo_cap(target, lim, bad, depth)?;
+    check_solo_pair(target, drafter.hidden(), Some(depth), None, false)?;
     let mut solo = MtpSolo {
         hidden: drafter.hidden(),
-        max_ctx: target.context().min(drafter.context()),
+        max_ctx,
         drafter,
         depth,
         spec: Some(policy.spec),
@@ -153,7 +158,7 @@ impl SoloDraft for MtpSolo<'_> {
         let suffix = SuffixState::new(self.scfg, &hist);
         let mut vocab = DraftVocabState::new(prompt, target.draft_vocab_cap());
         vocab.observe(&[anchor]);
-        let (pstart, ptoks, ptaps) = if self.draft_off {
+        let (pstart, ptoks, ptaps) = if self.draft_off || prompt.len() > self.max_ctx {
             (pos as u32, Vec::new(), TapsBuf::Host(Vec::new()))
         } else {
             let pend: Vec<u32> = prompt[pos + 1..].iter().copied().chain([anchor]).collect();

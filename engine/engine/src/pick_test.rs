@@ -46,3 +46,90 @@ fn tight_budget_picks() {
     assert_eq!(engine.last_guided(&rows, &sets).unwrap(), want);
     assert_eq!(engine.runner.base().plan.outputs.len(), 1);
 }
+
+#[test]
+fn launch_short_ids() {
+    use crate::testing::{float_weights, loopback_links, two_place};
+    use crate::{Engine, Error, Head, Slot, target::tap_fits};
+    use tessera_engine_hooks::Pick;
+    use tessera_graph::{DimExpr, Node, NodeId, Op, Shape, TensorType, View};
+    use tessera_models::hy4::{Config as Hy4, PlainLatent, stepper as hy4_stepper};
+    use tessera_run::{SampleRow, VerifyRow};
+    for (r, w) in [(2, 4), (usize::MAX, 2)] {
+        assert!(matches!(
+            tap_fits(Slot::floats(0, 1), r, w),
+            Err(Error::Rows)
+        ));
+    }
+    assert!(matches!(tap_fits(Slot::floats(0, 8), 2, 4), Ok((8, true))));
+    let mut cfg = Hy4::hy4_small();
+    cfg.stack.taps = vec![1];
+    let g = hy4_stepper::<PlainLatent>(&cfg);
+    let (rows, picks) = ([row(0, 1, 0), row(0, 2, 1)], [Pick::Top; 2]);
+    let open = |g: tessera_graph::Graph, s, c| {
+        let (r, st) = (Recipe::default(), host_settings());
+        let p = two_place(false);
+        let mut e = Engine::open_ranked(g.clone(), 32, (&r, &st), p, s, Box::new(c)).unwrap();
+        e.load(&float_weights(&g, 19)).unwrap();
+        e
+    };
+    let run = move |e: &mut Engine, role: Role, fail_cb: bool| match role {
+        Role::Tokens => e.verify_picks(&rows, &picks, None).map(drop),
+        Role::Logits => {
+            let d = VerifyRow::new(SampleRow::new(1.0, 1.0, 0.0, 0.5, 0), 0, 0);
+            e.verify_picks(&rows, &[Pick::Draw(d), Pick::Host], None)
+                .map(drop)
+        }
+        _ => {
+            let mut cb = |_: u64| if fail_cb { panic!("short tap") } else { Ok(()) };
+            let head = (Head::Full(None), false);
+            e.tapped(
+                &rows,
+                &[0, 1],
+                head,
+                &[Role::Tokens],
+                (true, false),
+                Some(&mut cb),
+            )
+            .map(drop)
+        }
+    };
+    for role in [Role::Tokens, Role::Taps, Role::Logits] {
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let g1 = g.clone();
+        let f = std::thread::spawn(move || {
+            let mut te = open(g1, s1, c1);
+            let outs = &te.graph.entries[te.full].outputs;
+            let at = outs.iter().position(|p| p.role == role).unwrap();
+            let (src, n) = (outs[at].node, te.graph.node(outs[at].node));
+            let mut dims = n.ty.shape.0.clone();
+            dims[0] = DimExpr::Const(1);
+            let ty = TensorType {
+                shape: Shape(dims),
+                ..n.ty.clone()
+            };
+            let op = Op::View(View::Slice {
+                axis: 0,
+                start: 0.into(),
+                len: 1.into(),
+            });
+            let (id, numerics) = (NodeId(te.graph.nodes.len() as u32), n.numerics);
+            te.graph.nodes.push(Node {
+                op,
+                args: vec![src],
+                ty,
+                numerics,
+            });
+            te.graph.entries[te.full].outputs[at].node = id;
+            let want = if role == Role::Logits {
+                Error::Scores
+            } else {
+                Error::Rows
+            };
+            matches!(run(&mut te, role, true), Err(e) if std::mem::discriminant(&e) == std::mem::discriminant(&want))
+        });
+        let mut lead = open(g.clone(), s0, c0);
+        let r = run(&mut lead, role, false);
+        assert!(f.join().unwrap() && matches!(r, Err(Error::Run(tessera_run::Error::RankOrder))));
+    }
+}

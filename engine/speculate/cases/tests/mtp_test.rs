@@ -1,12 +1,9 @@
 //! Native MTP speculative decoding tests (single-rank and TP).
 
-mod common;
-
-use common::{
-    asks, collect_ids, gen_ids, greedy_answers, host_settings, ids_of, kept_count, mla_cfg,
-    open_mtp, open_target, ple_table, req, run_all, run_each, sink, spec_events, zero_last,
-};
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
+use tessera_engine::testing::{
+    collect_ids, gen_ids, host_settings, open_target, ple_table, req, zero_last,
+};
 use tessera_engine::{Event, PleStore, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, Graph, Parts, Role, shard_mode, trim};
@@ -16,6 +13,10 @@ use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Settings, Wa
 use tessera_models::{mla, mtp};
 use tessera_run_device::testing::runs;
 use tessera_speculate::{BatchMtp, MtpSpeculate};
+use tessera_speculate_cases::testing::{
+    asks, greedy_answers, ids_of, kept_count, mla_cfg, open_mtp, run_all, run_each, sink,
+    spec_events,
+};
 use tessera_testkit::{Noise, weights};
 
 /// Active decode steps interleave with a new prompt's prefill chunks.

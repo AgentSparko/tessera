@@ -1,8 +1,8 @@
 //! Side-stream context KV overlap for solo DFlash speculative decoding.
 
-use crate::launch::pack_tap_jobs_at;
+use crate::launch::{agree_draft_prep, agree_runner_prep, pack_tap_jobs_at};
 use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
-use tessera_engine_hooks::{Error, TapsIn, context_bucket};
+use tessera_engine_hooks::{Error, Hooks, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_interp::Tensor;
 use tessera_lower::{Slot, Wants};
@@ -11,7 +11,7 @@ use tessera_run::slice::{OVERLAP_EV_DONE, OVERLAP_EV_TAPS, OVERLAP_LANE};
 use tessera_speculate_core::dfly::fill_d2d;
 
 /// Launches between unified-memory pressure checks.
-const PRESSURE_CHECK_STEPS: u32 = 32;
+pub(crate) const PRESSURE_CHECK_STEPS: u32 = 32;
 
 impl DraftCore {
     /// Checks unified host memory periodically and evicts caches across ranks.
@@ -40,17 +40,14 @@ pub(crate) struct OverlapPrep {
 /// Async side-lane state for one `Drafter`.
 #[derive(Default)]
 pub(crate) struct OverlapState {
-    pub(crate) dedicated_sum: bool,
     prep: Option<OverlapPrep>,
     launched: bool,
     pending_done: bool,
 }
 
 impl Drafter {
-    /// Marks whether this drafter owns its own sum grid.
-    pub fn set_dedicated_sum(&mut self, dedicated: bool) {
-        self.overlap.dedicated_sum = dedicated;
-    }
+    /// Retained no-op hook for overlap sum grid ownership.
+    pub fn set_dedicated_sum(&mut self, _dedicated: bool) {}
 
     /// Whether this drafter graph includes the Entry-2 `ctx_pre` pass.
     pub fn has_ctx_pre(&self) -> bool {
@@ -61,7 +58,8 @@ impl Drafter {
     pub fn supports_overlap(&self) -> bool {
         self.has_ctx_pre()
             && self.core.runner.supports_overlap()
-            && (self.comm.is_none() || self.overlap.dedicated_sum)
+            && self.comm.is_none()
+            && self.core.runner.plan().ranks <= 1
             && !self.ttt.active()
             && !self.beam.enabled()
     }
@@ -149,44 +147,102 @@ impl Drafter {
         ctx_pos: usize,
         taps: TapsIn<'_>,
     ) -> Result<(), Error> {
+        self.ingest_prefill_taps_with(None, slot, anchor, start, ctx_pos, taps)
+    }
+
+    /// Ingests intermediate prefill taps, voting on prep when ranked.
+    pub fn ingest_prefill_taps_synced(
+        &mut self,
+        target: &mut dyn Hooks,
+        slot: u32,
+        anchor: u32,
+        start: usize,
+        ctx_pos: usize,
+        taps: TapsIn<'_>,
+    ) -> Result<(), Error> {
+        self.ingest_prefill_taps_with(Some(target), slot, anchor, start, ctx_pos, taps)
+    }
+
+    fn ingest_prefill_taps_with(
+        &mut self,
+        mut target: Option<&mut dyn Hooks>,
+        slot: u32,
+        anchor: u32,
+        start: usize,
+        ctx_pos: usize,
+        taps: TapsIn<'_>,
+    ) -> Result<(), Error> {
         if !self.has_ctx_pre() || self.ttt.active() {
             let wants = self.draft_wants();
-            self.run_taps(slot, anchor, start, ctx_pos, taps, wants)?;
+            let job = TapJob {
+                slot,
+                anchor,
+                start,
+                ctx_pos,
+                taps,
+                gumbel: None,
+            };
+            let packed = self.pack_taps_batch(&[job], wants);
+            let packed = agree_draft_prep(&mut target, &mut *self.core.runner, packed)?;
+            if let Some(t) = target.filter(|t| t.rank().is_some()) {
+                let mut sync = |c| t.sync_min(c);
+                self.exec_taps_batch(packed, Some(&mut sync))?;
+            } else {
+                self.exec_taps_batch(packed, None)?;
+            }
             return Ok(());
         }
-        self.drain_overlap()?;
-        let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
-        if n_new == 0 {
-            return Err(Error::Rows);
+        let prep = (|| -> Result<_, Error> {
+            self.drain_overlap()?;
+            let n_new = start.checked_sub(ctx_pos).ok_or(Error::RowPlace)?;
+            if n_new == 0 {
+                return Err(Error::Rows);
+            }
+            if slot as usize >= self.core.slots || start + self.block > self.core.context {
+                return Err(Error::RowPlace);
+            }
+            let max_rows = self.core.context.max(self.core.slots * self.block);
+            if n_new > max_rows {
+                return Err(Error::RowPlace);
+            }
+            let filled = Self::tap_bucket(self.block, n_new, max_rows);
+            let job = TapJob {
+                slot,
+                anchor,
+                start,
+                ctx_pos,
+                taps,
+                gumbel: None,
+            };
+            let (tap_tensor, d2d) = pack_tap_jobs_at(&[job], filled, self.tap_width(), 0)?;
+            let mut kv_pos: Vec<u32> = (ctx_pos..start).map(|p| p as u32).collect();
+            kv_pos.resize(filled, (start - 1) as u32);
+            let kv_slots = vec![slot; filled];
+            let feeds = [
+                tap_tensor,
+                Some(Tensor::u32(vec![filled], kv_pos)),
+                Some(Tensor::u32(vec![filled], kv_slots)),
+            ];
+            let sizes = self.ctx_pre_sizes_rows(filled, start + self.block);
+            Ok((feeds, d2d, sizes, n_new))
+        })();
+        let (feeds, d2d, sizes, n_new) =
+            agree_draft_prep(&mut target, &mut *self.core.runner, prep)?;
+        if let Some(t) = target.filter(|t| t.rank().is_some()) {
+            let mut sync = |c| t.sync_min(c);
+            self.core.exec_entry_with(
+                Some(&mut sync),
+                2,
+                &feeds,
+                &d2d,
+                &sizes,
+                Wants::NONE,
+                true,
+            )?;
+        } else {
+            self.core
+                .exec_entry_with(None, 2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
         }
-        if slot as usize >= self.core.slots || start + self.block > self.core.context {
-            return Err(Error::RowPlace);
-        }
-        let max_rows = self.core.context.max(self.core.slots * self.block);
-        if n_new > max_rows {
-            return Err(Error::RowPlace);
-        }
-        let filled = Self::tap_bucket(self.block, n_new, max_rows);
-        let job = TapJob {
-            slot,
-            anchor,
-            start,
-            ctx_pos,
-            taps,
-            gumbel: None,
-        };
-        let (tap_tensor, d2d) = pack_tap_jobs_at(&[job], filled, self.tap_width(), 0)?;
-        let mut kv_pos: Vec<u32> = (ctx_pos..start).map(|p| p as u32).collect();
-        kv_pos.resize(filled, (start - 1) as u32);
-        let kv_slots = vec![slot; filled];
-        let feeds = [
-            tap_tensor,
-            Some(Tensor::u32(vec![filled], kv_pos)),
-            Some(Tensor::u32(vec![filled], kv_slots)),
-        ];
-        let sizes = self.ctx_pre_sizes_rows(filled, start + self.block);
-        self.core
-            .exec_entry(2, &feeds, &d2d, &sizes, Wants::NONE, true)?;
         self.last_entry = 2;
         self.last_wants = Wants::NONE;
         self.tap_rows += n_new as u64;
@@ -327,52 +383,88 @@ impl Drafter {
         d_start: usize,
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
-        if slot as usize >= self.core.slots || d_start + self.block > self.core.context {
-            return Err(Error::RowPlace);
-        }
-        self.drain_overlap()?;
-        let mut block_tokens = Vec::with_capacity(self.block);
-        block_tokens.push(anchor);
-        block_tokens.extend(std::iter::repeat_n(self.mask_token, self.block - 1));
-        let end_p = (d_start + self.block - 1) as u32;
-        let block_pos: Vec<u32> = (d_start..d_start + self.block).map(|p| p as u32).collect();
-        let block_slots = vec![slot; self.block];
-        let attend_pos: Vec<u32> = if self.causal {
-            block_pos.clone()
-        } else {
-            vec![end_p; self.block]
-        };
-        let ple = self
-            .ple
-            .fill(self.comm.as_mut(), &block_tokens, self.block)?;
-        let anchors = self.d2t.anchors(std::iter::once(anchor))?;
-        let mut feeds = Vec::with_capacity(8);
-        feeds.extend([
-            Some(Tensor::u32(vec![self.block], block_tokens)),
-            Some(Tensor::u32(vec![self.block], block_pos.clone())),
-            Some(Tensor::u32(vec![self.block], block_slots.clone())),
-            Some(Tensor::u32(vec![self.block], attend_pos)),
-            Some(Tensor::u32(vec![self.block], block_pos)),
-            Some(Tensor::u32(vec![self.block], block_slots)),
-        ]);
-        if let Some(p) = ple {
-            feeds.push(Some(p));
-        }
-        if let Some(a) = anchors {
-            feeds.push(Some(a));
-        }
-        let sizes = [
-            (Seqs, self.core.slots as u64),
-            (
-                Context,
-                context_bucket(d_start + self.block, self.core.context),
-            ),
-            (Segments, 1),
-            (Picks, 1),
-        ];
-        let slots = self.core.exec_entry(1, &feeds, &[], &sizes, wants, true)?;
+        let prep = (|| -> Result<_, Error> {
+            if slot as usize >= self.core.slots || d_start + self.block > self.core.context {
+                return Err(Error::RowPlace);
+            }
+            let mut block_tokens = Vec::with_capacity(self.block);
+            block_tokens.push(anchor);
+            block_tokens.extend(std::iter::repeat_n(self.mask_token, self.block - 1));
+            let end_p = (d_start + self.block - 1) as u32;
+            let block_pos: Vec<u32> = (d_start..d_start + self.block).map(|p| p as u32).collect();
+            let block_slots = vec![slot; self.block];
+            let attend_pos: Vec<u32> = if self.causal {
+                block_pos.clone()
+            } else {
+                vec![end_p; self.block]
+            };
+            let ple = self
+                .ple
+                .fill(self.comm.as_mut(), &block_tokens, self.block)?;
+            self.drain_overlap()?;
+            let anchors = self.d2t.anchors(std::iter::once(anchor))?;
+            let mut feeds = Vec::with_capacity(8);
+            feeds.extend([
+                Some(Tensor::u32(vec![self.block], block_tokens)),
+                Some(Tensor::u32(vec![self.block], block_pos.clone())),
+                Some(Tensor::u32(vec![self.block], block_slots.clone())),
+                Some(Tensor::u32(vec![self.block], attend_pos)),
+                Some(Tensor::u32(vec![self.block], block_pos)),
+                Some(Tensor::u32(vec![self.block], block_slots)),
+            ]);
+            if let Some(p) = ple {
+                feeds.push(Some(p));
+            }
+            if let Some(a) = anchors {
+                feeds.push(Some(a));
+            }
+            let sizes = [
+                (Seqs, self.core.slots as u64),
+                (
+                    Context,
+                    context_bucket(d_start + self.block, self.core.context),
+                ),
+                (Segments, 1),
+                (Picks, 1),
+            ];
+            Ok((feeds, sizes))
+        })();
+        let (feeds, sizes) = agree_runner_prep(&mut *self.core.runner, prep)?;
+        let slots = self
+            .core
+            .exec_entry_with(None, 1, &feeds, &[], &sizes, wants, true)?;
         self.last_entry = 1;
         self.last_wants = wants;
         Ok(slots)
+    }
+
+    pub fn run_taps(
+        &mut self,
+        slot: u32,
+        anchor: u32,
+        start: usize,
+        ctx_pos: usize,
+        taps: TapsIn<'_>,
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
+        let job = TapJob {
+            slot,
+            anchor,
+            start,
+            ctx_pos,
+            taps,
+            gumbel: None,
+        };
+        self.run_taps_batch(&[job], wants)
+    }
+
+    pub fn run_taps_batch(
+        &mut self,
+        jobs: &[TapJob<'_>],
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
+        let packed = self.pack_taps_batch(jobs, wants);
+        let packed = agree_runner_prep(&mut *self.core.runner, packed)?;
+        self.exec_taps_batch(packed, None)
     }
 }

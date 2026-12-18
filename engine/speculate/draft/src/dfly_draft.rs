@@ -1,8 +1,9 @@
 //! Hy4-flash built-in 0.85B DFly2 speculative drafter.
 
+use crate::launch::sync_prep;
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
-use tessera_engine_hooks::{Error, Lanes, Place, open_rank};
+use tessera_engine_hooks::{Error, Hooks, Lanes, Place, open_rank};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_run::{Run, open};
@@ -17,7 +18,7 @@ pub struct DflyDrafter {
     hidden: usize,
 }
 
-draft_methods!(DflyDrafter);
+draft_methods!(DflyDrafter, solo);
 
 impl DflyDrafter {
     /// Opens a single-rank Hy4 DFly2 stepper graph.
@@ -45,9 +46,34 @@ impl DflyDrafter {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &opts.0.pins);
-        Self::build(graph, context, mask_token, opts, Some(&place), |p| {
-            open_rank(p, opts.1, sums, grid)
-        })
+        let [run_sums, mut gate] = crate::Drafter::share_transport(Box::new(sums));
+        let res = Self::build(graph, context, mask_token, opts, Some(&place), |p| {
+            open_rank(p, opts.1, run_sums, grid)
+        });
+        crate::launch::agree_open_rank(Some(&mut gate), res, Self::open_sig)
+    }
+
+    pub(crate) fn open_sig(&self) -> (&DraftCore, [u64; 4]) {
+        (
+            &self.core,
+            [
+                self.draft_k as u64,
+                self.kv_width as u64,
+                self.hidden as u64,
+                self.mask_token as u64,
+            ],
+        )
+    }
+
+    /// Maps slot zero linearly and agrees solo context and config.
+    pub fn map_solo_cap(
+        &mut self,
+        target: &mut dyn Hooks,
+        limit: usize,
+        bad: bool,
+    ) -> Result<usize, Error> {
+        let sig = self.open_sig().1;
+        self.core.map_solo_cap(target, limit, bad, &sig)
     }
 
     fn build(
@@ -82,6 +108,10 @@ impl DflyDrafter {
         self.core.lanes.as_mut()
     }
 
+    pub fn min_pool_pages(&self) -> usize {
+        self.core.min_pool_pages
+    }
+
     pub fn max_pool_pages(&self) -> usize {
         self.core.max_pool_pages
     }
@@ -94,8 +124,12 @@ impl DflyDrafter {
         &mut self,
         page: usize,
         copies: &[tessera_kv::PageCopy],
-    ) -> Result<bool, Error> {
-        Ok(self.core.runner.copy_kept_pages(page, copies, None)?)
+    ) -> Result<(), Error> {
+        self.core
+            .runner
+            .copy_kept_pages(page, copies, None)?
+            .then_some(())
+            .ok_or(Error::RowPlace)
     }
 
     pub fn draft_wants(&self) -> Wants {
@@ -108,13 +142,19 @@ impl DflyDrafter {
             .peak_bytes(self.draft_wants(), self.draft_k + 1, max_prefill)
     }
 
-    /// Draft tokens produced per DFly2 launch (`Block - 1`).
+    /// Mask token id used to pad DFly2 draft blocks.
     pub fn mask_token(&self) -> u32 {
         self.mask_token
     }
 
+    /// Draft tokens produced per DFly2 launch (`Block - 1`).
     pub fn draft_k(&self) -> usize {
         self.draft_k
+    }
+
+    /// KV tap width sliced out of target taps.
+    pub fn kv_width(&self) -> usize {
+        self.kv_width
     }
 
     /// Expected target tap width (`kv_width + hidden`).
@@ -122,8 +162,10 @@ impl DflyDrafter {
         self.kv_width + self.hidden
     }
 
-    pub fn step_batch(
+    /// Runs one DFly2 batch step, voting on prep when ranked.
+    pub fn step_batch_synced(
         &mut self,
+        target: &mut dyn Hooks,
         seqs: &[DflySeq<'_>],
         wants: Wants,
         wait: bool,
@@ -136,20 +178,30 @@ impl DflyDrafter {
             kv_width: self.kv_width,
             hidden: self.hidden,
             seqs,
-        })?;
-        let outs = self
-            .core
-            .exec_tap(&packed.feeds, &packed.copies, &packed.sizes, wants, wait)?;
+        });
+        let packed = sync_prep(&mut Some(&mut *target), packed)?;
+        let outs = self.core.exec_tap_synced(
+            Some(&mut *target),
+            &packed.feeds,
+            &packed.copies,
+            &packed.sizes,
+            wants,
+            wait,
+        )?;
         let n = seqs.len();
-        let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
-        if !outs.is_empty() {
+        let read = (|| -> Result<Vec<Vec<u32>>, Error> {
+            let mut per_seq = vec![Vec::with_capacity(outs.len()); n];
             for &s in &outs {
                 let ids = self.core.runner.ids(s)?;
+                if ids.len() < n {
+                    return Err(Error::Rows);
+                }
                 for (b, row) in per_seq.iter_mut().enumerate() {
                     row.push(ids[b]);
                 }
             }
-        }
-        Ok(per_seq)
+            Ok(per_seq)
+        })();
+        sync_prep(&mut Some(&mut *target), read)
     }
 }

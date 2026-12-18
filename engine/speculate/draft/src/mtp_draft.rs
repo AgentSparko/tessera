@@ -5,8 +5,8 @@ mod kv;
 use crate::DraftProbe;
 pub(crate) use crate::mtp_headless::take_cols;
 use crate::mtp_headless::{
-    ChainHid, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket, pad_tail,
-    push_picks, row_lp, run_first_batch,
+    ChainHid, all_ranks, draft_batch_headless, draft_mtp_headless, mtp_buckets, mtp_row_bucket,
+    pad_tail, push_picks, row_lp, run_first_batch,
 };
 use crate::spec_len::SpecLen;
 use crate::speculate::D2dCopy;
@@ -21,6 +21,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Recipe, Settings, Slot, Wants, Weight};
 use tessera_models::mtp;
 use tessera_run::{Run, open};
+use tessera_speculate_core::follow::sync_adopt;
 
 /// One session's rows fed to a batched MTP launch.
 pub struct MtpSpan<'a> {
@@ -56,7 +57,7 @@ fn mtp_conf_k(graph: &Graph) -> Option<usize> {
 
 /// Runs an MTP one-layer drafter with kept KV caches.
 pub struct MtpDrafter {
-    core: DraftCore,
+    pub(crate) core: DraftCore,
     hidden: usize,
     unembed: usize,
     has_head: bool,
@@ -64,7 +65,7 @@ pub struct MtpDrafter {
     conf_k: Option<usize>,
 }
 
-draft_methods!(MtpDrafter, full);
+draft_methods!(MtpDrafter, full, solo);
 
 impl MtpDrafter {
     /// Opens a compiled runner for an MTP stepper graph.
@@ -89,8 +90,36 @@ impl MtpDrafter {
         place.rank = sums.rank();
         let grid = place.grid.take();
         place.settle(grid.as_deref(), &recipe.pins);
-        let run = |plan| open_rank(plan, settings, sums, grid);
-        Self::placed(graph, context, recipe, settings, Some(&place), run)
+        let [run_sums, mut gate] = crate::Drafter::share_transport(Box::new(sums));
+        let run = |plan| open_rank(plan, settings, run_sums, grid);
+        let res = Self::placed(graph, context, recipe, settings, Some(&place), run);
+        crate::launch::agree_open_rank(Some(&mut gate), res, Self::open_sig)
+    }
+
+    pub(crate) fn open_sig(&self) -> (&DraftCore, [u64; 4]) {
+        let flags = u64::from(self.has_head) | (u64::from(self.has_ple) << 1);
+        (
+            &self.core,
+            [
+                self.hidden as u64,
+                self.unembed as u64,
+                flags,
+                self.conf_k.map_or(0, |k| k as u64 + 1),
+            ],
+        )
+    }
+
+    /// Maps slot zero linearly and agrees solo context and config.
+    pub fn map_solo_cap(
+        &mut self,
+        target: &mut dyn Hooks,
+        limit: usize,
+        bad: bool,
+        depth: usize,
+    ) -> Result<usize, Error> {
+        let s = self.open_sig().1;
+        self.core
+            .map_solo_cap(target, limit, bad, &[s[0], s[1], s[2], s[3], depth as u64])
     }
 
     fn placed(
@@ -173,8 +202,14 @@ impl MtpDrafter {
         self.has_head
     }
 
-    pub(crate) fn has_ple(&self) -> bool {
+    /// Whether the MTP drafter graph consumes PLE rows.
+    pub fn has_ple(&self) -> bool {
         self.has_ple
+    }
+
+    /// Top-k confidence width when the MTP graph exposes it.
+    pub fn conf_k(&self) -> Option<usize> {
+        self.conf_k
     }
 
     pub fn hidden(&self) -> usize {
@@ -198,6 +233,10 @@ impl MtpDrafter {
 
     pub fn lanes_mut(&mut self) -> Option<&mut Lanes> {
         self.core.lanes.as_mut()
+    }
+
+    pub fn min_pool_pages(&self) -> usize {
+        self.core.min_pool_pages
     }
 
     pub fn max_pool_pages(&self) -> usize {
@@ -319,6 +358,7 @@ impl MtpDrafter {
 
     fn exec_mtp(
         &mut self,
+        target: &mut dyn Hooks,
         dims: [usize; 4],
         feeds: &[Option<Tensor>],
         d2d: &[D2dCopy],
@@ -334,7 +374,8 @@ impl MtpDrafter {
             (Picks, picks as u64),
         ];
         let n_dim = if self.has_head { 5 } else { 4 };
-        self.core.exec_tap(feeds, d2d, &sizes[..n_dim], wants, wait)
+        self.core
+            .exec_tap_synced(Some(target), feeds, d2d, &sizes[..n_dim], wants, wait)
     }
 
     pub fn run_taps(
@@ -457,11 +498,10 @@ impl MtpDrafter {
             Some(Tensor::f32(vec![filled, self.hidden], hid_buf))
         };
         let ple = if self.has_ple {
-            Some(
-                target
-                    .fill_ple_tokens(&tok_buf[..m], filled)?
-                    .ok_or(Error::Rows)?,
-            )
+            let got = target
+                .fill_ple_tokens(&tok_buf[..m], filled)
+                .and_then(|o| o.ok_or(Error::Rows));
+            Some(sync_adopt(target, got)?)
         } else {
             None
         };
@@ -486,6 +526,7 @@ impl MtpDrafter {
                 .collect()
         });
         self.exec_mtp(
+            target,
             [filled, max_end, spans.len(), picks_n],
             &feeds,
             &d2d,
@@ -495,8 +536,10 @@ impl MtpDrafter {
     }
 
     /// Runs one chained MTP step from device buffers.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_chain_batch(
         &mut self,
+        target: &mut dyn Hooks,
         slots: &[u32],
         positions: &[u32],
         tok_addrs: &[u64],
@@ -554,7 +597,14 @@ impl MtpDrafter {
             Some(Tensor::f32(vec![filled, 1], scale_buf)),
         ];
         let picks_n = push_picks(self.has_head, wants, &mut feeds, || (0..m as u32).collect());
-        self.exec_mtp([filled, max_end, m, picks_n], &feeds, &d2d, wants, wait)
+        self.exec_mtp(
+            target,
+            [filled, max_end, m, picks_n],
+            &feeds,
+            &d2d,
+            wants,
+            wait,
+        )
     }
 
     pub(crate) fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
@@ -600,18 +650,26 @@ pub fn draft_mtp_batch(
         .map(|(out, _, _)| out);
     }
     if chain_n == 0 {
-        let _ = run_first_batch(target, drafter, jobs, taps, dual_stride, Wants::NONE, true)?;
+        let r = run_first_batch(target, drafter, jobs, taps, dual_stride, Wants::NONE, true);
+        let _ = sync_adopt(target, r)?;
         return Ok(vec![Vec::new(); n]);
     }
     let (hidden, wants) = (drafter.hidden(), drafter.wants());
     let dev_taps = match *taps {
-        TapsBuf::Device { slot, addr, .. } => Some((slot, addr)),
+        TapsBuf::Device { slot, .. } => target.runner().address(slot).map(|base| (slot, base)),
         TapsBuf::Host(_) => None,
     };
-    let can_gpu_chain = chain_n >= 2
-        && !drafter.has_ple()
-        && dev_taps.is_some_and(|(slot, _)| slot.bytes() >= n * (chain_n - 1) * 4);
-    let (first_out, end_rows) = run_first_batch(
+    let can_gpu_chain = all_ranks(
+        target,
+        chain_n >= 2
+            && !drafter.has_ple()
+            && dev_taps.is_some_and(|(slot, _)| {
+                n.checked_mul(chain_n - 1)
+                    .and_then(|x| x.checked_mul(4))
+                    .is_some_and(|b| slot.bytes() >= b)
+            }),
+    )?;
+    let first = run_first_batch(
         target,
         drafter,
         jobs,
@@ -619,11 +677,20 @@ pub fn draft_mtp_batch(
         dual_stride,
         wants,
         !can_gpu_chain,
-    )?;
-    if can_gpu_chain
-        && let Some((tap_slot, tap_addr)) = dev_taps
-        && let (Some(o0), Some(o1)) = (drafter.address(first_out[0]), drafter.address(first_out[1]))
-    {
+    );
+    let (first_out, end_rows) = sync_adopt(target, first)?;
+    let gpu_addrs = dev_taps.and_then(|tap| {
+        let (&s0, &s1) = (first_out.first()?, first_out.get(1)?);
+        let need_hid = crate::mtp_headless::rows_need(&end_rows, hidden).ok()?;
+        if !crate::mtp_headless::slot_fits_elems(s0, "u32", n)
+            || !crate::mtp_headless::slot_fits_elems(s1, "f32", need_hid)
+        {
+            return None;
+        }
+        Some((tap, (drafter.address(s0)?, drafter.address(s1)?)))
+    });
+    if all_ranks(target, can_gpu_chain && gpu_addrs.is_some())? {
+        let ((tap_slot, tap_addr), (o0, o1)) = gpu_addrs.expect("gpu chain addrs");
         let slots: Vec<u32> = jobs.iter().map(|j| j.slot).collect();
         let mut tok_addrs: Vec<u64> = (0..n).map(|i| o0 + (i * 4) as u64).collect();
         let mut hid_addrs: Vec<u64> = end_rows
@@ -632,37 +699,69 @@ pub fn draft_mtp_batch(
             .collect();
         let mut last_out = first_out[0];
         for step in 1..chain_n {
-            let (mut saved_addrs, mut positions) = (Vec::with_capacity(n), Vec::with_capacity(n));
-            for (i, j) in jobs.iter().enumerate() {
-                let off = ((step - 1) * n + i) * 4;
-                target.copy_from(tap_slot, off, tok_addrs[i], 4)?;
-                saved_addrs.push(tap_addr + off as u64);
-                positions.push((j.new_start - 1 + step) as u32);
-            }
+            let copied = (|| -> Result<(Vec<u64>, Vec<u32>), Error> {
+                let (mut saved, mut pos) = (Vec::with_capacity(n), Vec::with_capacity(n));
+                for (i, j) in jobs.iter().enumerate() {
+                    let off = ((step - 1) * n + i) * 4;
+                    target.copy_from(tap_slot, off, tok_addrs[i], 4)?;
+                    saved.push(tap_addr + off as u64);
+                    pos.push((j.new_start - 1 + step) as u32);
+                }
+                Ok((saved, pos))
+            })();
+            let (saved_addrs, positions) = sync_adopt(target, copied)?;
             let wait = step + 1 == chain_n;
             let outs = drafter.run_chain_batch(
+                target,
                 &slots,
                 &positions,
                 &saved_addrs,
                 &hid_addrs,
                 wants,
                 wait,
-            )?;
-            last_out = outs[0];
+            );
+            let outs = sync_adopt(target, outs)?;
+            last_out = sync_adopt(target, outs.first().copied().ok_or(Error::Rows))?;
             if !wait {
-                let addr = |s| drafter.address(s).ok_or(tessera_run::Error::Unaddressed(0));
-                let (next0, next1) = (addr(outs[0])?, addr(outs[1])?);
+                let next = (|| -> Result<(u64, u64), Error> {
+                    let need_step = n.checked_mul(hidden).ok_or(Error::Rows)?;
+                    let (&s0, &s1) = (
+                        outs.first().ok_or(Error::Rows)?,
+                        outs.get(1).ok_or(Error::Rows)?,
+                    );
+                    if !crate::mtp_headless::slot_fits_elems(s0, "u32", n)
+                        || !crate::mtp_headless::slot_fits_elems(s1, "f32", need_step)
+                    {
+                        return Err(Error::Rows);
+                    }
+                    let a0 = drafter
+                        .address(s0)
+                        .ok_or(tessera_run::Error::Unaddressed(0))?;
+                    let a1 = drafter
+                        .address(s1)
+                        .ok_or(tessera_run::Error::Unaddressed(0))?;
+                    Ok((a0, a1))
+                })();
+                let (next0, next1) = sync_adopt(target, next)?;
                 for i in 0..n {
                     tok_addrs[i] = next0 + (i * 4) as u64;
                     hid_addrs[i] = next1 + (i * hidden * 4) as u64;
                 }
             }
         }
-        let saved = target
+        let read = target
             .runner()
             .held()
-            .read_u32s(tap_slot, (chain_n - 1) * n)?;
-        let final_ids = drafter.ids(last_out)?;
+            .read_u32s(tap_slot, (chain_n - 1) * n)
+            .map_err(Error::from)
+            .and_then(|s| {
+                let f = drafter.ids(last_out)?;
+                if s.len() < (chain_n - 1) * n || f.len() < n {
+                    return Err(Error::Rows);
+                }
+                Ok((s, f))
+            });
+        let (saved, final_ids) = sync_adopt(target, read)?;
         let out: Vec<Vec<u32>> = (0..n)
             .map(|i| {
                 (0..chain_n - 1)
@@ -673,13 +772,26 @@ pub fn draft_mtp_batch(
             .collect();
         return Ok(out);
     }
-    let ids = drafter.ids(first_out[0])?;
+    let ids = sync_adopt(
+        target,
+        first_out
+            .first()
+            .copied()
+            .ok_or(Error::Rows)
+            .and_then(|s| drafter.ids(s))
+            .and_then(|v| (v.len() >= n).then_some(v).ok_or(Error::Rows)),
+    )?;
     let mut out: Vec<Vec<u32>> = (0..n).map(|i| vec![ids[i]]).collect();
     if chain_n == 1 {
         return Ok(out);
     }
     let seq_rows: Vec<usize> = (0..n).collect();
-    let mut hid = ChainHid::read(drafter, first_out[1], &end_rows, hidden)?;
+    let hid = first_out
+        .get(1)
+        .copied()
+        .ok_or(Error::Rows)
+        .and_then(|s| ChainHid::read(drafter, s, &end_rows, hidden));
+    let mut hid = sync_adopt(target, hid)?;
     for step in 1..chain_n {
         let toks: Vec<[u32; 1]> = out.iter().map(|v| [*v.last().unwrap()]).collect();
         let span = |(i, j): (usize, &MtpJob<'_>)| MtpSpan {
@@ -689,12 +801,26 @@ pub fn draft_mtp_batch(
             hidden: hid.at(i),
         };
         let step_spans: Vec<MtpSpan<'_>> = jobs.iter().enumerate().map(span).collect();
-        let outs = drafter.run_batch(target, &step_spans, wants, true)?;
-        for (dst, id) in out.iter_mut().zip(drafter.ids(outs[0])?) {
+        let outs = drafter.run_batch(target, &step_spans, wants, true);
+        let outs = sync_adopt(target, outs)?;
+        let step_ids = sync_adopt(
+            target,
+            outs.first()
+                .copied()
+                .ok_or(Error::Rows)
+                .and_then(|s| drafter.ids(s))
+                .and_then(|v| (v.len() >= n).then_some(v).ok_or(Error::Rows)),
+        )?;
+        for (dst, id) in out.iter_mut().zip(step_ids) {
             dst.push(id);
         }
         if step + 1 < chain_n {
-            hid = ChainHid::read(drafter, outs[1], &seq_rows, hidden)?;
+            let next_hid = outs
+                .get(1)
+                .copied()
+                .ok_or(Error::Rows)
+                .and_then(|s| ChainHid::read(drafter, s, &seq_rows, hidden));
+            hid = sync_adopt(target, next_hid)?;
         }
     }
     Ok(out)
@@ -799,7 +925,7 @@ fn draft_mtp_conf(
     (wants, k): (Wants, usize),
 ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
     let hidden = drafter.hidden();
-    let mut outs = run_solo_taps(
+    let outs = run_solo_taps(
         target,
         drafter,
         (slot, start_pos),
@@ -807,23 +933,54 @@ fn draft_mtp_conf(
         (taps, dual_stride),
         wants,
         true,
-    )?;
+    );
+    let mut outs = sync_adopt(target, outs)?;
     let mut last_row = tokens.len() - 1;
-    let cands = drafter.ids(outs[1])?;
-    let vals = drafter.read_floats(outs[2])?;
+    let cv = (|| -> Result<_, Error> {
+        let (&s1, &s2) = (
+            outs.get(1).ok_or(Error::Rows)?,
+            outs.get(2).ok_or(Error::Rows)?,
+        );
+        let (c, v) = (drafter.ids(s1)?, drafter.read_floats(s2)?);
+        if c.is_empty() || k == 0 || v.len() < k {
+            return Err(Error::Rows);
+        }
+        Ok((c, v))
+    })();
+    let (cands, vals) = sync_adopt(target, cv)?;
     let mut drafts = Vec::with_capacity(avail);
     let mut lps = Vec::with_capacity(avail);
     let mut prev_tok = cands[0];
     drafts.push(prev_tok);
     lps.push(row_lp(&vals, 0, k));
-    while drafts.len() < avail && spec.more(Some(&lps), drafts.len()) {
-        let hid = ChainHid::read(drafter, outs[0], &[last_row], hidden)?;
+    while drafts.len() < avail {
+        let more = spec.more(Some(&lps), drafts.len());
+        if !tessera_speculate_core::follow::agree_sums_flag(target, more)? {
+            break;
+        }
+        let hid = outs
+            .first()
+            .copied()
+            .ok_or(Error::Rows)
+            .and_then(|s| ChainHid::read(drafter, s, &[last_row], hidden));
+        let hid = sync_adopt(target, hid)?;
         let tok = [prev_tok];
         let pos = (start - 1 + drafts.len()) as u32;
-        outs = drafter.run_taps(target, (slot, pos), &tok, hid.at(0), wants, true)?;
+        let step = drafter.run_taps(target, (slot, pos), &tok, hid.at(0), wants, true);
+        outs = sync_adopt(target, step)?;
         last_row = 0;
-        let cands = drafter.ids(outs[1])?;
-        let vals = drafter.read_floats(outs[2])?;
+        let cv = (|| -> Result<_, Error> {
+            let (&s1, &s2) = (
+                outs.get(1).ok_or(Error::Rows)?,
+                outs.get(2).ok_or(Error::Rows)?,
+            );
+            let (c, v) = (drafter.ids(s1)?, drafter.read_floats(s2)?);
+            if c.is_empty() || k == 0 || v.len() < k {
+                return Err(Error::Rows);
+            }
+            Ok((c, v))
+        })();
+        let (cands, vals) = sync_adopt(target, cv)?;
         prev_tok = cands[0];
         drafts.push(prev_tok);
         lps.push(row_lp(&vals, 0, k));

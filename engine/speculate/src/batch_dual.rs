@@ -9,11 +9,13 @@ use round::Slot;
 use std::collections::VecDeque;
 use tessera_engine_hooks::{Error, Head, Hooks, Pick, Row, TapsBuf, TapsIn, VerifyOut, split_len};
 use tessera_lower::Wants;
-use tessera_speculate_core::adaptive::{BatchAdaptive, SlotAsk, SlotRates};
+use tessera_speculate_core::adaptive::BatchAdaptive;
+use tessera_speculate_core::follow::{agree_slot_drafts, agree_solo_step, sync_adopt};
 use tessera_speculate_draft::{
-    BatchDrafts, Drafter, MtpDrafter, MtpJob, TapJob, draft_batch_headless, draft_mtp_batch,
-    flush_mtp, run_first_batch, split_tail_prefill, warm_batch_ple,
+    BatchDrafts, Drafter, MtpDrafter, MtpJob, draft_batch_headless, draft_mtp_batch, flush_mtp,
+    run_first_batch, split_tail_prefill, warm_batch_ple,
 };
+pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dflash_chunks};
 
 mod dflash;
 pub mod round;
@@ -92,9 +94,20 @@ impl<'a> BatchMtp<'a> {
         res
     }
 
-    pub(crate) fn ensure_slot_pages(&mut self, slot: u32, need: usize) -> Result<(), Error> {
+    pub(crate) fn ensure_slot_pages(
+        &mut self,
+        slot: u32,
+        need: usize,
+        live_taps: Option<&mut TapsBuf>,
+    ) -> Result<(), Error> {
         let before = self.core.kept.as_ref().map_or(0, |k| k.pool_pages());
-        let res = dual_ensure_slot_pages(&mut self.core, self.draft.drafter, slot, need);
+        let width = self
+            .draft
+            .dual
+            .as_ref()
+            .map_or_else(|| self.draft.drafter.hidden(), |p| p.d_width + p.m_width);
+        let live = live_taps.map(|t| (t, width));
+        let res = dual_ensure_slot_pages(&mut self.core, self.draft.drafter, slot, need, live);
         self.drop_sliced_growth(before);
         res
     }
@@ -107,19 +120,25 @@ impl<'a> BatchMtp<'a> {
         depth: usize,
         selector: DualSelector,
     ) -> Result<Self, Error> {
-        if depth == 0 {
-            return Err(Error::Rows);
-        }
-        dflash.ttt.reset_all();
-        let width = target.draft_taps()?;
-        if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
-            return Err(Error::Stateful);
-        }
-        let d_width = dflash.tap_width();
-        let m_width = drafter.hidden();
-        if width != d_width + m_width {
-            return Err(Error::Rows);
-        }
+        let (d_width, m_width) = (dflash.tap_width(), drafter.hidden());
+        let (slots, df_slots) = (target.slots().min(drafter.slots()), dflash.slots());
+        let local = if depth == 0
+            || df_slots == 0
+            || (df_slots > 1 && df_slots < slots)
+            || dflash.paged_unmanaged()
+        {
+            Err(Error::Rows)
+        } else {
+            target.draft_taps().and_then(|width| {
+                if depth.max(dflash.draft_k()) > target.exact_tail_slack() {
+                    Err(Error::Stateful)
+                } else if width != d_width + m_width {
+                    Err(Error::Rows)
+                } else {
+                    Ok(())
+                }
+            })
+        };
         let max_ctx = target.context().min(drafter.context());
         let block = dflash.block();
         let draft_ctx = dflash.context();
@@ -131,7 +150,6 @@ impl<'a> BatchMtp<'a> {
         );
         let mut adaptive = BatchAdaptive::new(d_sl.max_k(), seed, target.moe_shape());
         adaptive.set_tokens(selector.mode_tokens());
-        crate::spec_loop::drop_all_stages(dflash);
         let peer = DualPeer {
             dflash,
             selector,
@@ -142,7 +160,13 @@ impl<'a> BatchMtp<'a> {
             block,
             draft_ctx,
         };
-        Mtp::init(target, drafter, Some(peer), depth, max_ctx).map(Self::of)
+        let mut out =
+            Mtp::init(target, drafter, Some(peer), depth, max_ctx, local).map(Self::of)?;
+        if let Some(p) = out.draft.dual.as_mut() {
+            p.dflash.ttt.reset_all();
+            crate::spec_loop::drop_all_stages(p.dflash);
+        }
+        Ok(out)
     }
 
     pub(crate) fn can_reuse(&self) -> bool {
@@ -168,7 +192,8 @@ impl<'a> BatchMtp<'a> {
         };
         let slot = self.active[0].seq.slot;
         if self.draft.drafter.lanes().is_some() && !solo.m_tokens.is_empty() {
-            self.ensure_slot_pages(slot, solo.m_start as usize + solo.m_tokens.len())?;
+            let need = solo.m_start as usize + solo.m_tokens.len();
+            self.ensure_slot_pages(slot, need, None)?;
         }
         flush_mtp(
             self.core.target,
@@ -200,7 +225,8 @@ impl<'a> BatchMtp<'a> {
     /// Ends solo mode before a new or resumed answer joins.
     pub(crate) fn join(&mut self) -> Result<(), Error> {
         if self.active.len() == 1 && matches!(self.active[0].d.mode, SeqMode::Solo(_)) {
-            self.demote_solo()?;
+            let res = self.demote_solo();
+            tessera_speculate_core::follow::sync_adopt(self.core.target, res)?;
         }
         if self.prefilling.len() == 1
             && matches!(self.prefilling[0].d.phase, PrefillPhase::SoloDual)
@@ -258,6 +284,10 @@ impl<'a> BatchMtp<'a> {
 
     /// Verifies and re-drafts one solo sequence using DFlash or MTP.
     pub(crate) fn verify_solo(&mut self) -> Result<(), Error> {
+        agree_slot_drafts(
+            self.core.target,
+            self.active.iter().map(|s| s.seq.draft_spec()),
+        )?;
         let (k, rows) = loop {
             let seq = &self.active[0].seq;
             let k = seq.drafts.len().min(seq.room(self.core.max_ctx));
@@ -272,28 +302,43 @@ impl<'a> BatchMtp<'a> {
         };
         self.bump_peak(&rows);
         let sampling = !self.active[0].seq.request.fast_greedy();
-        let (mut out, taps) = self.core.target.step_verify_local(&rows, sampling)?;
+        let step = self.core.target.step_verify_local(&rows, sampling);
+        let (mut out, taps) = sync_adopt(self.core.target, step)?;
         let rule = KeepRule::mtp(self.core.target.rank().is_some(), self.exact());
         let ctx = (self.core.max_ctx, &mut self.core.hash);
         let v = self.active[0].seq.verified((0, k), &mut out, ctx, rule);
+        agree_solo_step(
+            self.core.target,
+            self.core.hash,
+            (v.accepted, v.keep_n, v.fin),
+            &v.committed,
+        )?;
         let (accepted, committed, fin, keep_n) = (v.accepted, v.committed, v.fin, v.keep_n);
-        self.core.target.commit(keep_n)?;
+        let committed_res = self.core.target.commit(keep_n);
+        sync_adopt(self.core.target, committed_res)?;
         let commit = committed.len();
         if fin {
-            let Slot { seq, mut d, .. } = self.active.remove(0);
             if self.core.kept.is_some()
-                && let SeqMode::Solo(solo) = d.mode
+                && let SeqMode::Solo(solo) = &self.active[0].d.mode
             {
-                flush_mtp(
+                let (slot, m_start, m_len) =
+                    (self.active[0].seq.slot, solo.m_start, solo.m_tokens.len());
+                let fl = flush_mtp(
                     self.core.target,
                     self.draft.drafter,
-                    (seq.slot, solo.m_start),
+                    (slot, m_start),
                     (&solo.m_tokens, &solo.m_taps),
                     self.core.prefill_chunk,
                     false,
-                )?;
-                d.mtp_valid = solo.m_start as usize + solo.m_tokens.len();
+                );
+                if let Err(e) = sync_adopt(self.core.target, fl) {
+                    let s = self.active.remove(0).seq.slot;
+                    self.drop_prefill_slot(s);
+                    return Err(e);
+                }
+                self.active[0].d.mtp_valid = m_start as usize + m_len;
             }
+            let Slot { seq, d, .. } = self.active.remove(0);
             self.retire_slot(seq.slot, seq.history, d.mtp_valid);
             return Ok(());
         }
@@ -337,7 +382,11 @@ impl<'a> BatchMtp<'a> {
         self.solo_draft_live(idx, None)
     }
 
-    fn solo_draft_live(&mut self, idx: usize, live: Option<(TapsBuf, usize)>) -> Result<(), Error> {
+    fn solo_draft_live(
+        &mut self,
+        idx: usize,
+        mut live: Option<(TapsBuf, usize)>,
+    ) -> Result<(), Error> {
         let room = self.active[idx].seq.room(self.core.max_ctx);
         if room == 0 {
             self.active[idx].seq.drafts.clear();
@@ -345,8 +394,9 @@ impl<'a> BatchMtp<'a> {
         }
         if self.draft.drafter.lanes().is_some() {
             let seq = &self.active[idx].seq;
-            let (slot, need) = (seq.slot, seq.start + self.draft.depth);
-            self.ensure_slot_pages(slot, need)?;
+            let avail = self.draft.depth.min(room);
+            let need = (seq.start + avail.saturating_sub(1)).min(self.core.max_ctx);
+            self.ensure_slot_pages(seq.slot, need, live.as_mut().map(|(t, _)| t))?;
         }
         let slim = self.core.suffix_room(&self.active[idx].seq, 1);
         let Slot { seq, d: mtp, .. } = &mut self.active[idx];
@@ -357,7 +407,10 @@ impl<'a> BatchMtp<'a> {
             .peek_bypass(&seq.history, &[], &solo.selector.dflash, slim)
         {
             if let Some((taps, commit)) = live {
-                let raw = taps.into_host(self.core.target.runner(), peer.d_width + peer.m_width)?;
+                let raw = taps
+                    .into_host(self.core.target.runner(), peer.d_width + peer.m_width)
+                    .map_err(Error::from);
+                let raw = sync_adopt(self.core.target, raw)?;
                 let (dt, mt) = split_taps(&raw, commit, peer.d_width, peer.m_width);
                 solo.d_pending.extend_from_slice(&dt);
                 solo.m_taps.extend_from_slice(&mt);
@@ -432,9 +485,15 @@ impl<'a> BatchMtp<'a> {
         ))
     }
 
-    fn fit_draft_cap(&mut self, slot: u32, start: usize, mut cap: usize) -> Result<usize, Error> {
+    fn fit_draft_cap(
+        &mut self,
+        slot: u32,
+        start: usize,
+        mut cap: usize,
+        taps: &mut TapsBuf,
+    ) -> Result<usize, Error> {
         while cap >= 2 {
-            match self.ensure_slot_pages(slot, start + cap - 1) {
+            match self.ensure_slot_pages(slot, start + cap - 1, Some(taps)) {
                 Ok(()) => break,
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => cap -= 1,
                 Err(e) => return Err(e),
@@ -515,7 +574,7 @@ impl<'a> BatchMtp<'a> {
     pub(crate) fn apply_batch_mtp<'b, T>(
         &mut self,
         items: &'b [T],
-        taps: &TapsBuf,
+        taps: &mut TapsBuf,
         depths: &[usize],
         hold: tessera_speculate_core::spec_len::ProbeHold,
         dual_spec: bool,
@@ -528,12 +587,15 @@ impl<'a> BatchMtp<'a> {
             active_idxs.push(idx);
             jobs.push(job);
         }
-        if !dual_spec && self.try_direct_suffix(&active_idxs, &jobs, taps)? {
-            let kept = active_idxs
-                .iter()
-                .map(|&i| self.active[i].seq.drafts.len())
-                .collect();
-            return Ok((vec![0; active_idxs.len()], kept));
+        if !dual_spec {
+            let dir = self.try_direct_suffix(&active_idxs, &jobs, taps);
+            if sync_adopt(self.core.target, dir)? {
+                let kept = active_idxs
+                    .iter()
+                    .map(|&i| self.active[i].seq.drafts.len())
+                    .collect();
+                return Ok((vec![0; active_idxs.len()], kept));
+            }
         }
         let mut depths = depths.to_vec();
         let paged = self.draft.drafter.lanes().is_some();
@@ -541,13 +603,13 @@ impl<'a> BatchMtp<'a> {
             let mut min_d = depths.iter().copied().min().unwrap_or(0);
             if paged {
                 for j in &jobs {
-                    min_d = self.fit_draft_cap(j.slot, j.new_start, min_d)?;
+                    min_d = self.fit_draft_cap(j.slot, j.new_start, min_d, taps)?;
                 }
             }
             depths.fill(min_d);
         } else if paged {
             for (j, cap) in jobs.iter().zip(depths.iter_mut()) {
-                *cap = self.fit_draft_cap(j.slot, j.new_start, *cap)?;
+                *cap = self.fit_draft_cap(j.slot, j.new_start, *cap, taps)?;
             }
         }
         let mut batch_specs = Vec::new();
@@ -608,7 +670,7 @@ impl<'a> BatchMtp<'a> {
         pos0: usize,
         n: usize,
         shifted: Vec<u32>,
-        taps: TapsBuf,
+        mut taps: TapsBuf,
     ) -> Result<(), Error> {
         let slot = act.seq.slot;
         let mut avail = if self.core.draft_off {
@@ -617,7 +679,7 @@ impl<'a> BatchMtp<'a> {
             self.draft.depth.min(act.seq.room(self.core.max_ctx))
         };
         if avail >= 2 && self.draft.drafter.lanes().is_some() {
-            match self.ensure_slot_pages(slot, n + avail - 1) {
+            match self.ensure_slot_pages(slot, n + avail - 1, Some(&mut taps)) {
                 Ok(()) => {}
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => avail = 1,
                 Err(e) => return Err(e),
@@ -732,36 +794,36 @@ impl<'a> BatchMtp<'a> {
         (d_w, m_w): (usize, usize),
     ) -> Result<(), Error> {
         let stride = d_w + m_w;
-        match taps {
-            TapsBuf::Device { addr, .. } => {
-                let h = TapsIn::Device {
-                    addr: *addr + ((row_off * stride + d_w) * 4) as u64,
-                    rows: tokens.len(),
-                    stride,
-                };
-                self.draft.drafter.run_taps(
-                    self.core.target,
-                    (slot, pos0),
-                    tokens,
-                    h,
-                    Wants::NONE,
-                    true,
-                )?;
-            }
+        let host = match taps {
             TapsBuf::Host(v) => {
                 let lo = row_off * stride;
-                let hi = lo + tokens.len() * stride;
-                let mt = take_cols(&v[lo..hi], tokens.len(), stride, d_w, m_w);
-                self.draft.drafter.run_taps(
-                    self.core.target,
-                    (slot, pos0),
-                    tokens,
-                    TapsIn::Host(&mt),
-                    Wants::NONE,
-                    true,
-                )?;
+                Some(take_cols(
+                    &v[lo..lo + tokens.len() * stride],
+                    tokens.len(),
+                    stride,
+                    d_w,
+                    m_w,
+                ))
             }
-        }
+            TapsBuf::Device { .. } => None,
+        };
+        let h = match (taps, host.as_deref()) {
+            (TapsBuf::Device { addr, .. }, _) => TapsIn::Device {
+                addr: *addr + ((row_off * stride + d_w) * 4) as u64,
+                rows: tokens.len(),
+                stride,
+            },
+            (_, Some(mt)) => TapsIn::Host(mt),
+            _ => unreachable!(),
+        };
+        (self.draft.drafter).run_taps(
+            self.core.target,
+            (slot, pos0),
+            tokens,
+            h,
+            Wants::NONE,
+            true,
+        )?;
         Ok(())
     }
 }
@@ -875,109 +937,4 @@ pub(crate) fn run_prefill_taps<P>(
         let (ids, taps) = target.launch_local(rows, &picks, Head::Full(None), true, false)?;
         Ok((ids, taps.expect("taps were asked for")))
     }
-}
-
-pub(crate) fn initial_dflash_base(
-    rem: usize,
-    block: usize,
-    draft_ctx: usize,
-    chunk: usize,
-    sliding_window: Option<usize>,
-) -> usize {
-    if let Some(w) = sliding_window {
-        let keep = w.min(draft_ctx.saturating_sub(block));
-        return rem.saturating_sub(keep);
-    }
-    if rem + block <= draft_ctx {
-        return 0;
-    }
-    let keep = draft_ctx.saturating_sub(block + chunk).min(draft_ctx / 2);
-    (rem.saturating_sub(keep) / chunk) * chunk
-}
-
-pub(crate) type DraftBatch = Vec<(Vec<u32>, Option<Vec<f32>>)>;
-
-/// Tap rows of drafter chunk jobs, and hooks between chunks.
-pub(crate) trait ChunkTaps<T> {
-    fn tap_job<'b>(&'b self, job: &T) -> TapJob<'b>;
-    /// Runs after each launch, before its read.
-    fn launched(&mut self, _chunk: &[T]) -> Result<(), Error> {
-        Ok(())
-    }
-    /// Frees room after `e`. `Err` stops the loop.
-    fn retry(&mut self, _drafter: &mut Drafter, _rest: &[T], e: Error) -> Result<(), Error> {
-        Err(e)
-    }
-}
-
-/// Runs `jobs` in chunks that fit the drafter rows.
-pub(crate) fn run_dflash_chunks<T>(
-    drafter: &mut Drafter,
-    (draft_ctx, block): (usize, usize),
-    jobs: &[T],
-    taps: &mut impl ChunkTaps<T>,
-) -> Result<DraftBatch, Error> {
-    let max_rows = draft_ctx.max(drafter.slots() * block);
-    let mut raw = Vec::with_capacity(jobs.len());
-    let mut i = 0;
-    while i < jobs.len() {
-        let mut end = i;
-        let mut rows = 0usize;
-        while end < jobs.len() {
-            let j = taps.tap_job(&jobs[end]);
-            let n = j.start - j.ctx_pos;
-            if end > i && rows + n > max_rows {
-                break;
-            }
-            rows += n;
-            end += 1;
-        }
-        let (outs, keys) = loop {
-            let tap_jobs: Vec<TapJob<'_>> = jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
-            let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-            let wants = drafter.draft_wants_for(
-                keys.iter().any(Option::is_some),
-                keys.iter().any(Option::is_none),
-            );
-            match drafter.run_taps_batch(&tap_jobs, wants) {
-                Ok(outs) => break (outs, keys),
-                Err(e) => {
-                    drop(tap_jobs);
-                    taps.retry(drafter, &jobs[i..], e)?;
-                }
-            }
-        };
-        taps.launched(&jobs[i..end])?;
-        raw.extend(drafter.read_draft_coupled(&outs, &keys)?);
-        i = end;
-    }
-    Ok(raw)
-}
-
-pub(crate) fn alloc_batch_drafts(
-    adaptive: &mut BatchAdaptive,
-    fixed: (usize, usize, f64),
-    items: &[(&SlotRates, &SpecLen, usize, Option<&[f32]>)],
-) -> Vec<usize> {
-    let conds: Vec<Option<Vec<f64>>> = items
-        .iter()
-        .map(|&(_, spec, avail, lp)| {
-            let lps = lp?;
-            Some(
-                (1..=avail)
-                    .map(|j| spec.cond(j, lps.get(j - 1).copied()))
-                    .collect(),
-            )
-        })
-        .collect();
-    let asks: Vec<SlotAsk<'_>> = items
-        .iter()
-        .zip(&conds)
-        .map(|(&(rates, _, avail, _), cond)| SlotAsk {
-            rates,
-            avail,
-            cond: cond.as_deref(),
-        })
-        .collect();
-    adaptive.alloc_drafts(fixed, &asks)
 }

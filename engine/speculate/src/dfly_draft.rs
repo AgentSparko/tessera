@@ -1,7 +1,10 @@
 //! Hy4-flash DFly2 speculative decoding over a tapped target.
 
 use crate::SpecStats;
-use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
+use crate::solo::{
+    Prefilled, SoloDraft, SpecReq, check_solo_pair, run_solo, solo_local_bad, solo_max_ctx,
+    solo_target_unmanaged,
+};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use std::time::Instant;
@@ -22,12 +25,17 @@ pub struct DflySpeculate<'a> {
 impl<'a> DflySpeculate<'a> {
     /// Pairs a tapped Hy4-flash target with its built-in DFly2 drafter.
     pub fn new(target: &'a mut dyn Hooks, drafter: &'a mut DflyDrafter) -> Result<Self, Error> {
-        let width = target.tap_width().ok_or(Error::Taps)?;
-        if drafter.draft_k() > target.exact_tail_slack() {
-            return Err(Error::Stateful);
-        }
-        if width != drafter.tap_width() {
-            return Err(Error::Rows);
+        if target.rank().is_none() {
+            check_solo_pair(
+                target,
+                drafter.tap_width(),
+                None,
+                Some(drafter.draft_k()),
+                false,
+            )?;
+            if solo_local_bad(target, drafter.solo_unmanaged()) {
+                return Err(Error::Rows);
+            }
         }
         let spec_len = SpecLen::fixed(drafter.draft_k()).with_cost(CostModel::mtp());
         Ok(Self {
@@ -65,17 +73,25 @@ struct DflySolo<'a> {
 fn run_dfly(
     target: &mut dyn Hooks,
     drafter: &mut DflyDrafter,
-    mut req: SpecReq,
+    req: SpecReq,
     spec: SpecLen,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
-    let max_ctx = target.context().min(drafter.context());
-    let visual = req.request.visual.take();
+    let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
+    let max_ctx = drafter.map_solo_cap(target, lim, bad)?;
+    check_solo_pair(
+        target,
+        drafter.tap_width(),
+        None,
+        Some(drafter.draft_k()),
+        false,
+    )?;
     let p_len = req.request.tokens.len() as u32;
+    let visual = target.take_slot_visual_local(0);
     let mrope_delta = visual
         .as_ref()
         .map_or(0, |v| v.mrope_at(p_len)[0] as i32 - p_len as i32);
-    target.set_visual(0, visual);
+    target.set_slot_visual_local(0, visual);
     let wants = Wants::roles(&drafter.core.graph, 0, &[Role::Tokens]);
     let mut solo = DflySolo {
         d: drafter,
@@ -84,9 +100,7 @@ fn run_dfly(
         wants,
         spec: Some(spec),
     };
-    let res = run_solo(target, &mut solo, req, emit);
-    target.set_visual(0, None);
-    res
+    run_solo(target, &mut solo, req, emit)
 }
 
 impl SoloDraft for DflySolo<'_> {
@@ -94,26 +108,26 @@ impl SoloDraft for DflySolo<'_> {
 
     fn on_chunk(
         &mut self,
-        _: &mut dyn Hooks,
+        t: &mut dyn Hooks,
         pos: usize,
         prompt: &[u32],
         len: usize,
         taps: TapsBuf,
     ) -> Result<(), Error> {
         let d = &mut *self.d;
-        if prompt.len() <= self.max_ctx && len > 0 {
-            let p = (pos + len - 1) as u32;
+        let end = pos + len;
+        if prompt.len() <= self.max_ctx && len > 0 && end + d.draft_k() < self.max_ctx {
             let seq = DflySeq {
                 slot: 0,
                 ctx_start: pos as u32,
                 ctx_len: len,
                 taps: taps.as_in(),
                 anchor_row: len - 1,
-                anchor_pos: p,
+                anchor_pos: end as u32,
                 mrope_delta: self.mrope_delta,
                 bonus_tok: d.mask_token,
             };
-            d.step_batch(&[seq], Wants::NONE, true)?;
+            d.step_batch_synced(t, &[seq], Wants::NONE, true)?;
         }
         Ok(())
     }
@@ -137,7 +151,10 @@ impl SoloDraft for DflySolo<'_> {
     ) -> Result<Option<Vec<u32>>, Error> {
         let (d, max_ctx) = (&mut *self.d, self.max_ctx);
         if rem == 0 {
-            if st.pending_len > 0 && st.pending_start as usize + st.pending_len <= max_ctx {
+            if st.pending_len > 0
+                && st.pending_start as usize + st.pending_len <= max_ctx
+                && start + d.draft_k() < max_ctx
+            {
                 let seq = DflySeq {
                     slot: 0,
                     ctx_start: st.pending_start,
@@ -148,7 +165,7 @@ impl SoloDraft for DflySolo<'_> {
                     mrope_delta: st.mrope_delta,
                     bonus_tok: d.mask_token,
                 };
-                d.step_batch(&[seq], Wants::NONE, true)?;
+                d.step_batch_synced(t, &[seq], Wants::NONE, true)?;
             }
             return Ok(None);
         }
@@ -172,7 +189,7 @@ impl SoloDraft for DflySolo<'_> {
         };
         let t0 = Instant::now();
         let mut ids = d
-            .step_batch(&[seq], self.wants, true)?
+            .step_batch_synced(t, &[seq], self.wants, true)?
             .pop()
             .unwrap_or_default();
         if crate::is_lead(t) {

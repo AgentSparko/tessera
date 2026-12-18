@@ -1,5 +1,4 @@
 //! Work every backend's plan runner does.
-
 use crate::held::Held;
 use crate::kernels::Pending;
 use crate::slice::filed;
@@ -20,7 +19,6 @@ use tessera_kv::{Move, PageCopy};
 use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
 use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;
-
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]
 pub struct Base {
@@ -56,15 +54,12 @@ pub struct Base {
     /// Sparse host-backed landmark snapshots keyed by `(slot, snap_id)`.
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
 }
-
 /// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
 pub const STATE_SNAPS: usize = 4;
-
 /// Bytes of one slot's recurrent state, staged for host snapshots.
 pub fn stage_bytes(plan: &Plan) -> usize {
     recurrent_slices(plan, 0).1
 }
-
 /// Byte slices of `slot`'s recurrent kept buffers and total bytes.
 pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
     let (mut slices, mut total) = (Vec::new(), 0usize);
@@ -80,7 +75,6 @@ pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, u
     }
     (slices, total)
 }
-
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub fn new(memory: Memory, platform: &Platform) -> Self {
@@ -97,30 +91,25 @@ impl Base {
             ..Self::default()
         }
     }
-
     /// Extends a device-derived budget with external carveout bytes.
     pub fn extend_budget(&mut self, extra: u64) {
         if let Some(budget) = &mut self.budget {
             *budget = budget.saturating_add(extra);
         }
     }
-
     /// Memory budget in bytes, if bounded.
     pub fn budget(&self) -> Option<u64> {
         self.budget
     }
-
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
         let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
         buffers + self.beside + self.stage
     }
-
     /// Whether `weight` has a staged whole slot.
     pub fn has_extra_weight(&self, weight: u32) -> bool {
         self.extra_weights.iter().any(|l| l.weight == weight)
     }
-
     /// Records weight slots of `plan` absent from `self.plan`.
     pub fn record_extra_weights(&mut self, plan: &Plan) {
         for &l in &plan.weights {
@@ -131,34 +120,28 @@ impl Base {
             }
         }
     }
-
     /// Takes `plan` as the one to run.
     pub fn adopt(&mut self, plan: &Plan) {
         self.adopt_shared(Arc::new(plan.clone()));
     }
-
     /// Takes a shared `plan` without cloning it.
     pub fn adopt_shared(&mut self, plan: Arc<Plan>) {
         self.plan = plan;
         self.launches = OnceLock::new();
     }
-
     /// Releases cached unbound launch tables.
     pub fn clear_launches(&mut self) {
         self.launches = OnceLock::new();
     }
-
     /// Swaps in a saved plan and drops launch tables.
     pub fn swap(&mut self, plan: &mut Arc<Plan>) {
         std::mem::swap(&mut self.plan, plan);
         self.launches = OnceLock::new();
     }
-
     /// Whether `plan` is new here. Plans over several zones fail.
     pub fn fresh(&self, plan: &Plan) -> Result<bool, Error> {
         self.fresh_with(plan, 0)
     }
-
     /// Validates staging `plan` against budget before mutating buffers.
     pub fn validate_stage(&self, plan: &Plan) -> Result<(), Error> {
         let split = self.held.split_var_weights(plan, true);
@@ -169,7 +152,6 @@ impl Base {
         let raw = split.buffers.iter().map(|b| *b as u64).sum::<u64>() + extra;
         self.check_budget(&split, planned.max(raw))
     }
-
     /// Checks `plan`'s zone and `planned` bytes against `self.budget`.
     pub fn check_budget(&self, plan: &Plan, planned: u64) -> Result<(), Error> {
         if plan.zoned() {
@@ -180,7 +162,6 @@ impl Base {
             _ => Ok(()),
         }
     }
-
     /// Checks `plan`'s zone and memory budget with `extra` bytes.
     pub fn validate(&self, plan: &Plan, extra: u64) -> Result<(), Error> {
         let split = self.held.split_var_weights(plan, false);
@@ -188,7 +169,6 @@ impl Base {
         let planned = self.held.plan_bytes(&reused, |_, _| None) + extra;
         self.check_budget(&reused, planned)
     }
-
     /// Updates active plan buffer size for a resized variable weight.
     pub fn set_plan_buf(&mut self, buffer: u32, need: usize) {
         let b = buffer as usize;
@@ -196,7 +176,6 @@ impl Base {
             Arc::make_mut(&mut self.plan).buffers[b] = need;
         }
     }
-
     /// Syncs active plan buffer sizes for matching variable weight slots.
     pub fn sync_var_plan(&mut self, weight: u32, slot_bytes: usize, need: usize) {
         let bufs: Vec<usize> = self
@@ -223,7 +202,6 @@ impl Base {
             }
         }
     }
-
     /// As `fresh`, counting `extra` bytes held beside `plan`'s buffers.
     pub fn fresh_with(&self, plan: &Plan, extra: u64) -> Result<bool, Error> {
         if plan.id != 0 && plan.id == self.plan.id {
@@ -232,7 +210,6 @@ impl Base {
         self.validate(plan, extra)?;
         Ok(true)
     }
-
     /// `slot`'s saved recurrent state `snap`, if any.
     fn snap(&self, slot: u32, snap: u32) -> Option<&Vec<u8>> {
         match (snap as usize) < STATE_SNAPS {
@@ -243,7 +220,6 @@ impl Base {
             false => self.host_snaps.get(&(slot, snap)),
         }
     }
-
     fn launch_table(&self) -> &[OnceLock<Vec<Launch>>] {
         self.launches.get_or_init(|| {
             (0..self.plan.steps.len())
@@ -251,7 +227,6 @@ impl Base {
                 .collect()
         })
     }
-
     /// Each launch of a step, its runtime sizes filled in.
     pub fn launches(&self, step: usize) -> Result<Vec<Launch>, Error> {
         let size = |name| self.bound.get(&name).copied();
@@ -264,7 +239,6 @@ impl Base {
         let unbound = table[step].get_or_init(|| self.plan.steps[step].launches());
         unbound.iter().map(bound).collect()
     }
-
     /// Runtime dimensions referenced by `steps`, sorted and unique.
     pub fn step_dims(&self, steps: Range<usize>) -> Vec<DimName> {
         let mut dims = Vec::new();
@@ -289,7 +263,6 @@ impl Base {
         dims
     }
 }
-
 /// The slots of `weight` among `weights`.
 fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
     weights
@@ -298,13 +271,11 @@ fn loaded_of(weights: &[Loaded], weight: u32) -> Vec<Loaded> {
         .copied()
         .collect()
 }
-
 /// Whether `slot` holds `dtype` values as they are.
 fn plain(slot: Slot, dtype: DType) -> bool {
     let form = slot.form;
     form.block() == 1 && dtype == form.dtype() && form.bytes(1) == dtype.bytes()
 }
-
 /// `data` packed into `l`'s slot, failing past its bytes.
 fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> {
     let (axes, dims) = l.slot.axes();
@@ -317,19 +288,16 @@ fn pack_checked(weight: u32, l: &Loaded, data: &View) -> Result<Vec<u8>, Error> 
         false => Ok(packed),
     }
 }
-
 /// Float data for a weight split into file parts.
 fn split_floats(weight: u32) -> Error {
     let (form, why) = ("floats", "a split weight takes its file");
     Error::WeightParts { weight, form, why }
 }
-
 /// Groups and threads for a line of `count` threads.
 pub fn line(count: usize) -> (usize, usize) {
     let threads = count.clamp(1, 256);
     (count.div_ceil(threads), threads)
 }
-
 /// The effect of a kernel file's last change.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
@@ -340,14 +308,12 @@ pub enum Outcome {
     /// It did not compile. The kernel before it still runs.
     Failed(String),
 }
-
 /// A kernel file whose change altered what runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reload {
     pub path: PathBuf,
     pub outcome: Outcome,
 }
-
 impl fmt::Display for Reload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let path = self.path.display();
@@ -358,7 +324,6 @@ impl fmt::Display for Reload {
         }
     }
 }
-
 /// A plan with its buffers allocated and kernels compiled.
 pub trait Run {
     fn base(&self) -> &Base;
@@ -372,12 +337,10 @@ pub trait Run {
     fn held_mut(&mut self) -> &mut Held {
         &mut self.base_mut().held
     }
-
     /// Paged kept-slot metadata for `page` on this runner's plan.
     fn kept_page_meta(&self, page: usize) -> Option<Vec<(u32, u32, usize, &'static str)>> {
         Held::kept_page_meta(self.plan(), page)
     }
-
     /// Downloads `p` physical KV pages packed into `dst`.
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
@@ -395,7 +358,6 @@ pub trait Run {
         }
         Ok(true)
     }
-
     /// Uploads `p` physical KV pages packed in `src`.
     fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
@@ -413,7 +375,6 @@ pub trait Run {
         }
         Ok(true)
     }
-
     /// Copies leading rows of shared KV pages.
     fn copy_kept_pages(
         &mut self,
@@ -460,25 +421,20 @@ pub trait Run {
         }
         Ok(!needed || matched)
     }
-
     /// Opens a device-mapped host KV pool of `pages`.
     fn open_host_kv(&mut self, _n: usize, _page: usize, _by: Backed) -> Result<HostPool, Error> {
         Ok(HostPool::None)
     }
-
     /// Extracts any active or stashed host KV pool.
     fn take_host_kv(&mut self) -> Option<SavedKv> {
         None
     }
-
     /// Stashes `pool` for reuse on the next `open_host_kv`.
     fn stash_host_kv(&mut self, _pool: Option<SavedKv>) {}
-
     /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
         Ok(false)
     }
-
     /// Whether `sample_rows` can draw on the device.
     fn can_sample_rows(&self) -> bool {
         false
@@ -487,7 +443,6 @@ pub trait Run {
     fn can_screen_rows(&mut self, _rows: usize, _vocab: usize) -> bool {
         false
     }
-
     /// Draws one token per row from F32 logits on device.
     fn sample_rows(
         &mut self,
@@ -497,7 +452,6 @@ pub trait Run {
     ) -> Result<Option<Vec<u32>>, Error> {
         Ok(None)
     }
-
     /// Queues row sampling into device pointer `dst` without sync.
     fn sample_rows_into(
         &mut self,
@@ -509,7 +463,6 @@ pub trait Run {
     ) -> Result<bool, Error> {
         Ok(false)
     }
-
     /// Each verify row's redraw without its draft, on device.
     fn verify_rows(
         &mut self,
@@ -519,7 +472,6 @@ pub trait Run {
     ) -> Result<Option<Vec<crate::Drawn>>, Error> {
         Ok(None)
     }
-
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         if !save {
@@ -548,7 +500,6 @@ pub trait Run {
         }
         Ok(true)
     }
-
     /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
     fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
         if snap == u32::MAX {
@@ -570,7 +521,6 @@ pub trait Run {
         }
         Ok(true)
     }
-
     /// Whether `src`'s `snap` snapshot matches `dst`'s active state.
     fn has_state_snap(&self, dst: u32, src: u32, snap: u32) -> bool {
         let (buf, total) = (
@@ -579,7 +529,6 @@ pub trait Run {
         );
         snap != u32::MAX && (total == 0 || buf.is_some_and(|v| v.len() == total))
     }
-
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
     fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
         let snaps = &mut self.base_mut().host_snaps;
@@ -734,7 +683,6 @@ pub trait Run {
     fn platform(&self) -> Platform;
     /// How the hardware's tiles round.
     fn precision(&self) -> Precision;
-
     /// This rank's part of weight `weight`, if it is split.
     fn share<'a>(&self, weight: u32, data: View<'a>) -> Result<View<'a>, Error> {
         let Some(l) = self.plan().weights.iter().find(|l| l.weight == weight) else {
@@ -749,13 +697,11 @@ pub trait Run {
         };
         Ok(view.slice(s.axis as usize, s.first, s.count))
     }
-
     /// Uploads packed bytes for `weight` into `slot`.
     fn upload_weight(&mut self, _weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
         self.held_mut().upload(slot, bytes)
     }
-
     /// Uploads packed bytes into held places of `(weight, part)`.
     fn upload_held_weight(
         &mut self,
@@ -767,7 +713,6 @@ pub trait Run {
     ) -> Result<(), Error> {
         self.held_mut().upload_held(weight, part, slot_bytes, bytes)
     }
-
     /// Uploads a weight as stored, widened where a slot differs.
     fn load_weight(&mut self, weight: u32, w: &Weight) -> Result<(), Error> {
         self.check_ready()?;
@@ -864,7 +809,6 @@ pub trait Run {
         }
         Ok(())
     }
-
     /// Uploads one weight already in its form's bytes.
     fn load_packed(&mut self, weight: u32, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
@@ -882,12 +826,10 @@ pub trait Run {
         }
         Ok(())
     }
-
     /// Fails when an incomplete replan left this runner inconsistent.
     fn check_ready(&self) -> Result<(), Error> {
         Ok(())
     }
-
     /// A plain slot copies. Any other packs through its form.
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
         self.check_ready()?;
@@ -903,7 +845,6 @@ pub trait Run {
         }
         self.held_mut().upload(slot, &packed)
     }
-
     /// The slot's values on the host, as one row.
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
         self.check_ready()?;
@@ -913,23 +854,19 @@ pub trait Run {
         let bytes = self.held().bytes(slot)?;
         Ok(Tensor::f32(vec![slot.len], slot.form.unpack_all(&bytes)))
     }
-
     /// Reads multiple output slots, batching device transfers when supported.
     fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
         slots.iter().map(|&s| self.read(s)).collect()
     }
-
     fn ids(&self, slot: Slot) -> Result<Vec<u32>, Error> {
         self.check_ready()?;
         Ok(self.held().view(slot).to_u32()?)
     }
-
     fn bind_all(&mut self, sizes: &[(DimName, u32)]) {
         for (name, value) in sizes {
             self.bind(*name, *value);
         }
     }
-
     /// Uploads one graph weight, or this rank's slice.
     fn load(&mut self, weight: u32, data: View) -> Result<(), Error> {
         self.check_ready()?;
@@ -961,11 +898,9 @@ pub trait Run {
         }
         Ok(())
     }
-
     fn feed(&mut self, inputs: &[View]) -> Result<(), Error> {
         self.feed_skip(inputs, &[])
     }
-
     /// Feeds entry inputs, skipping unchanged ports where `skip[i]` is true.
     fn feed_skip(&mut self, inputs: &[View], skip: &[bool]) -> Result<(), Error> {
         self.check_ready()?;
@@ -982,7 +917,18 @@ pub trait Run {
         }
         Ok(())
     }
-
+    /// Agrees a preparation result across ranks on the sum transport.
+    fn agree_prep(&mut self, res: Result<(), Error>) -> Result<(), Error> {
+        res
+    }
+    /// Agrees `(min, max)` of `v` across ranks on sums.
+    fn agree_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        Ok((v, v))
+    }
+    /// Whether every rank supplies identical `bytes` on sums.
+    fn agree_bytes(&mut self, _bytes: &[u8]) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Runs every step as one submission. Outputs come back shaped.
     fn run(&mut self, inputs: &[View]) -> Result<Vec<Tensor>, Error> {
         self.feed(inputs)?;
@@ -990,7 +936,6 @@ pub trait Run {
         let f = |o: &tessera_lower::Output| Ok(self.read(o.slot)?.reshaped(o.shape.clone()));
         self.plan().outputs.iter().map(f).collect()
     }
-
     /// Runs step by step. Returns each step's seconds.
     fn run_timed(&mut self, inputs: &[View]) -> Result<Vec<f64>, Error> {
         self.feed(inputs)?;

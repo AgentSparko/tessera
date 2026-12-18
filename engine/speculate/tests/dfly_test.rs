@@ -237,7 +237,7 @@ fn dfly_batch_matches_single() {
 fn dfly_batch_reuses() {
     let (plain_g, tapped_g, dfly_g, dcfg) =
         dfly_pair_win(hy4::Config::hy4_small_sparse(), 4096, (8, 2));
-    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 29));
+    let (target_w, dfly_w) = (float_weights(&plain_g, 11), float_weights(&dfly_g, 38));
     let settings = Settings::default();
     let mut base = open_loaded(plain_g, 4096, &Recipe::default(), &settings, &target_w);
     let first = [1, 3, 5, 7, 9, 11];
@@ -325,7 +325,7 @@ fn dfly_follower_slot_err() {
     let mut batch = open_batch_dfly(&mut target, &mut drafter, dcfg.draft_k as usize);
     batch.submit(req(&[1, 3, 5], 4), Box::new(|_| true));
     // Rank 0 holds one slot. The follower picks the other.
-    let admitted = SlotDraft::admit_local(&mut batch, false);
+    let admitted = SlotDraft::admit_local(&mut batch, false).unwrap();
     let res = SlotDraft::admit(&mut batch, admitted, true);
     assert!(
         matches!(res, Err(tessera_engine::Error::RowPlace)),

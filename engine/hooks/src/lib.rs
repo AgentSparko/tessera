@@ -49,7 +49,10 @@ pub use slot_snaps::{
     SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
     encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
 };
-pub use taps::{Pick, TapsBuf, TapsIn, VerifyOut, VerifyRows, read_dev_cols, split_taps};
+pub use taps::{
+    Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_dev_cols,
+    split_taps,
+};
 pub use visual::{VisualPrompt, VisualSpan, match_key};
 
 /// Shared flag set when the caller cancels an answer.
@@ -240,14 +243,18 @@ impl Request {
             encode_seq(&mut think_phase, p.close);
             think_phase.push(u32::from(p.inside));
         }
-        w.u32(self.max_tokens as u32)
-            .u32(self.min_tokens as u32)
+        w.u32(self.max_tokens.min(u32::MAX as usize) as u32)
+            .u32(self.min_tokens.min(u32::MAX as usize) as u32)
             .u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
             .u32s(&think_phase);
         // Logprobs choose the verify path, so followers need them.
-        w.u32s(self.logprobs.map(|n| n as u32).as_slice());
+        w.u32s(
+            self.logprobs
+                .map(|n| n.min(u32::MAX as usize) as u32)
+                .as_slice(),
+        );
         w.u32s(self.prompt_logprobs.map(|n| n as u32).as_slice());
         self.sampling.encode(w);
     }
@@ -516,6 +523,10 @@ pub trait Hooks {
     fn draft_vocab_cap(&self) -> Option<usize> {
         None
     }
+    /// Vocabulary width of the full entry logits output, if present.
+    fn vocab_width(&self) -> Option<usize> {
+        None
+    }
     /// Fills host `Role::Ple` embeddings for raw token ids, if present.
     fn fill_ple_tokens(
         &mut self,
@@ -573,6 +584,21 @@ pub trait Hooks {
     }
     /// The runner, to read device buffers.
     fn runner(&self) -> &dyn Run;
+    /// Agrees `(min, max)` across ranks on the runner sums transport.
+    fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), Error> {
+        Ok((v, v))
+    }
+    /// Whether every rank supplies identical `bytes` on sums.
+    fn agree_sums_bytes(&mut self, _bytes: &[u8]) -> Result<bool, Error> {
+        Ok(true)
+    }
+    /// Agrees a preparation result across ranks on the sums transport.
+    fn agree_sums_prep(
+        &mut self,
+        res: Result<(), tessera_run::Error>,
+    ) -> Result<(), tessera_run::Error> {
+        res
+    }
     /// Copies `bytes` from device address `src` into `dst`.
     fn copy_from(&mut self, dst: Slot, offset: usize, src: u64, bytes: usize) -> Result<(), Error>;
     /// A full head with each pick's mask and edits.
@@ -603,8 +629,6 @@ pub trait Hooks {
     fn take_held(&mut self) -> Option<Profile>;
     /// Checks hashes across ranks. Returns rank 0's stop.
     fn sync(&mut self, stopped: bool, hash: u32) -> Result<bool, Error>;
-    /// Installs per-slot multimodal visual prompt state.
-    fn set_visual(&mut self, _slot: usize, _visual: Option<VisualPrompt>) {}
     /// Stores state after the last verify's first `rows` rows.
     fn commit(&mut self, rows: usize) -> Result<(), Error>;
     /// Stores state for each verified row where `keep[i]` is true.
@@ -877,46 +901,6 @@ pub fn top1_lp(best: Option<f32>, vals: impl Iterator<Item = f32>) -> f32 {
         }
     }
     if sum > 0.0 { -sum.ln() } else { f32::NAN }
-}
-
-/// Copies device rows into `dst` and pads tail to `pad_to`.
-pub fn copy_pad_rows(
-    runner: &mut dyn Run,
-    dst: Slot,
-    src: u64,
-    (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
-) -> Result<(), Error> {
-    let row_bytes = width * 4;
-    runner.copy_from(dst, dst_row * row_bytes, src, rows * row_bytes)?;
-    let end = dst_row + rows;
-    if pad_to > end {
-        let base = runner
-            .address(dst)
-            .ok_or(tessera_run::Error::Unaddressed(0))?;
-        let tail = end - 1;
-        let tail_addr = base + (tail * row_bytes) as u64;
-        let mut have = 1usize;
-        while tail + have < pad_to {
-            let chunk = have.min(pad_to - (tail + have));
-            runner.copy_from(dst, (tail + have) * row_bytes, tail_addr, chunk * row_bytes)?;
-            have += chunk;
-        }
-    }
-    Ok(())
-}
-
-/// Result of starting a sliced tap prefill step.
-pub enum TapsSlice {
-    Done(TapsBuf),
-    Pending(Box<tessera_run::SlicedPlan>),
-}
-
-/// Suspended multi-slice prefill state carried across decode rounds.
-pub struct SlicedPrefill {
-    pub state: Box<tessera_run::SlicedPlan>,
-    pub pos0: usize,
-    pub len: usize,
-    pub rows_len: usize,
 }
 
 #[cfg(test)]

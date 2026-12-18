@@ -1,18 +1,18 @@
 //! Headless host-embed MLA MTP speculative decoding parity (TP=2).
 
-mod common;
-
-use common::{
-    asks, collect_ids, gen_ids, greedy_answers, host_settings, loopback_links, mla_cfg, open_mtp,
-    open_ranked_target, open_target, ple_file, req, run_all, spec_events, stored, two_place,
-};
 use tessera_engine::comm::Sockets;
-use tessera_engine::testing::float_weights;
+use tessera_engine::testing::{
+    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
+    open_target, req, two_place,
+};
 use tessera_engine::{Engine, Event, PleConfig, PleStore, Reason, Recipe};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
 use tessera_models::{mla, mtp};
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate};
+use tessera_speculate_cases::testing::{
+    asks, greedy_answers, mla_cfg, open_mtp, ple_file, run_all, spec_events, stored,
+};
 use tessera_testkit::{Noise, Scratch, weights};
 
 /// Host-embed MLA graphs, base weights and PLE.

@@ -4,8 +4,15 @@ use super::BatchMtp;
 use super::preempt::ResumeState;
 use crate::batch_dual::BatchDfSeq;
 use crate::dual::DualState;
-use tessera_engine_hooks::SlicedPrefill;
 pub(crate) use tessera_speculate_core::mode::{Flight, Lone, Mode, SeqEvent, SeqStep, next};
+
+/// Suspended multi-slice prefill state carried across decode rounds.
+pub(crate) struct SlicedPrefill {
+    pub(crate) state: Box<tessera_run::SlicedPlan>,
+    pub(crate) pos0: usize,
+    pub(crate) len: usize,
+    pub(crate) rows_len: usize,
+}
 
 /// Decode mode of one active answer, with its draft state.
 pub(crate) enum SeqMode {

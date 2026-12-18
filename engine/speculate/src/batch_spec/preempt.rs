@@ -1,6 +1,6 @@
 //! Preemption, resume, and tiered KV restore for `BatchMtp`.
 
-use super::mode::{PrefillPhase, SeqEvent, SeqMode, SeqStep};
+use super::mode::{PrefillPhase, SeqEvent, SeqMode, SeqStep, SlicedPrefill};
 use super::{ActiveSeq, BatchCore, BatchMtp, MtpPre, MtpSeq, MtpSlot, PrefillSeq, Snap, admit};
 use crate::batch_dual::{BatchDfSeq, taps_slice};
 use crate::draft_vocab::DraftVocabState;
@@ -8,8 +8,8 @@ use crate::spec_loop::span;
 use crate::suffix::SuffixState;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    Error, ExactAdopt, Request, Row, Sink, SlicedPrefill, TapsBuf, TapsSlice, VisualPrompt,
-    match_key, release_snaps,
+    Error, ExactAdopt, Request, Row, Sink, TapsBuf, TapsSlice, VisualPrompt, match_key,
+    release_snaps,
 };
 use tessera_lower::Wants;
 use tessera_speculate_core::guided::GuidedSeq;
@@ -103,15 +103,89 @@ impl PrefillSeq {
 
 impl BatchCore<'_> {
     /// Expands the target paged KV pool when `front_len` needs headroom.
-    pub(crate) fn grow_target_kv(&mut self, front_len: usize) {
+    pub(crate) fn grow_target_kv(&mut self, front_len: usize) -> Result<(), Error> {
         let Some(need) = self
             .kept
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(front_len))
         else {
-            return;
+            return Ok(());
         };
-        let _ = crate::batch_dual::dual_grow_kv_pool(self, &mut (), need, false);
+        crate::batch_dual::dual_grow_kv_pool(self, &mut (), need, false)?;
+        Ok(())
+    }
+
+    /// Restores extra prefix pages from the KV store past `skip`.
+    pub fn restore_store(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+        skip: usize,
+    ) -> Result<usize, Error> {
+        if self.target.stateful() || self.kept.is_none() {
+            return Ok(skip);
+        }
+        if self.target.rank().is_none() {
+            return self
+                .target
+                .restore_kv(self.kept.as_mut(), slot, tokens, skip, false);
+        }
+        let Some(page) = (tokens.len() > skip)
+            .then(|| self.target.lanes().map(|l| l.page))
+            .flatten()
+        else {
+            return Ok(skip);
+        };
+        let vram = skip / page;
+        let local_hit = match self.target.kv_prefix_local(tokens, skip) {
+            Some((tv, hit)) if tv == vram => hit,
+            _ => 0,
+        };
+        let hit = self.target.sync_min(local_hit)?;
+        if hit == 0 {
+            return Ok(skip);
+        }
+        let need = (vram + hit) * page;
+        let fit = usize::from(self.kept.as_ref().is_some_and(|k| k.can_grow(slot, need)));
+        if self.target.sync_min(fit)? == 0 {
+            return Ok(skip);
+        }
+        let grow = {
+            let kept = self.kept.as_mut().expect("kept");
+            match kept.grow(slot, need) {
+                Ok((_, copies)) => kept
+                    .pages(slot)
+                    .map(|p| (p.to_vec(), copies))
+                    .ok_or(Error::RowPlace),
+                Err(e) => Err(e),
+            }
+        };
+        if self.target.sync_min(usize::from(grow.is_ok()))? == 0 {
+            return Err(grow.err().unwrap_or(Error::RowPlace));
+        }
+        let (pages, copies) = grow.expect("grow ok");
+        let copied = if copies.is_empty() {
+            Ok(())
+        } else {
+            self.target.copy_kept_pages(page, &copies, None)
+        };
+        if self.target.sync_min(usize::from(copied.is_ok()))? == 0 {
+            return Err(copied.err().unwrap_or(Error::RowPlace));
+        }
+        let loaded = self.target.load_kv_pages(&pages, tokens, vram, hit);
+        let vote = loaded.as_ref().map_or(0, |n| n + 1);
+        let agreed = self.target.sync_min(vote)?;
+        if agreed == 0 {
+            return Err(loaded.err().unwrap_or(Error::RowPlace));
+        }
+        if let Some(lanes) = self.target.lanes_mut() {
+            lanes.set(slot, &pages);
+        }
+        Ok(if agreed > 1 {
+            (vram + agreed - 1) * page
+        } else {
+            skip
+        })
     }
 
     /// Retains visual keys when admission uses them.
@@ -135,10 +209,29 @@ impl BatchCore<'_> {
         match (&mut self.kept, exact) {
             (Some(k), Some((s, d, p))) => k.finish_exact_key(slot, key(), s, (d, p)),
             (Some(k), None) => k.finish_key(slot, key()),
-            (None, _) => self.free.push(slot),
+            (None, _) if !self.target.rank().is_some_and(|r| r != 0) => self.free.push(slot),
+            (None, _) => {}
         }
         release_snaps(self.target, self.kept.as_mut(), slot);
         visual
+    }
+
+    /// Releases a follower-replayed slot without touching `free`.
+    pub fn drop_follower(&mut self, slot: u32) {
+        let _ = self.target.take_slot_visual_local(slot);
+        if let Some(k) = &mut self.kept {
+            k.finish(slot, Vec::new());
+        }
+        release_snaps(self.target, self.kept.as_mut(), slot);
+    }
+
+    /// Releases a failed-admission slot for leader or follower.
+    pub fn drop_admit(&mut self, slot: u32, follower: bool) {
+        if follower {
+            self.drop_follower(slot);
+        } else {
+            self.retire(slot, Vec::new(), None);
+        }
     }
 }
 
@@ -234,7 +327,8 @@ impl BatchMtp<'_> {
             Ok(Some(taps)) => {
                 let (pos0, len) = (sp.pos0, sp.len);
                 seq.d.phase.go(SeqEvent::Unslice, PrefillPhase::Fresh);
-                self.finish_chunk(&mut seq, pos0, len, taps)?;
+                let done = self.finish_chunk(&mut seq, pos0, len, taps);
+                tessera_speculate_core::follow::sync_adopt(self.core.target, done)?;
             }
             Ok(None) => {}
             Err(Error::Run(tessera_run::Error::Sizing)) => {
@@ -276,13 +370,37 @@ impl BatchMtp<'_> {
         seq.pos = end;
         let (exact, wait) = (self.exact(), !self.core.waiting.is_empty());
         let cuts = &mut self.draft.coalesce_cuts[slot as usize];
-        if let Err(e) =
-            (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
-        {
-            self.retire_slot(slot, Vec::new(), 0);
-            return Err(e);
+        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
+    }
+
+    /// Retires an unseated prefill slot after a non-retryable error.
+    pub(crate) fn drop_prefill_slot(&mut self, slot: u32) {
+        self.draft.coalesce_cuts[slot as usize].clear();
+        if let Some(p) = &mut self.draft.dual {
+            if p.dflash.slots() > 1 {
+                p.dflash.drop_stage(slot);
+                p.dflash.ttt.reset_slot(slot);
+            } else if !(self.active.iter()).any(|s| matches!(s.d.mode, SeqMode::Solo(_))) {
+                p.dflash.drop_stage(0);
+                p.dflash.ttt.reset_slot(0);
+            }
         }
-        Ok(())
+        let _ = self.draft.snaps.take(slot);
+        self.draft.peak[slot as usize] = 0;
+        self.core.retire(slot, Vec::new(), None);
+    }
+
+    /// Cleans up target slices and staged DFlash buffers on abort.
+    pub(crate) fn abort_batch(&mut self) {
+        self.core.target.clear_slice();
+        if let Some(p) = &mut self.draft.dual {
+            for item in &self.active {
+                p.dflash.drop_stage(item.seq.slot);
+            }
+            for item in &self.prefilling {
+                p.dflash.drop_stage(item.slot);
+            }
+        }
     }
 
     pub(crate) fn retire_slot(
@@ -327,14 +445,25 @@ impl BatchMtp<'_> {
         taps: &TapsBuf,
     ) -> Result<(), Error> {
         if !self.core.draft_off && self.exact() && act.d.mtp_valid >= pos0 {
-            self.draft.drafter.run_taps(
-                self.core.target,
-                (act.seq.slot, pos0 as u32),
-                shifted,
-                taps.as_in(),
-                Wants::NONE,
-                true,
-            )?;
+            if let Some((d_w, m_w)) = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width)) {
+                self.run_mtp_prefill_chunk(
+                    act.seq.slot,
+                    pos0 as u32,
+                    shifted,
+                    taps,
+                    0,
+                    (d_w, m_w),
+                )?;
+            } else {
+                self.draft.drafter.run_taps(
+                    self.core.target,
+                    (act.seq.slot, pos0 as u32),
+                    shifted,
+                    taps.as_in(),
+                    Wants::NONE,
+                    true,
+                )?;
+            }
             act.d.mtp_valid = pos0 + shifted.len();
         }
         Ok(())
@@ -350,25 +479,32 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         let width = self.draft.drafter.hidden();
+        let dual = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         for (i, off, old, toks) in ends {
             if toks.is_empty() {
                 continue;
             }
-            let (seq, hidden) = (
-                &mut self.active[i],
-                taps_slice(taps, off, toks.len(), width),
-            );
-            if seq.d.mtp_valid >= old as usize {
-                seq.d.mtp_valid = old as usize + toks.len();
+            let slot = self.active[i].seq.slot;
+            let ran = if let Some((d_w, m_w)) = dual {
+                self.run_mtp_prefill_chunk(slot, old, &toks, taps, off, (d_w, m_w))
+            } else {
+                let hidden = taps_slice(taps, off, toks.len(), width);
+                self.draft
+                    .drafter
+                    .run_taps(
+                        self.core.target,
+                        (slot, old),
+                        &toks,
+                        hidden,
+                        Wants::NONE,
+                        true,
+                    )
+                    .map(|_| ())
+            };
+            tessera_speculate_core::follow::sync_adopt(self.core.target, ran)?;
+            if self.active[i].d.mtp_valid >= old as usize {
+                self.active[i].d.mtp_valid = old as usize + toks.len();
             }
-            self.draft.drafter.run_taps(
-                self.core.target,
-                (seq.seq.slot, old),
-                &toks,
-                hidden,
-                Wants::NONE,
-                true,
-            )?;
         }
         Ok(())
     }
@@ -571,7 +707,11 @@ impl BatchMtp<'_> {
         false
     }
 
-    fn try_admit_paused(&mut self, tokens: &[u32], reuse_ok: bool) -> Option<ExactAdopt> {
+    fn try_admit_paused(
+        &mut self,
+        tokens: &[u32],
+        reuse_ok: bool,
+    ) -> Result<Option<ExactAdopt>, Error> {
         let (paged, exact) = (self.core.target.lanes().is_some(), self.exact());
         let busy = !self.active.is_empty() || !self.prefilling.is_empty();
         if let Some(need) = self
@@ -580,10 +720,10 @@ impl BatchMtp<'_> {
             .as_ref()
             .and_then(|k| k.grow_needed_for_admit(tokens.len()))
         {
-            let _ = self.grow_kv_pool(need, true);
+            self.grow_kv_pool(need, true)?;
         }
         let Some(kept) = &mut self.core.kept else {
-            return self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0));
+            return Ok(self.core.free.pop().map(|slot| ExactAdopt::plain(slot, 0)));
         };
         let limit = usize::from(reuse_ok) * tokens.len().saturating_sub(1);
         let extra = kept.admit_need(tokens, limit, usize::from(reuse_ok));
@@ -593,9 +733,9 @@ impl BatchMtp<'_> {
                 .admit
                 .admit(admit::Ask::of(kept.totals().pool, busy, extra))
         {
-            return None;
+            return Ok(None);
         }
-        kept.admit_mtp(tokens, reuse_ok, exact)
+        Ok(kept.admit_mtp(tokens, reuse_ok, exact))
     }
 
     pub(super) fn finish_resumed(
@@ -655,11 +795,11 @@ impl BatchMtp<'_> {
             .and_then(|()| self.restore_store_mtp(slot, tokens, adopt.skip, reuse))
             .and_then(|s| {
                 let s = s.min(cap);
-                (self.draft.snaps)
-                    .adopt(self.core.target, slot, adopt, &tokens[..s])
-                    .map(|()| s)
+                let adopted = (self.draft.snaps).adopt(self.core.target, slot, adopt, &tokens[..s]);
+                tessera_speculate_core::follow::sync_adopt(self.core.target, adopted).map(|()| s)
             });
         if res.is_err() {
+            let _ = self.draft.snaps.take(slot);
             self.core.retire(slot, Vec::new(), None);
         }
         res
@@ -675,7 +815,7 @@ impl BatchMtp<'_> {
                 front.resume.history.clone(),
                 can_reuse && front.visual.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_active.pop_front().expect("paused");
@@ -701,7 +841,7 @@ impl BatchMtp<'_> {
                 front.request.tokens.clone(),
                 can_reuse && front.visual.is_none() && front.request.prompt_logprobs.is_none(),
             );
-            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req) else {
+            let Some(adopt) = self.try_admit_paused(&tokens, reuse_req)? else {
                 return Ok(());
             };
             let p = self.draft.paused_prefill.pop_front().expect("paused");
@@ -760,28 +900,39 @@ impl BatchMtp<'_> {
                     self.pause_prefill_seq(seq);
                     return Ok(());
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if matches!(
+                        e,
+                        Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
+                    ) {
+                        self.prefilling.push_front(seq);
+                    }
+                    return Err(e);
+                }
             }
         }
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
-        let taps = self.core.target.step_taps_only(&rows)?;
+        let taps = self.core.target.step_taps_only(&rows);
+        let taps = tessera_speculate_core::follow::sync_adopt(self.core.target, taps)?;
         let shifted = hist[pos0 + 1..pos0 + len + 1].to_vec();
         if let Some(widths) = dual_widths {
-            self.prefill_tail(&mut seq.d.d_buf, &taps, len)?;
-            self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, &shifted, &taps, 0, widths)?;
+            let tail = self.prefill_tail(&mut seq.d.d_buf, &taps, len);
+            tessera_speculate_core::follow::sync_adopt(self.core.target, tail)?;
+            let ran = self.run_mtp_prefill_chunk(seq.slot, pos0 as u32, &shifted, &taps, 0, widths);
+            tessera_speculate_core::follow::sync_adopt(self.core.target, ran)?;
             if seq.d.mtp_valid >= pos0 {
                 seq.d.mtp_valid = pos0 + len;
             }
         } else if !self.core.draft_off {
-            let tgt = &mut *self.core.target;
-            self.draft.drafter.run_taps(
-                tgt,
+            let ran = self.draft.drafter.run_taps(
+                self.core.target,
                 (seq.slot, pos0 as u32),
                 &shifted,
                 taps.as_in(),
                 Wants::NONE,
                 true,
-            )?;
+            );
+            tessera_speculate_core::follow::sync_adopt(self.core.target, ran)?;
             if seq.d.mtp_valid >= pos0 {
                 seq.d.mtp_valid = pos0 + len;
             }

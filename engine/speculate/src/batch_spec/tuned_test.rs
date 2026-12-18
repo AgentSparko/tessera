@@ -1,16 +1,15 @@
 use super::BatchCore;
 use super::admit::Ask;
 use super::mode::{Flight, Mode};
-use super::tuned::{Policy, lone};
-use super::wire::{decode_round, encode_round};
-use crate::solo::decode_told;
-use crate::suffix::SuffixCfg;
+use super::tuned::lone;
+use crate::dual::DualSelector;
+use crate::spec_len::SpecLen;
 use tessera_engine::testing::open_engine;
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::Error;
 use tessera_lower::{Recipe, Settings};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
+use tessera_speculate_core::adaptive::ModeTokens;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -63,48 +62,17 @@ fn knobs_set_policies() {
         let mode = lone(&set);
         assert_eq!((mode.promote(ONE, 149), mode.tail(150)), (false, true));
     });
-}
-
-#[test]
-fn policy_sends_depth_probe() {
-    let sent = Policy {
-        chunk: 64,
-        prefill_rows: 0,
-        pool: [150, 200],
-        lone: lone(&|_, _| Some(3)),
-        probe: 7,
-        suffix: SuffixCfg {
-            min_len: 5,
-            max_k: 12,
-            bypass_min: 7,
-        },
-        gumbel: false,
-        draft_temp_cap_milli: 0,
-        draft_off: false,
-        chain_cfg: [1, 50, 0],
-    };
-    let trip = |p: Policy| {
-        let mut w = Writer(Vec::new());
-        p.encode(&mut w);
-        assert_eq!(Policy::decode(&mut Reader(&w.0)), Some(p));
-        w.0.len()
-    };
-    let mut capped = sent;
-    (capped.gumbel, capped.draft_temp_cap_milli) = (true, 500);
-    assert_eq!(trip(capped), trip(sent) + 8);
-    let mut off = capped;
-    off.draft_off = true;
-    trip(off);
-    let mut pf = off;
-    pf.prefill_rows = 32;
-    trip(pf);
-    let round = encode_round((9, 0), (&[1], &[]), (None, sent, &[], None));
-    assert!(decode_told(&round, decode_round).unwrap().is_some());
-    let spec = crate::spec_len::SpecLen::fixed(3).tuned(&|_, n| (n == "lp_scale").then_some(1450));
-    let synced = encode_round((9, 4), (&[], &[]), (None, off, &[], Some(&spec)));
-    let decoded = decode_told(&synced, decode_round).unwrap().unwrap();
-    assert_eq!((decoded.0, decoded.6), ((9, 4), Some(spec)));
-    let cut = decode_told(&round[..round.len() - 1], decode_round);
-    assert!(matches!(cut, Err(Error::Wire)));
-    assert!(decode_told(&[], decode_round).unwrap().is_none());
+    let big = (1usize << 32) + 1;
+    let mut mtoks = ModeTokens::default();
+    mtoks.backticks.insert(9, "```".to_owned());
+    (mtoks.tool_open, mtoks.tool_close) = (vec![3, 4], vec![5]);
+    let sel = DualSelector::new(SpecLen::fixed(1), SpecLen::fixed(2))
+        .with_dwell(big + 1)
+        .with_probe(big + 4)
+        .with_mode_tokens(mtoks.clone());
+    let mut sw = Writer(Vec::new());
+    sel.encode(&mut sw);
+    let sdec = DualSelector::decode(&mut Reader(&sw.0)).unwrap();
+    assert_eq!((sdec.dwell, sdec.probe_every), (big + 1, big + 4));
+    assert_eq!(sdec.mode_tokens(), mtoks);
 }

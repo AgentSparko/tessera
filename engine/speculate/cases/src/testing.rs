@@ -16,7 +16,12 @@ pub mod ranks_state;
 pub mod sampling;
 mod spec_len;
 mod suffix;
+pub mod tp_dfly_edge;
 pub mod tp_host_kv;
+pub mod tp_kv_grow;
+pub mod tp_kv_proto;
+pub mod tp_rank_abort;
+pub mod tp_solo_edge;
 mod tree;
 mod ttt;
 pub mod vision;
@@ -35,6 +40,72 @@ pub use tree::{
     mla_tree_parity, mla_tree_shards, run_glm53f_tree, run_tree_checks, stateful_tree_verify,
 };
 pub use ttt::run_ttt_checks;
+
+/// Forwards standard `Hooks` methods to `self.inner` for test wrappers.
+#[macro_export]
+macro_rules! fwd_hooks_common {
+    (@m fn $n:ident(&self $(, $p:ident: $t:ty)*) $(-> $r:ty)?; $($rest:tt)*) => {
+        fn $n(&self $(, $p: $t)*) $(-> $r)? {
+            tessera_engine_hooks::Hooks::$n(self.inner $(, $p)*)
+        }
+        $crate::fwd_hooks_common!(@m $($rest)*);
+    };
+    (@m fn $n:ident(&mut self $(, $p:ident: $t:ty)*) $(-> $r:ty)?; $($rest:tt)*) => {
+        fn $n(&mut self $(, $p: $t)*) $(-> $r)? {
+            tessera_engine_hooks::Hooks::$n(self.inner $(, $p)*)
+        }
+        $crate::fwd_hooks_common!(@m $($rest)*);
+    };
+    (@m) => {};
+    () => {
+        $crate::fwd_hooks_common! { @m
+            fn context(&self) -> usize;
+            fn slots(&self) -> usize;
+            fn words(&self) -> Option<usize>;
+            fn edits_fit(&self, n: usize) -> bool;
+            fn stateful(&self) -> bool;
+            fn exact_tail_reusable(&self) -> bool;
+            fn exact_tail_slack(&self) -> usize;
+            fn tap_width(&self) -> Option<usize>;
+            fn draft_taps(&self) -> Result<usize, tessera_engine_hooks::Error>;
+            fn draft_vocab_cap(&self) -> Option<usize>;
+            fn vocab_width(&self) -> Option<usize>;
+            fn moe_shape(&self) -> Option<(usize, usize)>;
+            fn has_ple(&self) -> bool;
+            fn has_tree_verify(&self) -> bool;
+            fn rank(&self) -> Option<u32>;
+            fn lanes_mut(&mut self) -> Option<&mut tessera_engine_hooks::Lanes>;
+            fn runner(&self) -> &dyn tessera_run::Run;
+            fn copy_from(&mut self, d: tessera_lower::Slot, o: usize, s: u64, n: usize) -> Result<(), tessera_engine_hooks::Error>;
+            fn edited(&self, a: &[&tessera_engine_hooks::Allowed], e: &[&[tessera_engine_hooks::Edit]]) -> Result<tessera_engine_hooks::Head, tessera_engine_hooks::Error>;
+            fn settle(&mut self) -> Result<(), tessera_engine_hooks::Error>;
+            fn told(&mut self, m: &[u8]) -> Result<Option<Vec<u8>>, tessera_engine_hooks::Error>;
+            fn set_slot_visual(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>);
+            fn set_slot_visual_local(&mut self, s: u32, v: Option<tessera_engine_hooks::VisualPrompt>);
+            fn take_slot_visual_local(&mut self, s: u32) -> Option<tessera_engine_hooks::VisualPrompt>;
+            fn clear_slot_visual_local(&mut self, s: u32);
+            fn has_slot_visual(&self, s: u32) -> bool;
+            fn slot_visual_cut(&self, s: u32, len: usize) -> usize;
+            fn take_held(&mut self) -> Option<tessera_run::Profile>;
+            fn sync(&mut self, stop: bool, h: u32) -> Result<bool, tessera_engine_hooks::Error>;
+            fn commit(&mut self, rows: usize) -> Result<(), tessera_engine_hooks::Error>;
+            fn commit_rows(&mut self, keep: &[bool]) -> Result<(), tessera_engine_hooks::Error>;
+            fn grow_kept(&mut self, k: &mut tessera_engine_hooks::Kept, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+            fn copy_kept_pages(&mut self, p: usize, c: &[tessera_engine::kv::PageCopy], s: Option<bool>) -> Result<(), tessera_engine_hooks::Error>;
+            fn restore_kv(&mut self, k: Option<&mut tessera_engine_hooks::Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, tessera_engine_hooks::Error>;
+            fn spill_kv(&mut self, k: Option<&tessera_engine_hooks::Kept>, s: u32, h: &[u32], l: bool);
+            fn sync_min(&mut self, v: usize) -> Result<usize, tessera_engine_hooks::Error>;
+            fn kv_prefix_local(&self, t: &[u32], sk: usize) -> Option<(usize, usize)>;
+            fn fill_local(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+            fn step_taps_only(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<tessera_engine_hooks::TapsBuf, tessera_engine_hooks::Error>;
+            fn step_verify_rows(&mut self, r: &[tessera_engine_hooks::Row], p: &[tessera_engine_hooks::Pick]) -> Result<(tessera_engine_hooks::VerifyOut, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
+            fn prefill_pick(&mut self, r: &[tessera_engine_hooks::Row], sm: &mut tessera_engine_hooks::sample::Sampler) -> Result<(u32, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
+            fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), tessera_engine_hooks::Error>;
+            fn agree_sums_bytes(&mut self, b: &[u8]) -> Result<bool, tessera_engine_hooks::Error>;
+            fn agree_sums_prep(&mut self, r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
+        }
+    };
+}
 
 use build::{Built, build, open_drafters, open_ranked, open_target};
 use case::{Case, GuideName, Mode, Prompt, Used, Variant};

@@ -258,9 +258,11 @@ fn spec_kv_startup() {
     };
     let [lead, other] = crate::ranks_test::pair();
     let ((k0, d0), (k1, d1)) = (ssd("mtpf0"), ssd("mtpf1"));
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::write(d1.join("mtp"), b"x").unwrap();
     let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
     let f = std::thread::spawn(move || {
-        let (mut e, mut d) = open_spec_pair(&other, &r1, &Recipe::default());
+        let (mut e, mut d) = open_spec_pair(&other, &r1, &r1);
         let o = spec_opts(other, 2, k1);
         ready_mtp_kv(&o, &s1, &mut e, &mut d, &p1)
     });

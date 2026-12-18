@@ -1,11 +1,10 @@
 //! Multi-slot continuous-batching DFlash decoder.
-
 use super::round::{
     At, Host, Launched, Packed, Prefill, Res, Round, RoundDraft, RoundEnd, Slot, SlotDraft,
 };
 use super::{
-    ChunkTaps, DualCfg, admit_kept_queue, alloc_batch_drafts, dual_with_growth,
-    initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
+    DualCfg, admit_kept_queue, alloc_batch_drafts, dual_shrink_pool, dual_with_growth,
+    finish_admit_grow, initial_dflash_base, run_dflash_chunks, run_prefill_taps, taps_slice,
 };
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore, Verified, notify_kept};
 use crate::spec_len::{
@@ -15,18 +14,17 @@ use crate::suffix::SuffixState;
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, TapsIn, VerifyOut,
+    EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
     VerifyRows,
 };
 use tessera_models::dflash_ttt::TttState;
-use tessera_speculate_core::follow::drop_follower_row;
+use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
-use tessera_speculate_draft::{Drafter, TapJob};
-
+use tessera_speculate_draft::Drafter;
 mod guided;
 #[cfg(test)]
 mod guided_test;
-
+use guided::{DFlashTaps, spill_stages};
 /// DFlash state of one prefilling prompt.
 pub struct DFlashPre {
     d_base: usize,
@@ -35,11 +33,9 @@ pub struct DFlashPre {
     emitted: usize,
     cancelled: bool,
 }
-
 fn is_sampled_final(s: &Prefill<DFlashPre>) -> bool {
     (!s.request.fast_greedy() || s.d.guided.is_some()) && s.rem() == 1
 }
-
 /// DFlash state of one decoding answer.
 pub struct DFlashSlot {
     last_lp: Option<Vec<f32>>,
@@ -47,9 +43,7 @@ pub struct DFlashSlot {
     skip: BatchSkip,
     peak_rows: usize,
 }
-
 type DFlashSeq = Slot<DFlashSlot>;
-
 pub struct DFlashJob {
     active_idx: usize,
     slot: u32,
@@ -62,68 +56,6 @@ pub struct DFlashJob {
     use_pending: bool,
     gumbel: Option<GumbelKey>,
 }
-
-/// Moves device-staged taps to the host. True when any moved.
-fn spill_stages(
-    active: &mut [DFlashSeq],
-    drafter: &mut Drafter,
-    tap_w: usize,
-) -> Result<bool, Error> {
-    let mut spilled = false;
-    for item in active {
-        if item.d.skip.staged.is_device() {
-            item.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
-            drafter.note_stage(item.d.skip.take_stats());
-            spilled = true;
-        }
-        item.d.skip.staged.drop_device(drafter.runner_mut())?;
-    }
-    Ok(spilled)
-}
-
-/// Taps of DFlash draft jobs: staged, host or raw rows.
-struct DFlashTaps<'r> {
-    active: &'r mut [DFlashSeq],
-    host: Option<Vec<f32>>,
-    raw: &'r TapsBuf,
-    tap_w: usize,
-    target: &'r dyn tessera_run::Run,
-}
-
-impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
-    fn tap_job<'b>(&'b self, j: &DFlashJob) -> TapJob<'b> {
-        let tap_w = self.tap_w;
-        let taps = if j.use_pending {
-            let staged = &self.active[j.active_idx].d.skip.staged;
-            staged.as_in().expect("staged taps")
-        } else if let Some(buf) = &self.host {
-            let lo = j.tap_row_off * tap_w;
-            TapsIn::Host(&buf[lo..lo + j.commit * tap_w])
-        } else {
-            taps_slice(self.raw, j.tap_row_off, j.commit, tap_w)
-        };
-        TapJob {
-            slot: j.slot,
-            anchor: j.anchor,
-            start: j.d_new,
-            ctx_pos: j.d_old,
-            taps,
-            gumbel: j.gumbel,
-        }
-    }
-
-    fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob], e: Error) -> Result<(), Error> {
-        let over = matches!(e, Error::Run(tessera_run::Error::OverBudget { .. }));
-        if !over || !spill_stages(self.active, drafter, self.tap_w)? {
-            return Err(e);
-        }
-        if self.host.is_none() && rest.iter().any(|j| !j.use_pending) {
-            self.host = BatchSkip::host_taps(true, self.raw, None, self.target)?;
-        }
-        Ok(())
-    }
-}
-
 /// DFlash drafter and its batch state.
 pub struct DFlash<'a> {
     drafter: &'a mut Drafter,
@@ -135,10 +67,8 @@ pub struct DFlash<'a> {
     snaps: SlotSnaps,
     slot_floor: Vec<usize>,
 }
-
 /// Multi-slot continuous-batching DFlash decoder.
 pub type BatchDFlash<'a> = Round<'a, DFlash<'a>>;
-
 impl<'a> Round<'a, DFlash<'a>> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
@@ -153,7 +83,6 @@ impl<'a> Round<'a, DFlash<'a>> {
         self.draft.timing = *self.cfg.spec_len.timing();
         self
     }
-
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
@@ -173,17 +102,16 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.cfg.spec_sync = true;
         }
     }
-
     fn exact_reuse(&self) -> bool {
         self.reuse && self.core.target.exact_tail_reusable()
     }
-
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
-        self.draft
+        let res = self
+            .draft
             .snaps
-            .save(self.exact_reuse(), self.core.target, slot, (end, n))
+            .save(self.exact_reuse(), self.core.target, slot, (end, n));
+        sync_adopt(self.core.target, res)
     }
-
     /// Whether a prompt chunk ending at `end` feeds the drafter.
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool {
         !self.core.draft_off
@@ -191,7 +119,6 @@ impl<'a> Round<'a, DFlash<'a>> {
             && end > s.d.d_base
             && end - s.d.d_base + self.draft.block <= self.draft.draft_ctx
     }
-
     fn free_slot(&mut self, slot: u32, history: Vec<u32>, peak: usize) {
         self.draft.drafter.drop_stage(slot);
         self.draft.drafter.ttt.reset_slot(slot);
@@ -203,13 +130,11 @@ impl<'a> Round<'a, DFlash<'a>> {
             kept.set_exact_floor(slot, self.draft.slot_floor[slot as usize]);
         }
     }
-
     fn trim_suffix_drafts(&mut self) -> bool {
         self.active
             .iter_mut()
             .fold(false, |t, s| t | s.seq.suffix.trim(&mut s.seq.drafts))
     }
-
     fn try_bypass(
         &mut self,
         idx: usize,
@@ -239,14 +164,12 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
         Ok(hit)
     }
-
     fn ensure_pages(&mut self, rows: &[Row]) -> Result<(), Error> {
         dual_with_growth(&mut self.core, &mut (), |core, _| match &mut core.kept {
             Some(kept) => core.target.grow_kept(kept, rows),
             None => Ok(()),
         })
     }
-
     fn activate_prefill(
         &mut self,
         mut act: ActiveSeq,
@@ -288,13 +211,14 @@ impl<'a> Round<'a, DFlash<'a>> {
         if !can_spec {
             skip.state.step(SkipEvent::Hold);
             if fits && commit > 0 {
-                skip.buffer_taps(
+                let buf = skip.buffer_taps(
                     drafter.runner_mut(),
                     self.core.target.runner(),
                     raw_taps,
                     cached_host,
                     (tap_row_off, commit, self.cfg.tap_width),
-                )?;
+                );
+                sync_adopt(self.core.target, buf)?;
                 drafter.note_stage(skip.take_stats());
             }
         }
@@ -316,14 +240,20 @@ impl<'a> Round<'a, DFlash<'a>> {
         let slim = self
             .core
             .suffix_room(&self.active[active_idx].seq, self.active.len());
-        if self.try_bypass(
+        let byp = self.try_bypass(
             active_idx,
             (slim, fits_all),
             raw_taps,
             cached_host,
             (tap_row_off, commit),
-        )? {
-            return Ok(None);
+        );
+        match sync_adopt(self.core.target, byp) {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(e) => {
+                self.active.pop();
+                return Err(e);
+            }
         }
         Ok(fits_all.then_some(DFlashJob {
             active_idx,
@@ -338,7 +268,6 @@ impl<'a> Round<'a, DFlash<'a>> {
             gumbel,
         }))
     }
-
     fn warm_ple(&mut self, finished: Option<&[bool]>) {
         if !self.core.target.has_ple() {
             return;
@@ -367,7 +296,6 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.core.target.warm_ple(rows);
         }
     }
-
     fn run_draft_jobs(
         &mut self,
         jobs: Vec<DFlashJob>,
@@ -385,9 +313,12 @@ impl<'a> Round<'a, DFlash<'a>> {
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
         let mut raw = if jobs.len() == 1 && jobs[0].d_old == jobs[0].d_new {
             let j = &jobs[0];
-            let wants = drafter.draft_wants_for(j.gumbel.is_some(), j.gumbel.is_none());
-            let outs = drafter.run_cached_query(j.slot, j.anchor, j.d_new, wants)?;
-            drafter.read_draft_coupled(&outs, &[j.gumbel])?
+            let res = (|| {
+                let wants = drafter.draft_wants_for(j.gumbel.is_some(), j.gumbel.is_none());
+                let outs = drafter.run_cached_query(j.slot, j.anchor, j.d_new, wants)?;
+                drafter.read_draft_coupled(&outs, &[j.gumbel])
+            })();
+            sync_adopt(self.core.target, res)?
         } else {
             let raw_dev = matches!(raw_taps, TapsBuf::Device { .. });
             let all_dev = jobs.iter().all(|j| {
@@ -397,23 +328,36 @@ impl<'a> Round<'a, DFlash<'a>> {
                     raw_dev
                 }
             });
+            let mut stage_err = None;
             if !all_dev {
                 for job in &jobs {
                     let it = &mut self.active[job.active_idx];
                     if job.use_pending && it.d.skip.staged.is_device() {
-                        it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+                        if let Err(e) = it.d.skip.staged.drain_host(drafter.runner_mut(), tap_w) {
+                            stage_err = Some(e);
+                            break;
+                        }
                         drafter.note_stage(it.d.skip.take_stats());
                     }
                 }
             }
             let need_host = !all_dev && jobs.iter().any(|j| !j.use_pending);
-            let target = self.core.target.runner();
+            let host = match stage_err {
+                Some(e) => Err(Error::from(e)),
+                None => BatchSkip::host_taps(
+                    need_host,
+                    raw_taps,
+                    cached_host,
+                    self.core.target.runner(),
+                ),
+            };
+            let host = sync_adopt(self.core.target, host)?;
             let mut taps = DFlashTaps {
-                host: BatchSkip::host_taps(need_host, raw_taps, cached_host, target)?,
+                host,
                 active: &mut self.active,
                 raw: raw_taps,
                 tap_w,
-                target,
+                target: self.core.target,
             };
             let dims = (self.draft.draft_ctx, self.draft.block);
             run_dflash_chunks(drafter, dims, &jobs, &mut taps)?
@@ -447,7 +391,6 @@ impl<'a> Round<'a, DFlash<'a>> {
         self.warm_ple(finished);
         Ok(draft_ms)
     }
-
     fn assign_drafts(
         &mut self,
         jobs: &[DFlashJob],
@@ -513,41 +456,38 @@ impl<'a> Round<'a, DFlash<'a>> {
         }
     }
 }
-
 impl<'a> SlotDraft<'a> for DFlash<'a> {
     type Pre = DFlashPre;
-
     type Slot = DFlashSlot;
-
     fn slots(&self) -> usize {
         self.drafter.slots()
     }
     fn fast(p: &Prefill<DFlashPre>) -> bool {
         p.request.fast_greedy() && p.d.guided.is_none()
     }
-
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
         let spec_len = spec_len.with_block_draft();
         self.timing = *spec_len.timing();
         spec_len
     }
-
     fn ttt(&mut self) -> Option<&mut TttState> {
         Some(&mut self.drafter.ttt)
     }
-
     fn chain(&mut self) -> Option<&mut [usize; 3]> {
         Some(&mut self.chain_cfg)
     }
-
-    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Vec<Admitted> {
+    fn grow_pool(r: &mut Round<'a, Self>, min_pages: usize, required: bool) -> Res<bool> {
+        finish_admit_grow(&mut r.core, &mut (), min_pages, required)
+    }
+    fn shrink_pool(r: &mut Round<'a, Self>) -> Res<()> {
+        dual_shrink_pool(&mut r.core, &mut ())
+    }
+    fn admit_local(r: &mut Round<'a, Self>, busy: bool) -> Res<Vec<Admitted>> {
         admit_kept_queue(&mut r.core, &mut (), busy, r.reuse)
     }
-
     fn admit(r: &mut Round<'a, Self>, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
         r.admit_each(admitted, follower)
     }
-
     fn prefill(r: &mut Round<'a, Self>) -> Res<usize> {
         if r.prefilling
             .iter()
@@ -560,34 +500,34 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         }
         r.prefill_round()
     }
-
     fn verify(r: &mut Round<'a, Self>) -> Res<()> {
         if r.active.iter().any(|s| s.seq.guided.is_some()) {
             return r.verify_and_draft_guided();
         }
         r.verify_round()
     }
-
     fn retire(r: &mut Round<'a, Self>, s: DFlashSeq) {
         r.free_slot(s.seq.slot, s.seq.history, s.d.peak_rows);
     }
-
     fn retire_prefill(r: &mut Round<'a, Self>, p: Prefill<DFlashPre>) {
         r.retire_cancelled(p);
     }
-
     fn abort(r: &mut Round<'a, Self>) {
         let _ = r.draft.drafter.drain_overlap();
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);
         }
+        for item in &r.prefilling {
+            r.draft.drafter.drop_stage(item.slot);
+        }
     }
-
-    fn sync_spec(r: &mut Round<'a, Self>, mut spec: SpecLen) {
-        spec.sync_timing(&r.draft.timing);
+    fn sync_spec(r: &mut Round<'a, Self>, spec: SpecLen) {
+        r.draft.timing = *spec.timing();
+        for item in &mut r.active {
+            item.spec.sync_timing(&r.draft.timing);
+        }
         r.cfg.apply_spec_len(spec);
     }
-
     fn timing(r: &mut Round<'a, Self>, timing: Option<(u32, f64)>) {
         let Some((tag, ms)) = timing else {
             return;
@@ -604,15 +544,30 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         }
     }
 }
-
 impl<'a> RoundDraft<'a> for DFlash<'a> {
     type Drafter = &'a mut Drafter;
     type Job = DFlashJob;
-
     fn open(
         target: &'a mut dyn Hooks,
         drafter: &'a mut Drafter,
     ) -> Res<(BatchCore<'a>, DualCfg, Self)> {
+        let local = match target.tap_width() {
+            None => Err(Error::Taps),
+            Some(w)
+                if w != drafter.tap_width()
+                    || !drafter.d2t_ready()
+                    || drafter.paged_unmanaged() =>
+            {
+                Err(Error::Rows)
+            }
+            Some(_) => Ok(()),
+        };
+        let shape = tessera_speculate_core::follow::pool_shape(
+            [0; 7],
+            tessera_speculate_draft::dflash_sig(drafter),
+        );
+        super::check_ranked_pool(target, &(), shape, local)?;
+        tessera_speculate_draft::check_dflash_d2t(target, drafter)?;
         drafter.ttt.reset_all();
         let (draft_ctx, block, slots) = (drafter.context(), drafter.block(), drafter.slots());
         let (core, mut cfg) = DualCfg::open(
@@ -638,18 +593,15 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         Ok((core, cfg, draft))
     }
-
     fn tail_split(r: &Round<'a, Self>) -> usize {
         if r.core.target.state_period() > 0 {
             return 0;
         }
         usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
-
-    fn grow(r: &mut Round<'a, Self>, rows: &[Row], _ends: &[(u32, usize)]) -> Res<()> {
+    fn grow(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<()> {
         r.ensure_pages(rows)
     }
-
     fn launch(
         r: &mut Round<'a, Self>,
         rows: &[Row],
@@ -682,14 +634,12 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             run_prefill_taps(r.core.target, rows, packed, |s| s.request.tokens.len())?;
         Ok(Some((ids, taps, None)))
     }
-
     fn sampler(r: &Round<'a, Self>, request: &Request) -> Sampler {
         Sampler::of(request)
             .with_gumbel(r.core.gumbel_coupled)
             .with_draft_temp_cap(r.core.draft_temp_cap())
     }
-
-    fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&TapsBuf>) -> Res<()> {
+    fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&mut TapsBuf>) -> Res<()> {
         let (n, end, seq) = (s.seq.request.tokens.len(), s.pos0 + s.len, &s.seq);
         let tail = r.core.target.yoco_tail();
         if tail == 0 || n.saturating_sub(end) < tail || taps.is_some() {
@@ -707,20 +657,44 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         );
         let tok = seq.request.tokens[end];
         let (d_end, d_start) = (end - seq.d.d_base, start - seq.d.d_base);
+        let ranked = r.core.target.rank().is_some();
         loop {
-            match r
-                .draft
-                .drafter
-                .ingest_prefill_taps(seq.slot, tok, d_end, d_start, taps_in)
-            {
-                Ok(()) => return Ok(()),
-                Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-                    if spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width)? => {}
-                Err(e) => return Err(e),
+            let res = r.draft.drafter.ingest_prefill_taps_synced(
+                r.core.target,
+                seq.slot,
+                tok,
+                d_end,
+                d_start,
+                taps_in,
+            );
+            let code = match &res {
+                Ok(()) => 2usize,
+                Err(Error::Run(tessera_run::Error::OverBudget { .. })) => 1,
+                Err(_) => 0,
+            };
+            let vote = if ranked {
+                r.core.target.sync_min(code)?
+            } else {
+                code
+            };
+            match vote {
+                2 => return Ok(()),
+                1 => {
+                    let sp = spill_stages(&mut r.active, r.draft.drafter, r.cfg.tap_width);
+                    let spilled = sync_adopt(r.core.target, sp)?;
+                    let any = if ranked {
+                        r.core.target.sync_min(usize::from(!spilled))? == 0
+                    } else {
+                        spilled
+                    };
+                    if !any {
+                        return Err(res.err().unwrap_or(Error::RowPlace));
+                    }
+                }
+                _ => return Err(res.err().unwrap_or(Error::RowPlace)),
             }
         }
     }
-
     fn activate(
         r: &mut Round<'a, Self>,
         act: ActiveSeq,
@@ -737,7 +711,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         );
         r.activate_prefill(act, pre.d_base, at, taps, host)
     }
-
     fn prep_overlap(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<bool> {
         if !r.draft.overlap || r.core.draft_off || r.active.len() != 1 {
             return Ok(false);
@@ -759,23 +732,29 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             .drafter
             .prepare_ctx_pre(item.seq.slot, d_start, rows.len())
     }
-
     fn on_taps(draft: &mut Self, addr: u64) -> Res<()> {
         draft.drafter.queue_ctx_pre(addr)
     }
-
     fn trim(r: &mut Round<'a, Self>) -> bool {
         r.trim_suffix_drafts()
     }
-
-    fn draft(r: &mut Round<'a, Self>, jobs: Vec<DFlashJob>, taps: &TapsBuf, host: Host) -> Res<()> {
+    fn draft(
+        r: &mut Round<'a, Self>,
+        jobs: Vec<DFlashJob>,
+        taps: &mut TapsBuf,
+        host: Host,
+    ) -> Res<()> {
         r.run_draft_jobs(jobs, taps, host, None).map(drop)
     }
-
     fn free(r: &mut Round<'a, Self>, slot: u32, history: Vec<u32>, peak: usize) {
         r.free_slot(slot, history, peak);
     }
-
+    fn drop_slot(r: &mut Round<'a, Self>, slot: u32) {
+        r.draft.drafter.drop_stage(slot);
+        r.draft.drafter.ttt.reset_slot(slot);
+        let _ = r.draft.snaps.take(slot);
+        r.core.retire(slot, Vec::new(), None);
+    }
     fn admit_one(
         r: &mut Round<'a, Self>,
         item: Admitted,
@@ -787,6 +766,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             mut request,
             mut sink,
             guided: has_guide,
+            ..
         } = item;
         let limit = if r.core.target.has_slot_visual(slot) || request.prompt_logprobs.is_some() {
             0
@@ -795,43 +775,60 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         let exact = r.exact_reuse();
         if follower && r.core.target.rank().is_none() {
-            r.core.grow_target_kv(request.tokens.len());
+            r.core.grow_target_kv(request.tokens.len())?;
         }
-        let adopt = if !follower {
-            told
-        } else if let Some(kept) = r.core.kept.as_mut() {
-            let adopt = kept
-                .admit_any(&request.tokens, limit, (exact, 0))
-                .ok_or(Error::RowPlace)?;
-            if (adopt.slot, adopt.skip) != (slot, told.skip) {
-                return Err(drop_follower_row(kept, &mut *r.core.target, adopt.slot));
-            }
-            adopt
-        } else if told.skip == 0 {
-            told
-        } else {
-            return Err(Error::RowPlace);
-        };
+        let adopt = replay_admit_any(
+            r.core.kept.as_mut(),
+            &mut *r.core.target,
+            (slot, &request.tokens, limit, told),
+            (follower, exact),
+        )?;
         let tokens = &request.tokens;
         r.draft.slot_floor[slot as usize] = if adopt.skip == 0 {
             0
         } else {
             r.draft.slot_floor[adopt.source_slot as usize]
         };
-        let skip = r.core.restore_store(slot, &tokens[..limit], adopt.skip)?;
+        let skip = match r.core.restore_store(slot, &tokens[..limit], adopt.skip) {
+            Ok(s) => s,
+            Err(err) => {
+                if follower {
+                    r.core.drop_follower(slot);
+                }
+                return Err(err);
+            }
+        };
         if skip == 0 {
             r.core.target.reset_bounded(slot);
         }
-        let target = &mut *r.core.target;
-        r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
+        let adopted = r
+            .draft
+            .snaps
+            .adopt(&mut *r.core.target, slot, adopt, &tokens[..skip]);
+        if let Err(err) = sync_adopt(&mut *r.core.target, adopted) {
+            let _ = r.draft.snaps.take(slot);
+            if follower {
+                r.core.drop_follower(slot);
+            }
+            return Err(err);
+        }
         notify_kept(&mut sink, skip);
-        let (guided, sampler, emitted, cancelled, early) = crate::guided_wire::sync_admit(
+        let (guided, sampler, emitted, cancelled, early) = match crate::guided_wire::sync_admit(
             r.core.target,
             has_guide,
             &mut request,
             &mut sink,
             r.core.max_ctx,
-        )?;
+        ) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = r.draft.snaps.take(slot);
+                if follower {
+                    r.core.drop_follower(slot);
+                }
+                return Err(err);
+            }
+        };
         if early.is_some() || (r.core.target.rank().is_none() && cancelled) {
             return Ok(None);
         }
@@ -859,16 +856,13 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             d,
         }))
     }
-
     fn observe<'s>(d: &'s DFlashSlot, spec: &SpecLen) -> (bool, Option<&'s [f32]>) {
         let lp = d.last_lp.as_deref();
         (lp.is_some() || spec.allow_zero(), lp)
     }
-
     fn verified(s: &mut DFlashSeq, v: &Verified) {
         s.d.peak_rows = s.d.peak_rows.max(v.old_start + 1 + v.k);
     }
-
     fn after_verify(
         r: &mut Round<'a, Self>,
         (i, v, df_k): (usize, &Verified, usize),
@@ -905,7 +899,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         };
         r.queue_draft_job(i, at, (df_k, v.accepted.min(df_k)), taps, host)
     }
-
     fn finish(r: &mut Round<'a, Self>, end: RoundEnd<'_, DFlashJob>) -> Res<()> {
         let RoundEnd {
             rows,

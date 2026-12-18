@@ -612,6 +612,9 @@ impl BoundedState {
         match role {
             Role::FramePositions => {
                 let fp = &self.active_frame_pos;
+                if fp.is_empty() {
+                    return Err(Error::Rows);
+                }
                 let at = |i: usize| fp[i.min(fp.len() - 1)];
                 let data = match order {
                     Some(perm) => perm.iter().map(|&i| at(i)).collect(),
@@ -633,7 +636,7 @@ impl BoundedState {
 
     /// Packs frame-indexed M-RoPE coordinates when `uses_mrope` is active.
     pub fn feed_mrope(&self, filled: usize, order: Option<&[usize]>) -> Option<Tensor> {
-        if !self.plan.uses_mrope {
+        if !self.plan.uses_mrope || self.active_frame_pos.is_empty() {
             return None;
         }
         let fp = &self.active_frame_pos;

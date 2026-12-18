@@ -679,6 +679,7 @@ impl crate::BoundedState {
             st.t_frame = self.active_frame_pos[i] as usize + 1;
             st.t_true = st.t_true.max(r.position as usize + 1);
         }
+        self.active_frame_pos.clear();
     }
 
     /// Advances cursors for each row where `keep[i]` is true.

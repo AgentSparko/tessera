@@ -1,12 +1,14 @@
 //! Tap packing and TTT helpers for drafter launches.
 
-use crate::speculate::D2dCopy;
+use crate::speculate::{D2dCopy, DraftCore, VARY};
 use std::collections::HashMap;
-use tessera_engine_hooks::Error;
+use tessera_engine_hooks::{Error, Hooks};
+use tessera_graph::DimName::Context;
 use tessera_graph::{DimName, Graph, Role};
 use tessera_interp::Tensor;
-use tessera_lower::Slot;
+use tessera_lower::{Slot, Wants};
 use tessera_run::{Error as RunError, Run};
+use tessera_speculate_core::dfly::fill_d2d;
 
 /// Focused-vocab draft-to-target remap table and reverse anchor lookup.
 #[derive(Default)]
@@ -14,6 +16,31 @@ pub(crate) struct D2tMap {
     d2t: Option<Vec<u32>>,
     t2d: Option<HashMap<u32, u32>>,
     want_anchors: bool,
+    need_d2t: bool,
+}
+
+fn draft_vocab_width(graph: &Graph) -> Option<usize> {
+    if let Some(d) = graph
+        .dims
+        .iter()
+        .find(|d| d.name == DimName::named("DraftVocab"))
+    {
+        return Some(d.size.max() as usize);
+    }
+    let out = graph
+        .entries
+        .first()?
+        .outputs
+        .iter()
+        .find(|o| o.role == Role::Logits)?;
+    graph
+        .node(out.node)
+        .ty
+        .shape
+        .0
+        .last()?
+        .value(&graph.dims, &|_| None)
+        .map(|v| v as usize)
 }
 
 impl D2tMap {
@@ -22,20 +49,32 @@ impl D2tMap {
             .entries
             .first()
             .is_some_and(|e| e.inputs.iter().any(|p| p.role == Role::Picks));
+        let has_focused = graph
+            .dims
+            .iter()
+            .any(|d| d.name == DimName::named("DraftVocab"));
         Self {
             d2t: None,
             t2d: None,
             want_anchors,
+            need_d2t: want_anchors || has_focused,
         }
     }
 
     pub(crate) fn set(&mut self, d2t: Vec<u32>, graph: &Graph) -> Result<(), Error> {
-        let want = graph
+        let Some(want) = draft_vocab_width(graph) else {
+            return Err(Error::Rows);
+        };
+        let vocab = graph
             .dims
             .iter()
-            .find(|d| d.name == DimName::named("DraftVocab"))
-            .map(|d| d.size.max() as usize);
-        if want.is_some_and(|w| d2t.len() != w) || d2t.is_empty() {
+            .find(|d| d.name == DimName::named("ValidVocab"))
+            .or_else(|| graph.dims.iter().find(|d| d.name == DimName::Vocab))
+            .map(|d| d.size.max());
+        let Some(vocab) = vocab else {
+            return Err(Error::Rows);
+        };
+        if d2t.is_empty() || d2t.len() != want || d2t.iter().any(|&id| u64::from(id) >= vocab) {
             return Err(Error::Rows);
         }
         self.t2d = self.want_anchors.then(|| {
@@ -52,12 +91,17 @@ impl D2tMap {
         self.d2t.as_deref()
     }
 
-    pub(crate) fn remap(&self, ids: &mut [u32]) {
+    pub(crate) fn ready(&self) -> bool {
+        !self.need_d2t || self.d2t.is_some()
+    }
+
+    pub(crate) fn remap(&self, ids: &mut [u32]) -> Result<(), Error> {
         if let Some(map) = &self.d2t {
             for id in ids {
-                *id = map[*id as usize];
+                *id = *map.get(*id as usize).ok_or(Error::Rows)?;
             }
         }
+        Ok(())
     }
 
     pub(crate) fn anchors(
@@ -73,6 +117,55 @@ impl D2tMap {
             .map(|t| t2d.get(&t).copied().unwrap_or(oov))
             .collect();
         Ok(Some(Tensor::u32(vec![ids.len()], ids)))
+    }
+}
+
+impl crate::Drafter {
+    pub(crate) fn open_sig(&self) -> (&DraftCore, [u64; 4]) {
+        let flags = u64::from(self.causal)
+            | (u64::from(self.has_conf) << 1)
+            | (u64::from(self.has_markov) << 2)
+            | (u64::from(self.has_logits) << 3)
+            | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8);
+        (
+            &self.core,
+            [
+                self.sliding_window().map_or(0, |w| w as u64 + 1),
+                (self.block as u64) | ((self.draft_k as u64) << 32),
+                (self.tap_width() as u64) | ((self.mask_token as u64) << 32),
+                flags,
+            ],
+        )
+    }
+
+    /// Draft-to-target focused-vocab remap table, if installed.
+    pub fn d2t(&self) -> Option<&[u32]> {
+        self.d2t.table()
+    }
+
+    /// Whether anchor remap requirements are satisfied.
+    pub fn d2t_ready(&self) -> bool {
+        self.d2t.ready()
+    }
+
+    /// Mask token id used to pad draft blocks.
+    pub fn mask_token(&self) -> u32 {
+        self.mask_token
+    }
+
+    /// Whether draft block queries attend causally within the block.
+    pub fn causal(&self) -> bool {
+        self.causal
+    }
+
+    /// Focused-vocab selector width when the graph exposes one.
+    pub fn selector_k(&self) -> Option<usize> {
+        self.selector_k
+    }
+
+    /// Markov and logits output flags.
+    pub fn extra_outputs(&self) -> (bool, bool) {
+        (self.has_markov, self.has_logits)
     }
 }
 
@@ -168,15 +261,21 @@ pub(crate) fn ttt_read_batch(
     let Some(o) = ttt.output_order() else {
         return Ok(None);
     };
-    let mut base = o.base.map(|b| runner.ids(outputs[b])).transpose()?;
-    let (mut ids, raw) = (runner.ids(outputs[o.ids])?, runner.read(outputs[o.vals])?);
+    let mut base = o
+        .base
+        .map(|b| Ok::<_, Error>(runner.ids(*outputs.get(b).ok_or(Error::Rows)?)?))
+        .transpose()?;
+    let (mut ids, raw) = (
+        runner.ids(*outputs.get(o.ids).ok_or(Error::Rows)?)?,
+        runner.read(*outputs.get(o.vals).ok_or(Error::Rows)?)?,
+    );
     if let Some(map) = d2t {
         for id in &mut ids {
-            *id = map[*id as usize];
+            *id = *map.get(*id as usize).ok_or(Error::Rows)?;
         }
         if let Some(ref mut b) = base {
             for id in b {
-                *id = map[*id as usize];
+                *id = *map.get(*id as usize).ok_or(Error::Rows)?;
             }
         }
     }
@@ -186,13 +285,22 @@ pub(crate) fn ttt_read_batch(
         .map(|c| {
             Ok::<_, Error>(
                 runner
-                    .read(outputs[c])?
+                    .read(*outputs.get(c).ok_or(Error::Rows)?)?
                     .floats()
                     .map_err(RunError::from)?
                     .to_vec(),
             )
         })
         .transpose()?;
+    let want_row = count.checked_mul(n).ok_or(Error::Rows)?;
+    let want_k = want_row.checked_mul(o.k).ok_or(Error::Rows)?;
+    if ids.len() < want_k
+        || vals.len() < want_k
+        || base.as_ref().is_some_and(|b| b.len() < want_row)
+        || conf.as_ref().is_some_and(|p| p.len() < want_row)
+    {
+        return Err(Error::Rows);
+    }
     Ok(Some(ttt.rerank_batch(
         (n, o.k),
         (&ids, vals),
@@ -256,11 +364,496 @@ impl crate::Drafter {
             && let Some(t_slot) = self.slot_by_role(outputs, Role::Tokens)
         {
             let mut ids = self.core.runner.ids(t_slot)?;
-            self.d2t.remap(&mut ids);
+            self.d2t.remap(&mut ids)?;
             (ids.len() >= n).then(|| ids[..n].to_vec())
         } else {
             None
         };
         Ok(Some((vocab, logits, conf, backbone)))
+    }
+}
+
+/// Owned inputs for one DFlash tap batch launch.
+pub(crate) struct PackedTap {
+    pub(crate) feeds: Vec<Option<Tensor>>,
+    pub(crate) d2d: Vec<D2dCopy>,
+    pub(crate) sizes: [(DimName, u64); 5],
+    pub(crate) wants: Wants,
+    pub(crate) pairs: Vec<(u32, u32)>,
+    pub(crate) total_new: u64,
+    pub(crate) max_start: usize,
+}
+
+/// Agrees on drafter launch preparation before crossing collectives.
+pub(crate) fn sync_prep_with<T>(
+    res: Result<T, Error>,
+    sync: Option<&mut dyn FnMut(usize) -> Result<usize, Error>>,
+) -> Result<T, Error> {
+    let Some(sync_min) = sync else {
+        return res;
+    };
+    let code = match &res {
+        Ok(_) => 2usize,
+        Err(Error::Run(RunError::OverBudget { .. })) => 1,
+        Err(_) => 0,
+    };
+    match sync_min(code)? {
+        2 => Ok(res.expect("synced ok")),
+        1 => match res {
+            Err(e @ Error::Run(RunError::OverBudget { .. })) => Err(e),
+            _ => Err(RunError::OverBudget {
+                planned: 0,
+                budget: 0,
+            }
+            .into()),
+        },
+        _ => match res {
+            Err(e) if !matches!(e, Error::Run(RunError::OverBudget { .. })) => Err(e),
+            _ => Err(Error::RowPlace),
+        },
+    }
+}
+
+/// Agrees on drafter launch preparation via `target` when ranked.
+pub(crate) fn sync_prep<T>(
+    target: &mut Option<&mut dyn Hooks>,
+    res: Result<T, Error>,
+) -> Result<T, Error> {
+    let Some(target) = target.as_deref_mut().filter(|t| t.rank().is_some()) else {
+        return res;
+    };
+    sync_prep_with(res, Some(&mut |code| target.sync_min(code)))
+}
+
+pub(crate) use tessera_speculate_core::follow::agree_runner_prep;
+
+/// Agrees on drafter preparation via `target` when ranked, else `runner`.
+pub(crate) fn agree_draft_prep<T>(
+    target: &mut Option<&mut dyn Hooks>,
+    runner: &mut dyn Run,
+    res: Result<T, Error>,
+) -> Result<T, Error> {
+    if target.as_deref().is_some_and(|t| t.rank().is_some()) {
+        return sync_prep(target, res);
+    }
+    agree_runner_prep(runner, res)
+}
+
+type SyncFn<'a> = Option<&'a mut dyn FnMut(usize) -> Result<usize, Error>>;
+
+fn agree_entry<T>(
+    runner: &mut dyn Run,
+    sync: &mut SyncFn<'_>,
+    res: Result<T, Error>,
+) -> Result<T, Error> {
+    if let Some(f) = sync.as_deref_mut() {
+        return sync_prep_with(res, Some(f));
+    }
+    agree_runner_prep(runner, res)
+}
+
+type SharedPlan = (std::sync::Arc<tessera_lower::Plan>, Vec<(DimName, u32)>);
+
+pub(crate) fn agree_open_rank<D>(
+    comm: Option<&mut Box<dyn tessera_engine_comm::Transport>>,
+    res: Result<D, Error>,
+    sig: impl FnOnce(&D) -> (&DraftCore, [u64; 4]),
+) -> Result<D, Error> {
+    let Some(comm) = comm.filter(|c| c.ranks() > 1) else {
+        return res;
+    };
+    let mut msg = [0u8; 96];
+    let tag = match &res {
+        Ok(out) => {
+            let (core, extra) = sig(out);
+            let (has_l, page, cur, flags) = match &core.lanes {
+                Some(l) => (
+                    1u64,
+                    l.page as u64,
+                    l.pages() as u64,
+                    u64::from(l.shared())
+                        | (u64::from(l.tiered()) << 1)
+                        | (u64::from(l.split()) << 2),
+                ),
+                None => (0, 0, 0, 0),
+            };
+            let words = [
+                0u64,
+                core.slots as u64,
+                core.context as u64,
+                core.min_pool_pages as u64,
+                core.max_pool_pages as u64,
+                has_l | (flags << 1),
+                page,
+                cur,
+                extra[0],
+                extra[1],
+                extra[2],
+                extra[3],
+            ];
+            for (i, w) in words.into_iter().enumerate() {
+                msg[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+            }
+            0u64
+        }
+        Err(Error::Run(RunError::OverBudget { .. })) => {
+            msg[..8].copy_from_slice(&1u64.to_le_bytes());
+            1
+        }
+        Err(_) => {
+            msg[..8].copy_from_slice(&2u64.to_le_bytes());
+            2
+        }
+    };
+    let vs = comm.exchange(&msg).map_err(RunError::from)?;
+    let mut max_tag = tag;
+    for v in &vs {
+        let Some(b) = v.get(..8).and_then(|s| s.try_into().ok()) else {
+            return Err(RunError::RankOrder.into());
+        };
+        max_tag = max_tag.max(u64::from_le_bytes(b));
+    }
+    if max_tag == 2 {
+        return match res {
+            Err(e) if !matches!(e, Error::Run(RunError::OverBudget { .. })) => Err(e),
+            _ => Err(RunError::RankOrder.into()),
+        };
+    }
+    if max_tag == 1 {
+        return match res {
+            Err(e @ Error::Run(RunError::OverBudget { .. })) => Err(e),
+            _ => Err(RunError::OverBudget {
+                planned: 0,
+                budget: 0,
+            }
+            .into()),
+        };
+    }
+    if !vs.iter().all(|v| v.as_slice() == msg) {
+        return Err(Error::Rows);
+    }
+    res
+}
+
+impl DraftCore {
+    pub(crate) fn paged_unmanaged(&self) -> bool {
+        self.lanes.as_ref().is_some_and(|l| {
+            l.tiered()
+                || l.split()
+                || (l.shared()
+                    && (self.slots > 1 || self.max_pool_pages < self.context.div_ceil(l.page)))
+        })
+    }
+
+    pub(crate) fn solo_unmanaged(&self) -> bool {
+        self.lanes.as_ref().is_some_and(|l| l.tiered() || l.split())
+    }
+
+    pub(crate) fn solo_sig(&self, w: &mut tessera_engine_comm::Writer) {
+        w.u64(self.context as u64)
+            .u64(self.slots as u64)
+            .u64(self.min_pool_pages as u64)
+            .u64(self.max_pool_pages as u64)
+            .u64(self.runner.plan().ranks as u64)
+            .u64(u64::from(
+                self.lanes
+                    .as_ref()
+                    .is_some_and(tessera_engine_hooks::Lanes::shared),
+            ));
+        for v in tessera_speculate_core::follow::lanes_sig(self.lanes.as_ref()) {
+            w.u64(v as u64);
+        }
+    }
+
+    pub(crate) fn map_solo_cap(
+        &mut self,
+        target: &mut dyn Hooks,
+        limit: usize,
+        bad_target: bool,
+        extra: &[u64],
+    ) -> Result<usize, Error> {
+        let bad = bad_target || self.solo_unmanaged();
+        if target.agree_sums_range(u64::from(bad))?.1 != 0 {
+            return Err(Error::Rows);
+        }
+        let cap = match &mut self.lanes {
+            Some(l) if self.slots > 1 && l.shared() => self.context.min(l.map_solo()),
+            Some(l) if l.shared() => self.context.min(self.max_pool_pages * l.page),
+            _ => self.context,
+        }
+        .min(limit);
+        if target.rank().is_some() {
+            let mut w = tessera_engine_comm::Writer(Vec::with_capacity(160));
+            w.u64(cap as u64);
+            self.solo_sig(&mut w);
+            w.u64s(extra);
+            if !target.agree_sums_bytes(&w.0)? {
+                return Err(Error::Rows);
+            }
+        }
+        Ok(cap)
+    }
+
+    pub(crate) fn plan_resize_pool(
+        &mut self,
+        new_pages: usize,
+    ) -> (
+        tessera_lower::Device,
+        Result<std::sync::Arc<tessera_lower::Plan>, Error>,
+    ) {
+        let page = self.lanes.as_ref().map_or(1, |l| l.page);
+        let old = self.device.clone();
+        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
+        self.plans.clear();
+        let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
+        let plan = self
+            .plans
+            .wanting_shared(&self.graph, 0, self.init_wants, &first, &VARY, &self.device)
+            .map(|(p, _)| p)
+            .map_err(Error::from);
+        (old, plan)
+    }
+
+    pub(crate) fn restore_device(&mut self, old: tessera_lower::Device) {
+        (self.device, _) = (old, self.plans.clear());
+    }
+
+    fn want_solo_grow(&self, sizes: &[(DimName, u64)]) -> usize {
+        if self.slots != 1 {
+            return 0;
+        }
+        let Some(&(_, ctx)) = sizes.iter().find(|(n, _)| *n == Context) else {
+            return 0;
+        };
+        let Some(lanes) = &self.lanes else {
+            return 0;
+        };
+        if lanes.pages() >= self.max_pool_pages {
+            return 0;
+        }
+        let need = (ctx as usize).div_ceil(lanes.page);
+        if need > lanes.pages() {
+            (lanes.pages() * 2).max(need).min(self.max_pool_pages)
+        } else {
+            0
+        }
+    }
+
+    fn ensure_solo_pool_with(
+        &mut self,
+        sync: &mut SyncFn<'_>,
+        sizes: &[(DimName, u64)],
+    ) -> Result<(), Error> {
+        if self.slots != 1 {
+            return Ok(());
+        }
+        let want = self.want_solo_grow(sizes);
+        let (lo, hi) = if let Some(f) = sync.as_deref_mut() {
+            let max32 = u32::MAX as usize;
+            let w = want.min(max32);
+            let hi = max32 - f(max32 - w)?;
+            if hi == 0 {
+                return Ok(());
+            }
+            (f(w)?, hi)
+        } else {
+            let (lo, hi) = self.runner.agree_range(want as u64)?;
+            if hi == 0 {
+                return Ok(());
+            }
+            (lo as usize, hi as usize)
+        };
+        if lo != hi || self.lanes.is_none() {
+            return Err(RunError::RankOrder.into());
+        }
+        let (old, planned) = self.plan_resize_pool(lo);
+        let plan = match agree_entry(&mut *self.runner, sync, planned) {
+            Ok(p) => p,
+            Err(e) => {
+                self.restore_device(old);
+                return Err(e);
+            }
+        };
+        let res = self.runner.replan_shared(plan).map_err(Error::from);
+        if let Err(e) = agree_entry(&mut *self.runner, sync, res) {
+            self.restore_device(old);
+            return Err(e);
+        }
+        if let Some(lanes) = &mut self.lanes {
+            lanes.set_pool(lo);
+        }
+        tessera_run::trim_heap();
+        Ok(())
+    }
+
+    fn plan_entry(
+        &mut self,
+        entry: usize,
+        sizes: &[(DimName, u64)],
+        wants: Wants,
+    ) -> Result<SharedPlan, Error> {
+        Ok(self
+            .plans
+            .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?)
+    }
+
+    fn load_entry(
+        &mut self,
+        plan: std::sync::Arc<tessera_lower::Plan>,
+        bound: &[(DimName, u32)],
+        feeds: &[Option<Tensor>],
+        d2d: &[D2dCopy],
+    ) -> Result<Vec<Slot>, Error> {
+        let (outputs, inputs, table) = (
+            plan.outputs.iter().map(|o| o.slot).collect(),
+            plan.inputs.clone(),
+            plan.table,
+        );
+        self.runner.replan_shared(plan)?;
+        if let (Some(table), Some(lanes)) = (table, self.lanes.as_mut()) {
+            for (offset, bytes) in lanes.take_dirty() {
+                self.runner.held_mut().upload_at(table, offset, &bytes)?;
+            }
+        }
+        self.runner.bind_all(bound);
+        if feeds.len() != inputs.len() {
+            return Err(RunError::InputCount.into());
+        }
+        // Host writes run before queued D2D copies.
+        for (at, (slot, feed)) in inputs.iter().copied().zip(feeds).enumerate() {
+            match feed {
+                Some(tensor) => {
+                    if tensor.len() != slot.len || tensor.dtype() != slot.form.dtype() {
+                        return Err(RunError::InputShape(at).into());
+                    }
+                    self.runner.write(slot, tensor.view())?;
+                }
+                None if d2d.iter().any(|c| c.input == at) => {}
+                None => return Err(RunError::InputShape(at).into()),
+            }
+        }
+        for &copy in d2d {
+            let slot = *inputs
+                .get(copy.input)
+                .ok_or(RunError::InputShape(copy.input))?;
+            let plain4 = slot.form.block() == 1 && slot.form.bytes(1) == 4;
+            let need = copy.pad_to.max(copy.dst_row + copy.rows) * copy.width;
+            if !plain4 || need > slot.len {
+                return Err(RunError::InputShape(copy.input).into());
+            }
+            fill_d2d(&mut *self.runner, slot, copy)?;
+        }
+        Ok(outputs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_entry_with(
+        &mut self,
+        mut sync: SyncFn<'_>,
+        entry: usize,
+        feeds: &[Option<Tensor>],
+        d2d: &[D2dCopy],
+        sizes: &[(DimName, u64)],
+        wants: Wants,
+        wait: bool,
+    ) -> Result<Vec<Slot>, Error> {
+        self.ensure_solo_pool_with(&mut sync, sizes)?;
+        if wait {
+            let trimmed = self.maybe_trim_pressure();
+            if self
+                .pressure_steps
+                .is_multiple_of(crate::overlap::PRESSURE_CHECK_STEPS)
+                && sync.is_some()
+            {
+                agree_entry(&mut *self.runner, &mut sync, trimmed)?;
+            } else {
+                trimmed?;
+            }
+        }
+        let planned = self.plan_entry(entry, sizes, wants);
+        let (plan, bound) = agree_entry(&mut *self.runner, &mut sync, planned)?;
+        let prep = self.load_entry(plan, &bound, feeds, d2d);
+        let outputs = agree_entry(&mut *self.runner, &mut sync, prep)?;
+        let range = 0..self.runner.plan().steps.len();
+        let ran = if wait {
+            self.runner.submit(range)
+        } else {
+            self.runner.queue(range)
+        };
+        let ran = match sync.is_some() {
+            true => agree_runner_prep(&mut *self.runner, ran.map_err(Error::from)),
+            false => ran.map_err(Error::from),
+        };
+        agree_entry(&mut *self.runner, &mut sync, ran)?;
+        self.launches += 1;
+        if let Some(every) = self.profile
+            && every > 0
+            && self.launches.is_multiple_of(every)
+            && let Some(p) = self.runner.take_profile()
+            && self.runner.plan().rank == 0
+        {
+            eprintln!(
+                "{} profile of {every} launches:\n{}",
+                self.label,
+                p.report(every)
+            );
+        }
+        Ok(outputs)
+    }
+
+    pub(crate) fn exec_tap_synced(
+        &mut self,
+        target: Option<&mut dyn Hooks>,
+        feeds: &[Option<Tensor>],
+        d2d: &[D2dCopy],
+        sizes: &[(DimName, u64)],
+        wants: Wants,
+        wait: bool,
+    ) -> Result<Vec<Slot>, Error> {
+        if let Some(target) = target.filter(|t| t.rank().is_some()) {
+            let mut sync = |code| target.sync_min(code);
+            return self.exec_entry_with(Some(&mut sync), 0, feeds, d2d, sizes, wants, wait);
+        }
+        self.exec_entry_with(None, 0, feeds, d2d, sizes, wants, wait)
+    }
+}
+
+impl crate::Drafter {
+    /// Agrees solo target cap, unmanaged layout, and post-open settings.
+    pub fn agree_solo_cfg(
+        &mut self,
+        target: &mut dyn Hooks,
+        limit: usize,
+        bad_target: bool,
+    ) -> Result<usize, Error> {
+        let bad = bad_target || self.paged_unmanaged();
+        if target.agree_sums_range(u64::from(bad))?.1 != 0 {
+            return Err(Error::Rows);
+        }
+        if target.rank().is_some() {
+            let flags = u64::from(self.ple.active())
+                | (u64::from(self.d2t.ready()) << 1)
+                | (u64::from(self.comm.is_some()) << 2)
+                | (u64::from(self.d2t.table().is_some()) << 3)
+                | (u64::from(self.has_ctx_pre()) << 4)
+                | (u64::from(self.has_logits) << 5)
+                | (u64::from(self.has_markov) << 6)
+                | (u64::from(self.has_conf) << 7);
+            let mut w = tessera_engine_comm::Writer(Vec::with_capacity(200));
+            w.u64(limit as u64);
+            self.core.solo_sig(&mut w);
+            w.u64s(&self.open_sig().1)
+                .u64(flags)
+                .u64(self.stage_cap() as u64)
+                .raw(&self.ttt.mode_tag())
+                .raw(&self.beam_mode_tag());
+            if let Some(table) = self.d2t.table() {
+                w.u32s(table);
+            }
+            if !target.agree_sums_bytes(&w.0)? {
+                return Err(Error::Rows);
+            }
+        }
+        Ok(limit)
     }
 }

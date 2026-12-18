@@ -1,11 +1,15 @@
 //! Cross-rank sync wire for guided speculative decoding.
 
-use crate::guided::{GuidedBatch, GuidedSeq, GuidedVerify, batch_from_plans, settle_admitted};
+use crate::follow::{fnv_u32, sync_adopt};
+use crate::guided::{
+    EmitCtx, GuidedBatch, GuidedSeq, GuidedVerify, batch_from_plans, settle_admitted,
+};
 use tessera_engine_comm::{Reader, Writer};
-use tessera_engine_hooks::sample::Sampler;
 use tessera_engine_hooks::sample::plan::WalkPlan;
+use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
 use tessera_engine_hooks::{
-    Allowed, Error, Head, Hooks, Reason, Request, Sink, decode_head, encode_head,
+    Allowed, Error, Head, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, decode_head,
+    encode_head,
 };
 
 const ADMIT_TAG: u32 = 10;
@@ -14,6 +18,10 @@ const PREFILL_TAG: u32 = 12;
 const BATCH_TAG: u32 = 13;
 const OUTCOME_TAG: u32 = 14;
 const PLAN_TAG: u32 = 15;
+
+fn is_lead(target: &dyn Hooks) -> bool {
+    target.rank().is_none_or(|r| r == 0)
+}
 
 /// Guided prefill outcome sent from rank 0 to followers.
 pub struct PrefillOut {
@@ -434,34 +442,224 @@ pub fn solo_plan(
     (unguided_cap, max_block, min_left): (usize, usize, usize),
     (stop, ban_stop, sampling): (&[u32], bool, bool),
 ) -> Result<(WalkPlan, Option<Head>), Error> {
-    let lead = target.rank().is_none_or(|r| r == 0);
+    let lead = is_lead(target);
     match guided {
         Some(g) if lead => {
             let plan = g.plan(
                 &*target, drafts, max_block, stop, min_left, ban_stop, sampling,
             );
             let head = if sampling {
-                None
+                Ok(None)
             } else if !plan.has_spec() {
                 let (_, prules) = plan.pick_rows(0);
                 target
                     .on_device(&prules[0])
                     .then(|| target.head_of(&prules[..1]))
-                    .transpose()?
+                    .transpose()
             } else {
-                Some(target.head_of(&plan.rules)?)
+                target.head_of(&plan.rules).map(Some)
             };
+            let head = sync_adopt(target, head)?;
             if target.rank().is_some() {
                 sync_plan(target, Some((plan, head)))
             } else {
                 Ok((plan, head))
             }
         }
-        Some(_) => sync_plan(target, None),
+        Some(_) => {
+            sync_adopt(target, Ok::<_, Error>(()))?;
+            sync_plan(target, None)
+        }
         None => {
             let mut d = drafts.map(ToOwned::to_owned).unwrap_or_default();
             d.truncate(unguided_cap);
             Ok((WalkPlan::unguided(d), None))
         }
     }
+}
+
+/// Picks one guided prefill anchor across ranks, returning taps.
+pub fn pick_guided_anchor(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    request: &Request,
+    guided: &GuidedSeq,
+    sampler: &mut Sampler,
+    need_taps: bool,
+) -> Result<(u32, Option<TokenLogprob>, Option<TapsBuf>), Error> {
+    let lead = is_lead(target);
+    let head = if lead && request.fast_greedy() {
+        let next = guided.greedy_next(target.words());
+        target
+            .on_device(&next)
+            .then(|| target.head_of(&[next]))
+            .transpose()
+    } else {
+        Ok(None)
+    };
+    let head = sync_adopt(target, head)?;
+    let head = sync_head(target, head)?;
+    let last = [rows.len() as u32 - 1];
+    if let Some(head) = head {
+        let launched = target.launch_local(rows, &last, head, need_taps, false);
+        let (ids, taps) = sync_adopt(target, launched)?;
+        return Ok((ids[0], None, taps));
+    }
+    let res = target.logits_local(rows, &last, need_taps, false);
+    let (mut logits, _, taps) = sync_adopt(target, res)?;
+    if !lead {
+        return Ok((0, None, taps));
+    }
+    if request.fast_greedy() {
+        let next = guided.greedy_next(target.words());
+        let id = Sampler::new(Sampling::default()).draw_row(&mut logits, Some(&next.0), &next.1);
+        return Ok((id, None, taps));
+    }
+    let next = guided.next();
+    let (id, lp) = sampler.draw_lp_held(
+        &mut logits,
+        Some(&next.0),
+        &next.1,
+        (&request.stop, guided.min_left()),
+        request.logprobs,
+    );
+    Ok((id, lp, taps))
+}
+
+/// Emits prefill anchor through `guided` and settles forced followers.
+pub fn settle_guided_anchor(
+    guided: &mut GuidedSeq,
+    request: &Request,
+    (sink, sampler): (&mut Option<Sink>, &mut Sampler),
+    (anchor, anchor_lp): (u32, Option<TokenLogprob>),
+    (emitted, cancelled): (&mut usize, &mut bool),
+    (n, max_ctx, hash): (usize, usize, &mut u32),
+) -> Option<Reason> {
+    fnv_u32(hash, anchor);
+    let mut sent = 0usize;
+    let mut ctx = EmitCtx {
+        request,
+        emitted,
+        cancelled,
+        sink,
+        sampler,
+    };
+    let done = guided
+        .take_one(anchor, anchor_lp, request.logprobs, |id, lp| {
+            ctx.emit_one(&mut sent, id, lp)
+        })
+        .or_else(|| (n + guided.queue().len() >= max_ctx).then_some(Reason::Context));
+    ctx.finish(done);
+    done
+}
+
+/// Target verify outputs for a guided batch round.
+pub struct GuidedRun {
+    full_diag: bool,
+    dev_greedy: bool,
+    picked_ids: Vec<u32>,
+    picked_logits: Vec<f32>,
+    vocab: usize,
+    pub raw_taps: TapsBuf,
+    p_off: usize,
+}
+
+impl GuidedRun {
+    /// Decodes accepted count, bonus token, and logprobs for one slot.
+    pub fn decode_slot(
+        &mut self,
+        gv: &GuidedVerify,
+        (off, k): (usize, usize),
+        p_cnt: usize,
+        sampler: &mut Sampler,
+        (req, is_guided, emitted): (&Request, bool, usize),
+    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
+        let p_off = self.p_off;
+        self.p_off += p_cnt;
+        if self.full_diag {
+            let mut post = self.picked_ids[off..off + k + 1].to_vec();
+            gv.plan.apply_forced(&mut post);
+            let (a, b) = accept(&gv.plan.tokens, Target::Ids(&post));
+            (a, b, Vec::new())
+        } else if self.dev_greedy {
+            let post = gv.plan.expand_ids(&self.picked_ids[p_off..p_off + p_cnt]);
+            let (a, b) = accept(&gv.plan.tokens, Target::Ids(&post));
+            (a, b, Vec::new())
+        } else {
+            let vocab = self.vocab;
+            let slice = &mut self.picked_logits[p_off * vocab..(p_off + p_cnt) * vocab];
+            if is_guided {
+                let min_left = req.min_tokens.saturating_sub(emitted);
+                sampler.verify_plan_lps(
+                    &gv.plan,
+                    gv.fixed,
+                    (&req.stop[..], min_left),
+                    slice,
+                    vocab,
+                    req.logprobs,
+                )
+            } else {
+                sampler.verify_lps(&gv.plan.tokens, slice, vocab, &[], 0, req.logprobs)
+            }
+        }
+    }
+}
+
+/// Builds the device head when every pick fits on device.
+pub fn batch_head(
+    target: &dyn Hooks,
+    batch: &GuidedBatch,
+    all_greedy: bool,
+) -> Result<Option<Head>, Error> {
+    if !all_greedy || !batch.pick_rules.iter().all(|r| target.on_device(r)) {
+        return Ok(None);
+    }
+    if batch.plans.iter().any(|p| p.plan.has_spec()) {
+        let all: Vec<_> = batch
+            .plans
+            .iter()
+            .flat_map(|p| p.plan.rules.clone())
+            .collect();
+        Ok(Some(target.head_of(&all)?))
+    } else {
+        Ok(Some(target.head_of(&batch.pick_rules)?))
+    }
+}
+
+/// Runs target launch or logits for a synced guided batch.
+pub fn run_guided_head(
+    target: &mut dyn Hooks,
+    batch: &GuidedBatch,
+    head: Option<Head>,
+    peek: bool,
+) -> Result<GuidedRun, Error> {
+    let any_spec = batch.plans.iter().any(|p| p.plan.has_spec());
+    let dev_greedy = head.is_some();
+    let full_diag = dev_greedy && any_spec;
+    let launched = if let Some(head) = head {
+        let all_picks: Vec<u32>;
+        let picks = if full_diag {
+            all_picks = (0..batch.rows.len() as u32).collect();
+            &all_picks[..]
+        } else {
+            &batch.pick_rows[..]
+        };
+        target
+            .launch_local(&batch.rows, picks, head, true, peek)
+            .map(|(ids, taps)| (ids, Vec::new(), 0, taps.expect("taps requested")))
+    } else {
+        target
+            .logits_local(&batch.rows, &batch.pick_rows, true, peek)
+            .map(|(logits, vocab, taps)| (Vec::new(), logits, vocab, taps.expect("taps requested")))
+    };
+    let (picked_ids, picked_logits, vocab, raw_taps) = sync_adopt(target, launched)?;
+    Ok(GuidedRun {
+        full_diag,
+        dev_greedy,
+        picked_ids,
+        picked_logits,
+        vocab,
+        raw_taps,
+        p_off: 0,
+    })
 }

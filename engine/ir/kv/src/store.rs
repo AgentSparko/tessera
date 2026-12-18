@@ -428,11 +428,11 @@ impl PageStore {
 }
 
 /// Wire tag for rank-0 disk prefix query.
-const TAG_PREFIX: u32 = 3;
+const TAG_PREFIX: u32 = 0x444b_0001;
 /// Wire tag for rank-0 disk load command.
-const TAG_LOAD: u32 = 4;
+const TAG_LOAD: u32 = 0x444b_0002;
 /// Wire tag for rank-0 disk save command.
-const TAG_SAVE: u32 = 5;
+const TAG_SAVE: u32 = 0x444b_0003;
 
 /// Decoded rank-0 disk cache control message.
 pub enum DiskMsg {
@@ -529,6 +529,9 @@ pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
     let tag = take_u32(&mut bytes)?;
     if tag == TAG_PREFIX {
         let n = take_u32(&mut bytes)? as usize;
+        if bytes.len() != n.checked_mul(16)? {
+            return None;
+        }
         let keys = (0..n)
             .map(|_| take_key(&mut bytes))
             .collect::<Option<_>>()?;
@@ -536,6 +539,9 @@ pub fn decode_msg(mut bytes: &[u8]) -> Option<DiskMsg> {
     }
     if tag == TAG_LOAD || tag == TAG_SAVE {
         let n = take_u32(&mut bytes)? as usize;
+        if bytes.len() != n.checked_mul(20)? {
+            return None;
+        }
         let pairs = (0..n)
             .map(|_| Some((take_u32(&mut bytes)?, take_key(&mut bytes)?)))
             .collect::<Option<_>>()?;

@@ -5,7 +5,6 @@ use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
 use crate::batch_dual::round::{Round, SlotDraft};
 use crate::suffix::SuffixCfg;
-use tessera_engine_comm::{Reader, Writer};
 use tessera_models::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
@@ -147,13 +146,18 @@ impl BatchCore<'_> {
         }
     }
 
+    pub(crate) fn set_headroom(&mut self, rows: usize) {
+        self.headroom = rows;
+        self.admit = Box::new(Headroom { rows });
+    }
+
     fn apply_tuned(&mut self, t: Tuned) {
         if let Some(rows) = t.chunk {
             self.prefill_chunk = rows;
         }
         self.prefill_rows = t.prefill_rows;
         (self.prefill_slices, self.pack, self.pool) = (t.slices, t.pack, t.pool);
-        self.admit = Box::new(Headroom { rows: t.headroom });
+        self.set_headroom(t.headroom);
         self.suffix = t.suffix;
         self.gumbel_coupled = t.gumbel;
         self.draft_temp_cap_milli = t.draft_temp_cap_milli;
@@ -192,120 +196,49 @@ impl BatchMtp<'_> {
     }
 }
 
-/// Batch knobs rank 0 sends with each round.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Policy {
-    pub chunk: usize,
-    /// Prompt row cap while answers decode, zero when unset.
-    pub prefill_rows: usize,
-    pub pool: [usize; 2],
-    pub lone: Lone,
-    /// The MTP depth probe interval, zero when off or absent.
-    pub probe: usize,
-    pub suffix: SuffixCfg,
-    pub gumbel: bool,
-    /// Optional proposal temperature cap in millitemps (`0` = disabled).
-    pub draft_temp_cap_milli: usize,
-    /// True when `spec:draft_mode = 1` bypasses model drafting.
-    pub draft_off: bool,
-    /// Multi-block cached-KV chaining config `[blocks, conf_pct, refill]`.
-    pub chain_cfg: [usize; 3],
+pub(crate) use tessera_speculate_core::pool::Policy;
+
+/// The knobs `host` runs with on this rank.
+pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
+    let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
+    let probe = r.draft.load().map_or(0, |l| l.probe());
+    let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
+    let core = &r.core;
+    Policy {
+        chunk: core.prefill_chunk,
+        prefill_rows: core.prefill_rows.unwrap_or(0),
+        pool: core.pool,
+        lone,
+        probe,
+        suffix: core.suffix,
+        gumbel: core.gumbel_coupled,
+        draft_temp_cap_milli: core.draft_temp_cap_milli,
+        draft_off: core.draft_off,
+        headroom: core.headroom,
+        chain_cfg,
+    }
 }
 
-impl Policy {
-    /// The knobs `host` runs with on this rank.
-    pub(crate) fn of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Self {
-        let lone = r.draft.lone().map_or_else(Lone::default, |l| *l);
-        let probe = r.draft.load().map_or(0, |l| l.probe());
-        let chain_cfg = r.draft.chain().map_or([1, 50, 0], |c| *c);
-        let core = &r.core;
-        Self {
-            chunk: core.prefill_chunk,
-            prefill_rows: core.prefill_rows.unwrap_or(0),
-            pool: core.pool,
-            lone,
-            probe,
-            suffix: core.suffix,
-            gumbel: core.gumbel_coupled,
-            draft_temp_cap_milli: core.draft_temp_cap_milli,
-            draft_off: core.draft_off,
-            chain_cfg,
-        }
+/// Runs `host` with these knobs.
+pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a, D>) {
+    if let Some(lone) = r.draft.lone() {
+        *lone = policy.lone;
     }
-
-    /// Runs `host` with these knobs.
-    pub(crate) fn set<'a, D: SlotDraft<'a>>(self, r: &mut Round<'a, D>) {
-        if let Some(lone) = r.draft.lone() {
-            *lone = self.lone;
-        }
-        if let Some(load) = r.draft.load() {
-            load.set_probe(self.probe);
-        }
-        if let Some(chain) = r.draft.chain() {
-            *chain = self.chain_cfg;
-        }
-        let core = &mut r.core;
-        core.prefill_chunk = self.chunk;
-        core.prefill_rows = (self.prefill_rows > 0).then_some(self.prefill_rows);
-        core.pool = self.pool;
-        core.suffix = self.suffix;
-        core.gumbel_coupled = self.gumbel;
-        core.draft_temp_cap_milli = self.draft_temp_cap_milli;
-        core.draft_off = self.draft_off;
+    if let Some(load) = r.draft.load() {
+        load.set_probe(policy.probe);
     }
-
-    pub(crate) fn encode(&self, w: &mut Writer) {
-        let [grow, keep] = self.pool;
-        let head = [
-            self.chunk,
-            grow,
-            keep,
-            self.lone.least,
-            self.lone.near,
-            self.probe,
-        ];
-        self.suffix.encode_batch(
-            w,
-            head,
-            self.gumbel,
-            self.draft_temp_cap_milli,
-            self.draft_off,
-            self.prefill_rows,
-        );
-        let [blocks, conf, refill] = self.chain_cfg;
-        let packed = (blocks.clamp(1, 3) as u32)
-            | ((conf.min(100) as u32) << 8)
-            | ((u32::from(refill != 0)) << 16);
-        w.u32(packed);
+    if let Some(chain) = r.draft.chain() {
+        *chain = policy.chain_cfg;
     }
-
-    pub(crate) fn decode(r: &mut Reader) -> Option<Self> {
-        let (
-            [chunk, grow, keep, least, near, probe],
-            suffix,
-            gumbel,
-            draft_temp_cap_milli,
-            draft_off,
-            prefill_rows,
-        ) = SuffixCfg::decode_batch(r)?;
-        let packed = r.u32()?;
-        let blocks = (packed & 0xff) as usize;
-        let conf = ((packed >> 8) & 0xff) as usize;
-        let refill = ((packed >> 16) & 0xff) as usize;
-        if !(1..=3).contains(&blocks) || conf > 100 || refill > 1 {
-            return None;
-        }
-        Some(Self {
-            chunk,
-            prefill_rows,
-            pool: [grow, keep],
-            lone: Lone { least, near },
-            probe,
-            suffix,
-            gumbel,
-            draft_temp_cap_milli,
-            draft_off,
-            chain_cfg: [blocks, conf, refill],
-        })
+    let core = &mut r.core;
+    core.prefill_chunk = policy.chunk;
+    core.prefill_rows = (policy.prefill_rows > 0).then_some(policy.prefill_rows);
+    core.pool = policy.pool;
+    core.suffix = policy.suffix;
+    core.gumbel_coupled = policy.gumbel;
+    core.draft_temp_cap_milli = policy.draft_temp_cap_milli;
+    core.draft_off = policy.draft_off;
+    if core.headroom != policy.headroom {
+        core.set_headroom(policy.headroom);
     }
 }

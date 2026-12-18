@@ -1,6 +1,9 @@
 //! Shared SPMD speculative entry macro and re-exports.
 
-use crate::solo::{DraftProposal, Prefilled, SoloDraft, SoloKept, SpecReq, run_solo, solo_max_ctx};
+use crate::solo::{
+    DraftProposal, Prefilled, SoloDraft, SoloKept, SpecReq, run_solo, solo_max_ctx,
+    solo_target_unmanaged,
+};
 pub(crate) use crate::solo::{FNV_SEED, fnv_u32, span};
 use crate::spec_len::SpecStats;
 use crate::spec_len::{DFlashState, DFlashTiming, SkipEvent, SpecLen};
@@ -12,6 +15,8 @@ use tessera_engine_hooks::{
 };
 use tessera_lower::Slot;
 use tessera_run::Error as RunError;
+pub(crate) use tessera_speculate_core::follow::ttt_observe_solo;
+use tessera_speculate_core::follow::{agree_taps_runner, agree_target_prep};
 use tessera_speculate_draft::{Drafter, warm_solo_ple};
 use tessera_speculate_tree::{
     LogitsDraft, MarkovStep, SpecTree, TreeConfig, build_logits_at, build_markov_at, verify_greedy,
@@ -54,6 +59,7 @@ macro_rules! spec_entry {
                     |$target, $req, $p| {
                         let $emit: &mut dyn FnMut(tessera_engine_hooks::Event) -> bool =
                             &mut |_| true;
+                        tessera_speculate_core::follow::agree_solo_target($target)?;
                         $body?;
                         Ok(())
                     },
@@ -99,9 +105,12 @@ macro_rules! spec_entry {
                     $crate::is_lead($this.target),
                 );
                 let ($target, $emit) = (&mut *$this.target, emit);
-                let stats = $body;
+                let stats = tessera_speculate_core::follow::agree_solo_target($target)
+                    .and_then(|()| $body);
                 $target.clear_slot_visual_local(0);
-                $target.settle()?;
+                if stats.is_ok() || $target.rank().is_none() {
+                    $target.settle()?;
+                }
                 stats
             }
         }
@@ -128,14 +137,13 @@ impl<'a> DFlashCtx<'a> {
         dr: &'a mut Drafter,
         policy: &SpecLen,
         req: &SpecReq,
-        (pol, overlap): (MtpPolicy, bool),
+        (pol, overlap, mapped): (MtpPolicy, bool, usize),
         kept: Option<&'a mut SoloKept>,
     ) -> Self {
         let skip = kept.as_ref().map_or(0, |k| k.skip);
         let drop = dr.sliding_window().map_or(skip, |w| {
             req.request.tokens.len().saturating_sub(w).max(skip)
         });
-        let mapped = solo_max_ctx(t);
         let max_rows = req
             .chunk
             .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
@@ -170,7 +178,7 @@ impl<'a> DFlashCtx<'a> {
     }
 
     fn flush_once(
-        t: &dyn Hooks,
+        t: &mut dyn Hooks,
         dr: &mut Drafter,
         st: &mut DFlashState,
         tap_w: usize,
@@ -178,18 +186,23 @@ impl<'a> DFlashCtx<'a> {
         w: tessera_lower::Wants,
     ) -> Result<(Vec<Slot>, usize), Error> {
         let ctx_pos = st.taps.ctx_pos();
-        let flushed = st
+        let pf = st
             .taps
-            .prepare_flush(dr.runner_mut(), t.runner(), tap_w, d_start)?;
+            .prepare_flush(dr.runner_mut(), t.runner(), tap_w, d_start);
+        let flushed = agree_target_prep(t, pf)?;
         dr.note_stage(st.taps.take_stats());
-        let taps_in = st.taps.flush_in(tap_w)?;
-        let out = match dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w) {
+        let taps_in = agree_target_prep(t, st.taps.flush_in(tap_w))?;
+        let first = agree_target_prep(t, dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w));
+        let out = match first {
             Ok(out) => out,
-            Err(Error::Run(RunError::OverBudget { .. })) if st.taps.is_device_staged() => {
-                st.taps.spill_host(dr.runner_mut(), tap_w)?;
+            Err(Error::Run(RunError::OverBudget { .. }))
+                if t.agree_sums_range(u64::from(st.taps.is_device_staged()))?.0 > 0 =>
+            {
+                let sp = st.taps.spill_host(dr.runner_mut(), tap_w);
+                agree_target_prep(t, sp)?;
                 dr.note_stage(st.taps.take_stats());
-                let host_in = st.taps.flush_in(tap_w)?;
-                dr.run_taps(0, anchor, d_start, ctx_pos, host_in, w)?
+                let host_in = agree_target_prep(t, st.taps.flush_in(tap_w))?;
+                agree_target_prep(t, dr.run_taps(0, anchor, d_start, ctx_pos, host_in, w))?
             }
             Err(e) => return Err(e),
         };
@@ -199,7 +212,7 @@ impl<'a> DFlashCtx<'a> {
 
     fn prepare_step(
         &mut self,
-        t: &dyn Hooks,
+        t: &mut dyn Hooks,
         st: &mut DFlashSuffix,
         (fits, rem, room): (bool, usize, usize),
         (gkey_none, allow): (bool, bool),
@@ -212,15 +225,16 @@ impl<'a> DFlashCtx<'a> {
             dr.draft_k()
         };
         let avail = max_k.min(room);
-        let ready = st
+        let pd = st
             .state
-            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail)?;
+            .prepare_draft(dr.runner_mut(), t.runner(), tap_w, fits, rem, avail);
+        let ready = agree_target_prep(t, pd)?;
         dr.note_stage(st.state.taps.take_stats());
         if ready.is_none() || !allow {
             if ready.is_none() && fits && rem > 1 && avail > 0 && crate::is_lead(t) {
                 SpecStats::record_skip();
             }
-            dr.drain_overlap()?;
+            agree_target_prep(t, dr.drain_overlap())?;
             dr.ttt.clear_cached([0]);
             self.last_anchor = None;
             return Ok(None);
@@ -285,7 +299,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn on_chunk(
         &mut self,
-        _: &mut dyn Hooks,
+        t: &mut dyn Hooks,
         pos: usize,
         p: &[u32],
         len: usize,
@@ -298,20 +312,21 @@ impl SoloDraft for DFlashCtx<'_> {
         let end = pos + len;
         if end > drop && (p.len() - drop) + block <= d_ctx {
             let skip = drop.saturating_sub(pos);
-            self.dr.ingest_prefill_taps(
+            let res = self.dr.ingest_prefill_taps(
                 0,
                 p[end],
                 end - drop,
                 pos + skip - drop,
                 taps.as_in_from(skip, tap_w),
-            )?;
+            );
+            agree_target_prep(t, res)?;
         }
         Ok(())
     }
 
-    fn init(&mut self, _: &mut dyn Hooks, at: Prefilled<'_>) -> Result<DFlashSuffix, Error> {
-        let pos = at.pos;
-        let pol = self.pol.take().expect("init runs once per request");
+    fn init(&mut self, t: &mut dyn Hooks, mut at: Prefilled<'_>) -> Result<DFlashSuffix, Error> {
+        agree_taps_runner(t, &mut at.taps, self.dims[1])?;
+        let (pos, pol) = (at.pos, self.pol.take().expect("init runs once per request"));
         let skip = self.dims[4].saturating_sub(pos);
         Ok(DFlashSuffix::new(
             pos + skip - self.dims[4],
@@ -340,7 +355,7 @@ impl SoloDraft for DFlashCtx<'_> {
                 let w0 = dr.draft_wants();
                 let _ = Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w0)?;
             } else {
-                dr.drain_overlap()?;
+                agree_target_prep(t, dr.drain_overlap())?;
                 if !fits {
                     st.state.taps.clear(dr.runner_mut());
                 }
@@ -355,10 +370,11 @@ impl SoloDraft for DFlashCtx<'_> {
         let slim = room
             .min(t.exact_tail_slack())
             .min(max_rows.saturating_sub(1));
-        let bypassed = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim)?;
+        let byp = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim);
+        let bypassed = agree_target_prep(t, byp)?;
         dr.note_stage(st.state.taps.take_stats());
         if let Some(ref drafts) = bypassed {
-            dr.drain_overlap()?;
+            agree_target_prep(t, dr.drain_overlap())?;
             dr.ttt.clear_cached([0]);
             self.last_anchor = None;
             warm_solo_ple(t, 0, start, anchor, drafts);
@@ -372,17 +388,28 @@ impl SoloDraft for DFlashCtx<'_> {
         let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
-            (dr.run_cached_query(0, anchor, d_start, w)?, 0)
+            (
+                agree_target_prep(t, dr.run_cached_query(0, anchor, d_start, w))?,
+                0,
+            )
         } else {
             Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
         };
-        let (mut drafts, mut lp) = dr
-            .read_draft_coupled(&out, &[gkey])?
-            .pop()
-            .expect("one draft");
+        let read = dr.read_draft_coupled(&out, &[gkey]);
+        let (mut drafts, mut lp) = agree_target_prep(t, read)?.pop().expect("one draft");
         if dr.beam_enabled() && gkey.is_none() {
-            let top1 = dr.read_beam_top1(&out)?;
-            let tree = dr.beam_expand(0, d_start, anchor, &drafts, lp.as_deref(), &top1, avail)?;
+            let top1 = agree_target_prep(t, dr.read_beam_top1(&out))?;
+            let exp = dr.beam_expand(
+                None,
+                0,
+                d_start,
+                anchor,
+                &drafts,
+                lp.as_deref(),
+                &top1,
+                avail,
+            );
+            let tree = agree_target_prep(t, exp)?;
             (drafts, lp) = (tree.best_linear, tree.best_lps);
         }
         self.note_draft(t, st, t0, flushed);
@@ -422,10 +449,11 @@ impl SoloDraft for DFlashCtx<'_> {
         let slim = room
             .min(t.exact_tail_slack())
             .min(max_rows.saturating_sub(1));
-        let bypassed = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim)?;
+        let byp = st.try_bypass(dr.runner_mut(), t.runner(), tap_w, fits, rem, slim);
+        let bypassed = agree_target_prep(t, byp)?;
         dr.note_stage(st.state.taps.take_stats());
         if let Some(v) = bypassed {
-            dr.drain_overlap()?;
+            agree_target_prep(t, dr.drain_overlap())?;
             dr.ttt.clear_cached([0]);
             self.last_anchor = None;
             return Ok(DraftProposal::Linear(v));
@@ -439,7 +467,10 @@ impl SoloDraft for DFlashCtx<'_> {
         let dr = &mut *self.dr;
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
-            (dr.run_cached_query(0, anchor, d_start, w)?, 0)
+            (
+                agree_target_prep(t, dr.run_cached_query(0, anchor, d_start, w))?,
+                0,
+            )
         } else {
             Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
         };
@@ -450,7 +481,8 @@ impl SoloDraft for DFlashCtx<'_> {
             ..tcfg
         };
         let tree = if dr.has_lattice() {
-            let Some((k, cands, scores)) = dr.read_draft_lattice(&out)? else {
+            let lat = dr.read_draft_lattice(&out);
+            let Some((k, cands, scores)) = agree_target_prep(t, lat)? else {
                 dr.ttt.clear_cached([0]);
                 self.last_anchor = None;
                 return Ok(DraftProposal::None);
@@ -477,7 +509,8 @@ impl SoloDraft for DFlashCtx<'_> {
             let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
             build_markov_at(anchor, &steps, gkey, &cfg, cost_fn)
         } else {
-            let Some((vocab, logits, conf, backbone)) = dr.read_draft_logits(&out)? else {
+            let raw = dr.read_draft_logits(&out);
+            let Some((vocab, logits, conf, backbone)) = agree_target_prep(t, raw)? else {
                 dr.ttt.clear_cached([0]);
                 self.last_anchor = None;
                 return Ok(DraftProposal::None);
@@ -513,12 +546,13 @@ impl SoloDraft for DFlashCtx<'_> {
         t: &mut dyn Hooks,
         st: &mut DFlashSuffix,
         (start, (sn, sa), commit, v_ms): (usize, (usize, usize), usize, f64),
-        (post, taps): (&[u32], TapsBuf),
+        (post, mut taps): (&[u32], TapsBuf),
         stats: &mut SpecStats,
         vl: Option<(&[f32], usize)>,
     ) -> Result<(), Error> {
         let dr = &mut *self.dr;
         let [block, tap_w, max_ctx, d_ctx, drop, _] = self.dims;
+        agree_taps_runner(t, &mut taps, tap_w)?;
         let (anchor, df_k) = (self.last_anchor.take(), st.suffix.draft_k(sn));
         let slice = &post[..commit.min(post.len())];
         ttt_observe_solo(&mut dr.ttt, t, 0, anchor, slice, df_k, vl)?;
@@ -566,6 +600,9 @@ pub(crate) fn run_dflash_req(
     mut kept: Option<&mut SoloKept>,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
+    let (lim, bad) = (solo_max_ctx(target), solo_target_unmanaged(target));
+    let mapped = drafter.agree_solo_cfg(target, lim, bad)?;
+    crate::solo::check_solo_pair(target, drafter.tap_width(), None, None, false)?;
     pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
     drop_all_stages(drafter);
     let _ = drafter.drain_overlap();
@@ -575,7 +612,7 @@ pub(crate) fn run_dflash_req(
     {
         let _ = emit(Event::Kept(k.skip));
     }
-    let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap), kept);
+    let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap, mapped), kept);
     let res = run_solo(target, &mut ctx, req, emit);
     if let Some(k) = ctx.kept.take() {
         k.retire(target, res.is_ok());
@@ -587,38 +624,6 @@ pub(crate) fn run_dflash_req(
     let stats = res?;
     timing.finish(policy);
     Ok(stats)
-}
-
-/// Observes one solo verify round and broadcasts rank-0 delta.
-pub(crate) fn ttt_observe_solo(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
-    t: &mut dyn Hooks,
-    slot: u32,
-    anchor: Option<u32>,
-    post: &[u32],
-    draft_k: usize,
-    vl: Option<(&[f32], usize)>,
-) -> Result<(), Error> {
-    if !ttt.active() || draft_k == 0 || !ttt.observe(slot, anchor, post, draft_k, vl) {
-        return Ok(());
-    }
-    match t.rank() {
-        None => ttt.flush_local(slot),
-        Some(0) => {
-            let wire = ttt.flush_lead(slot);
-            let _ = t.told(&wire)?;
-        }
-        Some(_) => {
-            let mine = t.take_held().map_or_else(Vec::new, |p| p.to_bytes());
-            let Some(told) = t.told(&mine)? else {
-                return Err(RunError::OutputsDisagree.into());
-            };
-            if !ttt.apply_solo(&told) {
-                return Err(RunError::OutputsDisagree.into());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Output of one tree-mask verification and KV compaction round.
@@ -670,13 +675,20 @@ pub(crate) fn verify_tree_round(
             Vec::new(),
         )
     };
+    tessera_speculate_core::follow::agree_tree_verify(
+        target,
+        tv.bonus,
+        &tv.accepted_indices,
+        &tv.accepted_tokens,
+    )?;
     let moves = tree
         .compact_moves(&tv.accepted_indices, start)
         .map_err(|_| Error::Rows)?;
     // Gather accepted taps before commit or compact_kv replans device slots.
     let taps = if need_taps {
         let tap_w = target.tap_width().ok_or(Error::Taps)?;
-        Some(raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w)?)
+        let sel = raw_taps.select_rows(target.runner(), &tv.accepted_indices, tap_w);
+        Some(tessera_speculate_core::follow::sync_adopt(target, sel)?)
     } else {
         None
     };

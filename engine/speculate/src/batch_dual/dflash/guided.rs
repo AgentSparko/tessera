@@ -1,19 +1,93 @@
 //! Guided prefill, fast-forwarding verify, and DFlash tap sync.
 
-use super::{DFlash, DFlashJob, DFlashPre, is_sampled_final};
-use crate::batch_dual::observe_verified;
+use super::{DFlash, DFlashJob, DFlashPre, DFlashSeq, is_sampled_final};
 use crate::batch_dual::round::{Prefill, Round, RoundEnd};
-use crate::batch_spec::guided::{
-    long_queue_rows, run_guided_head, settle_batch, settle_guided_anchor, sync_batch_plan,
-};
+use crate::batch_dual::{ChunkTaps, observe_verified, taps_slice};
+use crate::batch_spec::guided::{long_queue_rows, settle_batch, sync_batch_plan};
 use crate::batch_spec::{ActiveSeq, KeepRule};
-use crate::guided_wire::{PrefillOut, sync_head, sync_prefill};
-use crate::spec_len::{SkipEvent, SpecStats};
+use crate::guided_wire::{
+    PrefillOut, run_guided_head, settle_guided_anchor, sync_head, sync_prefill,
+};
+use crate::spec_len::{BatchSkip, SkipEvent, SpecStats};
 use crate::spec_loop::{fnv_u32, span};
 use std::time::Instant;
 use tessera_engine_hooks::sample::Sampler;
-use tessera_engine_hooks::{Allowed, Error, TapsBuf, TokenLogprob};
+use tessera_engine_hooks::{Allowed, Error, Hooks, TapsBuf, TapsIn, TokenLogprob};
 use tessera_lower::Wants;
+use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
+use tessera_speculate_draft::{Drafter, TapJob};
+
+/// Moves device-staged taps to the host. True when any moved.
+pub(super) fn spill_stages(
+    active: &mut [DFlashSeq],
+    drafter: &mut Drafter,
+    tap_w: usize,
+) -> Result<bool, Error> {
+    let mut spilled = false;
+    for item in active {
+        if item.d.skip.staged.is_device() {
+            item.d.skip.staged.drain_host(drafter.runner_mut(), tap_w)?;
+            drafter.note_stage(item.d.skip.take_stats());
+            spilled = true;
+        }
+        item.d.skip.staged.drop_device(drafter.runner_mut())?;
+    }
+    Ok(spilled)
+}
+
+/// Taps of DFlash draft jobs: staged, host or raw rows.
+pub(super) struct DFlashTaps<'r> {
+    pub(super) active: &'r mut [DFlashSeq],
+    pub(super) host: Option<Vec<f32>>,
+    pub(super) raw: &'r TapsBuf,
+    pub(super) tap_w: usize,
+    pub(super) target: &'r mut dyn Hooks,
+}
+
+impl ChunkTaps<DFlashJob> for DFlashTaps<'_> {
+    fn tap_job<'b>(&'b self, j: &DFlashJob) -> TapJob<'b> {
+        let tap_w = self.tap_w;
+        let taps = if j.use_pending {
+            let staged = &self.active[j.active_idx].d.skip.staged;
+            staged.as_in().expect("staged taps")
+        } else if let Some(buf) = &self.host {
+            let lo = j.tap_row_off * tap_w;
+            TapsIn::Host(&buf[lo..lo + j.commit * tap_w])
+        } else {
+            taps_slice(self.raw, j.tap_row_off, j.commit, tap_w)
+        };
+        TapJob {
+            slot: j.slot,
+            anchor: j.anchor,
+            start: j.d_new,
+            ctx_pos: j.d_old,
+            taps,
+            gumbel: j.gumbel,
+        }
+    }
+
+    fn retry(&mut self, drafter: &mut Drafter, rest: &[DFlashJob]) -> Result<bool, Error> {
+        if !spill_stages(self.active, drafter, self.tap_w)? {
+            return Ok(false);
+        }
+        if self.host.is_none() && rest.iter().any(|j| !j.use_pending) {
+            self.host = BatchSkip::host_taps(true, self.raw, None, self.target.runner())?;
+        }
+        Ok(true)
+    }
+
+    fn sync_min(&mut self, code: usize) -> Result<usize, Error> {
+        if self.target.rank().is_some() {
+            self.target.sync_min(code)
+        } else {
+            Ok(code)
+        }
+    }
+
+    fn sync<U>(&mut self, res: Result<U, Error>) -> Result<U, Error> {
+        sync_adopt(self.target, res)
+    }
+}
 
 impl<'a> Round<'a, DFlash<'a>> {
     /// Finishes final-row prefills for sampled or guided requests.
@@ -27,7 +101,20 @@ impl<'a> Round<'a, DFlash<'a>> {
             .iter()
             .for_each(|s| span(&mut rows, s.slot, s.pos, [s.request.tokens[s.pos]]));
         let picks: Vec<u32> = (0..rows.len() as u32).collect();
-        self.ensure_pages(&rows)?;
+        if let Err(err) = self.ensure_pages(&rows) {
+            let retryable = matches!(
+                err,
+                Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
+            );
+            for s in ready.into_iter().rev() {
+                if retryable {
+                    self.prefilling.push_front(s);
+                } else {
+                    self.drop_prefill_slot(s.slot);
+                }
+            }
+            return Err(err);
+        }
         let any_guided = ready.iter().any(|s| s.d.guided.is_some());
         let (lead, ranked) = (
             crate::is_lead(&*self.core.target),
@@ -48,40 +135,82 @@ impl<'a> Round<'a, DFlash<'a>> {
                     && rules.iter().all(|r| self.core.target.on_device(r));
                 dev_greedy
                     .then(|| self.core.target.head_of(&rules))
-                    .transpose()?
+                    .transpose()
             } else {
-                None
+                Ok(None)
             };
-            if ranked {
-                sync_head(self.core.target, lead_head)?
-            } else {
-                lead_head
+            let synced = sync_adopt(self.core.target, lead_head).and_then(|h| {
+                if ranked {
+                    sync_head(self.core.target, h)
+                } else {
+                    Ok(h)
+                }
+            });
+            match synced {
+                Ok(h) => h,
+                Err(err) => {
+                    for s in ready {
+                        self.drop_prefill_slot(s.slot);
+                    }
+                    return Err(err);
+                }
             }
         } else {
             None
         };
         let dev_greedy = head.is_some();
-        let (ids, mut logits, vocab, raw_taps) = if let Some(head) = head {
-            let (ids, t) = self
-                .core
+        let launched = if let Some(head) = head {
+            self.core
                 .target
-                .launch_local(&rows, &picks, head, true, false)?;
-            (ids, Vec::new(), 0, t.expect("taps"))
+                .launch_local(&rows, &picks, head, true, false)
+                .map(|(ids, t)| (ids, Vec::new(), 0, t.expect("taps")))
         } else {
-            let (l, v, t) = self.core.target.logits_local(&rows, &picks, true, false)?;
-            (Vec::new(), l, v, t.expect("taps"))
+            self.core
+                .target
+                .logits_local(&rows, &picks, true, false)
+                .map(|(l, v, t)| (Vec::new(), l, v, t.expect("taps")))
+        };
+        let (ids, mut logits, vocab, raw_taps) = match sync_adopt(self.core.target, launched)
+            .and_then(|(ids, l, v, mut t)| {
+                agree_taps(self.core.target, &mut t, self.cfg.tap_width).map(|()| (ids, l, v, t))
+            }) {
+            Ok(out) => out,
+            Err(err) => {
+                for s in ready {
+                    self.drop_prefill_slot(s.slot);
+                }
+                return Err(err);
+            }
         };
         let (mut jobs, mut cached_host) = (Vec::with_capacity(ready.len()), None);
+        type ReadyAct = (ActiveSeq, usize, (usize, usize, usize), bool);
+        let mut ready_acts: Vec<ReadyAct> = Vec::with_capacity(ready.len());
         if !lead && any_guided {
-            let mut wire = sync_prefill(self.core.target, &[])?
-                .ok_or(Error::Wire)?
-                .into_iter();
-            for (i, mut seq) in ready.into_iter().enumerate() {
+            let mut wire = match sync_prefill(self.core.target, &[]) {
+                Ok(Some(w)) => w.into_iter(),
+                res => {
+                    for s in ready {
+                        self.drop_prefill_slot(s.slot);
+                    }
+                    return Err(res.err().unwrap_or(Error::Wire));
+                }
+            };
+            let mut iter = ready.into_iter().enumerate();
+            while let Some((i, mut seq)) = iter.next() {
                 let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
                 let at = (tap_start, i, usize::from(tap_start == pos0));
                 let mut sampler = self.prefill_sampler(&mut seq);
                 if let Some(mut guided) = seq.d.guided.take() {
-                    let o = wire.next().ok_or(Error::Wire)?;
+                    let Some(o) = wire.next() else {
+                        self.drop_prefill_slot(seq.slot);
+                        for (_, rem) in iter {
+                            self.drop_prefill_slot(rem.slot);
+                        }
+                        for (act, ..) in ready_acts {
+                            self.drop_prefill_slot(act.slot);
+                        }
+                        return Err(Error::Wire);
+                    };
                     fnv_u32(&mut self.core.hash, o.anchor);
                     sampler.set_cursor(o.cursor);
                     sampler.saw(&[o.anchor]);
@@ -98,18 +227,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                         sampler,
                     );
                     (act.emitted, act.guided) = (o.emitted, Some(guided));
-                    if o.done {
-                        let len = act.history.len();
-                        self.free_slot(act.slot, act.history, len);
-                    } else {
-                        jobs.extend(self.activate_prefill(
-                            act,
-                            d_base,
-                            at,
-                            &raw_taps,
-                            &mut cached_host,
-                        )?);
-                    }
+                    ready_acts.push((act, d_base, at, o.done));
                 } else {
                     let anchor = if dev_greedy {
                         (ids[i], None)
@@ -122,66 +240,88 @@ impl<'a> Round<'a, DFlash<'a>> {
                         )
                     };
                     if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
-                        jobs.extend(self.activate_prefill(
-                            act,
-                            pre.d_base,
-                            at,
-                            &raw_taps,
-                            &mut cached_host,
-                        )?);
+                        ready_acts.push((act, pre.d_base, at, false));
                     }
                 }
             }
             if wire.next().is_some() {
+                for (act, ..) in ready_acts {
+                    self.drop_prefill_slot(act.slot);
+                }
                 return Err(Error::Wire);
             }
-            self.run_draft_jobs(jobs, &raw_taps, cached_host, None)?;
-            return Ok(rows.len());
-        }
-        let mut ready_acts = Vec::with_capacity(ready.len());
-        let mut wire = Vec::new();
-        for (i, mut seq) in ready.into_iter().enumerate() {
-            let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
-            let at = (tap_start, i, usize::from(tap_start == pos0));
-            let mut sampler = self.prefill_sampler(&mut seq);
-            let anchor = if dev_greedy {
-                (ids[i], None)
-            } else if let Some(g) = &seq.d.guided {
-                let next = g.next();
-                sampler.draw_lp_held(
-                    &mut logits[i * vocab..(i + 1) * vocab],
-                    Some(&next.0),
-                    &next.1,
-                    (&seq.request.stop, g.min_left()),
-                    seq.request.logprobs,
-                )
-            } else {
-                sampler.draw_lp(
-                    &mut logits[i * vocab..(i + 1) * vocab],
-                    None,
-                    &[],
-                    seq.request.logprobs,
-                )
-            };
-            if seq.d.guided.is_some() {
-                let (act, d_base, ended, out) = self.settle_guided_prefill(seq, sampler, anchor);
-                if ranked {
-                    wire.push(out);
+        } else {
+            let mut wire = Vec::new();
+            for (i, mut seq) in ready.into_iter().enumerate() {
+                let (pos0, tap_start) = (seq.pos, seq.pos.max(seq.d.d_base));
+                let at = (tap_start, i, usize::from(tap_start == pos0));
+                let mut sampler = self.prefill_sampler(&mut seq);
+                let anchor = if dev_greedy {
+                    (ids[i], None)
+                } else if let Some(g) = &seq.d.guided {
+                    let next = g.next();
+                    sampler.draw_lp_held(
+                        &mut logits[i * vocab..(i + 1) * vocab],
+                        Some(&next.0),
+                        &next.1,
+                        (&seq.request.stop, g.min_left()),
+                        seq.request.logprobs,
+                    )
+                } else {
+                    sampler.draw_lp(
+                        &mut logits[i * vocab..(i + 1) * vocab],
+                        None,
+                        &[],
+                        seq.request.logprobs,
+                    )
+                };
+                if seq.d.guided.is_some() {
+                    let (act, d_base, ended, out) =
+                        self.settle_guided_prefill(seq, sampler, anchor);
+                    if ranked {
+                        wire.push(out);
+                    }
+                    ready_acts.push((act, d_base, at, ended));
+                } else if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
+                    ready_acts.push((act, pre.d_base, at, false));
                 }
-                ready_acts.push((act, d_base, at, ended));
-            } else if let Some((act, pre)) = self.accept(seq, sampler, anchor) {
-                ready_acts.push((act, pre.d_base, at, false));
+            }
+            if any_guided
+                && ranked
+                && let Err(err) = sync_prefill(self.core.target, &wire)
+            {
+                for (act, ..) in ready_acts {
+                    self.drop_prefill_slot(act.slot);
+                }
+                return Err(err);
             }
         }
-        if any_guided && ranked {
-            let _ = sync_prefill(self.core.target, &wire)?;
+        if let Err(err) = agree_sums_u32s(self.core.target, &[self.core.hash]) {
+            for (act, ..) in ready_acts {
+                self.drop_prefill_slot(act.slot);
+            }
+            return Err(err);
         }
-        for (act, d_base, at, ended) in ready_acts {
+        let mut iter = ready_acts.into_iter();
+        while let Some((act, d_base, at, ended)) = iter.next() {
             if ended {
                 let len = act.history.len();
                 self.free_slot(act.slot, act.history, len);
             } else {
-                jobs.extend(self.activate_prefill(act, d_base, at, &raw_taps, &mut cached_host)?);
+                let slot = act.slot;
+                let res = self.activate_prefill(act, d_base, at, &raw_taps, &mut cached_host);
+                match sync_adopt(self.core.target, res) {
+                    Ok(job) => jobs.extend(job),
+                    Err(err) => {
+                        if !self.active.iter().any(|a| a.seq.slot == slot) {
+                            self.drop_prefill_slot(slot);
+                        }
+                        for (rem, ..) in iter {
+                            self.drop_prefill_slot(rem.slot);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
         self.run_draft_jobs(jobs, &raw_taps, cached_host, None)?;
@@ -279,7 +419,8 @@ impl<'a> Round<'a, DFlash<'a>> {
         let slim = self
             .core
             .suffix_room(&self.active[idx].seq, self.active.len());
-        if self.try_bypass(idx, (slim, fits), raw_taps, cached_host, (off, commit))? {
+        let byp = self.try_bypass(idx, (slim, fits), raw_taps, cached_host, (off, commit));
+        if sync_adopt(self.core.target, byp)? {
             return Ok(None);
         }
         let item = &mut self.active[idx];
@@ -292,7 +433,9 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.draft.drafter.runner_mut(),
             self.core.target.runner(),
             (off, commit, self.cfg.tap_width),
-        )?;
+        );
+        let staged = sync_adopt(self.core.target, staged)?;
+        let item = &mut self.active[idx];
         self.draft.drafter.note_stage(item.d.skip.take_stats());
         let Some((d_old, use_pending)) = staged else {
             if fits && avail > 0 && crate::is_lead(&*self.core.target) {
@@ -328,17 +471,20 @@ impl<'a> Round<'a, DFlash<'a>> {
         let item = &mut self.active[idx];
         item.d.skip.state.step(SkipEvent::Hold);
         if !self.core.draft_off && fits && commit > 0 {
-            item.d.skip.staged.push_slice(
+            let staged = item.d.skip.staged.push_slice(
                 self.draft.drafter.runner_mut(),
                 self.core.target.runner(),
                 raw_taps,
                 cached_host,
                 (off, commit, self.cfg.tap_width),
-            )?;
+            );
+            sync_adopt(self.core.target, staged.map_err(Error::from))?;
+            let item = &mut self.active[idx];
             self.draft.drafter.note_stage(item.d.skip.take_stats());
         } else {
             item.d.skip.staged.release(self.draft.drafter.runner_mut());
         }
+        let item = &mut self.active[idx];
         item.seq.drafts.clear();
         item.d.last_lp = None;
         Ok(())
@@ -359,7 +505,9 @@ impl<'a> Round<'a, DFlash<'a>> {
         let s = &self.active[i].seq;
         let (slot, old_start, old_anchor) = (s.slot, s.start, s.anchor);
         self.ensure_pages(&rows)?;
-        let taps = self.core.target.step_taps_only(&rows)?;
+        let taps = self.core.target.step_taps_only(&rows);
+        let mut taps = sync_adopt(self.core.target, taps)?;
+        agree_taps(self.core.target, &mut taps, self.cfg.tap_width)?;
         let item = &mut self.active[i];
         let chunk = item.seq.guided.as_mut().expect("queue").drain_front(take_n);
         (item.seq.start, item.seq.anchor) = (old_start + take_n, chunk[take_n - 1]);
@@ -473,6 +621,10 @@ impl<'a> Round<'a, DFlash<'a>> {
 
     /// Runs verify and draft for batches with guided slots.
     pub(super) fn verify_and_draft_guided(&mut self) -> Result<(), Error> {
+        agree_slot_drafts(
+            self.core.target,
+            self.active.iter().map(|s| s.seq.draft_spec()),
+        )?;
         let max_ctx = self.core.max_ctx;
         let ring_cap = self
             .core
@@ -499,6 +651,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let peek = self.exact_reuse() || ((self.core.target.stateful() || bounded) && any_spec);
         let t0 = Instant::now();
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
+        agree_taps(self.core.target, &mut run.raw_taps, self.cfg.tap_width)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
         let rule = KeepRule::taken(ranked);
         let settled = settle_batch(
@@ -530,6 +683,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             );
             item.d.peak_rows = item.d.peak_rows.max(old_start + 1 + k);
             let slot = item.seq.slot;
+            agree_sums_u32s(self.core.target, &[self.core.hash, u32::from(fin)])?;
             if fin {
                 finished[i] = true;
                 continue;
@@ -574,7 +728,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             started: t0,
             verify_ms,
             jobs,
-            taps: &run.raw_taps,
+            taps: &mut run.raw_taps,
             host: cached_host,
             finished: &finished,
         })

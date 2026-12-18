@@ -307,16 +307,22 @@ impl Engine {
 
     /// Agrees across ranks on owned-attention variant and row threshold.
     pub(crate) fn sync_owned_attn(&mut self) -> Result<(), Error> {
+        self.sync_owned_attn_inner()
+            .inspect_err(|_| self.control_broken = true)
+    }
+
+    fn sync_owned_attn_inner(&mut self) -> Result<(), Error> {
         let Some((owned_fb, split_fb, pending, host_need)) = self.owned_sync.take() else {
             return Ok(());
         };
-        if self.control.is_none() {
+        self.check_control()?;
+        let Some(control) = self.control.as_mut() else {
             return Ok(());
-        }
+        };
         let min = self.owned.as_ref().map_or(0, |(_, m)| *m);
         let host = sizer::host_id();
         let msg = sizer::encode_owned_vote(self.used_attn, min, host, host_need);
-        let votes = self.exchange(&msg)?;
+        let votes = exchange_or_abort(&mut **control, &msg)?;
         let (mut all_attn, agreed_min, any_shared, fit) = sizer::merge_owned_votes(&votes, host);
         if all_attn && any_shared {
             all_attn = self.all_ok(fit)?;
@@ -378,4 +384,19 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// Exchanges `part`, sending `[0]` on `Fit` so peers abort.
+pub(crate) fn exchange_or_abort(
+    control: &mut dyn tessera_engine_comm::Transport,
+    part: &[u8],
+) -> Result<Vec<Vec<u8>>, Error> {
+    let res = control.exchange(part);
+    if matches!(res, Err(tessera_engine_comm::Error::Fit(_))) {
+        let _ = control.exchange(&[0]);
+    }
+    let parts = res.map_err(tessera_run::Error::from)?;
+    (!parts.iter().any(|p| p.as_slice() == [0]))
+        .then_some(parts)
+        .ok_or(Error::Wire)
 }

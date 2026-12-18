@@ -957,14 +957,19 @@ impl DFlashState {
         timing.sync_rank(target, &mut self.spec, self.rounds)?;
         let verified = SkipEvent::Verified(&self.spec, next_avail, spec_n, spec_acc);
         self.skip.step(verified);
-        match (fits, block_taps) {
-            (true, Ok(taps)) => {
-                self.taps
-                    .push_commit(stage, target.runner(), taps, commit, width)?
+        let push = match (fits, block_taps) {
+            (true, Ok(taps)) => self
+                .taps
+                .push_commit(stage, target.runner(), taps, commit, width),
+            (true, Err(d_end)) => {
+                self.taps.finish_flush(stage, d_end);
+                Ok(())
             }
-            (true, Err(d_end)) => self.taps.finish_flush(stage, d_end),
-            (false, _) => self.taps.clear(stage),
-        }
-        Ok(())
+            (false, _) => {
+                self.taps.clear(stage);
+                Ok(())
+            }
+        };
+        crate::follow::agree_target_prep(target, push)
     }
 }
