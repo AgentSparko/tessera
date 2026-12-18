@@ -255,16 +255,22 @@ fn dir_scheme(dir: &Path) -> Scheme {
 }
 
 fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
-    let quant = Quant::new(shards, scheme);
-    if quant.recipes.is_empty() {
-        return Ok(Box::new(quant.shards));
+    let q = Quant::new(shards, scheme);
+    if q.recipes.is_empty() {
+        return Ok(Box::new(q.shards));
     }
-    Ok(Box::new(quant))
+    Ok(Box::new(q))
 }
 
 /// Wraps `shards` in `Quant` when quantized or fused tensors exist.
-pub fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
+pub(crate) fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
     wrap_with(shards, dir_scheme(dir))
+}
+
+/// Builds a virtual-only `Quant` overlay and hidden raw names.
+pub fn overlay(dir: &Path, shards: Shards) -> Option<(Box<dyn Offer>, HashSet<String>)> {
+    let (q, hidden) = Quant::build(shards, dir_scheme(dir), true);
+    (!q.recipes.is_empty()).then(|| (Box::new(q) as _, hidden))
 }
 
 /// Wraps one safetensors `file` when quantized or fused tensors exist.
@@ -292,6 +298,10 @@ fn row_range(
 impl Quant {
     /// Builds a tensor-pairing adapter over `shards` for `scheme`.
     pub fn new(shards: Shards, scheme: Scheme) -> Self {
+        Self::build(shards, scheme, false).0
+    }
+
+    fn build(shards: Shards, scheme: Scheme, overlay_only: bool) -> (Self, HashSet<String>) {
         let raw = shards.slices();
         let idx = RawIndex::new(&shards, &raw);
         let mut consumed = HashSet::new();
@@ -307,9 +317,7 @@ impl Quant {
             if recipes.contains_key(&logical) {
                 continue;
             }
-            for u in used {
-                consumed.insert(u);
-            }
+            consumed.extend(used);
             add_split(&idx, &s.name, &recipe, &mut recipes, &mut virtual_slices);
             let slice = Slice::new(logical.clone(), recipe.shape().to_vec(), recipe.stored());
             virtual_slices.push(slice);
@@ -325,7 +333,9 @@ impl Quant {
                 weight: s.name.clone(),
                 split: Split::Whole,
             };
-            add_split(&idx, &s.name, &plain, &mut recipes, &mut virtual_slices);
+            if add_split(&idx, &s.name, &plain, &mut recipes, &mut virtual_slices) && overlay_only {
+                consumed.insert(s.name.clone());
+            }
             if bare_expert(&s.name, s.shape.len()) {
                 let logical = format!("{}.weight", s.name);
                 if !idx.has(&logical) && !recipes.contains_key(&logical) {
@@ -342,16 +352,22 @@ impl Quant {
                 }
             }
         }
-        let mut slices: Vec<Slice> = raw
-            .into_iter()
-            .filter(|s| !consumed.contains(&s.name))
-            .collect();
-        slices.extend(virtual_slices);
-        Self {
-            shards,
-            slices,
-            recipes,
-        }
+        let slices = if overlay_only {
+            virtual_slices
+        } else {
+            raw.into_iter()
+                .filter(|s| !consumed.contains(&s.name))
+                .chain(virtual_slices)
+                .collect()
+        };
+        (
+            Self {
+                shards,
+                slices,
+                recipes,
+            },
+            consumed,
+        )
     }
 
     /// `len` bytes of `name` from byte `at`.

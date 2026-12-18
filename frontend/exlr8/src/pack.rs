@@ -2,11 +2,12 @@
 
 use crate::format::coded;
 use crate::overlay::View;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tessera_checkpoint::{Error, File, Shards};
-use tessera_checkpoint::{Offer, e4m3_lut, for_row_strips, narrow};
+use tessera_checkpoint::{Error, File, Offer, OfferOverlay, Shards, Slice, Stored};
+use tessera_checkpoint::{e4m3_lut, for_row_strips, narrow};
 use tessera_engine::{Reads, trellis};
 
 /// Packs rows `first..first + count` of block scales and codes.
@@ -208,48 +209,56 @@ pub(crate) fn open_local(dir: &Path, missing: &[&str], reads: Reads) -> Vec<(Str
     out.into_inner().expect("open_local")
 }
 
-/// Wraps standalone `exlr8-mtp.safetensors` through `Quant` for fused 3D experts.
-fn wrap_exlr8_mtp(
-    dir: &Path,
-    overrides: &[String],
-    base: Box<dyn Offer>,
-    reads: Reads,
-) -> Result<Box<dyn Offer>, Error> {
-    let needs_quant_split = base.slices().iter().any(|s| {
-        s.name.starts_with("mtp.")
-            && (s.name.ends_with(".gate_up_proj")
-                || s.name.ends_with(".gate_up_proj.weight")
-                || (s.shape.len() == 3
-                    && !s.name.ends_with(".weight")
-                    && s.name.ends_with("_proj")))
-    });
-    if !needs_quant_split {
-        return Ok(base);
+const RAW_SUF: [&str; 5] = [".weight", ".weight_packed", "_blocks", ".qs", ".q8"];
+const SC_A: [&str; 4] = [".scale", ".scales", "_scale", "_scales"];
+const SC_B: [&str; 3] = ["_scale_inv", "_scale_2", ".sc"];
+
+fn needs_quant(s: &Slice) -> bool {
+    let n = s.name.as_str();
+    (n.starts_with("mtp.")
+        && (n.ends_with(".gate_up_proj")
+            || n.ends_with(".gate_up_proj.weight")
+            || (s.shape.len() == 3 && !n.ends_with(".weight") && n.ends_with("_proj"))))
+        || (s.stored == Stored::Other && RAW_SUF.iter().any(|suf| n.ends_with(suf)))
+}
+
+/// Whether a shard holds quantizable weights or companion scale tensors.
+fn quant_shard(prefix: &str, f: &File) -> bool {
+    f.slices().into_iter().any(|mut s| {
+        if !prefix.is_empty() {
+            s.name = format!("{prefix}{}", s.name);
+        }
+        needs_quant(&s) || SC_A.iter().chain(&SC_B).any(|suf| s.name.ends_with(suf))
+    })
+}
+
+/// Wraps raw quantized or fused-3D EXLR8 shards through `Quant`.
+fn wrap_exlr8_quant(dir: &Path, release: crate::Release) -> Result<Box<dyn Offer>, Error> {
+    if !release.slices().iter().any(needs_quant) {
+        return Ok(Box::new(release));
     }
-    let stem = crate::shard::resolve_dense_in(overrides, "dense/exlr8-mtp", |f| {
-        dir.join(format!("{f}.safetensors")).is_file()
-    });
-    let mtp_path = [
-        format!("{stem}.safetensors"),
-        "exlr8-mtp.safetensors".into(),
-    ]
-    .into_iter()
-    .map(|rel| dir.join(rel))
-    .find(|p| p.is_file());
-    let Some(mtp_path) = mtp_path else {
-        return Ok(base);
+    let (mut files, mut overrides) = (Vec::new(), HashMap::new());
+    {
+        let (shards, opened) = (release.shards(), release.files.lock().expect("exlr8 files"));
+        for s in shards.into_iter().filter(|s| s.renames.is_empty()) {
+            let Some(f) = opened.get(&s.file).filter(|f| quant_shard(&s.prefix, f)) else {
+                continue;
+            };
+            if let Some(ov) = &release.overlay {
+                ov.shard_overrides(&s.file, &s.prefix, f, &mut overrides)?;
+            }
+            files.push((s.prefix, Arc::clone(f)));
+        }
+    }
+    let shards = Shards::from_prefixed(files, overrides);
+    let Some((q, hidden)) = tessera_checkpoint::quant_overlay(dir, shards) else {
+        return Ok(Box::new(release));
     };
-    let file = File::open_with(&mtp_path, reads)?;
-    let mtp = tessera_checkpoint::wrap_quant(dir, Shards::from_files(vec![file]))?;
-    Ok(Box::new(tessera_checkpoint::OfferOverlay::with_filter(
-        mtp,
-        base,
-        |name, mtp_names| {
-            name.starts_with("mtp.")
-                && (name.ends_with(".gate_up_proj")
-                    || name.ends_with(".gate_up_proj.weight")
-                    || mtp_names.contains(&format!("{name}.weight")))
-        },
+    let drop = move |n: &str, _: &HashSet<String>| hidden.contains(n);
+    Ok(Box::new(OfferOverlay::with_filter(
+        q,
+        Box::new(release),
+        drop,
     )))
 }
 
@@ -271,7 +280,7 @@ pub fn open_with_vocab(
     }
     let reads = tessera_frontend_settings::current_reads();
     let release = crate::release::open_with_vocab(path, manifest, Some(vocab), reads)?;
-    wrap_release(path, release, reads)
+    wrap_exlr8_quant(path, release)
 }
 
 /// Opens release `path` with routed experts at width `width`.
@@ -283,21 +292,12 @@ pub fn open_width(
 ) -> Result<Box<dyn Offer>, Error> {
     let reads = tessera_frontend_settings::current_reads();
     let release = crate::release::open_with_vocab(path, manifest, vocab, reads)?;
-    wrap_release(path, release.width(width), reads)
-}
-
-fn wrap_release(
-    path: &Path,
-    release: crate::Release,
-    reads: Reads,
-) -> Result<Box<dyn Offer>, Error> {
-    let overrides = release.dense_overrides().to_vec();
-    wrap_exlr8_mtp(path, &overrides, Box::new(release), reads)
+    wrap_exlr8_quant(path, release.width(width))
 }
 
 fn open_exlr8(path: &Path, manifest: Option<&str>, reads: Reads) -> tessera_checkpoint::Opened {
     (!path.is_file() && crate::is_release(path))
-        .then(|| wrap_release(path, crate::open_with(path, manifest, reads)?, reads))
+        .then(|| wrap_exlr8_quant(path, crate::open_with(path, manifest, reads)?))
 }
 
 tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);

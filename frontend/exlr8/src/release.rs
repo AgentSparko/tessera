@@ -27,7 +27,7 @@ enum Layout {
 pub struct Release {
     /// A directory, or a URL prefix ending in `/`.
     at: Where,
-    files: Mutex<HashMap<String, Arc<File>>>,
+    pub(crate) files: Mutex<HashMap<String, Arc<File>>>,
     /// Cached slice inventory and scan notes across all shards.
     slices: Mutex<Option<(Vec<Slice>, Vec<String>)>>,
     /// Release layout: `dense/` single-group or multi-group.
@@ -37,7 +37,7 @@ pub struct Release {
     /// Disk read mode for local shard files.
     reads: Reads,
     /// Optional overlay tensor overrides from a safetensors manifest.
-    overlay: Option<Overlay>,
+    pub(crate) overlay: Option<Overlay>,
 }
 
 enum Where {
@@ -739,7 +739,7 @@ impl Release {
     }
 
     /// Every shard, and how its names become HF names.
-    fn shards(&self) -> Vec<Shard> {
+    pub(crate) fn shards(&self) -> Vec<Shard> {
         let d = match &self.layout {
             Layout::Groups(g) => {
                 return g.shards(|file| self.exists(file));

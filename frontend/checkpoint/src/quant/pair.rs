@@ -403,9 +403,9 @@ pub(crate) fn add_split(
     recipe: &Recipe,
     recipes: &mut HashMap<String, Recipe>,
     virtual_slices: &mut Vec<Slice>,
-) {
+) -> bool {
     let Some((gate, up)) = fused_names(raw_name) else {
-        return;
+        return false;
     };
     let shape = recipe.shape();
     if shape.len() < 2
@@ -414,11 +414,11 @@ pub(crate) fn add_split(
         || recipes.contains_key(&gate)
         || recipes.contains_key(&up)
     {
-        return;
+        return false;
     }
     let row_axis = shape.len() - 2;
     if !shape[row_axis].is_multiple_of(2) {
-        return;
+        return false;
     }
     let mut half = shape.to_vec();
     half[row_axis] /= 2;
@@ -427,4 +427,5 @@ pub(crate) fn add_split(
         virtual_slices.push(Slice::new(name.clone(), half.clone(), sub.stored()));
         recipes.insert(name, sub);
     }
+    true
 }

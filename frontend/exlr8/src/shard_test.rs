@@ -153,16 +153,15 @@ fn release_with(tag: &str, tensors: &[Tensor]) -> Scratch {
 
 #[test]
 fn trellis_shape_noted() {
-    let d = release_with(
-        "exlr8-bad-trellis",
-        &[
-            ("t.record", "I64", vec![8], trellis_record(2)),
-            ("t.trellis", "U8", vec![1, 16], vec![0; 16]),
-            ("t.suh", "F16", vec![0], Vec::new()),
-            ("t.svh", "F16", vec![1], halves(&[1.0])),
-        ],
-    );
-    let notes = opened(&d).notes().join("\n");
+    let ts = [
+        ("t.record", "I64", vec![8], trellis_record(2)),
+        ("t.trellis", "U8", vec![1, 16], vec![0; 16]),
+        ("t.suh", "F16", vec![0], Vec::new()),
+        ("t.svh", "F16", vec![1], halves(&[1.0])),
+    ];
+    let notes = opened(&release_with("exlr8-bad-trellis", &ts))
+        .notes()
+        .join("\n");
     assert!(
         notes.contains("t.trellis [1, 16] does not fit a [1, 0] matrix"),
         "{notes}"
@@ -171,15 +170,14 @@ fn trellis_shape_noted() {
 
 #[test]
 fn short_fp8_scale_errs() {
-    let d = release_with(
-        "exlr8-short-scale",
-        &[
-            ("r.record", "I64", vec![8], record(5, 2, 4, 1)),
-            ("r.fp8", "U8", vec![2, 4], vec![0x38; 8]),
-            f32t("r.scale", &[1.0]),
-        ],
-    );
-    let err = opened(&d).floats("model.r.weight").unwrap_err();
+    let ts = [
+        ("r.record", "I64", vec![8], record(5, 2, 4, 1)),
+        ("r.fp8", "U8", vec![2, 4], vec![0x38; 8]),
+        f32t("r.scale", &[1.0]),
+    ];
+    let err = opened(&release_with("exlr8-short-scale", &ts))
+        .floats("model.r.weight")
+        .unwrap_err();
     assert!(
         err.to_string()
             .contains("8 fp8 codes and 1 scales do not fit [2, 4]"),
@@ -215,20 +213,16 @@ fn dense_shard_noted() {
 
 #[test]
 fn rows_past_end_err() {
-    let d = release_with(
-        "exlr8-rows-past-end",
-        &[
-            ("b.record", "I64", vec![8], record(4, 2, 128, 0)),
-            ("b.fp8", "U8", vec![2, 128], vec![0x38; 256]),
-            ("b.scale", "F32", vec![1, 1], floats(&[1.0])),
-        ],
-    );
-    let r = opened(&d);
+    let ts = [
+        ("b.record", "I64", vec![8], record(4, 2, 128, 0)),
+        ("b.fp8", "U8", vec![2, 128], vec![0x38; 256]),
+        ("b.scale", "F32", vec![1, 1], floats(&[1.0])),
+    ];
+    let r = opened(&release_with("exlr8-rows-past-end", &ts));
     assert_eq!(r.packed("model.b.weight", Some((1, 1))).unwrap().len(), 256);
-    let err = r.packed("model.b.weight", Some((1, 2))).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("rows 1..+2 of 128 past 256 elements"),
-        "{err}"
-    );
+    let err = r
+        .packed("model.b.weight", Some((1, 2)))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rows 1..+2 of 128 past 256 elements"), "{err}");
 }

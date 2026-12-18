@@ -2,7 +2,7 @@
 
 use crate::offer::{self, Offer, Slice, Stored};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -488,8 +488,13 @@ impl Offer for File {
     }
 }
 
+pub type ShardOverrides = HashMap<String, (Arc<File>, String)>;
+
 /// One safetensors file, or a split one's shards.
-pub struct Shards(Vec<File>);
+pub struct Shards {
+    files: Vec<(String, Arc<File>)>,
+    overrides: ShardOverrides,
+}
 
 impl Shards {
     /// Every `.safetensors` file in `dir`, in name order.
@@ -507,40 +512,56 @@ impl Shards {
         if paths.is_empty() {
             return Err(Error::Missing(format!("{}/*.safetensors", dir.display())));
         }
-        Ok(Self(
-            paths
-                .iter()
-                .map(|p| File::open_with(p, reads))
-                .collect::<Result<_, _>>()?,
-        ))
+        let files = paths.iter().map(|p| File::open_with(p, reads));
+        Ok(Self::from_files(files.collect::<Result<_, _>>()?))
     }
 
-    /// The file holding `name`.
-    fn holding(&self, name: &str) -> Result<&File, Error> {
-        let found = self.0.iter().find(|f| f.shape(name).is_some());
-        found.ok_or_else(|| Error::Missing(name.into()))
+    /// The file holding `name`, and its local key.
+    fn holding<'a, 's: 'a>(&'s self, name: &'a str) -> Result<(&'s File, &'a str), Error> {
+        if let Some((f, key)) = self.overrides.get(name) {
+            return Ok((f.as_ref(), key.as_str()));
+        }
+        let find = |(p, f): &'s (String, Arc<File>)| {
+            let local = name.strip_prefix(p.as_str())?;
+            f.shape(local).map(|_| (f.as_ref(), local))
+        };
+        self.files
+            .iter()
+            .find_map(find)
+            .ok_or_else(|| Error::Missing(name.into()))
     }
 
     pub fn from_files(files: Vec<File>) -> Self {
-        Self(files)
+        let f = files
+            .into_iter()
+            .map(|f| (String::new(), Arc::new(f)))
+            .collect();
+        Self {
+            files: f,
+            overrides: HashMap::new(),
+        }
+    }
+
+    pub fn from_prefixed(files: Vec<(String, Arc<File>)>, overrides: ShardOverrides) -> Self {
+        Self { files, overrides }
     }
 
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
-        self.holding(name).ok()?.shape(name)
+        self.holding(name).ok().and_then(|(f, l)| f.shape(l))
     }
 
     pub fn dtype(&self, name: &str) -> Option<&str> {
-        self.holding(name).ok()?.dtype(name)
+        self.holding(name).ok().and_then(|(f, l)| f.dtype(l))
     }
 
     /// A `__metadata__` value from the file holding `name`.
     pub fn meta(&self, name: &str, key: &str) -> Option<&str> {
-        self.holding(name).ok()?.meta(key)
+        self.holding(name).ok().and_then(|(f, _)| f.meta(key))
     }
 
     /// Disk path, file byte offset and byte length of `name`.
     pub fn location(&self, name: &str) -> Option<(&Path, u64, u64)> {
-        self.holding(name).ok()?.location(name)
+        self.holding(name).ok().and_then(|(f, l)| f.location(l))
     }
 
     pub(crate) fn bytes_at(
@@ -549,21 +570,32 @@ impl Shards {
         from: u64,
         len: Option<u64>,
     ) -> Result<Vec<u8>, Error> {
-        self.holding(name)?.bytes_at(name, from, len)
+        let (f, local) = self.holding(name)?;
+        f.bytes_at(local, from, len)
     }
 }
 
 macro_rules! fwd_shard {
     ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {$(
         fn $fn(&self, name: &str $(, $arg: $ty)*) -> $ret {
-            Offer::$fn(self.holding(name)?, name $(, $arg)*)
+            let (f, local) = self.holding(name)?;
+            Offer::$fn(f, local $(, $arg)*)
         }
     )+};
 }
 
 impl Offer for Shards {
     fn slices(&self) -> Vec<Slice> {
-        self.0.iter().flat_map(Offer::slices).collect()
+        let mut out = Vec::new();
+        for (p, f) in &self.files {
+            for mut s in f.slices() {
+                if !p.is_empty() {
+                    s.name = format!("{p}{}", s.name);
+                }
+                out.push(s);
+            }
+        }
+        out
     }
 
     fwd_shard! {
@@ -576,25 +608,25 @@ impl Offer for Shards {
     }
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
-        self.holding(name).ok()?.filed(name)
+        self.holding(name).ok().and_then(|(f, l)| f.filed(l))
     }
 
     fn raw_span(&self, name: &str) -> Result<Option<crate::RawSpan>, Error> {
         match self.holding(name) {
-            Ok(file) => file.raw_span(name),
+            Ok((file, local)) => file.raw_span(local),
             Err(_) => Ok(None),
         }
     }
 
     fn origin(&self) -> Option<String> {
-        let first = self.0.first()?;
-        if self.0.len() == 1 {
+        let (_, first) = self.files.first()?;
+        if self.files.len() == 1 {
             return first.origin();
         }
         match &first.backing {
             Backing::Disk(disk) => {
                 let dir = disk.path().parent().unwrap_or(disk.path());
-                Some(format!("{} ({} shards)", dir.display(), self.0.len()))
+                Some(format!("{} ({} shards)", dir.display(), self.files.len()))
             }
             Backing::Web(url) => Some(url.clone()),
             Backing::Memory(_) => None,
@@ -602,7 +634,7 @@ impl Offer for Shards {
     }
 
     fn max_readers(&self) -> usize {
-        self.0.first().map_or(1, File::max_readers)
+        self.files.first().map_or(1, |(_, f)| f.max_readers())
     }
 }
 

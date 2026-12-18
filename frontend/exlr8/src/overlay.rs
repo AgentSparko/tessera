@@ -487,6 +487,29 @@ impl Overlay {
         Ok(())
     }
 
+    /// Populates `out` with resolved overrides for `shard`.
+    pub(crate) fn shard_overrides(
+        &self,
+        shard: &str,
+        prefix: &str,
+        base: &File,
+        out: &mut tessera_checkpoint::ShardOverrides,
+    ) -> Result<(), Error> {
+        let comp = self.composed.get(shard);
+        for (local, full) in self.shards.get(shard).into_iter().flatten() {
+            let target = match comp.filter(|c| c.shape(local).is_some()) {
+                Some(c) => (Arc::clone(c), local.clone()),
+                None => {
+                    self.ensure_base(shard, base, local, full)?;
+                    self.ensure_finite(full)?;
+                    (Arc::clone(&self.file), full.clone())
+                }
+            };
+            out.insert(format!("{prefix}{local}"), target);
+        }
+        Ok(())
+    }
+
     /// Validates all overrides targeting `shard` against `base`.
     pub(crate) fn check_shard(
         &self,
