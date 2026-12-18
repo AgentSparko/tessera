@@ -426,11 +426,10 @@ fn own_args<'a>(
     r: usize,
 ) -> Vec<Cow<'a, Tensor>> {
     let ty = |a: &NodeId| &g.node(*a).ty;
-    let owned = n
-        .args
-        .iter()
-        .find(|a| ty(a).placement == Placement::Owned { axis: 0 });
-    let lead = owned.map(|a| (&ty(a).shape.0[0], n.args.iter().position(|b| b == a)));
+    let own = n.args.iter().find_map(|a| match ty(a).placement {
+        Placement::Owned { axis } => Some((ty(a), axis as usize)),
+        _ => None,
+    });
     let mut out = Vec::with_capacity(args.len());
     for (at, (a, t)) in n.args.iter().zip(args).enumerate() {
         if at == 0 && n.op == Op::Matmul && n.args.len() >= 2 {
@@ -440,15 +439,13 @@ fn own_args<'a>(
                 continue;
             }
         }
-        let whole = ty(a).placement == Placement::Replicated;
-        let shared = lead.filter(|(rows, _)| whole && ty(a).shape.0.first() == Some(*rows));
-        out.push(match shared {
-            Some((_, Some(own))) if own != at => {
-                let (first, count) = parts.rows(t.shape[0], r);
-                Cow::Owned(slice(t, 0, first, count))
-            }
-            _ => Cow::Borrowed(t),
+        let ok = own.is_some_and(|(o, ax)| {
+            (ax == 0 || (matches!(n.op, Op::Row(_)) && o.rank() == ty(a).rank() + ax))
+                && ty(a).placement == Placement::Replicated
+                && ty(a).shape.0.first() == Some(&o.shape.0[ax])
         });
+        let range = ok.then(|| parts.rows(t.shape[0], r));
+        out.push(range.map_or(Cow::Borrowed(t), |(f, c)| Cow::Owned(slice(t, 0, f, c))));
     }
     out
 }

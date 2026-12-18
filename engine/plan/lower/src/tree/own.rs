@@ -216,17 +216,19 @@ pub(crate) fn slice_owned_args(
     if tree.parts.ranks() <= 1 {
         return;
     }
-    let owned = n
-        .args
-        .iter()
-        .find(|a| g.node(**a).ty.placement == Placement::Owned { axis: 0 });
-    let Some(owned) = owned else {
+    let owned = n.args.iter().find_map(|a| match g.node(*a).ty.placement {
+        Placement::Owned { axis } => Some((&g.node(*a).ty, axis as usize)),
+        _ => None,
+    });
+    let Some((own_ty, axis)) = owned else {
         return;
     };
-    let lead = &g.node(*owned).ty.shape.0[0];
+    let lead = &own_ty.shape.0[axis];
     for (a, slot) in n.args.iter().zip(args.iter_mut()) {
         let ty = &g.node(*a).ty;
-        if ty.placement == Placement::Replicated && ty.shape.0.first() == Some(lead) {
+        let aligned =
+            axis == 0 || (matches!(n.op, Op::Row(_)) && own_ty.rank() == ty.rank() + axis);
+        if aligned && ty.placement == Placement::Replicated && ty.shape.0.first() == Some(lead) {
             *slot = slice_axis0(tree, *slot, sliced);
         }
     }

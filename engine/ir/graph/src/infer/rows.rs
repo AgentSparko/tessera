@@ -429,7 +429,7 @@ fn combine(
         (Owned { axis: 0 }, Owned { axis: 0 }) | (Replicated, Owned { axis: 0 }) if lead == 0 => {
             Ok(Owned { axis: 0 })
         }
-        (Owned { axis }, Replicated) if (axis as usize) < lead => Ok(Owned { axis }),
+        (Owned { axis }, Replicated) if (axis as usize) <= lead => Ok(Owned { axis }),
         (Owned { axis: a }, Owned { axis: b }) if b + lead as u32 == a => Ok(Owned { axis: a }),
         (_, Owned { .. }) | (Owned { .. }, _) => Err(clash()),
         (

@@ -558,7 +558,9 @@ fn is_sparse_index(tree: &Tree, mut t: T) -> bool {
         match &tree.node(t).term {
             Term::Op(Op::SparseIndex(_)) => return true,
             Term::Stage(Stage::GatherRows) => t = tree.node(t).args[0],
-            Term::Op(Op::View(View::Slice { start, .. })) if *start == DimExpr::Const(0) => {
+            Term::Op(Op::View(View::Slice { axis, start, .. }))
+                if *axis == 0 || *start == DimExpr::Const(0) =>
+            {
                 t = tree.node(t).args[0];
             }
             _ => return false,

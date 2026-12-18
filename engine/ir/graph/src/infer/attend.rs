@@ -659,6 +659,7 @@ pub(crate) fn dual_attend(
     )?;
     let want_sinks = match q.placement {
         Placement::Replicated => Placement::Replicated,
+        Placement::Owned { axis: 0 } if d.ragged => Placement::Replicated,
         Placement::Split { axis, groups } if axis == head_ax as u32 => {
             Placement::Split { axis: 0, groups }
         }

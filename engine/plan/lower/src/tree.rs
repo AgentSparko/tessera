@@ -424,7 +424,11 @@ impl<'a> Tree<'a> {
             let args: Result<Vec<T>, Error> =
                 (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
             let mut args = args?;
-            if !matches!(&n.op, Op::Row(_)) {
+            if !matches!(&n.op, Op::Row(_))
+                || n.args.first().is_some_and(
+                    |a| matches!(g.node(*a).ty.placement, Placement::Owned { axis } if axis > 0),
+                )
+            {
                 own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
             }
             own::slice_matmul_k(&mut tree, g, n, &mut args);

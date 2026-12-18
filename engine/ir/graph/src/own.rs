@@ -94,6 +94,7 @@ fn attn_own(g: &Graph, r: &Region) -> AttnOwn {
                 tree |= a.tree;
                 has_attend = true;
             }
+            Op::DualAttend(d) if d.ragged => has_attend = true,
             Op::Compact(_) => return AttnOwn::None,
             Op::Append(k) => {
                 if g.kept[*k as usize].placement != Placement::Replicated {
