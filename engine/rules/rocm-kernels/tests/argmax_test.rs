@@ -1,15 +1,18 @@
-//! Selection and ROCm GPU parity tests for `rocm_argmax` and `rocm_lmhead_argmax`.
+//! Selection and ROCm GPU parity tests for top-k kernels.
 
 use tessera_device::module_text;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{self, Hidden, Rows, TopK, Vocab};
-use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Port, Role, TensorType};
+use tessera_graph::DimName::{self, Experts, Hidden, Rows, TopK, Vocab};
+use tessera_graph::{Act, DType, Dim, EntryKind, Graph, Op, PathSeg, Port, Role, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_kernels as _;
-use tessera_lower::form::{BF16_FORM, Pins};
+use tessera_kernels::batched::Batched;
+use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::module::module;
-use tessera_lower::{Device, Kernel, KernelRef, Launch, Limits, Settings, Source, Step, lower};
+use tessera_lower::{
+    Device, Draft, Kernel, KernelRef, Launch, Limits, Rule, Settings, Source, Step, T, Term, Tree,
+    lower,
+};
 use tessera_rocm_kernels as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
@@ -276,4 +279,139 @@ fn stale_cost_apart() {
     assert_ne!(price(&fa, &a), want, "f32 and bf16 logits price apart");
     price(&warm, &a);
     assert_eq!(price(&warm, &b), want, "a's price under b's key");
+}
+
+// Give the planner a standalone matmul for absorbed roots.
+static MATMUL: Rule = Rule {
+    name: "test_matmul",
+    module: module_path!(),
+    propose: &(router_matmul as tessera_lower::rule::ProposeFn),
+};
+
+fn router_matmul(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    let n = tree.node(at);
+    if n.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let len = tree.elements(at);
+    let mm = Batched {
+        len,
+        n: len,
+        k: tree.elements(n.args[0]),
+        x_rows: 1,
+        batches: 1,
+    };
+    Some(vec![Draft::new(mm, n.args.clone(), len)])
+}
+
+fn sigmoid_router(logit_bias: bool, dtype: DType) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Rows, 1),
+        Dim::fixed(Experts, 512),
+        Dim::fixed(Hidden, 3072),
+        Dim::fixed(TopK, 10),
+    ]);
+    let weight = m.weight(
+        &[PathSeg::Field("weight".into())],
+        TensorType::new([Experts, Hidden], dtype),
+    );
+    let bias = m.weight(
+        &[PathSeg::Field("bias".into())],
+        TensorType::new([Experts], dtype),
+    );
+    let [x] = m.entry(
+        EntryKind::Step,
+        [Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], dtype),
+        }],
+    );
+    let logits = x.matmul_rows(&weight);
+    let scores = logits.act(Act::Sigmoid);
+    let keys = if logit_bias { &logits } else { &scores };
+    let ids = keys.add(&bias).top_k(TopK);
+    let gates = scores.take(&ids).unit_sum().scale(3.16);
+    m.finish([(Role::Logits, &gates), (Role::Positions, &ids)])
+}
+
+#[test]
+fn sigmoid_selection() {
+    for (arch, fused) in [("gfx1151", true), ("gfx942", false)] {
+        let device = Device::default().on(Platform::preset("rocm", arch).unwrap());
+        for form in [BF16_FORM, F32_FORM] {
+            let pins = Pins::all(form).activations(form).outputs(form);
+            let dev = device.clone().adding(&MATMUL).pinned(pins);
+            for logit in [false, true] {
+                let plan = lower(&sigmoid_router(logit, form.dtype()), 0, &[], &dev).unwrap();
+                let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+                assert_eq!(
+                    names.contains(&"rocm_route_gemv"),
+                    fused,
+                    "{arch} {names:?}"
+                );
+                if fused {
+                    assert_eq!(names.len(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sigmoid_parity() {
+    let Some(settings) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Rocm)) else {
+        return;
+    };
+    let dev = Device::guess(&settings);
+    if dev.platform.limits.lanes != 32 {
+        return;
+    }
+
+    let mut w = vec![0.0; 512 * 3072];
+    for (i, value) in [(510, 1.0), (511, -1.0)] {
+        w[i * 3072 + 1024..(i + 1) * 3072].fill(value / 2048.0);
+    }
+    let weights = Tensor::f32(vec![512, 3072], w);
+    let mut bias = vec![0.0; 512];
+    bias[511] = 1.5;
+    let bias = Tensor::f32(vec![512], bias);
+    for (form, wf) in [
+        (F32_FORM, BF16_FORM),
+        (BF16_FORM, BF16_FORM),
+        (F32_FORM, F32_FORM),
+        (BF16_FORM, F32_FORM),
+    ] {
+        let x = Tensor::from_bytes(vec![1, 3072], form.dtype(), &form.pack(&[1.0; 3072]));
+        let pins = Pins::all(wf).activations(form).outputs(form);
+        let device = dev.clone().adding(&MATMUL).pinned(pins);
+        for logit in [false, true] {
+            let plan = lower(&sigmoid_router(logit, form.dtype()), 0, &[], &device).unwrap();
+            assert_eq!(plan.steps[0].kernel.name(), "rocm_route_gemv");
+            let mut runner = open(plan, &settings).unwrap();
+            runner.load(0, weights.view()).unwrap();
+            runner.load(1, bias.view()).unwrap();
+            let got = runner.run(&[x.view()]).unwrap();
+            let mut ids = [511, 510, 0, 1, 2, 3, 4, 5, 6, 7];
+            let mut sc = [0.5; 10];
+            sc[0] = 1.0 / (1.0 + 1.0f32.exp());
+            sc[1] = 1.0 - sc[0];
+            if logit {
+                ids.swap(0, 1);
+                sc.swap(0, 1);
+            }
+            assert_eq!(got[1].view().to_u32().unwrap(), ids);
+            let sc = form.roundtrip(&sc);
+            let sum: f32 = sc.iter().sum();
+            let norm: Vec<_> = sc.iter().map(|s| s / sum).collect();
+            let scaled: Vec<_> = form.roundtrip(&norm).iter().map(|g| g * 3.16).collect();
+            let gates = got[0].view().to_f32().unwrap();
+            let err = tessera_testkit::max_abs_diff(&gates, &form.roundtrip(&scaled));
+            eprintln!(
+                "x={} w={} logit={logit} max_abs={err}",
+                form.name(),
+                wf.name()
+            );
+            assert!(err < 1e-6, "{gates:?} max_abs={err}");
+        }
+    }
 }

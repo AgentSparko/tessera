@@ -1,4 +1,4 @@
-// Wave32 HIP fused BF16 router GEMV and routing.
+// Wave32 HIP fused router GEMV and routing.
 
 #include <tessera/1/core>
 
@@ -9,6 +9,8 @@ using namespace tessera;
 constexpr u32 RG_THREADS = RG_WARPS * 32u;
 constexpr u32 RG_STEP = RG_WARPS << 8u;
 constexpr u32 RG_MAX_ROWS = 8u;
+constexpr u32 RG_SIGMOID_SCORE = 4u;
+constexpr u32 RG_SIGMOID_LOGIT = 5u;
 
 #if RG_WAVES > 0
 #define RG_BOUNDS \
@@ -48,6 +50,11 @@ TESSERA_FN float rg_lane_f32(float v, u32 lane) {
 
 TESSERA_FN bool rg_better(float av, u32 ai, float bv, u32 bi) {
     return (av > bv) || (av == bv && ai < bi);
+}
+
+TESSERA_FN float rg_sigmoid(float v, u32 flags) {
+    float score = 1.0f / (1.0f + expf(-v));
+    return (flags & 32768u) ? prim::round_bf16(score) : score;
 }
 
 template <u32 SLOTS>
@@ -189,6 +196,76 @@ TESSERA_FN void rg_route_row(
     }
 }
 
+template <u32 SLOTS>
+TESSERA_FN void rg_sigmoid_row(
+    const float* scores, const u8* bias, void* out_gates, u32* out_ids, float route_scale,
+    u32 width, u32 top_k, u32 flags, u32 lane) {
+    bool has_bias = (flags & 16u) != 0u;
+    bool bias_bf16 = (flags & 32u) != 0u;
+    bool add_bf16 = (flags & 64u) != 0u;
+    float neg_inf = __uint_as_float(0xff800000u);
+    float keys[SLOTS], values[SLOTS];
+    u32 base = lane * SLOTS;
+    if (width == SLOTS * 32u && has_bias && !bias_bf16 && !add_bf16) {
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            values[j] = scores[base + j];
+            keys[j] = values[j] + reinterpret_cast<const float*>(bias)[base + j];
+        }
+    } else {
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            u32 idx = base + j;
+            float sc = idx < width ? scores[idx] : neg_inf;
+            values[j] = sc;
+            if (idx < width && has_bias) {
+                sc += bias_bf16 ? prim::from_bf16(reinterpret_cast<const u16*>(bias)[idx])
+                                : reinterpret_cast<const float*>(bias)[idx];
+                if (add_bf16) sc = prim::round_bf16(sc);
+            }
+            keys[j] = sc;
+        }
+    }
+
+    float sum = 0.0f, weight = 0.0f;
+    u32 id = width;
+    for (u32 p = 0; p < top_k; p++) {
+        float local = neg_inf;
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) local = fmaxf(local, keys[j]);
+        float best = prim::wave_max_f32(local);
+        if (!(best > neg_inf)) break;
+
+        // The first winning lane owns the lowest tied ID.
+        u32 winner = __builtin_ctz(__builtin_amdgcn_ballot_w32(best == local));
+        u32 slot = SLOTS;
+#pragma unroll
+        for (u32 j = SLOTS; j-- > 0;) {
+            if (keys[j] == best) slot = j;
+        }
+        u32 idx = winner * SLOTS + __builtin_amdgcn_ds_bpermute(winner << 2u, slot);
+        float cand = 0.0f;
+#pragma unroll
+        for (u32 j = 0; j < SLOTS; j++) {
+            if (slot == j) cand = values[j];
+            if (slot == j && lane == winner) keys[j] = neg_inf;
+        }
+        float sc = rg_lane_f32(cand, winner);
+        if ((flags & 7u) == RG_SIGMOID_LOGIT) sc = rg_sigmoid(sc, flags);
+        sum += sc;
+        if (lane == p) {
+            id = idx;
+            weight = sc;
+        }
+    }
+    if (lane < top_k) {
+        if (flags & 8u) out_ids[lane] = id;
+        float g = (sum == 0.0f) ? 0.0f : (weight / sum);
+        if (flags & 128u) g = prim::round_bf16(g);
+        rg_store_f(out_gates, lane, g * route_scale, (flags & 256u) != 0u);
+    }
+}
+
 TESSERA_FN void rg_route_dispatch(
     const float* scores, const u8* bias, void* out_gates, u32* out_ids, float route_scale, u32 r,
     u32 width, u32 top_k, u32 flags, u32 lane) {
@@ -306,9 +383,40 @@ TESSERA_FN void rg_dot2(
     }
 }
 
-template <bool X_BF16, u32 MAX_M, bool EXACT_M, u32 SLOTS>
+// Match cooperative GEMV accumulation order.
+template <bool X_BF16, bool W_BF16>
+TESSERA_FN float rg_router_dot(const void* x, const void* w, u32 row, u32 k, u32 tid) {
+    constexpr u32 VEC = W_BF16 ? 8u : 4u;
+    u32 vectors = k / VEC;
+    auto dot = [&](u32 slot) {
+        u32 at = slot * VEC;
+        u64 offset = u64(row) * k + at;
+        if constexpr (W_BF16) {
+            uint4 h = *reinterpret_cast<const uint4*>(static_cast<const u16*>(w) + offset);
+            return rg_dot8_one(0.0f, h, x, at, X_BF16);
+        } else {
+            float4 a = rg_load_x4(x, at, X_BF16);
+            float4 b = *reinterpret_cast<const float4*>(static_cast<const float*>(w) + offset);
+            return fmaf(b.w, a.w, fmaf(b.z, a.z, fmaf(b.y, a.y, b.x * a.x)));
+        }
+    };
+    // Issue the pair and its tail together.
+    if (vectors == 3u * RG_THREADS) {
+        return (dot(tid) + dot(tid + 2u * RG_THREADS)) + dot(tid + RG_THREADS);
+    }
+    float sums[2] = {};
+    u32 i = tid;
+    for (; i + RG_THREADS < vectors; i += 2u * RG_THREADS) {
+        sums[0] += dot(i);
+        sums[1] += dot(i + RG_THREADS);
+    }
+    if (i < vectors) sums[0] += dot(i);
+    return sums[0] + sums[1];
+}
+
+template <bool X_BF16, u32 MAX_M, bool EXACT_M, u32 SLOTS, bool SIGMOID>
 TESSERA_FN void rg_body(
-    const void* __restrict__ xp, const u16* __restrict__ w_router, const u8* __restrict__ bias,
+    const void* __restrict__ xp, const void* __restrict__ w_router, const u8* __restrict__ bias,
     const u16* __restrict__ w_scale, const u16* __restrict__ w_gate, const u16* __restrict__ w_up,
     void* __restrict__ out_gates, u32* __restrict__ out_ids, void* __restrict__ out_scale,
     void* __restrict__ out_swi, float* __restrict__ scratch, u32* __restrict__ cnt,
@@ -356,11 +464,16 @@ TESSERA_FN void rg_body(
     }
 
     bool is_scale = (row == width);
-    const u16* wr = is_scale ? w_scale : (w_router + u64(row) * u64(k_dim));
     bool scale_bf16 = (flags & 1024u) != 0u;
     bool scale_sig = (flags & 2048u) != 0u;
     float acc[MAX_M];
-    rg_dot1<X_BF16, MAX_M, EXACT_M>(xp, wr, rows, k_dim, tid, acc);
+    if (SIGMOID && !is_scale) {
+        acc[0] = (flags & 8192u) ? rg_router_dot<X_BF16, false>(xp, w_router, row, k_dim, tid)
+                                 : rg_router_dot<X_BF16, true>(xp, w_router, row, k_dim, tid);
+    } else {
+        const u16* wr = is_scale ? w_scale : static_cast<const u16*>(w_router) + u64(row) * k_dim;
+        rg_dot1<X_BF16, MAX_M, EXACT_M>(xp, wr, rows, k_dim, tid, acc);
+    }
 #pragma unroll
     for (u32 r = 0u; r < MAX_M; r++) {
         if (!EXACT_M && r >= rows) break;
@@ -376,6 +489,10 @@ TESSERA_FN void rg_body(
             float sv = scale_sig ? (1.0f / (1.0f + expf(-v))) : v;
             rg_store_f(out_scale, tid, sv, scale_bf16);
         } else {
+            if constexpr (SIGMOID) {
+                if (flags & 16384u) v = prim::round_bf16(v);
+                if ((flags & 7u) == RG_SIGMOID_SCORE) v = rg_sigmoid(v, flags);
+            }
             scratch[u64(tid) * u64(width) + row] = v;
         }
     }
@@ -394,9 +511,12 @@ TESSERA_FN void rg_body(
     if (sm_last == 0u) return;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     for (u32 r = warp; r < n_rows; r += RG_WARPS) {
-        if constexpr (SLOTS > 0u) {
-            rg_route_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, r, width, top_k,
-                                flags, lane);
+        if constexpr (SIGMOID) {
+            rg_sigmoid_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, width, top_k,
+                                  flags, lane);
+        } else if constexpr (SLOTS > 0u) {
+            rg_route_row<SLOTS>(scratch, bias, out_gates, out_ids, route_scale, r,
+                                width, top_k, flags, lane);
         } else {
             rg_route_dispatch(scratch, bias, out_gates, out_ids, route_scale, r, width, top_k,
                               flags, lane);
@@ -408,7 +528,7 @@ TESSERA_FN void rg_body(
 
 #define RG_ENTRY(NAME, CALL)                                                                      \
     extern "C" __global__ RG_BOUNDS void NAME(                                                    \
-        const void* __restrict__ xp, const u16* __restrict__ w_router,                            \
+        const void* __restrict__ xp, const void* __restrict__ w_router,                           \
         const u8* __restrict__ bias, const u16* __restrict__ w_scale,                             \
         const u16* __restrict__ w_gate, const u16* __restrict__ w_up,                             \
         void* __restrict__ out_gates, u32* __restrict__ out_ids, void* __restrict__ out_scale,    \
@@ -417,21 +537,22 @@ TESSERA_FN void rg_body(
         CALL;                                                                                     \
     }
 
-#define RG_PAIR(BASE, MAX_M, EXACT_M, SLOTS)                                                      \
+#define RG_PAIR(BASE, MAX_M, EXACT_M, SLOTS, SIGMOID)                                             \
     RG_ENTRY(BASE##_f32,                                                                          \
-             (rg_body<false, MAX_M, EXACT_M, SLOTS>(                                              \
+             (rg_body<false, MAX_M, EXACT_M, SLOTS, SIGMOID>(                                     \
                  xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids, out_scale,        \
                  out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim, top_k, flags)))   \
     RG_ENTRY(BASE##_bf16,                                                                         \
-             (rg_body<true, MAX_M, EXACT_M, SLOTS>(                                               \
+             (rg_body<true, MAX_M, EXACT_M, SLOTS, SIGMOID>(                                      \
                  xp, w_router, bias, w_scale, w_gate, w_up, out_gates, out_ids, out_scale,        \
                  out_swi, scratch, cnt, route_scale, rows, width, swi_n, k_dim, top_k, flags)))
 
-RG_PAIR(rocm_route_gemv, 1u, true, 8u)
-RG_PAIR(rocm_route_wide, 1u, true, 16u)
-RG_PAIR(rocm_route_m2, 2u, true, 8u)
-RG_PAIR(rocm_route_m4, 4u, true, 8u)
-RG_PAIR(rocm_route_many, RG_MAX_ROWS, false, 0u)
+RG_PAIR(rocm_route_gemv, 1u, true, 8u, false)
+RG_PAIR(rocm_route_wide, 1u, true, 16u, false)
+RG_PAIR(rocm_route_m2, 2u, true, 8u, false)
+RG_PAIR(rocm_route_m4, 4u, true, 8u, false)
+RG_PAIR(rocm_route_many, RG_MAX_ROWS, false, 0u, false)
+RG_PAIR(rocm_route_sigmoid, 1u, true, 16u, true)
 
 #undef RG_PAIR
 #undef RG_ENTRY

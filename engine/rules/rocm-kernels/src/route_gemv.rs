@@ -1,4 +1,4 @@
-//! Fused ROCm BF16 decode router GEMV and routing.
+//! Fused ROCm decode router GEMV and routing.
 
 use tessera_device::{Backend, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
@@ -10,6 +10,8 @@ use tessera_lower::{
     Term, Tree, load_key,
 };
 
+const SIGMOID_SCORE: u8 = 4;
+const SIGMOID_LOGIT: u8 = 5;
 const MAX_ROWS: usize = 8;
 const MAX_WIDTH: usize = 512;
 const MAX_K: usize = 32;
@@ -47,7 +49,7 @@ tessera_lower::kernel_module! {
     rule = "rocm_route_gemv",
 }
 
-/// Fused BF16 decode router GEMV + routing (+ optional sigmoid shared gate).
+/// Fused decode router GEMV + routing (+ optional sigmoid shared gate).
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "rocm_route_gemv",
@@ -74,7 +76,7 @@ tessera_lower::kernel_module! {
             self.scale_sig,
             self.swi_bf16,
         ),
-        (self.tune, self.max_groups),
+        (self.tune, self.max_groups, self.w_bf16, self.logits_bf16, self.scores_bf16),
     )),
 )]
 struct RocmRouteGemv {
@@ -85,6 +87,9 @@ struct RocmRouteGemv {
     top_k: usize,
     route_mode: u8,
     x_bf16: bool,
+    w_bf16: bool,
+    logits_bf16: bool,
+    scores_bf16: bool,
     write_ids: bool,
     has_bias: bool,
     bias_bf16: bool,
@@ -129,8 +134,9 @@ fn rg_accepts(k: &RocmRouteGemv, input: usize, form: &dyn Stored) -> bool {
         plain_bf16(form) == Some(k.x_bf16)
     } else if k.has_bias && input == 2 {
         plain_bf16(form) == Some(k.bias_bf16)
-    } else if input == 1
-        || (k.has_scale && input == scale_in)
+    } else if input == 1 {
+        plain_bf16(form) == Some(k.w_bf16)
+    } else if (k.has_scale && input == scale_in)
         || (k.swi_n > 0 && (input == swi_in || input == swi_in + 1))
     {
         form.name() == BF16_FORM.name()
@@ -160,6 +166,14 @@ fn rg_emits_at(k: &RocmRouteGemv, output: usize, form: &dyn Stored) -> bool {
 }
 
 fn rg_source(k: &RocmRouteGemv) -> Source {
+    if matches!(k.route_mode, SIGMOID_SCORE | SIGMOID_LOGIT) {
+        let entry = if k.x_bf16 {
+            "rocm_route_sigmoid_bf16"
+        } else {
+            "rocm_route_sigmoid_f32"
+        };
+        return PORT.source(k.tune, entry);
+    }
     let entry = match (k.rows, k.width <= 256, k.x_bf16) {
         (1, true, false) => "rocm_route_gemv_f32",
         (1, true, true) => "rocm_route_gemv_bf16",
@@ -197,6 +211,9 @@ fn rg_flags(k: &RocmRouteGemv) -> usize {
         | (usize::from(k.scale_bf16) << 10)
         | (usize::from(k.scale_sig) << 11)
         | (usize::from(k.swi_bf16) << 12)
+        | (usize::from(!k.w_bf16) << 13)
+        | (usize::from(k.logits_bf16) << 14)
+        | (usize::from(k.scores_bf16) << 15)
 }
 
 fn rg_launches(k: &RocmRouteGemv, step: &Step) -> Vec<Launch> {
@@ -267,9 +284,10 @@ fn rg_load(k: &RocmRouteGemv, _: usize) -> Option<Load> {
     let threads = warps * 32;
     let groups = k.width + usize::from(k.has_scale) + k.swi_n;
     let x_w = if k.x_bf16 { 2 } else { 4 };
+    let w_width = if k.w_bf16 { 2 } else { 4 };
     let mut reads = vec![
         (k.rows * k.k_dim * x_w) as f64,
-        (2 * k.width * k.k_dim) as f64,
+        (w_width * k.width * k.k_dim) as f64,
     ];
     if k.has_bias {
         reads.push((k.width * if k.bias_bf16 { 2 } else { 4 }) as f64);
@@ -294,14 +312,17 @@ fn rg_load(k: &RocmRouteGemv, _: usize) -> Option<Load> {
             0
         }) as f64;
     let r = k.rows as f64;
+    // Count streaming weight vectors as in cooperative GEMV.
+    let sigmoid = matches!(k.route_mode, SIGMOID_SCORE | SIGMOID_LOGIT) && k.swi_n == 0;
+    let elements = 16 / w_width;
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: k.k_dim.div_ceil(warps * 256) as f64,
+        trips: k.k_dim.div_ceil(threads * elements) as f64,
         trip: Ops {
-            float: 4.0 * r,
+            float: if sigmoid { elements as f64 } else { 4.0 * r },
             int: 4.0 + r,
-            loads: 2.0 + 0.25 * r,
+            loads: if sigmoid { 1.0 } else { 2.0 + 0.25 * r },
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
@@ -491,26 +512,50 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     {
         return None;
     }
-    let bias = find_bias(tree, top.x, scores, width)?;
-    let (route_mode, logits_t) =
-        if !post_softmax && tree.node(scores).term == Term::Stage(Stage::Softmax) {
+    let score_bias = find_bias(tree, top.x, scores, width);
+    let (route_mode, logits_t, bias) = match (&tree.node(scores).term, post_softmax) {
+        (Term::Stage(Stage::Softmax), false) => {
             let &[lg] = tree.node(scores).args.as_slice() else {
                 return None;
             };
-            (3u8, lg)
-        } else {
-            (if post_softmax { 2u8 } else { 1u8 }, scores)
-        };
-    if tree.node(logits_t).term != Term::Op(Op::Matmul) {
+            if !only_use(tree, lg) {
+                return None;
+            }
+            (3, lg, score_bias?)
+        }
+        (Term::Stage(Stage::Act(Act::Sigmoid)), false) if rows == 1 => {
+            let &[lg] = tree.node(scores).args.as_slice() else {
+                return None;
+            };
+            if let Some(bias) = score_bias {
+                if !only_use(tree, lg) {
+                    return None;
+                }
+                (SIGMOID_SCORE, lg, bias)
+            } else {
+                let bias = find_bias(tree, top.x, lg, width)??;
+                if tree.users(lg).len() != 2 || !only_use(tree, scores) {
+                    return None;
+                }
+                (SIGMOID_LOGIT, lg, Some(bias))
+            }
+        }
+        _ => (if post_softmax { 2 } else { 1 }, scores, score_bias?),
+    };
+    let sigmoid = matches!(route_mode, SIGMOID_SCORE | SIGMOID_LOGIT);
+    let logits_bf16 = sigmoid && plain_bf16(tree.node(logits_t).form)?;
+    let scores_bf16 = sigmoid && plain_bf16(tree.node(scores).form)?;
+    if sigmoid && plain_bf16(tree.node(take).form)? && !scores_bf16 {
         return None;
     }
-    if route_mode == 3 && !only_use(tree, logits_t) {
+    if tree.node(logits_t).term != Term::Op(Op::Matmul) {
         return None;
     }
     let &[x, w_router] = tree.node(logits_t).args.as_slice() else {
         return None;
     };
-    if !tree.leaf(w_router) || tree.node(w_router).form.name() != BF16_FORM.name() {
+    let w_bf16 = plain_bf16(tree.node(w_router).form)?;
+    if !tree.leaf(w_router) || (!sigmoid && !w_bf16) {
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(x).form)?;
@@ -518,6 +563,7 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
         return None;
     };
     if wn != width
+        || k_dim > u32::MAX as usize
         || k_dim < MIN_K_DIM
         || !k_dim.is_multiple_of(8)
         || tree.elements(x) != rows * k_dim
@@ -547,6 +593,14 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
     };
     let tune = port.tune(&tree.knobs, &target);
     let max_groups = RouteTune::at(&tree.knobs, target).swiglu_groups();
+    // Reserve two strides for the next paired dot comparison.
+    let pair_stride = 2 * tune.warps() * 32 * 8;
+    if (!sigmoid || has_scale || swi_n > 0) && k_dim - 8 > u32::MAX as usize - pair_stride {
+        return None;
+    }
+    if swi_n > 0 && swi_n - 1 > u32::MAX as usize - swi_n.min(max_groups) {
+        return None;
+    }
     let kernel = RocmRouteGemv {
         rows,
         width,
@@ -555,6 +609,9 @@ fn propose_route_gemv(tree: &Tree, at: T, port: &'static base::Port) -> Option<V
         top_k,
         route_mode,
         x_bf16,
+        w_bf16,
+        logits_bf16,
+        scores_bf16,
         write_ids,
         has_bias,
         bias_bf16,
