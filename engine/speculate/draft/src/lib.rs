@@ -10,6 +10,7 @@ mod mtp_headless_test;
 mod overlap;
 #[cfg(test)]
 mod overlap_test;
+mod peak;
 mod speculate;
 #[cfg(test)]
 mod speculate_test;

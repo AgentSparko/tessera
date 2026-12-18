@@ -1,7 +1,7 @@
 //! How selection picks among rules: cost, favor and limits.
 
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
-use tessera_graph::{Act, DType, Dim, Graph, Stage, TensorType};
+use tessera_graph::{Act, DType, Dim, Graph, Node, NodeId, Numerics, Op, Stage, TensorType};
 use tessera_lower::form::named;
 use tessera_lower::kernels::Map;
 use tessera_lower::{
@@ -12,62 +12,36 @@ use tessera_lower::{Pins, Term, sites};
 use tessera_run::testing::{host, step};
 use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
 
-/// A map stand-in with its own cost.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "cheap",
-    sizes = [],
-    source = Map::plain(Vec::new()).source(),
-    launches = Vec::new(),
-    work = self.len,
-    guess = 1e-9,
-)]
-struct Cheap {
-    len: usize,
+/// A map stand-in kernel with its own cost and rule.
+macro_rules! stand_in {
+    ($ty:ident, $rule:ident = $name:literal, $guess:tt $(, $($extra:tt)*)?) => {
+        #[derive(Clone, Copy, Debug, Kernel)]
+        #[launch(
+            name = $name,
+            sizes = [],
+            source = Map::plain(Vec::new()).source(),
+            launches = Vec::new(),
+            work = self.len,
+            guess = $guess,
+            $($($extra)*)?
+        )]
+        struct $ty {
+            len: usize,
+        }
+
+        fn $rule(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+            let sites::Chain { reads, len, .. } = tree.site(at)?;
+            Some(vec![Draft::new($ty { len }, reads, len)])
+        }
+
+        tessera_lower::rule!($name, $rule);
+    };
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "dear",
-    sizes = [],
-    source = Map::plain(Vec::new()).source(),
-    launches = Vec::new(),
-    work = self.len,
-    guess = 1e-8,
-)]
-struct Dear {
-    len: usize,
-}
-
-/// The cheapest, but only for 32 lanes.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "lanes",
-    sizes = [],
-    source = Map::plain(Vec::new()).source(),
-    launches = Vec::new(),
-    work = self.len,
-    needs = Needs::lanes(32),
-    guess = 1e-12,
-)]
-struct Lanes {
-    len: usize,
-}
-
-fn cheap(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Chain { reads, len, .. } = tree.site(at)?;
-    Some(vec![Draft::new(Cheap { len }, reads, len)])
-}
-
-fn dear(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Chain { reads, len, .. } = tree.site(at)?;
-    Some(vec![Draft::new(Dear { len }, reads, len)])
-}
-
-fn lanes(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Chain { reads, len, .. } = tree.site(at)?;
-    Some(vec![Draft::new(Lanes { len }, reads, len)])
-}
+stand_in!(Cheap, cheap = "cheap", 1e-9);
+stand_in!(Dear, dear = "dear", 1e-8);
+// The cheapest, but only for 32 lanes.
+stand_in!(Lanes, lanes = "lanes", 1e-12, needs = Needs::lanes(32));
 
 /// A map stand-in whose cost its rule sets.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -133,10 +107,6 @@ impl Propose for Price {
     }
 }
 
-tessera_lower::rule!("cheap", cheap);
-tessera_lower::rule!("dear", dear);
-tessera_lower::rule!("lanes", lanes);
-
 const SIZES: [(DimName, u64); 2] = [(Seqs, 2), (Rows, 3)];
 
 /// One chain over rows.
@@ -147,17 +117,11 @@ fn chain() -> Graph {
         Dim::fixed(Hidden, 16),
     ]);
     let ty = TensorType::new([Seqs, Rows, Hidden], DType::F32);
-    let role = Role::Logits;
-    let [x, y] = m.entry(
-        EntryKind::Forward,
-        [
-            Port {
-                role,
-                ty: ty.clone(),
-            },
-            Port { role, ty },
-        ],
-    );
+    let port = || Port {
+        role: Role::Logits,
+        ty: ty.clone(),
+    };
+    let [x, y] = m.entry(EntryKind::Forward, [port(), port()]);
     m.finish([(Role::Logits, &x.add(&y).act(Act::Silu))])
 }
 
@@ -391,9 +355,7 @@ impl Kernel for SameMadeTag {
 
 #[test]
 fn sites_separate_layers() {
-    use tessera_graph::{
-        Composite, Entry, Node, NodeId, Op, Output, Placement, Region, Shape, Weight,
-    };
+    use tessera_graph::{Composite, Entry, Output, Placement, Region, Shape, Weight};
     use tessera_lower::{KernelRef, Slot, kernel_identity};
     use tessera_run::Profile;
 
@@ -419,45 +381,35 @@ fn sites_separate_layers() {
     };
     let x_ty = ty(vec![Rows.into(), 16u64.into()]);
     let w_ty = ty(vec![16u64.into(), 16u64.into()]);
-    g.weights.push(Weight {
-        path: vec![],
-        ty: w_ty.clone(),
-    });
-    g.weights.push(Weight {
-        path: vec![],
-        ty: w_ty.clone(),
-    });
-    let mut push = |op: Op, args: Vec<NodeId>, t: TensorType| -> NodeId {
-        let id = NodeId(g.nodes.len() as u32);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty: t,
-            numerics: None,
+    for _ in 0..2 {
+        let (path, ty) = (vec![], w_ty.clone());
+        g.weights.push(Weight { path, ty });
+    }
+    let x = node(
+        &mut g,
+        Op::Input { entry: 0, port: 0 },
+        vec![],
+        x_ty.clone(),
+        None,
+    );
+    // One layer region: a weight and a matmul.
+    let layer = |g: &mut Graph, input: NodeId, weight: u32| {
+        let w = node(g, Op::Weight(weight), vec![], w_ty.clone(), None);
+        let mm = node(g, Op::Matmul, vec![input, w], x_ty.clone(), None);
+        let (inputs, outputs, end) = (vec![input], vec![mm], NodeId(mm.0 + 1));
+        let kind = Composite::Layer;
+        g.regions.push(Region {
+            kind,
+            start: w,
+            end,
+            inputs,
+            outputs,
+            named: None,
         });
-        id
+        mm
     };
-    let x = push(Op::Input { entry: 0, port: 0 }, vec![], x_ty.clone());
-    let w0 = push(Op::Weight(0), vec![], w_ty.clone());
-    let mm0 = push(Op::Matmul, vec![x, w0], x_ty.clone());
-    g.regions.push(Region {
-        kind: Composite::Layer,
-        start: w0,
-        end: NodeId(mm0.0 + 1),
-        inputs: vec![x],
-        outputs: vec![mm0],
-        named: None,
-    });
-    let w1 = push(Op::Weight(1), vec![], w_ty);
-    let mm1 = push(Op::Matmul, vec![mm0, w1], x_ty.clone());
-    g.regions.push(Region {
-        kind: Composite::Layer,
-        start: w1,
-        end: NodeId(mm1.0 + 1),
-        inputs: vec![mm0],
-        outputs: vec![mm1],
-        named: None,
-    });
+    let mm0 = layer(&mut g, x, 0);
+    let mm1 = layer(&mut g, mm0, 1);
     g.entries.push(Entry {
         kind: EntryKind::Step,
         inputs: vec![Port {
@@ -520,78 +472,91 @@ fn host_widens_fitting_weights() {
     assert_eq!(form(&device), "trellis_k4");
 }
 
+/// Appends a node to `g`. Returns its id.
+fn node(
+    g: &mut Graph,
+    op: Op,
+    args: Vec<NodeId>,
+    ty: TensorType,
+    numerics: Option<Numerics>,
+) -> NodeId {
+    g.nodes.push(Node {
+        op,
+        args,
+        ty,
+        numerics,
+    });
+    NodeId(g.nodes.len() as u32 - 1)
+}
+
+/// Makes `stage` over the graph's output the new output.
+fn row_out(g: &mut Graph, stage: Stage, ty: TensorType, numerics: Option<Numerics>) -> NodeId {
+    let out = g.entries[0].outputs[0].node;
+    let at = node(
+        g,
+        Op::Row(tessera_graph::Row(vec![stage])),
+        vec![out],
+        ty,
+        numerics,
+    );
+    g.entries[0].outputs[0].node = at;
+    at
+}
+
+/// `g` lowered for rank 0 of `ranks`, with BF16 activations.
+fn bf16_rank(g: &Graph, ranks: usize) -> Plan {
+    use tessera_lower::form::BF16_FORM;
+    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
+    let dev = Device::guess(&host())
+        .pinned(pins)
+        .ranked(vec![0; ranks])
+        .as_rank(0);
+    lower(g, 0, &[], &dev).unwrap()
+}
+
+/// The first step of `plan` running `kernel`.
+fn named_step<'a>(plan: &'a Plan, kernel: &str) -> &'a Step {
+    plan.steps
+        .iter()
+        .find(|s| s.kernel.name() == kernel)
+        .unwrap()
+}
+
 #[test]
 fn bf16_collectives_dispatch() {
-    use tessera_graph::{Act, Node, NodeId, Numerics, Op, Placement, Row, Stage};
-    use tessera_lower::form::BF16_FORM;
+    use tessera_graph::Placement;
+    use tessera_lower::KernelRef;
+    use tessera_lower::kernels::{AllGather, AllReduce};
     use tessera_run::rank::grid_cross;
     use tessera_run::{Error, GatherOp, SliceOp, Sum};
 
     let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 16)]);
     let (role, ty) = (Role::Logits, TensorType::new([Rows, Hidden], DType::F32));
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role,
-            ty: ty.clone(),
-        }],
-    );
+    let port = Port {
+        role,
+        ty: ty.clone(),
+    };
+    let [x] = m.entry(EntryKind::Forward, [port]);
     let mut g = m.finish([(role, &x.act(Act::Silu))]);
-    let y_id = g.entries[0].outputs[0].node;
     let mut ty_owned = ty.clone();
     ty_owned.placement = Placement::Owned { axis: 0 };
     let wire = Some(Numerics {
         wire: Some(DType::Fp8),
         ..Default::default()
     });
-    let rs_id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::ReduceScatter])),
-        args: vec![y_id],
-        ty: ty_owned,
-        numerics: wire,
-    });
-    let gr_id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::GatherRows])),
-        args: vec![rs_id],
-        ty,
-        numerics: wire,
-    });
-    g.entries[0].outputs[0].node = gr_id;
-
-    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
-    let dev = Device::guess(&host())
-        .pinned(pins)
-        .ranked(vec![0, 0])
-        .as_rank(0);
-    let plan = lower(&g, 0, &[], &dev).unwrap();
+    row_out(&mut g, Stage::ReduceScatter, ty_owned, wire);
+    row_out(&mut g, Stage::GatherRows, ty, wire);
+    let plan = bf16_rank(&g, 2);
 
     // Both collectives stay native bf16 with zero casts.
-    assert!(
-        !plan
-            .steps
-            .iter()
-            .any(|s| matches!(s.kernel.name(), "widen" | "narrow"))
-    );
-    let rs_step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "reduce_scatter")
-        .unwrap();
-    let gr_step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "gather_rows")
-        .unwrap();
-    assert_eq!(
-        (rs_step.reads[0].form.name(), rs_step.write.form.name()),
-        ("bf16", "bf16")
-    );
-    assert_eq!(
-        (gr_step.reads[0].form.name(), gr_step.write.form.name()),
-        ("bf16", "bf16")
-    );
+    let cast = |s: &Step| matches!(s.kernel.name(), "widen" | "narrow");
+    assert!(!plan.steps.iter().any(cast));
+    let rs_step = named_step(&plan, "reduce_scatter");
+    let gr_step = named_step(&plan, "gather_rows");
+    for s in [rs_step, gr_step] {
+        let forms = (s.reads[0].form.name(), s.write.form.name());
+        assert_eq!(forms, ("bf16", "bf16"));
+    }
 
     #[derive(Default)]
     struct Rec(usize, usize, usize, usize, usize);
@@ -641,38 +606,35 @@ fn bf16_collectives_dispatch() {
 
     // Also verify BF16 all_reduce and all_gather dispatch.
     let mut ar_step = rs_step.clone();
-    ar_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllReduce {
+    ar_step.kernel = KernelRef::new(AllReduce {
         len: 32,
         wire: DType::Fp8,
         bf16: true,
     });
     assert!(grid_cross(&ar_step, 0x100, 0x200, &mut rec).unwrap());
     let mut ag_step = gr_step.clone();
-    ag_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllGather {
-        len: 64,
-        rows: 4,
-        bf16: true,
-        widths: Vec::new(),
-    });
-    ag_step.reads[0].len = 32;
-    ag_step.write.len = 64;
-    assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
-    ag_step.kernel = tessera_lower::KernelRef::new(tessera_lower::kernels::AllGather {
-        len: 4 * (27296 + 27312),
-        rows: 4,
-        bf16: true,
-        widths: vec![27296, 27312],
-    });
-    ag_step.reads[0].len = 4 * 27296;
-    ag_step.write.len = 4 * (27296 + 27312);
-    assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
+    for (part, widths) in [(32, Vec::new()), (4 * 27296, vec![27296, 27312])] {
+        let len = if widths.is_empty() {
+            64
+        } else {
+            4 * (27296 + 27312)
+        };
+        let (rows, bf16) = (4, true);
+        ag_step.kernel = KernelRef::new(AllGather {
+            len,
+            rows,
+            bf16,
+            widths,
+        });
+        (ag_step.reads[0].len, ag_step.write.len) = (part, len);
+        assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
+    }
     assert_eq!((rec.0, rec.1, rec.2, rec.3, rec.4), (1, 1, 1, 1, 1));
 }
 
 #[test]
 fn uneven_allgather_dispatches() {
-    use tessera_graph::{Act, Node, NodeId, Numerics, Op, Placement, Row, Stage};
-    use tessera_lower::form::BF16_FORM;
+    use tessera_graph::Placement;
     use tessera_run::rank::grid_cross;
     use tessera_run::{Error, GatherOp, Sum};
 
@@ -686,27 +648,9 @@ fn uneven_allgather_dispatches() {
     };
     let [x] = m.entry(EntryKind::Forward, [Port { role, ty: ty_split }]);
     let mut g = m.finish([(role, &x.act(Act::Silu))]);
-    let src_id = g.entries[0].outputs[0].node;
-    let ag_id = NodeId(g.nodes.len() as u32);
-    g.nodes.push(Node {
-        op: Op::Row(Row(vec![Stage::AllGather])),
-        args: vec![src_id],
-        ty: ty_out,
-        numerics: Some(Numerics::default()),
-    });
-    g.entries[0].outputs[0].node = ag_id;
-
-    let pins = Pins::default().activations(BF16_FORM).outputs(BF16_FORM);
-    let dev = Device::guess(&host())
-        .pinned(pins)
-        .ranked(vec![0; 6])
-        .as_rank(0);
-    let plan = lower(&g, 0, &[], &dev).unwrap();
-    let step = plan
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == "all_gather")
-        .unwrap();
+    row_out(&mut g, Stage::AllGather, ty_out, Some(Numerics::default()));
+    let plan = bf16_rank(&g, 6);
+    let step = named_step(&plan, "all_gather");
     let want = [4, 27_296, 27_312, 27_312, 27_296, 27_312, 27_312];
     assert_eq!(step.kernel.sizes(), want);
 

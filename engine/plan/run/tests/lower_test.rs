@@ -11,7 +11,7 @@ use tessera_lower::{
     Recipe, Site, Slot, Source, Step, T, Term, Tree, Wants,
 };
 use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
-use tessera_run::testing::{all_reduce, host, op as base_op, step as base_step, value};
+use tessera_run::testing::{all_reduce, host, loaded, op as base_op, step as base_step, value};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
@@ -110,8 +110,8 @@ fn maps_match_cpu() {
         .iter()
         .map(|p| fill(&g, &p.ty, &SIZES, &mut noise).unwrap())
         .collect();
-    let forms = [F32_FORM, BF16_FORM, named("f16").unwrap()];
-    for (settings, form) in [host()].iter().flat_map(|s| forms.map(|f| (s, f))) {
+    let settings = &host();
+    for form in [F32_FORM, BF16_FORM, named("f16").unwrap()] {
         // The reference sees the weights in the plan's stored form.
         let kept: Vec<Tensor> = (weights.iter())
             .map(|t| Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap())))
@@ -419,8 +419,8 @@ fn pins_match_paths() {
 #[test]
 fn pinned_weights_narrow() {
     let g = ladder();
-    let pins = Pins::all(BF16_FORM).pin("a", F32_FORM);
-    let plan = lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
+    let pinned = |pins| lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
+    let plan = pinned(Pins::all(BF16_FORM).pin("a", F32_FORM));
     for l in &plan.weights {
         let kept = l.weight == 0;
         assert_eq!(l.slot.form == F32_FORM, kept, "weight {}", l.weight);
@@ -429,17 +429,11 @@ fn pinned_weights_narrow() {
     assert_eq!(count(&plan, "widen"), 0);
     // Block forms still widen once before maps.
     let block = named("nvfp4").unwrap();
-    let one = Pins::all(block).pin("a", F32_FORM);
-    let plan = lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(one)).unwrap();
-    assert_eq!(count(&plan, "widen"), 1);
-    let both = lower(
-        &g,
-        0,
-        &SIZES,
-        &Device::guess(&host()).pinned(Pins::all(block)),
-    )
-    .unwrap();
-    assert_eq!(count(&both, "widen"), 2);
+    assert_eq!(
+        count(&pinned(Pins::all(block).pin("a", F32_FORM)), "widen"),
+        1
+    );
+    assert_eq!(count(&pinned(Pins::all(block)), "widen"), 2);
     let wide = lower(&g, 0, &SIZES, &Device::guess(&host())).unwrap();
     assert_eq!(count(&wide, "widen"), 0);
 }
@@ -477,36 +471,25 @@ fn pins_narrow_activations() {
         draw(vec![2, 3, 16], &mut draws),
     ];
     let want = run(&g, &weights, 0, &inputs).unwrap();
+    let settings = host();
     for (form, tol) in [(BF16_FORM, 5e-2f32), (FP8_FORM, 0.5f32)] {
         let pins = Pins::default().activations(form).outputs(form);
-        for settings in [host()] {
-            let plan = lower(
-                &g,
-                0,
-                &SIZES,
-                &Device::guess(&settings).pinned(pins.clone()),
-            )
-            .unwrap();
-            assert_eq!(count(&plan, "widen"), 0);
-            assert_eq!(count(&plan, "narrow"), 0);
-            assert_eq!(plan.outputs[0].slot.form, form);
-            assert_eq!(plan.outputs[0].slot.bytes(), form.bytes(2 * 3 * 16));
-            let mut runner = open(plan, &settings).unwrap();
-            for (i, w) in weights.iter().enumerate() {
-                runner.load(i as u32, w.view()).unwrap();
-            }
-            let got = runner
-                .run(&[inputs[0].view(), inputs[1].view()])
-                .unwrap()
-                .remove(0);
-            let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-            assert!(
-                off < tol,
-                "{} on {:?}: off by {off:e}",
-                form.name(),
-                settings.backend
-            );
+        let plan = lower(&g, 0, &SIZES, &Device::guess(&settings).pinned(pins)).unwrap();
+        assert_eq!(count(&plan, "widen"), 0);
+        assert_eq!(count(&plan, "narrow"), 0);
+        assert_eq!(plan.outputs[0].slot.form, form);
+        assert_eq!(plan.outputs[0].slot.bytes(), form.bytes(2 * 3 * 16));
+        let mut runner = open(plan, &settings).unwrap();
+        for (i, w) in weights.iter().enumerate() {
+            runner.load(i as u32, w.view()).unwrap();
         }
+        let got = runner
+            .run(&[inputs[0].view(), inputs[1].view()])
+            .unwrap()
+            .remove(0);
+        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+        let on = settings.backend;
+        assert!(off < tol, "{} on {on:?}: off by {off:e}", form.name());
     }
 
     // Narrow kept rows shrink kept buffers and scatter natively.
@@ -662,61 +645,46 @@ fn mixed_weights_pack() {
         .collect();
     let want = run(&g, &kept, 0, std::slice::from_ref(&input)).unwrap();
     let pins = Pins::all(F32_FORM).pin("b", BF16_FORM).pin("c", q4);
-    for settings in [host()] {
-        let device = Device::guess(&settings).pinned(pins.clone());
-        let plan = lower(&g, 0, &sizes, &device).unwrap();
-        assert_eq!(plan.weights.len(), 3);
-        let buf = plan.weights[0].slot.buffer;
-        assert!(plan.weights.iter().all(|l| l.slot.buffer == buf));
-        assert_eq!(
-            [
-                plan.weights[0].slot.offset,
-                plan.weights[1].slot.offset,
-                plan.weights[2].slot.offset,
-            ],
-            [0, 256, 512]
-        );
-        let mut runner = open(plan, &settings).unwrap();
-        for (at, t) in weights.iter().enumerate() {
-            runner.load(at as u32, t.view()).unwrap();
-        }
-        let got = runner.run(&[input.view()]).unwrap().remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-4, "off by {off:e}");
+    let settings = host();
+    let plan = lower(&g, 0, &sizes, &Device::guess(&settings).pinned(pins)).unwrap();
+    assert_eq!(plan.weights.len(), 3);
+    let buf = plan.weights[0].slot.buffer;
+    assert!(plan.weights.iter().all(|l| l.slot.buffer == buf));
+    let offsets: Vec<usize> = plan.weights.iter().map(|l| l.slot.offset).collect();
+    assert_eq!(offsets, [0, 256, 512]);
+    let mut runner = open(plan, &settings).unwrap();
+    for (at, t) in weights.iter().enumerate() {
+        runner.load(at as u32, t.view()).unwrap();
     }
+    let got = runner.run(&[input.view()]).unwrap().remove(0);
+    let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+    assert!(off < 1e-4, "off by {off:e}");
 }
 
 #[test]
 fn subset_weights_stay() {
-    let loaded = |weight, offset| {
-        let mut slot = Slot::floats(0, 4);
-        slot.offset = offset;
-        tessera_lower::Loaded {
-            weight,
-            slot,
-            share: None,
-            part: None,
-            bytes: None,
-        }
-    };
-    let full = Plan {
-        buffers: vec![768],
+    // Weights `(weight, offset)` in one zone-0 arena of `bytes`.
+    let plan = |bytes, weights: &[(u32, usize)]| Plan {
+        buffers: vec![bytes],
         zones: vec![0],
-        weights: vec![loaded(0, 0), loaded(1, 256), loaded(2, 512)],
+        weights: (weights.iter())
+            .map(|&(w, offset)| {
+                loaded(
+                    w,
+                    Slot {
+                        offset,
+                        ..Slot::floats(0, 4)
+                    },
+                )
+            })
+            .collect(),
         ..Plan::default()
     };
-    let tail = Plan {
-        buffers: vec![512],
-        zones: vec![0],
-        weights: vec![loaded(0, 0), loaded(1, 256)],
-        ..Plan::default()
-    };
-    let middle = Plan {
-        buffers: vec![512],
-        zones: vec![0],
-        weights: vec![loaded(0, 0), loaded(2, 256)],
-        ..Plan::default()
-    };
+    let full = plan(768, &[(0, 0), (1, 256), (2, 512)]);
+    let tail = plan(512, &[(0, 0), (1, 256)]);
+    let middle = plan(512, &[(0, 0), (2, 256)]);
+    let stored =
+        |held: &Held, p: &Plan, i: usize| held.view(p.weights[i].slot).bytes().unwrap().to_vec();
     let mut held = Held::default();
     let allocs = std::cell::Cell::new(0usize);
     let mut alloc = |z, n, _| {
@@ -731,43 +699,22 @@ fn subset_weights_stay() {
     // Trailing subset reuses the same weight arena with zero allocs.
     held.bind(&tail, &mut alloc).unwrap();
     assert_eq!(allocs.get(), 1);
-    assert_eq!(
-        held.view(tail.weights[1].slot).bytes().unwrap().as_ref(),
-        [2; 16]
-    );
+    assert_eq!(stored(&held, &tail, 1), [2; 16]);
     // Shifted subset copies preserved weight bytes.
     held.bind(&middle, &mut alloc).unwrap();
     assert_eq!(allocs.get(), 2);
-    assert_eq!(
-        held.view(middle.weights[1].slot).bytes().unwrap().as_ref(),
-        [3; 16]
-    );
+    assert_eq!(stored(&held, &middle, 1), [3; 16]);
     // Switching back to full reuses the original arena intact.
     held.bind(&full, &mut alloc).unwrap();
     assert_eq!(allocs.get(), 2);
-    assert_eq!(
-        held.view(full.weights[1].slot).bytes().unwrap().as_ref(),
-        [2; 16]
-    );
-    assert_eq!(
-        held.view(full.weights[2].slot).bytes().unwrap().as_ref(),
-        [3; 16]
-    );
+    assert_eq!(stored(&held, &full, 1), [2; 16]);
+    assert_eq!(stored(&held, &full, 2), [3; 16]);
 }
 
 #[test]
 fn arenas_pack_zones() {
-    use tessera_lower::{KeptInfo, Op, Selected, Val};
+    use tessera_lower::{Op, Selected, Val};
     let val = test_val;
-    let info = KeptInfo {
-        slots: 1,
-        context: 16,
-        width: 16,
-        page_rows: 16,
-        interleaved: false,
-        sparse: false,
-        replicated: false,
-    };
     let op = |reads, write, zone| Op {
         rule: "map",
         zone,
@@ -778,26 +725,8 @@ fn arenas_pack_zones() {
         val(32, Home::Weight(2), 0, q4),
         val(16, Home::Weight(0), 0, F32_FORM),
         val(16, Home::Weight(1), 0, BF16_FORM),
-        val(
-            64,
-            Home::Kept {
-                index: 1,
-                room: 256,
-                info,
-            },
-            0,
-            F32_FORM,
-        ),
-        val(
-            64,
-            Home::Kept {
-                index: 0,
-                room: 256,
-                info,
-            },
-            0,
-            F32_FORM,
-        ),
+        val(64, kept(1, 256, 16, 16), 0, F32_FORM),
+        val(64, kept(0, 256, 16, 16), 0, F32_FORM),
         val(64, Home::Input(0), 0, F32_FORM),
         // Two adjacent temps coalesce for a wider temp.
         val(64, Home::Temp, 0, F32_FORM),
@@ -882,26 +811,14 @@ fn router_pinned_adds() {
 
 #[test]
 fn comm_overlaps_compute() {
-    use tessera_lower::{KeptInfo, Selected, Val};
+    use tessera_lower::{Selected, Val};
 
     let val = |home| value(16, home);
     let op = base_op;
     let map = || KernelRef::new(Map::plain(Vec::new()));
     let ar = || all_reduce(16);
     use Home::{Input, Temp};
-    let kv = Home::Kept {
-        index: 0,
-        room: 16,
-        info: KeptInfo {
-            slots: 1,
-            context: 16,
-            width: 1,
-            page_rows: 0,
-            interleaved: false,
-            sparse: false,
-            replicated: false,
-        },
-    };
+    let kv = kept(0, 16, 1, 0);
     let values = [Input(0), Temp, Temp, Temp, Input(1), Temp, Temp, Temp, kv].map(val);
     let selected = Selected {
         values: values.to_vec(),
@@ -954,6 +871,20 @@ fn comm_overlaps_compute() {
     let cp = assign(&chain, &schedule(&chain));
     let b0 = cp.steps[0].write.buffer as usize;
     assert!(cp.steps.iter().all(|s| s.lane == 0) && cp.buffers[b0] <= 1024);
+}
+
+/// One slot of kept rows, 16 deep and `width` wide.
+fn kept(index: u32, room: usize, width: u32, page_rows: u32) -> Home {
+    let info = tessera_lower::KeptInfo {
+        slots: 1,
+        context: 16,
+        width,
+        page_rows,
+        interleaved: false,
+        sparse: false,
+        replicated: false,
+    };
+    Home::Kept { index, room, info }
 }
 
 fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value {

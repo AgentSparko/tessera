@@ -10,6 +10,13 @@ use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::backend::Backend as GpuBackend;
 use tessera_lower::Plan;
 
+fn offline() -> CheckConfig {
+    CheckConfig {
+        run_ptxas: false,
+        ..CheckConfig::default()
+    }
+}
+
 struct DummyRank;
 
 impl Transport for DummyRank {
@@ -39,9 +46,8 @@ fn checks_platform_and_config() {
     assert!(sm_target("sm_12é").is_err());
 
     let bad = CheckConfig {
-        run_ptxas: false,
         max_spills: Some(0),
-        ..CheckConfig::default()
+        ..offline()
     };
     assert!(check_source("k.cu", None, "", &[], &bad).is_err());
 }
@@ -73,10 +79,7 @@ fn isolates_sessions() {
     let ranked = crate::Rank::open(ranked_plan, &gpu_settings, DummyRank).unwrap();
     assert!(ranked.device().contains("offline check"));
 
-    let cfg = CheckConfig {
-        run_ptxas: false,
-        ..CheckConfig::default()
-    };
+    let cfg = offline();
     let empty_plan = s1.finish(&cfg).unwrap();
     assert!(empty_plan.kernels.is_empty() && !empty_plan.ok());
     assert!(!super::active());
@@ -93,10 +96,7 @@ fn checks_sources_offline() {
     if !cfg!(feature = "cuda") {
         return;
     }
-    let cfg = CheckConfig {
-        run_ptxas: false,
-        ..CheckConfig::default()
-    };
+    let cfg = offline();
     let good = "extern \"C\" __global__ void good_k(float* y) { y[0] = 2.0f; }\n";
     let report = check_source("good_k.cu", Some("good_k"), good, &[], &cfg).unwrap();
     if report.nvrtc.is_none() {
@@ -160,10 +160,7 @@ extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
     if !cfg!(feature = "cuda") {
         return;
     }
-    let cfg = CheckConfig {
-        run_ptxas: false,
-        ..CheckConfig::default()
-    };
+    let cfg = offline();
     let report = verify_collected(
         vec![collected("alpha", shared), collected("beta", shared)],
         &cfg,
@@ -194,21 +191,23 @@ fn checks_override_headers_flags() {
     std::fs::create_dir_all(&dir).unwrap();
     let cu = dir.join("flag_k.cu");
     let cfg_path = dir.join("flag_k.launch.toml");
-    std::fs::write(
-        dir.join("scale.cuh"),
-        "#pragma once\n__device__ int get_scale() { return MY_SCALE; }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &cu,
-        "#include \"scale.cuh\"\nextern \"C\" __global__ void flag_k(int* y) { y[0] = get_scale(); }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &cfg_path,
-        "threads = 128\ndynamic_shared = 2048\nnvrtc_flags = [\"-DMY_SCALE=4\"]\n",
-    )
-    .unwrap();
+    let files = [
+        (
+            "scale.cuh",
+            "#pragma once\n__device__ int get_scale() { return MY_SCALE; }\n",
+        ),
+        (
+            "flag_k.cu",
+            "#include \"scale.cuh\"\nextern \"C\" __global__ void flag_k(int* y) { y[0] = get_scale(); }\n",
+        ),
+        (
+            "flag_k.launch.toml",
+            "threads = 128\ndynamic_shared = 2048\nnvrtc_flags = [\"-DMY_SCALE=4\"]\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
 
     // Runtime overrides path prepares the exact same source and flags.
     let mut ov = Overrides::new(dir.clone(), GpuBackend::Cuda);
@@ -232,9 +231,8 @@ fn checks_override_headers_flags() {
     let mut res_item = collected("flag_k", "planned");
     res_item.resident = true;
     let cfg = CheckConfig {
-        run_ptxas: false,
         overrides: Some(dir.clone()),
-        ..CheckConfig::default()
+        ..offline()
     };
     let res_rep = verify_collected(vec![res_item], &cfg).unwrap();
     assert!(

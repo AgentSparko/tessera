@@ -1,8 +1,8 @@
 //! Shared batch drafting helpers for `SpecLen`.
 
-use super::{DraftAction, SkipEvent, SkipState, SpecLen};
+use super::{DraftAction, SkipEvent, SkipState, SpecLen, StagedTaps};
 use tessera_engine_hooks::{Error, TapsBuf};
-use tessera_run::{Run, StagedTaps};
+use tessera_run::Run;
 
 /// Pads `v` to `filled` by repeating its last item.
 pub fn pad_tail<T: Copy>(v: &mut Vec<T>, filled: usize) {

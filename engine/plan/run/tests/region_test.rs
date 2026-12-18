@@ -1,10 +1,14 @@
 //! Rules that cover a whole traced region.
 
+use std::sync::Arc;
 use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
 use tessera_graph::{Act, Composite, DType, Dim, Graph, NodeId, TensorType};
+use tessera_lower::form::{Load, Weight};
 use tessera_lower::kernels::Map;
 use tessera_lower::{Device, Draft, Kernel, Plan, Propose, Read, Rule, T, Tree, lower, sites};
-use tessera_run::testing::host;
+use tessera_run::testing::{host, loaded};
+use tessera_run::{Error, Run, open};
+
 use tessera_testkit::graphs;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
@@ -101,6 +105,24 @@ fn regions_write_kept() {
 
 struct MemFile(Vec<u8>);
 
+/// `bytes` as a filed weight of `form`.
+fn filed(form: &'static dyn Load, bytes: &[u8]) -> Weight {
+    Weight::Filed(form, Arc::new(MemFile(bytes.to_vec())))
+}
+
+/// Whether `r` is a size error on weight 0.
+fn sized<T>(r: Result<T, Error>) -> bool {
+    matches!(r, Err(Error::WeightSize { weight: 0, .. }))
+}
+
+/// Packed and filed loads of `bad` both fail on size.
+fn rejects(runner: &mut Box<dyn Run>, form: &'static dyn Load, bad: &[u8]) {
+    assert!(sized(
+        runner.load_weight(0, &Weight::Packed(form, bad.to_vec()))
+    ));
+    assert!(sized(runner.load_weight(0, &filed(form, bad))));
+}
+
 impl tessera_lower::form::Filed for MemFile {
     fn bytes(&self) -> usize {
         self.0.len()
@@ -113,7 +135,7 @@ impl tessera_lower::form::Filed for MemFile {
 }
 
 fn mix_plan(
-    form: &'static dyn tessera_lower::form::Load,
+    form: &'static dyn Load,
     shape: [usize; 3],
     slots: usize,
     share: Option<tessera_lower::Share>,
@@ -122,19 +144,20 @@ fn mix_plan(
     let bytes = form.bytes(elems);
     let packed = [shape[0] as u32, shape[1] as u32, shape[2] as u32, 0];
     let weights = (0..slots)
-        .map(|i| tessera_lower::Loaded {
-            weight: 0,
-            slot: tessera_lower::Slot {
+        .map(|i| {
+            let (offset, len, dims, shape) = (i * bytes, elems, 3, packed);
+            let slot = tessera_lower::Slot {
                 buffer: 0,
-                offset: i * bytes,
-                len: elems,
+                offset,
+                len,
                 form,
-                dims: 3,
-                shape: packed,
-            },
-            share,
-            part: None,
-            bytes: None,
+                dims,
+                shape,
+            };
+            tessera_lower::Loaded {
+                share,
+                ..loaded(0, slot)
+            }
         })
         .collect();
     Plan {
@@ -148,10 +171,8 @@ fn mix_plan(
 
 #[test]
 fn filed_validates_mixed_trellis() {
-    use std::sync::Arc;
-    use tessera_lower::form::{Filed, Weight, named};
+    use tessera_lower::form::named;
     use tessera_mem::trellis::{MIX_ROW, MIX_TABLE, alloc_mixed};
-    use tessera_run::{Error, open};
 
     let form = named("trellis_mix_pmcgx").expect("mixed form");
     let shape = [2, 128, 128];
@@ -186,24 +207,14 @@ fn filed_validates_mixed_trellis() {
         let mut runner = open(plan, &host()).unwrap();
         assert!(runner.held_mut().mapped_slot(s0).is_some());
 
-        let file: Arc<dyn Filed> = Arc::new(MemFile(valid.clone()));
-        runner
-            .load_weight(0, &Weight::Packed(form, valid.clone()))
-            .unwrap();
-        runner.load_weight(0, &Weight::Filed(form, file)).unwrap();
+        let packed = Weight::Packed(form, valid.clone());
+        runner.load_weight(0, &packed).unwrap();
+        runner.load_weight(0, &filed(form, &valid)).unwrap();
         let prev0 = runner.held().bytes(s0).unwrap();
         let prev1 = s1.map(|s| runner.held().bytes(s).unwrap());
 
         for bad in [&trunc, &bad_width, &bad_offset, &past_end, &wrong_count] {
-            let err_p = runner
-                .load_weight(0, &Weight::Packed(form, bad.clone()))
-                .unwrap_err();
-            let file: Arc<dyn Filed> = Arc::new(MemFile(bad.clone()));
-            let err_f = runner
-                .load_weight(0, &Weight::Filed(form, file))
-                .unwrap_err();
-            assert!(matches!(err_p, Error::WeightSize { weight: 0, .. }));
-            assert!(matches!(err_f, Error::WeightSize { weight: 0, .. }));
+            rejects(&mut runner, form, bad);
             // Rejected reloads preserve slot 0 and every later slot.
             assert_eq!(runner.held().bytes(s0).unwrap(), prev0);
             if let (Some(slot), Some(prev)) = (s1, prev1.as_ref()) {
@@ -218,28 +229,15 @@ fn filed_validates_mixed_trellis() {
     let (swapped, _) = alloc_mixed(128, 256, 1, &[2, 4]);
     assert_eq!(wrong_axes.len(), ok_256.len());
     r2.load_weight(0, &Weight::Packed(form, ok_256)).unwrap();
-    assert!(matches!(
-        r2.load_weight(0, &Weight::Packed(form, swapped.clone())),
-        Err(Error::WeightSize { weight: 0, .. })
-    ));
-    assert!(matches!(
-        r2.load_packed(0, &swapped),
-        Err(Error::WeightSize { weight: 0, .. })
-    ));
-    let f_swap: Arc<dyn Filed> = Arc::new(MemFile(swapped));
-    assert!(matches!(
-        r2.load_weight(0, &Weight::Filed(form, f_swap)),
-        Err(Error::WeightSize { weight: 0, .. })
-    ));
+    rejects(&mut r2, form, &swapped);
+    assert!(sized(r2.load_packed(0, &swapped)));
 }
 
 #[test]
 fn sharded_validates_mixed_trellis() {
-    use std::sync::Arc;
     use tessera_lower::Share;
-    use tessera_lower::form::{F32_FORM, Filed, Weight, named};
+    use tessera_lower::form::{F32_FORM, named};
     use tessera_mem::trellis::alloc_mixed;
-    use tessera_run::{Error, open};
 
     let form = named("trellis_mix_pmcgx").expect("mixed form");
     let share = Share {
@@ -273,10 +271,7 @@ fn sharded_validates_mixed_trellis() {
     runner
         .load_weight(0, &Weight::Packed(form, expect.clone()))
         .unwrap();
-    let whole_file: Arc<dyn Filed> = Arc::new(MemFile(whole.clone()));
-    runner
-        .load_weight(0, &Weight::Filed(form, whole_file))
-        .unwrap();
+    runner.load_weight(0, &filed(form, &whole)).unwrap();
     let prev = runner.held().bytes(s0).unwrap();
     assert_eq!(&prev[..expect.len()], expect.as_slice());
 
@@ -286,23 +281,14 @@ fn sharded_validates_mixed_trellis() {
     let (wrong_whole, _) = alloc_mixed(128, 256, 1, &[3, 2]);
     let (wrong_local, _) = alloc_mixed(128, 256, 1, &[3]);
     for bad in [&trunc_whole, &wrong_whole, &wrong_local] {
-        assert!(matches!(
-            runner.load_weight(0, &Weight::Packed(form, bad.clone())),
-            Err(Error::WeightSize { weight: 0, .. })
-        ));
-        let bad_file: Arc<dyn Filed> = Arc::new(MemFile(bad.clone()));
-        assert!(matches!(
-            runner.load_weight(0, &Weight::Filed(form, bad_file)),
-            Err(Error::WeightSize { weight: 0, .. })
-        ));
+        rejects(&mut runner, form, bad);
         assert_eq!(runner.held().bytes(s0).unwrap(), prev);
     }
 
     // Widening sharded path rejects invalid input before unpack_all.
     let wide = mix_plan(F32_FORM, [2, 128, 128], 1, Some(share));
     let mut r_wide = open(wide, &host()).unwrap();
-    assert!(matches!(
-        r_wide.load_weight(0, &Weight::Packed(form, trunc_whole)),
-        Err(Error::WeightSize { weight: 0, .. })
+    assert!(sized(
+        r_wide.load_weight(0, &Weight::Packed(form, trunc_whole))
     ));
 }

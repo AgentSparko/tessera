@@ -44,6 +44,67 @@ fn single_cross(
     assign(&s, &[0])
 }
 
+fn map() -> KernelRef {
+    KernelRef::new(Map::plain(Vec::new()))
+}
+
+/// An op of `kernel` covering node `cover`.
+fn op(kernel: KernelRef, reads: Vec<Val>, write: Val, cover: u32) -> Op {
+    Op {
+        covers: vec![NodeId(cover)],
+        ..base_op(kernel, reads, write)
+    }
+}
+
+/// Pushes a value of `len` floats. Returns its id.
+fn push(vals: &mut Vec<Value>, len: usize, home: Home) -> Val {
+    vals.push(value(len, home));
+    Val(vals.len() as u32 - 1)
+}
+
+/// Input `Val(0)` of `input` floats, then temps of `temps` floats.
+fn fed(input: usize, temps: &[usize]) -> Vec<Value> {
+    let mut vals = vec![value(input, Home::Input(0))];
+    vals.extend(temps.iter().map(|&n| value(n, Home::Temp)));
+    vals
+}
+
+/// A selection reading input `Val(0)` over `ranks` ranks.
+fn selected(
+    values: Vec<Value>,
+    ops: Vec<Op>,
+    outputs: Vec<(Val, Vec<usize>)>,
+    ranks: u32,
+) -> Selected {
+    let inputs = vec![Val(0)];
+    Selected {
+        values,
+        ops,
+        inputs,
+        outputs,
+        ranks,
+        ..Selected::default()
+    }
+}
+
+/// `s` ordered and assigned in plain and wave modes.
+fn both(s: &Selected) -> [(Vec<usize>, Plan); 2] {
+    let (plain, waves) = (schedule(s), schedule_waves(s));
+    let (a, b) = (assign(s, &plain), assign_waves(s, &waves));
+    [(plain, a), (waves, b)]
+}
+
+/// An F32 all-gather of 8 floats over `rows` rows.
+fn ag(rows: usize) -> KernelRef {
+    let widths = Vec::new();
+    KernelRef::new(AllGather {
+        len: 8,
+        rows,
+        bf16: false,
+        widths,
+    })
+}
+
 struct ScriptedPeer {
     packets: Vec<Vec<u8>>,
 }
@@ -63,40 +124,19 @@ impl Transport for ScriptedPeer {
 }
 
 fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
-    let map = || KernelRef::new(Map::plain(Vec::new()));
     let ar = || all_reduce(64);
-    let op = |kernel, reads, write, covers| Op {
-        covers,
-        ..base_op(kernel, reads, write)
-    };
     // Two independent branches ending in crossing ops.
-    let values = vec![
-        value(64, Home::Input(0)),
-        value(a_len, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-        value(b_len, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-    ];
+    let values = fed(64, &[a_len, 64, 64, b_len, 64, 64, 64]);
     let ops = vec![
-        op(map(), vec![Val(0)], Val(1), vec![NodeId(18)]),
-        op(map(), vec![Val(1)], Val(2), vec![NodeId(19)]),
-        op(ar(), vec![Val(2)], Val(3), vec![NodeId(20)]),
-        op(map(), vec![Val(0)], Val(4), vec![NodeId(8)]),
-        op(map(), vec![Val(4)], Val(5), vec![NodeId(9)]),
-        op(ar(), vec![Val(5)], Val(6), vec![NodeId(10)]),
-        op(map(), vec![Val(3), Val(6)], Val(7), vec![NodeId(21)]),
+        op(map(), vec![Val(0)], Val(1), 18),
+        op(map(), vec![Val(1)], Val(2), 19),
+        op(ar(), vec![Val(2)], Val(3), 20),
+        op(map(), vec![Val(0)], Val(4), 8),
+        op(map(), vec![Val(4)], Val(5), 9),
+        op(ar(), vec![Val(5)], Val(6), 10),
+        op(map(), vec![Val(3), Val(6)], Val(7), 21),
     ];
-    Selected {
-        values,
-        ops,
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(7), vec![64])],
-        ranks: 6,
-        ..Selected::default()
-    }
+    selected(values, ops, vec![(Val(7), vec![64])], 6)
 }
 
 #[test]
@@ -129,11 +169,7 @@ fn loopback_checks_covers() {
             ..base_op(all_reduce(8), reads, write)
         };
         let s = Selected {
-            values: vec![
-                value(8, Home::Input(0)),
-                value(8, Home::Temp),
-                value(8, Home::Temp),
-            ],
+            values: fed(8, &[8, 8]),
             ops: vec![
                 op(vec![Val(0)], Val(1), first),
                 op(vec![Val(1)], Val(2), second),
@@ -168,24 +204,12 @@ fn rank_checks_len() {
 
 #[test]
 fn gather_checks_elem() {
-    let ag = || {
-        KernelRef::new(AllGather {
-            len: 8,
-            rows: 2,
-            bf16: false,
-            widths: Vec::new(),
-        })
-    };
     // Reject packets that split F32 elements across rows.
     let bad = ScriptedPeer {
         packets: vec![Vec::new(), vec![0u8; 4], vec![0u8; 12]],
     };
-    let mut r_bad = Rank::open(
-        single_cross(0, 3, &[4], 0, 8, ag(), NodeId(3)),
-        &host(),
-        bad,
-    )
-    .unwrap();
+    let plan = || single_cross(0, 3, &[4], 0, 8, ag(2), NodeId(3));
+    let mut r_bad = Rank::open(plan(), &host(), bad).unwrap();
     let in4 = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
     let err = r_bad.run(&[in4.view()]).unwrap_err();
     assert!(matches!(err, RunError::RankOrder), "got {err:?}");
@@ -195,12 +219,7 @@ fn gather_checks_elem() {
     let good = ScriptedPeer {
         packets: vec![Vec::new(), f_bytes(&[5.0, 6.0]), f_bytes(&[7.0, 8.0])],
     };
-    let mut r_ok = Rank::open(
-        single_cross(0, 3, &[4], 0, 8, ag(), NodeId(3)),
-        &host(),
-        good,
-    )
-    .unwrap();
+    let mut r_ok = Rank::open(plan(), &host(), good).unwrap();
     let out = r_ok.run(&[in4.view()]).unwrap();
     assert_eq!(
         out[0].floats().unwrap(),
@@ -208,8 +227,8 @@ fn gather_checks_elem() {
     );
 
     // Reject odd-element counts per row in Loopback AllGather.
-    let p0 = single_cross(0, 2, &[3, 5], 0, 8, ag(), NodeId(4));
-    let p1 = single_cross(1, 2, &[3, 5], 1, 8, ag(), NodeId(4));
+    let p0 = single_cross(0, 2, &[3, 5], 0, 8, ag(2), NodeId(4));
+    let p1 = single_cross(1, 2, &[3, 5], 1, 8, ag(2), NodeId(4));
     let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
     let (a, b) = (
         Tensor::f32(vec![3], vec![1.0; 3]),
@@ -222,36 +241,16 @@ fn gather_checks_elem() {
 #[test]
 fn allgather_checks_rows() {
     // Reject mismatched row counts across Loopback ranks.
-    let k0 = KernelRef::new(AllGather {
-        len: 8,
-        rows: 2,
-        bf16: false,
-        widths: Vec::new(),
-    });
-    let k1 = KernelRef::new(AllGather {
-        len: 8,
-        rows: 4,
-        bf16: false,
-        widths: Vec::new(),
-    });
-    let p0 = single_cross(0, 2, &[4], 0, 8, k0, NodeId(7));
-    let p1 = single_cross(1, 2, &[4], 0, 8, k1, NodeId(7));
+    let p0 = single_cross(0, 2, &[4], 0, 8, ag(2), NodeId(7));
+    let p1 = single_cross(1, 2, &[4], 0, 8, ag(4), NodeId(7));
     let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
     let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
     let err = lb.run(&[input.view()]).unwrap_err();
     assert!(matches!(err, RunError::RankOrder), "got {err:?}");
 
     // Allow unequal whole-element widths with matching rows.
-    let kg = || {
-        KernelRef::new(AllGather {
-            len: 8,
-            rows: 2,
-            bf16: false,
-            widths: Vec::new(),
-        })
-    };
-    let q0 = single_cross(0, 2, &[6, 2], 0, 8, kg(), NodeId(8));
-    let q1 = single_cross(1, 2, &[6, 2], 1, 8, kg(), NodeId(8));
+    let q0 = single_cross(0, 2, &[6, 2], 0, 8, ag(2), NodeId(8));
+    let q1 = single_cross(1, 2, &[6, 2], 1, 8, ag(2), NodeId(8));
     let mut lb_ok = Loopback::open(&[q0, q1], &host()).unwrap();
     let (a, b) = (
         Tensor::f32(vec![6], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
@@ -293,23 +292,15 @@ fn scatter_checks_bounds() {
         })
     };
     let scatter_gather = |rank: u32, start: usize, len: usize| {
+        let cross = |kernel, read, write, cover| Op {
+            rule: "cross",
+            ..op(kernel, vec![Val(read)], Val(write), cover)
+        };
         let s = Selected {
-            values: vec![
-                value(4, Home::Input(0)),
-                value(len, Home::Temp),
-                value(4, Home::Temp),
-            ],
+            values: fed(4, &[len, 4]),
             ops: vec![
-                Op {
-                    rule: "cross",
-                    covers: vec![NodeId(9)],
-                    ..base_op(rs(start), vec![Val(0)], Val(1))
-                },
-                Op {
-                    rule: "cross",
-                    covers: vec![NodeId(10)],
-                    ..base_op(gather_rows(start), vec![Val(1)], Val(2))
-                },
+                cross(rs(start), 0, 1, 9),
+                cross(gather_rows(start), 1, 2, 10),
             ],
             inputs: vec![Val(0)],
             outputs: vec![(Val(2), vec![4])],
@@ -328,22 +319,9 @@ fn scatter_checks_bounds() {
 
 #[test]
 fn comm_producer_overlap() {
-    let map = || KernelRef::new(Map::plain(Vec::new()));
     let ar = || all_reduce(64);
-    let op = |kernel, reads, write, cover| Op {
-        covers: vec![NodeId(cover)],
-        ..base_op(kernel, reads, write)
-    };
     // Shared branch allocates less yet waits for AR.
-    let values = vec![
-        value(64, Home::Input(0)),
-        value(16, Home::Temp),
-        value(256, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-        value(64, Home::Temp),
-    ];
+    let values = fed(64, &[16, 256, 64, 64, 64, 64]);
     let ops = vec![
         op(map(), vec![Val(0)], Val(1), 1),
         op(map(), vec![Val(0)], Val(2), 2),
@@ -352,14 +330,7 @@ fn comm_producer_overlap() {
         op(map(), vec![Val(4), Val(1)], Val(5), 5),
         op(ar(), vec![Val(5)], Val(6), 6),
     ];
-    let s = Selected {
-        values,
-        ops,
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(6), vec![64])],
-        ranks: 6,
-        ..Selected::default()
-    };
+    let s = selected(values, ops, vec![(Val(6), vec![64])], 6);
     let ord = schedule(&s);
     let pos = |id| ord.iter().position(|&x| x == id).unwrap();
     // Routed chain finishes before AR so shared overlaps it.
@@ -380,30 +351,14 @@ fn comm_producer_overlap() {
     let mut u_vals = vec![value(n, Home::Input(0))];
     let (mut u_ops, mut u_outs) = (Vec::new(), Vec::new());
     for b in 0..8u32 {
-        let mid_n = if b == 0 { 2 * n } else { n };
-        let mid = Val(u_vals.len() as u32);
-        u_vals.push(value(mid_n, Home::Temp));
-        let out = Val(u_vals.len() as u32);
-        u_vals.push(value(n, Home::Temp));
+        let mid = push(&mut u_vals, if b == 0 { 2 * n } else { n }, Home::Temp);
+        let out = push(&mut u_vals, n, Home::Temp);
         u_ops.push(op(map(), vec![Val(0)], mid, 100 + b * 2));
         u_ops.push(op(ar(), vec![mid], out, 101 + b * 2));
         u_outs.push((out, vec![n]));
     }
-    let unjoined = Selected {
-        values: u_vals,
-        ops: u_ops,
-        inputs: vec![Val(0)],
-        outputs: u_outs,
-        ranks: 2,
-        ..Selected::default()
-    };
-    for (ord, plan) in [
-        (schedule(&unjoined), assign(&unjoined, &schedule(&unjoined))),
-        (
-            schedule_waves(&unjoined),
-            assign_waves(&unjoined, &schedule_waves(&unjoined)),
-        ),
-    ] {
+    let unjoined = selected(u_vals, u_ops, u_outs, 2);
+    for (ord, plan) in both(&unjoined) {
         assert_eq!(ord.len(), unjoined.ops.len());
         assert!(plan.steps.iter().all(|st| st.lane == 0));
         assert_eq!(scratch(&plan), 11 * n * 4);
@@ -411,20 +366,16 @@ fn comm_producer_overlap() {
     // Shared join with parallel collectives and sibling keeps scratch bounded.
     let mut s_vals = vec![value(n, Home::Input(0))];
     let (mut s_ops, mut s_reads) = (Vec::new(), Vec::new());
-    let side_mid = Val(s_vals.len() as u32);
-    s_vals.push(value(7 * n, Home::Temp));
-    let side = Val(s_vals.len() as u32);
-    s_vals.push(value(n, Home::Temp));
+    let side_mid = push(&mut s_vals, 7 * n, Home::Temp);
+    let side = push(&mut s_vals, n, Home::Temp);
     s_ops.push(op(map(), vec![Val(0)], side_mid, 220));
     s_ops.push(op(map(), vec![side_mid], side, 221));
     s_reads.push(side);
     for b in 0..8u32 {
         let is_rs = b == 7;
         let in_n = if is_rs { 7 * n } else { n };
-        let mid = Val(s_vals.len() as u32);
-        s_vals.push(value(in_n, Home::Temp));
-        let out = Val(s_vals.len() as u32);
-        s_vals.push(value(n, Home::Temp));
+        let mid = push(&mut s_vals, in_n, Home::Temp);
+        let out = push(&mut s_vals, n, Home::Temp);
         let comm = if is_rs {
             KernelRef::new(ReduceScatter {
                 start: 0,
@@ -439,65 +390,29 @@ fn comm_producer_overlap() {
         s_ops.push(op(comm, vec![mid], out, 201 + b * 2));
         s_reads.push(out);
     }
-    let joined = Val(s_vals.len() as u32);
-    s_vals.push(value(n, Home::Temp));
+    let joined = push(&mut s_vals, n, Home::Temp);
     s_ops.push(op(map(), s_reads, joined, 222));
-    let shared = Selected {
-        values: s_vals,
-        ops: s_ops,
-        inputs: vec![Val(0)],
-        outputs: vec![(joined, vec![n])],
-        ranks: 7,
-        ..Selected::default()
-    };
-    for (ord, plan, want) in [
-        (
-            schedule(&shared),
-            assign(&shared, &schedule(&shared)),
-            24 * n * 4,
-        ),
-        (
-            schedule_waves(&shared),
-            assign_waves(&shared, &schedule_waves(&shared)),
-            30 * n * 4,
-        ),
-    ] {
+    let shared = selected(s_vals, s_ops, vec![(joined, vec![n])], 7);
+    for ((ord, plan), want) in both(&shared).into_iter().zip([24, 30]) {
         let rs_pos = ord.iter().position(|&x| x == 17).unwrap();
         let side_pos = ord.iter().position(|&x| x == 1).unwrap();
         assert!(side_pos < rs_pos);
         assert_eq!(plan.steps[rs_pos].lane, 0);
-        assert_eq!(scratch(&plan), want);
+        assert_eq!(scratch(&plan), want * n * 4);
     }
     // Single-collective join skips overlap when sibling peak exceeds baseline.
-    let single = Selected {
-        values: vec![
-            value(n, Home::Input(0)),
-            value(2 * n, Home::Temp),
-            value(2 * n, Home::Temp),
-            value(n, Home::Temp),
-            value(2 * n, Home::Temp),
-            value(3 * n, Home::Temp),
-            value(n, Home::Temp),
-            value(n, Home::Temp),
-        ],
-        ops: vec![
-            op(map(), vec![Val(0)], Val(1), 300),
-            op(all_reduce(2 * n), vec![Val(1)], Val(2), 301),
-            op(map(), vec![Val(0)], Val(3), 302),
-            op(map(), vec![Val(3)], Val(4), 303),
-            op(map(), vec![Val(4)], Val(5), 304),
-            op(map(), vec![Val(5)], Val(6), 305),
-            op(map(), vec![Val(2), Val(6)], Val(7), 306),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(7), vec![n])],
-        ranks: 2,
-        ..Selected::default()
-    };
-    for plan in [
-        assign(&single, &schedule(&single)),
-        assign_waves(&single, &schedule_waves(&single)),
-    ] {
+    let values = fed(n, &[2 * n, 2 * n, n, 2 * n, 3 * n, n, n]);
+    let ops = vec![
+        op(map(), vec![Val(0)], Val(1), 300),
+        op(all_reduce(2 * n), vec![Val(1)], Val(2), 301),
+        op(map(), vec![Val(0)], Val(3), 302),
+        op(map(), vec![Val(3)], Val(4), 303),
+        op(map(), vec![Val(4)], Val(5), 304),
+        op(map(), vec![Val(5)], Val(6), 305),
+        op(map(), vec![Val(2), Val(6)], Val(7), 306),
+    ];
+    let single = selected(values, ops, vec![(Val(7), vec![n])], 2);
+    for (_, plan) in both(&single) {
         assert!(plan.steps.iter().all(|st| st.lane == 0));
         assert_eq!(scratch(&plan), 7 * n * 4);
     }
@@ -505,46 +420,25 @@ fn comm_producer_overlap() {
 
 #[test]
 fn unpack_scratch_bounded() {
-    let map = || KernelRef::new(Map::plain(Vec::new()));
-    let ar = all_reduce;
-    let op = |kernel, reads, write, cover| Op {
-        covers: vec![NodeId(cover)],
-        ..base_op(kernel, reads, write)
-    };
     let (layers, act_n, w_n) = (16u32, 64usize, 4096usize);
     let mut vals = vec![value(act_n, Home::Input(0))];
     let mut ops = Vec::new();
     let mut act = Val(0);
     for l in 0..layers {
-        let w = Val(vals.len() as u32);
-        vals.push(value(w_n, Home::Weight(l)));
-        let unpacked = Val(vals.len() as u32);
-        vals.push(value(w_n, Home::Temp));
-        let prep = Val(vals.len() as u32);
-        vals.push(value(act_n, Home::Temp));
-        let mm = Val(vals.len() as u32);
-        vals.push(value(act_n, Home::Temp));
-        let next = Val(vals.len() as u32);
-        vals.push(value(act_n, Home::Temp));
+        let w = push(&mut vals, w_n, Home::Weight(l));
+        let unpacked = push(&mut vals, w_n, Home::Temp);
+        let prep = push(&mut vals, act_n, Home::Temp);
+        let mm = push(&mut vals, act_n, Home::Temp);
+        let next = push(&mut vals, act_n, Home::Temp);
         ops.push(op(map(), vec![w], unpacked, l * 4));
         ops.push(op(map(), vec![act], prep, l * 4 + 1));
         ops.push(op(map(), vec![prep, unpacked], mm, l * 4 + 2));
-        ops.push(op(ar(act_n), vec![mm], next, l * 4 + 3));
+        ops.push(op(all_reduce(act_n), vec![mm], next, l * 4 + 3));
         act = next;
     }
-    let s = Selected {
-        values: vals,
-        ops,
-        inputs: vec![Val(0)],
-        outputs: vec![(act, vec![act_n])],
-        ranks: 5,
-        ..Selected::default()
-    };
+    let s = selected(vals, ops, vec![(act, vec![act_n])], 5);
     let max_bytes = (w_n + 4 * act_n) * 4;
-    for (ord, plan) in [
-        (schedule(&s), assign(&s, &schedule(&s))),
-        (schedule_waves(&s), assign_waves(&s, &schedule_waves(&s))),
-    ] {
+    for (ord, plan) in both(&s) {
         assert_eq!(ord.len(), s.ops.len());
         assert!(
             plan.scratch() <= max_bytes,
@@ -557,41 +451,21 @@ fn unpack_scratch_bounded() {
     let mut f_vals = vec![value(big_n, Home::Input(0))];
     let (mut f_ops, mut f_outs) = (Vec::new(), Vec::new());
     for b in 0..branches {
-        let w1 = Val(f_vals.len() as u32);
-        f_vals.push(value(sm_n, Home::Weight(2 * b)));
-        let w2 = Val(f_vals.len() as u32);
-        f_vals.push(value(sm_n, Home::Weight(2 * b + 1)));
-        let act = Val(f_vals.len() as u32);
-        f_vals.push(value(big_n, Home::Temp));
-        let u = Val(f_vals.len() as u32);
-        f_vals.push(value(sm_n, Home::Temp));
-        let v = Val(f_vals.len() as u32);
-        f_vals.push(value(sm_n, Home::Temp));
-        let out = Val(f_vals.len() as u32);
-        f_vals.push(value(1, Home::Temp));
+        let w1 = push(&mut f_vals, sm_n, Home::Weight(2 * b));
+        let w2 = push(&mut f_vals, sm_n, Home::Weight(2 * b + 1));
+        let act = push(&mut f_vals, big_n, Home::Temp);
+        let u = push(&mut f_vals, sm_n, Home::Temp);
+        let v = push(&mut f_vals, sm_n, Home::Temp);
+        let out = push(&mut f_vals, 1, Home::Temp);
         f_ops.push(op(map(), vec![Val(0)], act, 500 + b * 4));
         f_ops.push(op(map(), vec![w1], u, 501 + b * 4));
         f_ops.push(op(map(), vec![w2], v, 502 + b * 4));
         f_ops.push(op(map(), vec![act, u, v], out, 503 + b * 4));
         f_outs.push((out, vec![1]));
     }
-    let fanin = Selected {
-        values: f_vals,
-        ops: f_ops,
-        inputs: vec![Val(0)],
-        outputs: f_outs,
-        ranks: 1,
-        ..Selected::default()
-    };
+    let fanin = selected(f_vals, f_ops, f_outs, 1);
     // Stay below the 32-branch baselines in both modes.
-    for (ord, plan, cap) in [
-        (schedule(&fanin), assign(&fanin, &schedule(&fanin)), 590_080),
-        (
-            schedule_waves(&fanin),
-            assign_waves(&fanin, &schedule_waves(&fanin)),
-            852_224,
-        ),
-    ] {
+    for ((ord, plan), cap) in both(&fanin).into_iter().zip([590_080, 852_224]) {
         assert_eq!(ord.len(), fanin.ops.len());
         assert!(
             plan.scratch() <= cap,

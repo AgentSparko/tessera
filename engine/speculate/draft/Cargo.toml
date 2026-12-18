@@ -9,6 +9,7 @@ description = "Draft model runners for DFlash, MTP and DFly speculative decoders
 [dependencies]
 tessera-engine-comm = { workspace = true }
 tessera-engine-hooks = { workspace = true }
+tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
@@ -19,7 +20,6 @@ tessera-speculate-core = { workspace = true }
 
 [dev-dependencies]
 tessera-engine = { workspace = true }
-tessera-engine-settings = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-speculate-cases = { workspace = true }
 tessera-testkit = { workspace = true }

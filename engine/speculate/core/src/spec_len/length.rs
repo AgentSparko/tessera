@@ -1,12 +1,11 @@
 //! Draft-length selection, runtime step timing, cooldown, and tap buffering.
 
 use super::depth::{DRAFT_TAG, SplitTag, VERIFY_TAG, split_tag};
-use super::{CostModel, DEFAULT_LEVELS, MAX_K, SpecLen};
+use super::{CostModel, DEFAULT_LEVELS, MAX_K, SpecLen, TapAccum};
 use std::cell::Cell;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::{Error, Hooks, TapsBuf, row_bucket};
 use tessera_run::Run;
-use tessera_run::TapAccum;
 
 /// Warmed power-of-2 draft lengths (`M = k + 1`).
 const POW2_LEVELS: [usize; 4] = [1, 3, 7, 15];

@@ -15,13 +15,14 @@ mod depth_test;
 mod length;
 #[cfg(test)]
 mod length_test;
+mod taps;
 mod tuned;
 
 pub use length::{
     DFlashState, DFlashTiming, DraftAction, SkipCooldown, SkipEvent, SkipState, StepTiming,
 };
 use length::{pow2_levels, row_bucket_levels};
-pub use tessera_run::StagedTaps;
+pub use taps::{StagedTaps, TapAccum};
 pub use tuned::SkipCfg;
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");

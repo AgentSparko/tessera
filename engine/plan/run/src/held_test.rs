@@ -1,5 +1,6 @@
 use crate::held::{Held, scratch_size};
-use tessera_lower::{Loaded, Plan, Slot};
+use crate::testing::loaded;
+use tessera_lower::{Plan, Slot};
 use tessera_mem::{Buffer, Host};
 
 #[test]
@@ -13,19 +14,18 @@ fn scratch_rounds_in_steps() {
     );
 }
 
+/// Binds `plan` to host buffers.
+fn bind_host(held: &mut Held, plan: &Plan, retired: &mut Vec<Buffer>) {
+    let alloc = |z, b, _| Ok(Buffer::new(z, Host::new(b)));
+    held.bind_sized(plan, |_, _| None, retired, alloc).unwrap();
+}
+
 fn bind_scratch(held: &mut Held, bytes: usize) {
     let plan = Plan {
         buffers: vec![bytes],
         ..Plan::default()
     };
-    let mut retired = Vec::new();
-    held.bind_sized(
-        &plan,
-        |_, _| None,
-        &mut retired,
-        |z, b, _| Ok(Buffer::new(z, Host::new(b))),
-    )
-    .unwrap();
+    bind_host(held, &plan, &mut Vec::new());
 }
 
 #[test]
@@ -40,28 +40,13 @@ fn upload_at_oob_panics() {
 #[should_panic(expected = "upload_held past buffer")]
 fn upload_held_oob_panics() {
     let mut held = Held::default();
-    let plan = Plan {
+    let mut plan = Plan {
         buffers: vec![64],
-        weights: vec![Loaded {
-            weight: 7,
-            slot: Slot {
-                offset: 128,
-                ..Slot::floats(0, 64)
-            },
-            share: None,
-            part: None,
-            bytes: None,
-        }],
+        weights: vec![loaded(7, Slot::floats(0, 64))],
         ..Plan::default()
     };
-    let mut retired = Vec::new();
-    held.bind_sized(
-        &plan,
-        |_, _| None,
-        &mut retired,
-        |z, b, _| Ok(Buffer::new(z, Host::new(b))),
-    )
-    .unwrap();
+    plan.weights[0].slot.offset = 128;
+    bind_host(&mut held, &plan, &mut Vec::new());
     let _ = held.upload_held(7, None, 256, &vec![0u8; 256]);
 }
 
@@ -73,13 +58,7 @@ fn drop_scratch_before_grow() {
         ..Plan::default()
     };
     let mut retired = Vec::new();
-    held.bind_sized(
-        &small,
-        |_, _| None,
-        &mut retired,
-        |z, bytes, _| Ok(Buffer::new(z, Host::new(bytes))),
-    )
-    .unwrap();
+    bind_host(&mut held, &small, &mut retired);
     assert!(!held.grows_large_scratch(&small));
 
     let big = Plan {
@@ -95,17 +74,15 @@ fn drop_scratch_before_grow() {
 #[test]
 fn release_subset_weights() {
     use crate::sizer::stage_plan_delta;
-    use tessera_lower::{Loaded, Slot};
 
-    let wt = |weight, buffer, offset, len| Loaded {
-        weight,
-        slot: Slot {
-            offset,
-            ..Slot::floats(buffer, len)
-        },
-        share: None,
-        part: None,
-        bytes: None,
+    let wt = |weight, buffer, offset, len| {
+        loaded(
+            weight,
+            Slot {
+                offset,
+                ..Slot::floats(buffer, len)
+            },
+        )
     };
     let base = Plan {
         buffers: vec![4096, 8192],
@@ -122,13 +99,7 @@ fn release_subset_weights() {
     };
     let mut held = Held::default();
     let mut retired = Vec::new();
-    held.bind_sized(
-        &base,
-        |_, _| None,
-        &mut retired,
-        |z, bytes, _| Ok(Buffer::new(z, Host::new(bytes))),
-    )
-    .unwrap();
+    bind_host(&mut held, &base, &mut retired);
     assert_eq!(held.total(), 4096 + 8192);
     assert_eq!(held.stage_delta(&owned), 8192);
     assert_eq!(stage_plan_delta(&base, &owned), 8192);
@@ -203,15 +174,8 @@ fn stage_var_disjoint() {
     (comp.form, comp.dims, comp.shape) = (ec, 2, [64, 512, 0, 0]);
     let mut plain = tessera_lower::Slot::floats(0, 4);
     plain.offset = comp.bytes().next_multiple_of(256);
-    let mk = |weight, slot| tessera_lower::Loaded {
-        weight,
-        slot,
-        share: None,
-        part: None,
-        bytes: None,
-    };
     let mixed = Plan {
-        weights: vec![mk(0, comp), mk(1, plain)],
+        weights: vec![loaded(0, comp), loaded(1, plain)],
         buffers: vec![plain.offset + 256],
         ..Plan::default()
     };
@@ -236,7 +200,8 @@ fn stage_var_disjoint() {
     let mut whole = tessera_lower::Slot::floats(0, 128 * 512);
     (whole.form, whole.dims, whole.shape) = (ec, 2, [128, 512, 0, 0]);
     let extra = Plan {
-        weights: vec![mk(0, whole)],
+        weights: vec![loaded(0, whole)],
+
         buffers: vec![whole.bytes()],
         ..Plan::default()
     };
