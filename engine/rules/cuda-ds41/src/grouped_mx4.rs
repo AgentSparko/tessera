@@ -1,6 +1,7 @@
 //! Blackwell MXFP4 grouped MoE Tensor-Core rule with clamped SwiGLU.
 
 use crate::grouped_mx4_prep::{BK, MAX_EXPERTS, THREADS, mx4_source, plain_float, prep_drafts_raw};
+use tessera_cuda_linear::mxfp8_prefill as pf;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Select, Stage};
 use tessera_lower::form::Load as Stored;
@@ -48,6 +49,7 @@ tessera_lower::knob_table! {
     dmix_res = 0, knob 0..=1;
     dmix_res = 1, rows 1..=2048, chip "sm_121";
     fuse_add = 1, knob 0..=1;
+    share_prep = 0, knob 0..=1;
 }
 
 const fn mx4_smem(tile_m: usize, gu_q: bool, dmix_bn256: bool, dmix_res: bool) -> usize {
@@ -139,6 +141,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
         k.group_m.map(|gm| ("DS41_MX4_GM", gm as usize)),
         (k.dmix_gn > 0).then_some(("DS41_MX4_DMIX_GN", k.dmix_gn as usize)),
         (k.dmix_evict != 0).then_some(("DS41_MX4_DMIX_EVICT", k.dmix_evict as usize)),
+        k.tiled_x.then_some(("DS41_MX4_TILED_X", 1)),
     ]
     .into_iter()
     .flatten();
@@ -190,8 +193,8 @@ fn gemm_n_tile(k: &GroupedMx4) -> usize {
     load = gemm_load,
     load_key = load_key((
         (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.dmix_gn, self.dmix_evict),
-        (self.fused, self.gu_q, self.gu_bn96, self.sorted_x, self.dmix_bn256, self.dmix_res, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
+        (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.dmix_gn, self.dmix_evict, self.gu_bn96, self.tiled_x),
+        (self.fused, self.gu_q, self.sorted_x, self.dmix_bn256, self.dmix_res, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
     )),
     unproven,
 )]
@@ -201,6 +204,7 @@ struct GroupedMx4 {
     gu_q: bool,
     gu_bn96: bool,
     sorted_x: bool,
+    tiled_x: bool,
     dmix_bn256: bool,
     dmix_res: bool,
     shared: bool,
@@ -227,7 +231,7 @@ struct GroupedMx4 {
 fn gemm_accepts(k: &GroupedMx4, input: usize, form: &dyn Stored) -> bool {
     let sort_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     if input == 0 {
-        form.name() == "u32"
+        form.name() == if k.tiled_x { "f32" } else { "u32" }
     } else if input == 2 && k.dmix_topk > 0 {
         form.name() == if k.g_bf16 { "bf16" } else { "f32" }
     } else if input == 5 && k.bias_mode > 0 {
@@ -311,7 +315,12 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
     let in_rows = k.rows / k.repeat;
-    let xs_off = in_rows * (k.k / 4);
+    let in_rows_p = if k.tiled_x {
+        in_rows.div_ceil(TILE) * TILE
+    } else {
+        in_rows
+    };
+    let xs_off = in_rows_p * (k.k / 4);
     let lim = f32::from_bits(k.swiglu_lim);
     let make_args = |k_arg: usize, repeat_arg: usize| {
         let mut args = vec![step.read(0), Arg::at(step.reads[0], xs_off), step.read(1)];
@@ -518,13 +527,54 @@ fn pick_tile_m(tune: &Mx4Tune, rows: usize, count: usize, can_bm256: bool) -> us
     }
 }
 
-fn prep_drafts(
+fn shared_prep(
+    tree: &Tree,
     site: &PickSite,
     in_rows: usize,
-    sort_blocks: usize,
+    tune: &Mx4Tune,
+    can_tile: bool,
+) -> Option<Draft> {
+    if !can_tile
+        || tune.share_prep() == 0
+        || in_rows < TILE
+        || !site.k().is_multiple_of(TILE)
+        || pf::check_bounds(in_rows, 16, site.k(), 1).is_none()
+    {
+        return None;
+    }
+    let has_mx8 = tree.readers_of(site.x).into_iter().any(|u| {
+        let n = tree.node(u);
+        n.term == Term::Op(Op::Matmul)
+            && n.args.first() == Some(&site.x)
+            && n.args
+                .get(1)
+                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
+    });
+    if !has_mx8 {
+        return None;
+    }
+    let kp = pf::prefill_knobs(tree, in_rows);
+    (in_rows >= kp.min_rows_128).then(|| {
+        pf::prep_draft_for(
+            site.x,
+            in_rows,
+            site.k(),
+            !site.x_f32,
+            kp.evict,
+            kp.prep_blk,
+        )
+    })
+}
+
+fn prep_drafts(
+    tree: &Tree,
+    site: &PickSite,
+    in_rows: usize,
+    tune: &Mx4Tune,
     tile_m: usize,
-) -> (Vec<Draft>, usize) {
-    prep_drafts_raw(
+    can_tile: bool,
+) -> (Vec<Draft>, usize, bool) {
+    let (mut drafts, max_tiles) = prep_drafts_raw(
         (site.x, site.ids),
         (
             site.rows,
@@ -534,9 +584,16 @@ fn prep_drafts(
             site.first(),
             site.x_f32,
         ),
-        sort_blocks,
+        tune.sort_blocks(),
         tile_m,
-    )
+    );
+    let tiled = if let Some(d) = shared_prep(tree, site, in_rows, tune, can_tile) {
+        drafts[0] = d;
+        true
+    } else {
+        false
+    };
+    (drafts, max_tiles, tiled)
 }
 
 type DmixSpec = (T, bool, usize, Option<(T, u8)>);
@@ -554,7 +611,14 @@ fn build_drafts(
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
     let tile_m = pick_tile_m(&tune, site.rows, site.count(), false);
-    let (mut drafts, max_tiles) = prep_drafts(site, site.rows / site.repeat, sort_blocks, tile_m);
+    let (mut drafts, max_tiles, tiled_x) = prep_drafts(
+        tree,
+        site,
+        site.rows / site.repeat,
+        &tune,
+        tile_m,
+        dmix.is_none(),
+    );
     let (g_bf16, dmix_topk, bias) = dmix.map_or((false, 0, None), |(_, gb, tk, b)| (gb, tk, b));
     let dmix_res = dmix_topk > 0 && use_dmix_res(&tune, site.n(), site.k());
     let gemm = GroupedMx4 {
@@ -576,6 +640,7 @@ fn build_drafts(
         gu_q: false,
         gu_bn96: false,
         sorted_x: false,
+        tiled_x,
         dmix_bn256: !dmix_res && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
         dmix_res,
         shared: site.shared(),
@@ -775,7 +840,7 @@ fn match_routed_ffn(
         gs.count(),
         dmix_res && gs.n().is_multiple_of(32),
     );
-    let (mut drafts, max_tiles) = prep_drafts(&gs, m.x_rows, sort_blocks, tile_m);
+    let (mut drafts, max_tiles, tiled_x) = prep_drafts(tree, &gs, m.x_rows, &tune, tile_m, true);
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
     let gu_bn96 = tile_m == TILE
         && tune.gu_bn96() != 0
@@ -787,6 +852,7 @@ fn match_routed_ffn(
         gu_q: true,
         gu_bn96,
         sorted_x: false,
+        tiled_x,
         dmix_bn256: false,
         dmix_res: false,
         shared: gs.shared(),
@@ -814,6 +880,7 @@ fn match_routed_ffn(
         gu_q: false,
         gu_bn96: false,
         sorted_x: true,
+        tiled_x: false,
         dmix_bn256: !dmix_res && use_dmix_bn256(&tune, ds.n(), tile_m),
         dmix_res,
         g_bf16: m.g_bf16,

@@ -17,6 +17,9 @@ constexpr u32 DS41_MX4_BLK_B = 17u;
 #endif
 constexpr u32 DS41_MX4_THREADS_96 = 384u;
 constexpr u32 DS41_MX4_MIN_BLK_96 = 1u;
+#ifndef DS41_MX4_TILED_X
+#define DS41_MX4_TILED_X 0u
+#endif
 
 static __device__ __forceinline__ float mx4_silu(float v) {
     return v / (1.0f + expf(-v));
@@ -143,6 +146,17 @@ static __device__ __forceinline__ u32 mx4_u4(float4 a) {
     return max(x, y);
 }
 
+static __device__ __forceinline__ const u8* mx4_x_q_ptr(
+    const u8* x_q, u32 sr, u32 kb, u32 c16, u32 k) {
+#if DS41_MX4_TILED_X != 0u
+    u32 by = sr >> 7u, ri = sr & 127u, ns = k >> 6u, s = (kb >> 1u) + (c16 >> 2u);
+    const u32* tile = reinterpret_cast<const u32*>(x_q) + (u64(by) * ns + s) * 2048ull;
+    return reinterpret_cast<const u8*>(&tile[(ri << 4u) + mx4_swiz16(ri, c16 & 3u)]);
+#else
+    return x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u));
+#endif
+}
+
 template <u32 BM>
 static __device__ __forceinline__ u32 mx4_fetch_x_s(
     const u8* x_s, const u32 src_rows[BM], u32 kb, u32 nb, u32 k_blks) {
@@ -150,6 +164,12 @@ static __device__ __forceinline__ u32 mx4_fetch_x_s(
     if (r >= BM) return 0u;
     u32 sr = src_rows[r];
     if (sr == 0xFFFFFFFFu) return 127u | (127u << 8u);
+#if DS41_MX4_TILED_X != 0u
+    (void)nb;
+    u32 by = sr >> 7u, ri = sr & 127u, pair = kb >> 2u, np = k_blks >> 2u;
+    u32 sc4 = __ldg(reinterpret_cast<const u32*>(x_s) + (u64(by) * np + pair) * 128ull + ri);
+    return ((kb & 2u) != 0u) ? (sc4 >> 16u) : (sc4 & 0xFFFFu);
+#else
     u64 off = u64(sr) * u64(k_blks) + u64(kb);
     if (nb > 1u && ((k_blks & 1u) == 0u) && ((reinterpret_cast<u64>(x_s) & 1ull) == 0ull)) {
         return u32(__ldg(reinterpret_cast<const u16*>(x_s + off)));
@@ -157,6 +177,7 @@ static __device__ __forceinline__ u32 mx4_fetch_x_s(
     u32 s0 = u32(__ldg(x_s + off));
     u32 s1 = (nb > 1u) ? u32(__ldg(x_s + off + 1ull)) : 127u;
     return s0 | (s1 << 8u);
+#endif
 }
 
 static __device__ __forceinline__ void mx4_cp_row(
@@ -243,7 +264,7 @@ static __device__ __forceinline__ void mx4_load_x_q32(
     if (tid >= 128u) return;
     u32 r = tid >> 2u, c16 = tid & 3u, sr = src_rows[r];
     bool ok = (sr != 0xFFFFFFFFu) && (c16 < (nb << 1u));
-    const u8* src = ok ? (x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u))) : x_q;
+    const u8* src = ok ? mx4_x_q_ptr(x_q, sr, kb, c16, k) : x_q;
     matmul::cp16(&a_q[r][mx4_swiz16(r, c16)], src, ok);
 }
 
@@ -251,11 +272,10 @@ static __device__ __forceinline__ void mx4_load_x_q256(
     const u8* x_q, const u32 src_rows[256], u32 kb, u32 nb, u32 k, u32 a_q[256][16]) {
     u32 r = threadIdx.x, sr = src_rows[r];
     bool r_ok = (sr != 0xFFFFFFFFu);
-    const u8* base = r_ok ? (x_q + u64(sr) * k + u64(kb << 5u)) : x_q;
-    matmul::cp16(&a_q[r][mx4_swiz16(r, 0u)], base, r_ok);
-    matmul::cp16(&a_q[r][mx4_swiz16(r, 1u)], base + 16u, r_ok);
-    matmul::cp16(&a_q[r][mx4_swiz16(r, 2u)], base + 32u, r_ok && (nb > 1u));
-    matmul::cp16(&a_q[r][mx4_swiz16(r, 3u)], base + 48u, r_ok && (nb > 1u));
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 0u)], r_ok ? mx4_x_q_ptr(x_q, sr, kb, 0u, k) : x_q, r_ok);
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 1u)], r_ok ? mx4_x_q_ptr(x_q, sr, kb, 1u, k) : x_q, r_ok);
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 2u)], (r_ok && nb > 1u) ? mx4_x_q_ptr(x_q, sr, kb, 2u, k) : x_q, r_ok && (nb > 1u));
+    matmul::cp16(&a_q[r][mx4_swiz16(r, 3u)], (r_ok && nb > 1u) ? mx4_x_q_ptr(x_q, sr, kb, 3u, k) : x_q, r_ok && (nb > 1u));
 }
 
 static __device__ __forceinline__ void mx4_tc_k64_res(
@@ -735,16 +755,21 @@ static __device__ __forceinline__ void mx4_gu_q_bn96_k(
             if (i < 1024u) {
                 u32 r = i >> 3u, c16 = i & 7u, sr = sm.rows[r];
                 bool ok = (sr != 0xFFFFFFFFu);
-                const u8* src = ok ? (x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u))) : x_q;
+                const u8* src = ok ? mx4_x_q_ptr(x_q, sr, kb, c16, k) : x_q;
                 matmul::cp16(&sm.a_q[st][c16 >> 2u][r][mx4_swiz16(r, c16 & 3u)], src, ok);
             }
         }
         matmul::cp_commit();
         if (tid >= 128u) return 0u;
         u32 sr = sm.rows[tid];
-        return (sr == 0xFFFFFFFFu)
-            ? 0x7F7F7F7Fu
-            : __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * u64(k_blks) + u64(kb)));
+        if (sr == 0xFFFFFFFFu) return 0x7F7F7F7Fu;
+#if DS41_MX4_TILED_X != 0u
+        return __ldg(reinterpret_cast<const u32*>(x_s)
+                     + (u64(sr >> 7u) * u64(k_blks >> 2u) + u64(kb >> 2u)) * 128ull
+                     + u64(sr & 127u));
+#else
+        return __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * u64(k_blks) + u64(kb)));
+#endif
     };
     auto commit_slab = [&](u32 st, u32 sx) {
         if (tid < 128u) sm.a_s[st][tid] = sx;

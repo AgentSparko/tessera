@@ -8,6 +8,7 @@ description = "CUDA Blackwell rules for DeepSeek-V4.1 sparse attention and pooli
 
 [dependencies]
 tessera-cuda-attention = { workspace = true }
+tessera-cuda-linear = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

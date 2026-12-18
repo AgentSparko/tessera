@@ -237,14 +237,13 @@ static __device__ __forceinline__ void mx4_load_x_q(
     if constexpr (BM == 64u) {
         u32 r = tid >> 2u, c16 = tid & 3u, sr = src_rows[r];
         bool ok = (sr != 0xFFFFFFFFu) && (c16 < (nb << 1u));
-        const u8* src = ok ? (x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u))) : x_q;
+        const u8* src = ok ? mx4_x_q_ptr(x_q, sr, kb, c16, k) : x_q;
         matmul::cp16(&a_q[r][mx4_swiz16(r, c16)], src, ok);
     } else {
         u32 r = tid >> 1u, sub = tid & 1u, sr = src_rows[r];
-        bool r_ok = (sr != 0xFFFFFFFFu);
-        const u8* base = r_ok ? (x_q + u64(sr) * k + u64(kb << 5u)) : x_q;
-        matmul::cp16(&a_q[r][mx4_swiz16(r, sub)], base + (sub << 4u), r_ok);
-        matmul::cp16(&a_q[r][mx4_swiz16(r, 2u | sub)], base + 32u + (sub << 4u), r_ok && (nb > 1u));
+        bool r_ok = (sr != 0xFFFFFFFFu), hi_ok = r_ok && (nb > 1u);
+        matmul::cp16(&a_q[r][mx4_swiz16(r, sub)], r_ok ? mx4_x_q_ptr(x_q, sr, kb, sub, k) : x_q, r_ok);
+        matmul::cp16(&a_q[r][mx4_swiz16(r, 2u | sub)], hi_ok ? mx4_x_q_ptr(x_q, sr, kb, 2u | sub, k) : x_q, hi_ok);
     }
 }
 

@@ -1,6 +1,7 @@
 //! Lowering and CUDA parity tests for BN=256 grouped MXFP4 dmix.
 
 use tessera_cuda_ds41 as _;
+use tessera_cuda_linear as _;
 use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
@@ -353,5 +354,172 @@ fn moe_tc_res_parity() {
             cfg,
             &format!("rows={rows} bf16={bf16} hot={hot}"),
         );
+    }
+}
+
+#[test]
+fn share_prep_parity() {
+    use tessera_graph::{PathSeg, Weight as GWeight};
+    use tessera_interp::{Tensor, run};
+    use tessera_lower::Source;
+    use tessera_testkit::cosine_f32;
+    let mx4 = named("mxfp4").unwrap();
+    let mx8 = named("mxfp8").unwrap();
+    let make_g = |max_r: u64, hid: u64| {
+        let mut g = moe_down_graph(max_r, [16, 6, hid, 576], 10.0);
+        let x = g
+            .nodes
+            .iter()
+            .find_map(|n| (n.op == Op::Matmul).then(|| n.args[0]))
+            .unwrap();
+        let mut prev = g.entries[0].outputs[0].node;
+        for name in ["ws0", "ws1"] {
+            let wi = g.weights.len() as u32;
+            let sh = vec![hid.into(), hid.into()];
+            g.weights.push(GWeight {
+                path: vec![PathSeg::Field(name.into())],
+                ty: TensorType::new(sh.clone(), DType::F32),
+            });
+            let w = push_node(
+                &mut g,
+                Op::Weight(wi),
+                vec![],
+                TensorType::new(sh, DType::F32),
+            );
+            let ty = TensorType::new(vec![Rows.into(), hid.into()], DType::F32);
+            let mm = push_node(&mut g, Op::Matmul, vec![x, w], ty.clone());
+            prev = push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![prev, mm], ty);
+        }
+        g.entries[0].outputs[0].node = prev;
+        g
+    };
+    let pins = Pins::all(mx4)
+        .pin("ws0", mx8)
+        .pin("ws1", mx8)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let cnt = |p: &tessera_lower::Plan, e: &str| {
+        p.steps
+            .iter()
+            .filter(|s| s.kernel.source().entry() == e)
+            .count()
+    };
+    let g = make_g(512, 512);
+    let mut d = sm121_dev(mx4, BF16_FORM).pinned(pins.clone());
+    d.knobs
+        .parse("cuda_mm_mxfp8_prefill:min_rows_128=128")
+        .unwrap();
+    d.knobs
+        .parse("cuda_mm_mxfp8_prefill:wide_min_rows_128=128")
+        .unwrap();
+    d.knobs
+        .parse("cuda_mm_mxfp8_prefill:min_groups_128=1")
+        .unwrap();
+    let p_off = lower(&g, 0, &[(Rows, 256)], &d).unwrap();
+    assert_eq!(cnt(&p_off, "cuda_mxfp8_prep"), 1);
+    assert_eq!(cnt(&p_off, "ds41_mx4_quant_bf16"), 1);
+    d.knobs.parse("cuda_grouped_mx4:share_prep=1").unwrap();
+    let p_on = lower(&g, 0, &[(Rows, 251)], &d).unwrap();
+    assert_eq!(cnt(&p_on, "cuda_mxfp8_prep"), 1);
+    assert_eq!(cnt(&p_on, "ds41_mx4_quant_bf16"), 0);
+    let gu = p_on
+        .steps
+        .iter()
+        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
+        .expect("missing ds41_mx4_guq_bn96");
+    assert!(matches!(
+        gu.kernel.source(),
+        Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_TILED_X 1")
+    ));
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let p0 = lower(
+        &moe_down_graph(16, [8, 4, 128, 128], 10.0),
+        0,
+        &[(Rows, 2)],
+        &Device::guess(&s),
+    )
+    .unwrap();
+    let cplat = open(p0, &s).unwrap().platform();
+    if cplat.mxfp8_tile().is_none() {
+        return;
+    }
+    let mut rng = Noise(0xF004_1234);
+    for (rows, bm, bn96) in [
+        (251usize, 128u32, 1u32),
+        (256, 128, 1),
+        (251, 128, 0),
+        (251, 64, 0),
+        (320, 256, 0),
+    ] {
+        let mut dc = Device::default()
+            .on(cplat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(pins.clone());
+        dc.knobs
+            .parse("cuda_mm_mxfp8_prefill:min_rows_128=128")
+            .unwrap();
+        dc.knobs
+            .parse("cuda_mm_mxfp8_prefill:wide_min_rows_128=128")
+            .unwrap();
+        dc.knobs
+            .parse("cuda_mm_mxfp8_prefill:min_groups_128=1")
+            .unwrap();
+        dc.knobs.parse("cuda_grouped_mx4:share_prep=1").unwrap();
+        dc.knobs
+            .parse(&format!("cuda_grouped_mx4:bm={bm}"))
+            .unwrap();
+        dc.knobs
+            .parse(&format!("cuda_grouped_mx4:gu_bn96={bn96}"))
+            .unwrap();
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &dc).unwrap();
+        assert_eq!(
+            cnt(&plan, "cuda_mxfp8_prep"),
+            1,
+            "rows={rows} bm={bm} bn96={bn96}"
+        );
+        assert_eq!(
+            cnt(&plan, "ds41_mx4_quant_bf16"),
+            0,
+            "rows={rows} bm={bm} bn96={bn96}"
+        );
+        if bm == 128 {
+            let want_gu = if bn96 == 1 {
+                "ds41_mx4_guq_bn96"
+            } else {
+                "ds41_mx4_gu_q"
+            };
+            assert_eq!(cnt(&plan, want_gu), 1, "rows={rows} bn96={bn96}");
+        }
+        let mut exe = open(plan, &s).unwrap();
+        let (wg_r, wg) = common::pack_wt(mx4, vec![16, 576, 512], &mut rng);
+        let (wu_r, wu) = common::pack_wt(mx4, vec![16, 576, 512], &mut rng);
+        let (wd_r, wd) = common::pack_wt(mx4, vec![16, 512, 576], &mut rng);
+        let (s0_r, s0) = common::pack_wt(mx8, vec![512, 512], &mut rng);
+        let (s1_r, s1) = common::pack_wt(mx8, vec![512, 512], &mut rng);
+        for (i, w) in [&wg, &wu, &wd, &s0, &s1].into_iter().enumerate() {
+            exe.load_weight(i as u32, w).unwrap();
+        }
+        let xr: Vec<f32> = (0..rows * 512).map(|_| rng.draw() * 0.5).collect();
+        let ins = vec![
+            Tensor::f32(vec![rows, 512], BF16_FORM.roundtrip(&xr)),
+            Tensor::u32(
+                vec![rows, 6],
+                (0..rows * 6).map(|i| ((i * 7 + 3) % 16) as u32).collect(),
+            ),
+            Tensor::f32(
+                vec![rows, 6],
+                (0..rows * 6).map(|i| 0.1 + 0.05 * (i % 5) as f32).collect(),
+            ),
+        ];
+        let want = run(&g, &[wg_r, wu_r, wd_r, s0_r, s1_r], 0, &ins).unwrap();
+        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
+        let got = exe.run(&views).unwrap().remove(0);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(cos > 0.998, "share_prep rows={rows} bm={bm} cos={cos}");
     }
 }
