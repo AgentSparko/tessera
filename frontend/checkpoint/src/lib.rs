@@ -1,17 +1,8 @@
 //! Reads weights from safetensors, GGUF and PyTorch files.
 
-pub mod exlr8;
-#[cfg(test)]
-mod exlr8_experts_test;
-#[cfg(test)]
-mod exlr8_fixture;
-#[cfg(test)]
-mod exlr8_test;
 mod file;
 #[cfg(test)]
 mod file_test;
-#[cfg(test)]
-mod gemma4_test;
 mod gguf;
 #[cfg(test)]
 mod gguf_test;
@@ -19,6 +10,7 @@ mod gguf_write;
 pub mod hessian;
 #[cfg(test)]
 mod hessian_test;
+mod marker;
 mod offer;
 #[cfg(test)]
 mod offer_test;
@@ -27,6 +19,8 @@ mod pickle;
 mod pickle_test;
 mod quant;
 mod st_write;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod torch;
 #[cfg(test)]
 mod torch_test;
@@ -35,8 +29,13 @@ mod zip;
 pub use file::{Error, File, Shards};
 pub use gguf::{Gguf, GgufType, Meta};
 pub use gguf_write::{GgufTensor, write_gguf};
-pub use offer::{Offer, OfferOverlay, RawSpan, Slice, Stored};
-pub(crate) use tessera_frontend_registry::scatter;
+pub use marker::{EXLR8_VOCAB, EXLR8_WHOLE, exlr8_index_file, is_exlr8_release};
+pub use offer::{
+    Offer, OfferOverlay, RawSpan, Slice, Stored, e4m3_lut, for_row_strips, narrow, words,
+};
+pub use quant::wrap as wrap_quant;
+pub use st_write::{StTensor, write_to};
+pub use tessera_frontend_registry::scatter;
 pub use tessera_pagecache::trim_read_buffers;
 pub use torch::Torch;
 
@@ -44,27 +43,28 @@ use std::path::Path;
 use tessera_engine::Reads;
 
 /// Extension or marker-checked formats run first.
-pub(crate) const SPECIFIC: u8 = 0;
+pub const SPECIFIC: u8 = 0;
 /// Fallback formats run when specific loaders decline.
 pub(crate) const FALLBACK: u8 = 1;
 
 /// Result of attempting to open a checkpoint with one loader.
-pub(crate) type Opened = Option<Result<Box<dyn Offer>, Error>>;
+pub type Opened = Option<Result<Box<dyn Offer>, Error>>;
 /// Opens a checkpoint path if the loader recognizes it.
-pub(crate) type OpenFn = fn(&Path, Option<&str>, Reads) -> Opened;
+pub type OpenFn = fn(&Path, Option<&str>, Reads) -> Opened;
 
 /// One checkpoint format that may open a path.
-pub(crate) struct Loader {
+pub struct Loader {
     pub order: u8,
     pub open: OpenFn,
 }
 
 tessera_frontend_registry::adopt! {
     /// Every checkpoint format loader linked into this binary.
-    pub(crate) static LOADERS: Ordered<Loader>, rank |l| l.order;
+    pub static LOADERS: Ordered<Loader>, rank |l| l.order;
 }
 
 /// Registers a checkpoint format loader.
+#[macro_export]
 macro_rules! loader {
     ($order:expr, $open:expr $(,)?) => {
         const _: () = {
@@ -78,36 +78,9 @@ macro_rules! loader {
         };
     };
 }
-pub(crate) use loader;
-
 /// Opens a checkpoint file or directory as an `Offer`.
 pub fn open(path: &Path, manifest: Option<&str>) -> Result<Box<dyn Offer>, Error> {
     open_with(path, manifest, tessera_frontend_settings::current_reads())
-}
-
-/// Opens weights, replacing an exlr8 vocabulary shard.
-pub fn open_with_vocab(
-    path: &Path,
-    manifest: Option<&str>,
-    vocab: Option<&Path>,
-) -> Result<Box<dyn Offer>, Error> {
-    let Some(vocab) = vocab else {
-        return open(path, manifest);
-    };
-    if !exlr8::is_release(path) {
-        return Err(Error::Format(format!(
-            "{}: target vocab override ({}) requires an exlr8 target checkpoint",
-            path.display(),
-            vocab.display()
-        )));
-    }
-    let reads = tessera_frontend_settings::current_reads();
-    Ok(Box::new(exlr8::open_with_vocab(
-        path,
-        manifest,
-        Some(vocab),
-        reads,
-    )?))
 }
 
 /// As `open`, using `reads` for local safetensors reads.

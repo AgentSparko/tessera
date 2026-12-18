@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Step, Unit};
+use tessera_exlr8::Manifest;
 use tessera_frontend_settings::{HUB, resolve};
 
 /// File endings a model directory needs. Other files stay remote.

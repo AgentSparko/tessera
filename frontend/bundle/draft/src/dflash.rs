@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tessera_bundle_core::names::Rule;
 use tessera_bundle_core::repack::{self, Repack};
 use tessera_bundle_core::{Bundle, Overrides, Weights, load_tapped, offer, offer_for};
-use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored, exlr8};
+use tessera_checkpoint::{File, Offer, RawSpan, Slice, Stored};
 use tessera_engine::Bf16;
 use tessera_engine::block::{INT4_G32, Q8_0};
 use tessera_engine::dflash::{
@@ -890,7 +890,10 @@ pub fn load(
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
         (None, Some(file)) => (false, Box::new(MeldedOffer::new(file)?)),
-        (None, None) => (exlr8::is_release(draft_dir), offer(draft_dir, None)?),
+        (None, None) => (
+            tessera_exlr8::is_release(draft_dir),
+            offer(draft_dir, None)?,
+        ),
     };
     let draft_slices = draft_offer.slices();
     if let Some(s) = draft_slices.iter().find(|s| {

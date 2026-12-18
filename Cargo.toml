@@ -53,6 +53,7 @@ tessera-chat-formats = { path = "frontend/chat/formats" }
 tessera-chat-kimi = { path = "frontend/chat/kimi" }
 tessera-command = { path = "frontend/command" }
 tessera-checkpoint = { path = "frontend/checkpoint" }
+tessera-exlr8 = { path = "frontend/exlr8" }
 tessera-pagecache = { path = "frontend/pagecache" }
 tessera-codec = { path = "engine/codecs/codec" }
 tessera-codec-ds41 = { path = "engine/codecs/ds41" }

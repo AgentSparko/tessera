@@ -5,7 +5,7 @@ use crate::names::Rule;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tessera_checkpoint::{Offer, Shards, exlr8};
+use tessera_checkpoint::{Offer, Shards};
 use tessera_engine::{PleConfig, PleRowFormat, TrellisScales};
 
 pub type VisionOffer = (Option<PathBuf>, Box<dyn Offer>);
@@ -185,8 +185,8 @@ pub fn host_embed_named_vocab(
         cfg.tables[0].shards[0].file = sp.file;
         cfg
     };
-    if exlr8::is_release(dir) {
-        let release = exlr8::open_manifest_vocab(dir, manifest, vocab)?;
+    if tessera_exlr8::is_release(dir) {
+        let release = tessera_exlr8::open_manifest_vocab(dir, manifest, vocab)?;
         for stem in stems {
             let name = format!("{stem}.weight");
             if let Some(sp) = release.raw_location(&name)?

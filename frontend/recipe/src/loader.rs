@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::ModelLoader;
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_exlr8::Manifest;
 
 /// The expert width fetched when a recipe names none.
 const WIDTH: u32 = 3;

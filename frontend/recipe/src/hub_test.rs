@@ -8,8 +8,8 @@ use crate::manifest::{
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::thread::JoinHandle;
-use tessera_checkpoint::exlr8::Manifest;
 use tessera_engine::progress::Progress;
+use tessera_exlr8::Manifest;
 
 fn owned(list: &[&str]) -> Vec<String> {
     list.iter().map(|n| n.to_string()).collect()

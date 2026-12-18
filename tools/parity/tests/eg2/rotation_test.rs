@@ -1,7 +1,7 @@
 //! A matrix between two rotations equals the rotated matrix.
 
 use std::collections::BTreeMap;
-use tessera_checkpoint::exlr8::rotated;
+use tessera_exlr8::rotated;
 use tessera_interp::{Tensor, run};
 use tessera_models::Rotated;
 use tessera_models::eg2::{Config, program};

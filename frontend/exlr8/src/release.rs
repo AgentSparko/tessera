@@ -1,33 +1,20 @@
-//! exlr8 v2 to v4 releases: trellis, block and fp8 matrices.
+//! An exlr8 release, read by HF tensor name.
 
-mod experts;
-mod format;
-mod overlay;
-#[cfg(test)]
-mod overlay_test;
-mod pack;
-mod shard;
-#[cfg(test)]
-mod shard_test;
-
-use crate::file::{Error, File};
-use crate::offer::{Offer, Slice};
-pub use experts::Manifest;
-pub use format::RowTrellisSpan;
-#[cfg(test)]
-pub(crate) use format::Xxh64;
-use format::{codes, halves, matrix, packed_dense, packed_dense_axis0};
-use overlay::{Overlay, View};
-use pack::open_local;
-use shard::{
-    Dense, Groups, Shard, check_local_dense_overrides, expert_layers, layer_prefix, merge_extras,
-    offered, parse_dense_field, past, resolve_dense_in, scan_extras,
+use crate::experts;
+use crate::format::RowTrellisSpan;
+use crate::format::{self, codes, halves, matrix, packed_dense, packed_dense_axis0};
+use crate::overlay::{self, Overlay, View};
+use crate::pack::open_local;
+use crate::shard::{
+    self, Dense, Groups, Shard, check_local_dense_overrides, expert_layers, layer_prefix,
+    merge_extras, offered, parse_dense_field, past, resolve_dense_in, scan_extras,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tessera_checkpoint::{EXLR8_VOCAB as VOCAB, EXLR8_WHOLE as WHOLE};
+use tessera_checkpoint::{Error, File, Offer, RawSpan, Slice};
 use tessera_engine::trellis::Codebook;
-pub use tessera_engine::trellis::rotated;
 use tessera_engine::{F16, Reads, trellis};
 
 /// How a release lays out its dense shards.
@@ -35,8 +22,6 @@ enum Layout {
     Dense(Dense),
     Groups(Groups),
 }
-
-pub use crate::RawSpan;
 
 /// An exlr8 release, read by HF tensor name.
 pub struct Release {
@@ -55,26 +40,10 @@ pub struct Release {
     overlay: Option<Overlay>,
 }
 
-/// The `dense/` layout's vocabulary file. Its presence marks the layout.
-const VOCAB: &str = "dense/exlr8-vocab";
-
-/// Every tensor outside the routed experts, by HF name.
-const WHOLE: &str = "model-nonexperts";
 enum Where {
     Dir(PathBuf),
     Url(String),
 }
-
-/// Whether `dir` holds an exlr8 release directory.
-pub fn is_release(dir: &Path) -> bool {
-    let file = |stem: &str| dir.join(format!("{stem}.safetensors")).is_file();
-    file(VOCAB)
-        || shard::has_override_vocab(dir)
-        || file("exlr8-vocab")
-        || (file(WHOLE) && file(&experts::index_file(0)))
-}
-
-pub use overlay::{verify_sha256, vocab_file};
 
 /// Opens an exlr8 release, picking `name` or its sole manifest.
 pub fn open_manifest(dir: &Path, name: Option<&str>) -> Result<Release, Error> {
@@ -101,7 +70,7 @@ fn pick_manifest(
 /// Active `ple/<OPTION>/` subdirectories named by the selected manifest.
 pub fn manifest_ple(dir: &Path, name: Option<&str>) -> Result<Vec<String>, Error> {
     let all = overlay::list_manifests(dir);
-    let Some(picked) = pick_manifest(name, &all, is_release(dir))? else {
+    let Some(picked) = pick_manifest(name, &all, crate::is_release(dir))? else {
         return Ok(Vec::new());
     };
     let opened = overlay::open_dir(dir, &picked, Reads::Cached)?;
@@ -119,7 +88,7 @@ pub fn open_manifest_vocab(
 }
 
 /// As `open_with`, replacing the vocabulary shard when `vocab` is set.
-pub fn open_with_vocab(
+pub(crate) fn open_with_vocab(
     dir: &Path,
     name: Option<&str>,
     vocab: Option<&Path>,

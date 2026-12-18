@@ -742,7 +742,7 @@ pub fn offer_for(
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_checkpoint::open_with_vocab(
+    Ok(tessera_exlr8::open_with_vocab(
         dir,
         manifest,
         overrides.target_vocab(),

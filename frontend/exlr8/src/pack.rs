@@ -1,12 +1,12 @@
 //! Parallel packing helpers for exlr8 block and fp8-row matrices.
 
-use super::format::coded;
-use super::overlay::View;
-use crate::file::{Error, File, Shards};
-use crate::offer::{Offer, e4m3_lut, for_row_strips, narrow};
+use crate::format::coded;
+use crate::overlay::View;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use tessera_checkpoint::{Error, File, Shards};
+use tessera_checkpoint::{Offer, e4m3_lut, for_row_strips, narrow};
 use tessera_engine::{Reads, trellis};
 
 /// Packs rows `first..first + count` of block scales and codes.
@@ -226,7 +226,7 @@ fn wrap_exlr8_mtp(
     if !needs_quant_split {
         return Ok(base);
     }
-    let stem = super::shard::resolve_dense_in(overrides, "dense/exlr8-mtp", |f| {
+    let stem = crate::shard::resolve_dense_in(overrides, "dense/exlr8-mtp", |f| {
         dir.join(format!("{f}.safetensors")).is_file()
     });
     let mtp_path = [
@@ -240,8 +240,8 @@ fn wrap_exlr8_mtp(
         return Ok(base);
     };
     let file = File::open_with(&mtp_path, reads)?;
-    let mtp = crate::quant::wrap(dir, Shards::from_files(vec![file]))?;
-    Ok(Box::new(crate::OfferOverlay::with_filter(
+    let mtp = tessera_checkpoint::wrap_quant(dir, Shards::from_files(vec![file]))?;
+    Ok(Box::new(tessera_checkpoint::OfferOverlay::with_filter(
         mtp,
         base,
         |name, mtp_names| {
@@ -253,17 +253,42 @@ fn wrap_exlr8_mtp(
     )))
 }
 
+/// Opens weights, replacing an exlr8 vocabulary shard.
+pub fn open_with_vocab(
+    path: &std::path::Path,
+    manifest: Option<&str>,
+    vocab: Option<&std::path::Path>,
+) -> Result<Box<dyn Offer>, Error> {
+    let Some(vocab) = vocab else {
+        return tessera_checkpoint::open(path, manifest);
+    };
+    if !crate::is_release(path) {
+        return Err(Error::Format(format!(
+            "{}: target vocab override ({}) requires an exlr8 target checkpoint",
+            path.display(),
+            vocab.display()
+        )));
+    }
+    let reads = tessera_frontend_settings::current_reads();
+    Ok(Box::new(crate::release::open_with_vocab(
+        path,
+        manifest,
+        Some(vocab),
+        reads,
+    )?))
+}
+
 fn open_exlr8(
     path: &std::path::Path,
     manifest: Option<&str>,
     reads: tessera_engine::Reads,
-) -> crate::Opened {
-    (!path.is_file() && super::is_release(path)).then(|| {
-        let release = super::open_with(path, manifest, reads)?;
+) -> tessera_checkpoint::Opened {
+    (!path.is_file() && crate::is_release(path)).then(|| {
+        let release = crate::open_with(path, manifest, reads)?;
         let overrides = release.dense_overrides().to_vec();
         let base: Box<dyn Offer> = Box::new(release);
         wrap_exlr8_mtp(path, &overrides, base, reads)
     })
 }
 
-crate::loader!(crate::SPECIFIC, open_exlr8);
+tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);

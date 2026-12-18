@@ -2,7 +2,7 @@
 
 use super::{GOLDEN, release};
 use std::path::Path;
-use tessera_checkpoint::exlr8::Release;
+use tessera_exlr8::Release;
 use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_parity::{Case, interpreted, loaded, pulled, unit};

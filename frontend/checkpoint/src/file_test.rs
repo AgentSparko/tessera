@@ -1,4 +1,4 @@
-use crate::exlr8_fixture::floats;
+use crate::testing::floats;
 use crate::{Error, File, Offer, Stored};
 use std::path::PathBuf;
 use tessera_engine::Reads;
@@ -146,4 +146,14 @@ fn direct_survives_rename() {
     let fresh = File::open_with(&path, Reads::Direct).unwrap();
     assert_eq!(fresh.floats("w").unwrap(), [2.0; 4]);
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn exlr8_release_needs_exlr8() {
+    let dir = tessera_testkit::Scratch::new("exlr8_unlinked");
+    std::fs::write(dir.join("exlr8-vocab.safetensors"), b"").unwrap();
+    let Err(err) = crate::open(&dir, None) else {
+        panic!("an exlr8 release opened without tessera-exlr8");
+    };
+    assert!(err.to_string().contains("link tessera-exlr8"), "{err}");
 }

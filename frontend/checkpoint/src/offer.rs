@@ -60,7 +60,7 @@ pub struct Slice {
 }
 
 impl Slice {
-    pub(crate) fn new(name: String, shape: Vec<usize>, stored: Stored) -> Self {
+    pub fn new(name: String, shape: Vec<usize>, stored: Stored) -> Self {
         Self {
             name,
             shape,
@@ -201,24 +201,24 @@ macro_rules! forward_offer {
 }
 
 /// Each `N`-byte word of `bytes` through `word`.
-pub(crate) fn words<const N: usize, T>(bytes: &[u8], word: impl Fn([u8; N]) -> T) -> Vec<T> {
+pub fn words<const N: usize, T>(bytes: &[u8], word: impl Fn([u8; N]) -> T) -> Vec<T> {
     bytes.as_chunks::<N>().0.iter().map(|b| word(*b)).collect()
 }
 
 /// A float's bf16 bytes.
-pub(crate) fn narrow(x: &f32) -> [u8; 2] {
+pub fn narrow(x: &f32) -> [u8; 2] {
     tessera_engine::Bf16::from(*x).0.to_le_bytes()
 }
 
 /// Lookup table for all 256 E4M3 byte values.
-pub(crate) fn e4m3_lut() -> &'static [f32; 256] {
+pub fn e4m3_lut() -> &'static [f32; 256] {
     static LUT: LazyLock<[f32; 256]> =
         LazyLock::new(|| std::array::from_fn(|b| f32::from(E4M3(b as u8))));
     &LUT
 }
 
 /// Runs `work` over row strips, capped at `max_threads`.
-pub(crate) fn for_row_strips<T: Send>(
+pub fn for_row_strips<T: Send>(
     dst: &mut [T],
     row_len: usize,
     rows: usize,

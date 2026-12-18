@@ -459,7 +459,7 @@ pub(crate) fn ple(ask: &Ask, weights: &Weights) -> Result<Option<PleConfig>> {
     let Weights::Streamed(release) = weights else {
         return Err("PLE hash parameters need the open release".into());
     };
-    let opts = tessera_checkpoint::exlr8::manifest_ple(ask.dir, ask.manifest)?;
+    let opts = tessera_exlr8::manifest_ple(ask.dir, ask.manifest)?;
     check_ple_opts(ask.dir, &opts)?;
     let (split_parts, heads, dil) = (
         split_ngram_parts(ask.json)?,

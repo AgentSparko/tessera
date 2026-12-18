@@ -4,9 +4,9 @@ use super::ple::{PleCache, check_ple_opts, ple_table, split_ngram_parts};
 use serde_json::{Value, json};
 use std::path::Path;
 use tessera_bundle_core::testing::St;
-use tessera_checkpoint::exlr8::manifest_ple;
 use tessera_engine::qwen4_exp::Ple;
 use tessera_engine::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable};
+use tessera_exlr8::manifest_ple;
 
 const BASE: &str = "model.language_model.layers.1.ple.ple_embedding";
 const BASES: [&str; 2] = [BASE, "model.layers.1.ple.ple_embedding"];

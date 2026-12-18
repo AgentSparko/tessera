@@ -1,15 +1,15 @@
 //! Single-file safetensors manifests with overlay tensor overrides.
 
-use super::experts::{self, Manifest};
-use super::format;
-use super::shard::{self, Dense};
-use crate::file::{Error, File};
-use crate::offer::Offer;
+use crate::experts::{self, Manifest};
+use crate::format;
+use crate::shard::{self, Dense};
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
+use tessera_checkpoint::Offer;
+use tessera_checkpoint::{Error, File};
 use tessera_engine::trellis::{self, Codebook};
 use tessera_http::client::get_text;
 
@@ -128,7 +128,7 @@ impl<'a> View<'a> {
     }
 
     via_target! {
-        raw_span() -> Option<crate::RawSpan> = Offer::raw_span;
+        raw_span() -> Option<tessera_checkpoint::RawSpan> = Offer::raw_span;
         byte_len() -> u64 = File::byte_len;
         bytes() -> Vec<u8> = File::bytes;
         bytes_at(from: u64, len: Option<u64>) -> Vec<u8> = File::bytes_at;
@@ -798,7 +798,7 @@ fn sha256_file_cached(path: &Path) -> Result<String, Error> {
         }
         hasher.update(&buf[..n]);
     }
-    let hex = crate::hessian::hex_bytes(&hasher.finalize());
+    let hex = tessera_checkpoint::hessian::hex_bytes(&hasher.finalize());
     cache.lock().expect("sha256 cache").insert(key, hex.clone());
     Ok(hex)
 }

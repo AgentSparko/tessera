@@ -51,7 +51,7 @@ fn sample(alignment: u64) -> Vec<u8> {
         dims: vec![count],
         bytes,
     };
-    let bf16 = crate::exlr8_fixture::bf16_bytes(&[1.5, -2.25]);
+    let bf16 = crate::testing::bf16_bytes(&[1.5, -2.25]);
     let tensors = [
         tensor("f", GgufType::F32, 2, floats.collect()),
         tensor("h", GgufType::F16, 2, vec![0, 0x3c, 0, 0xc0]),

@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 /// One tensor slice to write into a safetensors file.
-pub(crate) struct StTensor<'a> {
+pub struct StTensor<'a> {
     pub name: &'a str,
     pub dtype: &'a str,
     pub shape: Vec<usize>,
@@ -16,7 +16,7 @@ pub(crate) struct StTensor<'a> {
 }
 
 impl<'a> StTensor<'a> {
-    pub(crate) fn new(name: &'a str, dtype: &'a str, shape: Vec<usize>, data: &'a [u8]) -> Self {
+    pub fn new(name: &'a str, dtype: &'a str, shape: Vec<usize>, data: &'a [u8]) -> Self {
         Self {
             name,
             dtype,
@@ -111,7 +111,7 @@ fn order_tensors<'a>(tensors: &'a [StTensor<'a>]) -> Result<Vec<&'a StTensor<'a>
 }
 
 /// Writes canonical safetensors bytes into `writer`.
-pub(crate) fn write_to<W: Write>(
+pub fn write_to<W: Write>(
     mut writer: W,
     meta: &BTreeMap<String, String>,
     tensors: &[StTensor<'_>],

@@ -1,10 +1,11 @@
 //! Routed and shared exlr8 expert storage and manifest widths.
 
-use super::format::{Xxh64, coded, read_checksums};
-use super::overlay::View;
-use crate::file::{Error, File};
-use crate::offer::{Offer, Slice, Stored};
+use crate::format::{Xxh64, coded, read_checksums};
+use crate::overlay::View;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub(crate) use tessera_checkpoint::exlr8_index_file as index_file;
+use tessera_checkpoint::{Error, File};
+use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
 
@@ -74,8 +75,8 @@ impl Manifest {
 
     /// Reads the `dense`, `ple` and `layers` entries.
     pub(crate) fn read(m: &serde_json::Value) -> Result<Self, String> {
-        let (dense_overrides, dense) = super::shard::parse_dense_field(&m["dense"])?;
-        let ple_overrides = super::shard::parse_ple_field(&m["ple"])?;
+        let (dense_overrides, dense) = crate::shard::parse_dense_field(&m["dense"])?;
+        let ple_overrides = crate::shard::parse_ple_field(&m["ple"])?;
         let mut experts = Widths::default();
         experts.parse(&m["layers"])?;
         Ok(Self {
@@ -336,11 +337,6 @@ fn collect_width(val: &serde_json::Value, seen: &mut Option<u32>) -> Result<(), 
         collect_width(item, seen)?;
     }
     Ok(())
-}
-
-/// A layer's index file: side data for every width.
-pub(crate) fn index_file(layer: usize) -> String {
-    format!("experts/exlr8-layer-{layer:03}.index")
 }
 
 /// The layer of an index or codes file stem.

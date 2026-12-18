@@ -31,6 +31,7 @@ tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
 
 [dev-dependencies]
+tessera-exlr8 = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-engine-settings = { workspace = true }

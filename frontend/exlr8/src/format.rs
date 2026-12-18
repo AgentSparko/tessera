@@ -1,13 +1,13 @@
 //! exlr8 matrix formats: records and their decoders.
 
-use super::experts::width_tag;
-use super::overlay::View;
-use super::pack::{fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
-use crate::RawSpan;
-use crate::file::{Error, File};
-use crate::offer::{e4m3_lut, narrow, words};
+use crate::experts::width_tag;
+use crate::overlay::View;
+use crate::pack::{fp8_row_bf16, fp8_row_g128, pack_blocks, pack_turned};
 use std::collections::BTreeMap;
 use std::ops::Range;
+use tessera_checkpoint::RawSpan;
+use tessera_checkpoint::{Error, File};
+use tessera_checkpoint::{e4m3_lut, narrow, words};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis::{self, Codebook};
 use tessera_engine::{F16, block};
@@ -396,8 +396,8 @@ pub(crate) fn fp8_row_is_g128(out: usize, inp: usize) -> bool {
 }
 
 /// Storage form reported for a non-trellis matrix record.
-pub(crate) fn dense_stored(r: &Record) -> crate::offer::Stored {
-    use crate::offer::Stored;
+pub(crate) fn dense_stored(r: &Record) -> tessera_checkpoint::Stored {
+    use tessera_checkpoint::Stored;
     match r.format {
         FP32 => Stored::F32,
         FP8_ROW if fp8_row_is_g128(r.out, r.inp) => Stored::Form(&block::FP8_G128),

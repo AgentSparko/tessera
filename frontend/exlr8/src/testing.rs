@@ -2,28 +2,10 @@
 
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use tessera_engine::{Bf16, E4M3, F16};
-
-/// One tensor: name, safetensors dtype, shape, bytes.
-pub(crate) type Tensor<'a> = (&'a str, &'a str, Vec<usize>, Vec<u8>);
-
-/// `tensors` as one safetensors file at `path`.
-pub(crate) fn write(path: &Path, tensors: &[Tensor]) {
-    write_meta(path, &[], tensors);
-}
-
-/// `tensors` and `meta` strings as one safetensors file at `path`.
-pub(crate) fn write_meta(path: &Path, meta: &[(&str, &str)], tensors: &[Tensor]) {
-    let map: std::collections::BTreeMap<String, String> = meta
-        .iter()
-        .map(|(k, v)| ((*k).into(), (*v).into()))
-        .collect();
-    let st: Vec<_> = tensors
-        .iter()
-        .map(|(n, d, s, b)| crate::st_write::StTensor::new(n, d, s.clone(), b))
-        .collect();
-    crate::st_write::write_file(path, &map, &st).unwrap();
-}
+pub(crate) use tessera_checkpoint::testing::{
+    Entry, Tensor, bf16_bytes, floats, refs, write, write_meta,
+};
+use tessera_engine::{E4M3, F16};
 
 /// A record: format, out, in, K, side, then zeros.
 pub(crate) fn record(format: i64, out: usize, inp: usize, side: i64) -> Vec<u8> {
@@ -41,16 +23,6 @@ pub(crate) fn halves(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(half).collect()
 }
 
-pub(crate) fn floats(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-pub(crate) fn bf16_bytes(xs: &[f32]) -> Vec<u8> {
-    xs.iter()
-        .flat_map(|x| Bf16::from(*x).0.to_le_bytes())
-        .collect()
-}
-
 pub(crate) fn u64s(values: &[u64]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -60,7 +32,7 @@ pub(crate) fn i64s(values: &[i64]) -> Vec<u8> {
 }
 
 pub(crate) fn xxh64(parts: &[&[u8]]) -> u64 {
-    let mut h = crate::exlr8::Xxh64::new();
+    let mut h = crate::format::Xxh64::new();
     for p in parts {
         h.update(p);
     }
@@ -98,20 +70,9 @@ pub(crate) fn sum_t<'a>(name: &'a str, parts: &[&[u8]]) -> Tensor<'a> {
     (name, "U64", vec![1], sum_u64(parts))
 }
 
-/// One tensor with an owned name.
-pub(crate) type Entry = (String, &'static str, Vec<usize>, Vec<u8>);
-
-pub(crate) fn refs(items: &[Entry]) -> Vec<Tensor<'_>> {
-    let mut out = Vec::with_capacity(items.len());
-    for (n, d, s, b) in items {
-        out.push((n.as_str(), *d, s.clone(), b.clone()));
-    }
-    out
-}
-
 /// Flips the low bit of the first byte of `tensor`.
 pub(crate) fn flip_tensor_byte(path: &Path, tensor: &str) {
-    let off = crate::File::open(path)
+    let off = tessera_checkpoint::File::open(path)
         .unwrap()
         .data_range(tensor)
         .unwrap()

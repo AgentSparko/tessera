@@ -1,5 +1,5 @@
-use crate::exlr8::Release;
-use crate::{File, Offer, Stored};
+use crate::Release;
+use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::Bf16;
 
 /// v0.2's row trellis rows against the same rows of v0.1.

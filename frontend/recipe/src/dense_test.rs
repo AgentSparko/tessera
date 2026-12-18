@@ -2,7 +2,7 @@ use crate::dense::{
     Widths, is_layer_shard, plan, selected_files, selected_ple, spans, subtract,
     validate_overrides, validate_ple,
 };
-use tessera_checkpoint::exlr8::Manifest;
+use tessera_exlr8::Manifest;
 
 #[test]
 fn spans_skip_unread() {

@@ -2203,6 +2203,7 @@ dependencies = [
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-frontend-registry",
  "tessera-overlay",
  "tessera-testkit",
@@ -2220,6 +2221,7 @@ dependencies = [
  "tessera-chat-formats",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2234,6 +2236,7 @@ dependencies = [
  "tessera-bundle-moe",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-testkit",
 ]
 
@@ -2246,6 +2249,7 @@ dependencies = [
  "tessera-bundle-core",
  "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-testkit",
  "tessera-tokenize",
 ]
@@ -2325,7 +2329,6 @@ dependencies = [
  "tessera-pagecache",
  "tessera-testkit",
  "thiserror",
- "ureq",
 ]
 
 [[package]]
@@ -2958,6 +2961,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-exlr8"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-http",
+ "tessera-pagecache",
+ "tessera-testkit",
+ "ureq",
+]
+
+[[package]]
 name = "tessera-frontend-comm"
 version = "0.1.0"
 dependencies = [
@@ -3577,6 +3596,7 @@ dependencies = [
  "tessera-device-grid",
  "tessera-engine",
  "tessera-engine-settings",
+ "tessera-exlr8",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
@@ -3683,8 +3703,8 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "tessera-checkpoint",
  "tessera-engine",
+ "tessera-exlr8",
  "tessera-frontend-settings",
  "tessera-http",
  "tessera-script",

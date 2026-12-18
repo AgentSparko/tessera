@@ -12,6 +12,7 @@ tessera-bundle-dense = { workspace = true }
 tessera-bundle-moe = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }
+tessera-exlr8 = { workspace = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

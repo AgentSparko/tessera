@@ -1,7 +1,7 @@
-use crate::Offer;
-use crate::exlr8::Release;
-use crate::exlr8_fixture::{f32t, i64s, record, write_meta};
+use crate::Release;
+use crate::testing::{f32t, i64s, record, write_meta};
 use std::path::Path;
+use tessera_checkpoint::Offer;
 
 fn wf(dir: &Path, stem: &str, meta: &[(&str, &str)], name: &str, vs: &[f32]) {
     write_meta(

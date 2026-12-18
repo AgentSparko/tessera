@@ -288,7 +288,7 @@ pub(crate) fn weights_id_bytes(config: &[u8], index: &[u8]) -> String {
 }
 
 /// Formats `bytes` as lowercase hex.
-pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
+pub fn hex_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write as _;

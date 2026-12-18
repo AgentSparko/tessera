@@ -8,7 +8,7 @@ description = "A model, weights, and plan and serve settings, from disk or git"
 
 [dependencies]
 thiserror = "2"
-tessera-checkpoint = { workspace = true }
+tessera-exlr8 = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }

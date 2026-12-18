@@ -675,14 +675,14 @@ fn open(
     }
     let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {
-        Some(w) if tessera_checkpoint::exlr8::is_release(dir) => {
-            let mut rel = tessera_checkpoint::exlr8::open_manifest(dir, manifest)?.width(w);
+        Some(w) if tessera_exlr8::is_release(dir) => {
+            let mut rel = tessera_exlr8::open_manifest(dir, manifest)?.width(w);
             if let Some(vocab) = target_vocab {
                 rel = rel.with_vocab_override(vocab)?;
             }
             Box::new(rel)
         }
-        _ => tessera_checkpoint::open_with_vocab(dir, manifest, target_vocab)?,
+        _ => tessera_exlr8::open_with_vocab(dir, manifest, target_vocab)?,
     };
     let offer = with_tables(offer, &config);
     let rotated = has_rotated_experts(&offer.slices());

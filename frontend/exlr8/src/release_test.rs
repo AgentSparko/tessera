@@ -1,10 +1,10 @@
-use crate::exlr8::{self, Release};
-use crate::exlr8_fixture::{
+use crate::testing::{
     Entry, Tensor, bf16_bytes, bf16t, e4m3, f16t, f32t, floats, halves, ramp, record, refs, serve,
     trellis_record, write, write_manifest, write_meta,
 };
-use crate::{Offer, Stored};
+use crate::{self as exlr8, Release};
 use std::path::Path;
+use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::block::{FP8_G128, INT4_G32, MXFP8};
 use tessera_engine::storage::Form;
 use tessera_engine::{Bf16, trellis};
@@ -509,7 +509,7 @@ fn check_fp8_g128(dir: &Path, meta: &[(&str, &str)]) {
 
 /// Shared expert missing-code, partial-manifest, extra-projection, and routed-only cases.
 pub(crate) fn check_shared_layout_diagnostics(dir: &Path) {
-    use crate::exlr8_experts_test::{form_name, write_dense_stubs, write_layer_projs};
+    use crate::experts_test::{form_name, write_dense_stubs, write_layer_projs};
     let sub = dir.join("shared");
     write_dense_stubs(&sub, 2);
     write_layer_projs(&sub, 1, &[2, 3, 4], ".mul1", false);
@@ -622,7 +622,7 @@ fn check_mtp_extra() {
 }
 
 fn check_qwen4_groups() {
-    use crate::exlr8_experts_test::{form_name, write_layer_projs};
+    use crate::experts_test::{form_name, write_layer_projs};
     let dir = tessera_testkit::scratch(&format!("{}-qwen4-groups", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let side = halves(&[0.5; 128]);
@@ -836,4 +836,60 @@ fn vocab_full_names() {
     ];
     let rec = [("tok_embeddings.record", "U8", vec![2], vec![0, 0])];
     check_vocab_names(&[("tensor_prefix", "layers.")], &mistral5, &rec);
+}
+
+fn st<'a>(name: &'a str, dtype: &'a str, shape: &[usize], data: Vec<u8>) -> Tensor<'a> {
+    (name, dtype, shape.to_vec(), data)
+}
+
+#[test]
+fn exlr8_mtp_splits_3d() {
+    check_exlr8_mtp_3d();
+}
+
+/// Standalone `dense/exlr8-mtp.safetensors` splits fused 3D experts.
+fn check_exlr8_mtp_3d() {
+    let dir = tessera_testkit::Scratch::new("exlr8_mtp_fused_3d");
+    // Base EXLR8 vocab and dense shards with `model.language_model.` prefix.
+    let emb: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    let norm: Vec<f32> = vec![0.5, 1.5];
+    let emb_name = "model.language_model.embed_tokens.weight";
+    let vocab = st(emb_name, "BF16", &[2, 2], bf16_bytes(&emb));
+    write(&dir.join("dense/exlr8-vocab.safetensors"), &[vocab]);
+    let ln = "model.language_model.layers.0.input_layernorm.weight";
+    let ln = [bf16t(ln, &norm)];
+    write(&dir.join("dense/exlr8-dense.safetensors"), &ln);
+    // Standalone MTP shard with fused `gate_up_proj` and bare `down_proj`.
+    let fc: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0];
+    let gate_up: Vec<f32> = (0..16).map(|i| (i + 1) as f32).collect();
+    let down: Vec<f32> = (0..8).map(|i| (i + 100) as f32).collect();
+    let ex = "mtp.layers.0.mlp.experts.";
+    let (gu, dn) = (format!("{ex}gate_up_proj"), format!("{ex}down_proj"));
+    write(
+        &dir.join("dense/exlr8-mtp.safetensors"),
+        &[
+            st("mtp.fc_hidden.weight", "BF16", &[2, 2], bf16_bytes(&fc)),
+            st(&gu, "BF16", &[2, 4, 2], bf16_bytes(&gate_up)),
+            st(&dn, "BF16", &[2, 2, 2], bf16_bytes(&down)),
+        ],
+    );
+    let off = tessera_checkpoint::open(&dir, None).unwrap();
+    let names: Vec<String> = off.slices().into_iter().map(|s| s.name).collect();
+    let has = |n: &str| names.iter().any(|k| k == n);
+    for p in ["gate_proj", "up_proj", "down_proj"] {
+        assert!(has(&format!("{ex}{p}.weight")), "{p}");
+    }
+    assert!(has(emb_name) && has("mtp.fc_hidden.weight") && !has(&gu) && !has(&dn));
+    // Split gate (rows 0..2) and up (rows 2..4).
+    let fl = |n: &str| off.floats(n).unwrap();
+    let gate_w = format!("{ex}gate_proj.weight");
+    assert_eq!(fl(&gate_w), [1.0, 2.0, 3.0, 4.0, 9.0, 10.0, 11.0, 12.0]);
+    let up_w = format!("{ex}up_proj.weight");
+    assert_eq!(fl(&up_w), [5.0, 6.0, 7.0, 8.0, 13.0, 14.0, 15.0, 16.0]);
+    assert_eq!(fl(&format!("{ex}down_proj.weight")), down);
+    assert_eq!(fl("mtp.fc_hidden.weight"), fc);
+    assert_eq!(fl(emb_name), emb);
+    // Sliced packed reads route cleanly through the Quant overlay.
+    let e1_gate = off.packed_axes(&gate_w, (1, 1), (1, 1, 1)).unwrap();
+    assert_eq!(e1_gate, bf16_bytes(&[11.0, 12.0]));
 }

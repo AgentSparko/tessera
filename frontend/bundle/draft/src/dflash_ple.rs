@@ -10,7 +10,7 @@ use tessera_bundle_core::names::{Rule, embed_slice};
 use tessera_bundle_core::repack;
 use tessera_bundle_core::{Overrides, Stream};
 use tessera_bundle_dense::family::qwen4_exp;
-use tessera_checkpoint::{Error as CheckpointError, Offer, Slice, Stored, exlr8};
+use tessera_checkpoint::{Error as CheckpointError, Offer, Slice, Stored};
 use tessera_engine::dflash::{Config, TargetSpec};
 use tessera_engine::hf::{HIDDEN, LAYERS, TIED, VOCAB};
 use tessera_engine::keys::At;
@@ -299,7 +299,7 @@ pub(crate) fn resolve_target_vocab(
     tv: &tessera_engine::dflash::TargetVocab,
 ) -> Result<std::path::PathBuf> {
     let hint = "refusing to load drafter against mismatched target vocab (drop --draft to serve the target model alone)";
-    let Some((rel, base_path)) = tessera_checkpoint::exlr8::vocab_file(target_dir) else {
+    let Some((rel, base_path)) = tessera_exlr8::vocab_file(target_dir) else {
         return Err(format!(
             "target_vocab: target {} has no exlr8 vocabulary shard ({hint})",
             target_dir.display()
@@ -307,17 +307,16 @@ pub(crate) fn resolve_target_vocab(
         .into());
     };
     let sidecar = target_dir.join("hashes").join(format!("{rel}.sha256"));
-    tessera_checkpoint::exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
+    tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
         .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
     let override_path = draft_dir.join(&tv.file);
-    let first = tessera_checkpoint::exlr8::verify_sha256(&override_path, &tv.sha256, None);
+    let first = tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None);
     if first.is_ok() {
         return Ok(override_path);
     }
     if raw_draft_dir != draft_dir && raw_draft_dir != target_dir {
         let root_path = raw_draft_dir.join(&tv.file);
-        if root_path.is_file()
-            && tessera_checkpoint::exlr8::verify_sha256(&root_path, &tv.sha256, None).is_ok()
+        if root_path.is_file() && tessera_exlr8::verify_sha256(&root_path, &tv.sha256, None).is_ok()
         {
             return Ok(root_path);
         }
@@ -489,7 +488,7 @@ pub(crate) fn target_melds(dir: &Path, layers: &[u64], depth: u64) -> Result<boo
 /// Resolves a nested `drafter/` subdirectory.
 pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, Path> {
     let b = draft.join("drafter");
-    let has_sub = exlr8::is_release(&b) || b.join("config.json").is_file();
+    let has_sub = tessera_exlr8::is_release(&b) || b.join("config.json").is_file();
     match has_sub && (draft == target || !draft.join("config.json").is_file()) {
         true => Cow::Owned(b),
         false => Cow::Borrowed(draft),

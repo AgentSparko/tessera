@@ -1,14 +1,14 @@
 //! Tests single-file safetensors manifests, overlay overrides and checksums.
-use super::format;
-use super::overlay::View;
-use crate::exlr8::{self, Release};
-use crate::exlr8_fixture::{
+use crate::format;
+use crate::overlay::View;
+use crate::testing::{
     Tensor, bf16_bytes, bf16t, f16t, f32t, flip_tensor_byte, floats, halves, i64s,
     make_overlay_release, ramp, record, serve, serve_with, sum_u64, u64s, write, write_manifest,
     write_meta, write_overlay, xxh64,
 };
-use crate::{File, Offer, Stored};
+use crate::{self as exlr8, Release};
 use std::path::Path;
+use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::block::{INT4_G32, INT8_G64, MXFP8, Q8_0};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
@@ -846,8 +846,8 @@ fn check_dense_overrides(dir: &Path) {
     reason = "the sample directory comes from the caller"
 )]
 fn encoder_weights_match() {
-    use super::format::{codes, halves as read_halves, record};
-    use super::overlay::View;
+    use crate::format::{codes, halves as read_halves, record};
+    use crate::overlay::View;
     use tessera_engine::trellis::rotated;
     let dir = std::env::var("TESSERA_K56_SAMPLES").unwrap();
     let names = [
@@ -868,7 +868,7 @@ fn encoder_weights_match() {
             let (suh, svh) = (side("suh"), side("svh"));
             let got = rotated(&codes(f, name).unwrap(), r.inp, r.out, &suh, &svh);
             let raw = dw.bytes(&format!("model.layers.44.{name}.weight")).unwrap();
-            let want = crate::offer::words(&raw, u16::from_le_bytes);
+            let want = tessera_checkpoint::words(&raw, u16::from_le_bytes);
             let rms = (got.iter().map(|x| x * x).sum::<f32>() / got.len() as f32).sqrt();
             let (mut wrong, mut worst) = (0usize, 0f32);
             for (x, w) in got.iter().zip(&want) {

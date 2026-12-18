@@ -1,10 +1,10 @@
-use crate::exlr8::Release;
-use crate::exlr8_fixture::{
+use crate::Release;
+use crate::testing::{
     Entry, Tensor, f16t, f32t, flip_tensor_byte, floats, halves, i64s, ramp, record, refs, u64s,
     write, write_manifest, write_meta, xxh64,
 };
-use crate::{File, Offer, Stored};
 use std::path::Path;
+use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::trellis;
 
@@ -309,7 +309,7 @@ fn check_mixed_widths(dir: &Path) {
     let scale = "model.layers.0.attn.q_proj.scale";
     put(dir, "model-nonexperts.safetensors", &[f32t(scale, &[7.0])]);
     write_layer(dir, 0, &[2, 3, 4], "");
-    assert!(crate::exlr8::is_release(dir));
+    assert!(crate::is_release(dir));
     let mix =
         r#"{"layers": {"0": {"gate": [[3, 3], [2, 2]], "up": [[4, 4], [4, 4]], "down": [3, 2]}}}"#;
     write_manifest(dir, "mix", mix);
@@ -433,7 +433,8 @@ fn check_overlay_experts(dir: &Path) {
     let ok_mixed = Release::open(dir).manifest("ov").unwrap();
     assert!(ok_mixed.floats(&su).is_ok() && ok_mixed.packed(&gate, None).is_ok());
     // Corrupted selected base codes fail before serving overridden vectors.
-    let has_ck = |e: crate::Error| assert!(e.to_string().contains("base checksum"), "{e}");
+    let has_ck =
+        |e: tessera_checkpoint::Error| assert!(e.to_string().contains("base checksum"), "{e}");
     flip_tensor_byte(&k3_path, "trellis.gate.mul1");
     let bad_routed = Release::open(dir).manifest("ov").unwrap();
     has_ck(bad_routed.floats(&su).unwrap_err());
@@ -455,7 +456,7 @@ fn experts_and_manifests() {
     check_mixed_widths(&dir.join("mixed"));
     check_missing_codes(&dir.join("missing"));
     check_overlay_experts(&dir.join("overlay"));
-    crate::exlr8_test::check_shared_layout_diagnostics(&dir.join("diag"));
+    crate::release_test::check_shared_layout_diagnostics(&dir.join("diag"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 /// A lone dense file's common layer stem names the experts.
