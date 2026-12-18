@@ -3,7 +3,9 @@ use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, INT4_FORM, NVFP4_FORM, named};
-use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower};
+use tessera_lower::{
+    Backend, Cluster, Device, Limits, Pins, Plan, Platform, Recipe, Settings, lower,
+};
 use tessera_models_core::Stack;
 use tessera_models_core::shared::Swiglu;
 use tessera_models_dense::decoder::{Config, Moe, stepper};
@@ -693,8 +695,13 @@ fn mla_int4_runs() {
         )
         .unwrap();
         assert_eq!(count(&plan, "mla_kv_scatter"), 2);
-        if settings.gpu().is_some() {
-            assert_eq!(count(&plan, "mla_metal"), 2);
+        if let Some(b) = settings.gpu() {
+            let mla = match b {
+                Backend::Metal => "mla_metal",
+                Backend::Cuda => "fast_mla_attend",
+                Backend::Rocm | Backend::Intel => panic!("no MLA kernel for {b:?}"),
+            };
+            assert_eq!(count(&plan, mla), 2, "{b:?}");
         }
         let mut runner = tessera_run::open(plan, &settings).unwrap();
         for (i, t) in w.iter().enumerate() {
