@@ -10,7 +10,7 @@ use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Weight, lower};
 use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::{
-    any_gpu, asked, assert_cos, codes, gpu_runs, logits, m5_max, run_on,
+    any_gpu, asked, assert_cos, codes, gpu_runs, logits, m5_max, run_on, tuned,
 };
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
@@ -237,12 +237,20 @@ fn grouped_decode_select() {
         (&plain, "trellis_k3_pmcgx", 8, GRP_GEN),
         (&plain, "trellis_mix_pmcgx", 4, GRP_GEN),
     ] {
-        assert_eq!(
-            entries(&plan_rows(g, form, m, apple())),
-            want,
-            "{form} m={m}"
-        );
+        let got = entries(&plan_rows(g, form, m, apple()));
+        assert_eq!(got, want, "{form} m={m}");
     }
+    // Capped grouped decode below prefill rows takes split-K.
+    let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
+    let dev = Device::guess(&host()).on(apple()).pinned(pins);
+    let dev = tuned(&dev, &["picked_trellis_metal:dec_splits=2"]);
+    let capped = picked_graph_experts(128, true, 7, 8);
+    let p = lower(&capped, 0, &[(Rows, 4)], &dev).unwrap();
+    assert_eq!(entries(&p), ["tm_pick_sk_pmcgx_t", "tm_pick_reduce"]);
+    assert!(p.steps.iter().all(|s| s.rule != "map"));
+    let red = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
+    let a = red.kernel.launches(red).remove(0).args;
+    assert_eq!((a[10].u32(), a[11].u32()), (Some(7), Some(CAP.to_bits())));
 }
 
 #[test]
@@ -359,14 +367,9 @@ fn metal_picked_matches_cpu() {
     let mut draws = Noise(53);
     let su_all = draws.tensor(vec![GRP_COUNT, INP]);
     let sv_all = draws.tensor(vec![GRP_COUNT, OUT]);
-    let su_few = Tensor::f32(
-        vec![COUNT, INP],
-        su_all.floats().unwrap()[..COUNT * INP].to_vec(),
-    );
-    let sv_few = Tensor::f32(
-        vec![COUNT, OUT],
-        sv_all.floats().unwrap()[..COUNT * OUT].to_vec(),
-    );
+    let few =
+        |t: &Tensor, w| Tensor::f32(vec![COUNT, w], t.floats().unwrap()[..COUNT * w].to_vec());
+    let (su_few, sv_few) = (few(&su_all, INP), few(&sv_all, OUT));
     let signs = draws.tensor(vec![OUT]);
     for side in [1u32, INPUT_SIDE] {
         for (count, mixed, rotated, post, repeat, rows, skew, want_entries) in [

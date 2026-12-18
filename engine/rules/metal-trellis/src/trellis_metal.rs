@@ -884,12 +884,11 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .filter(|&(_, b)| b != MUL1_F16_BOOK)
         .or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
-    if site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows() {
-        let per = |n: usize| site.count.saturating_mul(n);
-        let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
-        if capped && !prefill {
-            return None;
-        }
+    let per = |n: usize| site.count.saturating_mul(n);
+    let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
+    let grouped = site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows();
+    // Capped decode posts go to split-K below.
+    if grouped && (prefill || !capped) {
         let fast_pf = prefill && site.turned;
         let bm = if !prefill {
             GRP_BM
