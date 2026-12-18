@@ -164,14 +164,7 @@ pub trait AsrStream: Send {
 }
 
 /// One streaming diarization probability chunk.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiarFrameChunk {
-    pub start_frame: usize,
-    pub frames: usize,
-    pub num_speakers: usize,
-    pub frame_ms: u32,
-    pub probs: Vec<f32>,
-}
+pub type DiarFrameChunk = tessera_bundle::family::nemotron_diar::DiarStep;
 
 /// Stateful per-session streaming speaker diarizer.
 pub trait DiarStream: Send {

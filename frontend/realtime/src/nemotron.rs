@@ -8,7 +8,7 @@ use tessera_bundle::family::nemotron_asr_stream::{
     AsrSessionConfig, AsrStreamError, NemotronAsrSession, NemotronAsrStreamRunner, TimedWord,
 };
 use tessera_bundle::family::nemotron_diar::{
-    DiarError, DiarOutput, DiarStep, DiarStreamMode, NemotronDiarRunner, NemotronDiarSession,
+    DiarError, DiarOutput, DiarStreamMode, NemotronDiarRunner, NemotronDiarSession,
 };
 use tessera_bundle::family::silero_vad::{SileroVad, SileroVadState};
 use tessera_engine::codec::audio::push_word;
@@ -81,16 +81,6 @@ fn map_words(words: Vec<TimedWord>) -> Vec<WordTimestamp> {
         .collect()
 }
 
-fn map_step(s: DiarStep) -> DiarFrameChunk {
-    DiarFrameChunk {
-        start_frame: s.start_frame,
-        frames: s.frames,
-        num_speakers: s.num_speakers,
-        frame_ms: s.frame_ms,
-        probs: s.probs,
-    }
-}
-
 struct SileroVadDetector {
     vad: Arc<SileroVad>,
     state: SileroVadState,
@@ -114,19 +104,17 @@ struct NemotronDiarStream(NemotronDiarSession);
 
 impl DiarStream for NemotronDiarStream {
     fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<DiarFrameChunk>, Error> {
-        let steps = self.0.push_pcm_16k(pcm_16k).map_err(map_diar_error)?;
-        Ok(steps.into_iter().map(map_step).collect())
+        self.0.push_pcm_16k(pcm_16k).map_err(map_diar_error)
     }
 
     fn flush(&mut self) -> Result<Vec<DiarFrameChunk>, Error> {
-        let steps = self.0.flush().map_err(map_diar_error)?;
-        Ok(steps.into_iter().map(map_step).collect())
+        self.0.flush().map_err(map_diar_error)
     }
 
     fn flush_turn(&mut self) -> Result<Vec<DiarFrameChunk>, Error> {
         let steps = self.0.flush().map_err(map_diar_error)?;
         self.0.reset_audio();
-        Ok(steps.into_iter().map(map_step).collect())
+        Ok(steps)
     }
 
     fn reset(&mut self) -> Result<(), Error> {

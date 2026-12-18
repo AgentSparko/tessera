@@ -49,7 +49,7 @@ pub struct DiarOutput {
 }
 
 /// One incremental chunk emitted by a streaming diarization session.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DiarStep {
     pub start_frame: usize,
     pub frames: usize,
