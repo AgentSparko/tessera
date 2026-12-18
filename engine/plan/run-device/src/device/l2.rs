@@ -16,7 +16,7 @@ tessera_lower::knob_table! {
     next_chunk = METAL_NEXT_CHUNK, knob 32..=2048;
 }
 
-const GB10_L2_PERSIST_MIB: usize = 4;
+const GB10_L2_PERSIST_MIB: usize = 0;
 const L2_PERSIST_MAX_ROWS: usize = 16;
 
 tessera_lower::knob_table! {

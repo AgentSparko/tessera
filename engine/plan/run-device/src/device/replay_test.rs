@@ -461,13 +461,14 @@ fn unified_queue_fence() {
 fn l2_persist_knobs() {
     let mib = 1024 * 1024;
     let empty = Knobs::default();
-    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 16), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 16), 0);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_121", 17), 0);
     assert_eq!(l2_persist_bytes_for(&empty, "sm_120", 1), 0);
 
-    let mut off = Knobs::default();
-    off.parse("cuda_l2_persist:mib=0").unwrap();
-    assert_eq!(l2_persist_bytes_for(&off, "sm_121", 1), 0);
+    let mut on = Knobs::default();
+    on.parse("cuda_l2_persist:mib=4").unwrap();
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 16), 4 * mib);
+    assert_eq!(l2_persist_bytes_for(&on, "sm_121", 17), 0);
 
     let mut custom = Knobs::default();
     custom.parse("cuda_l2_persist:mib=8").unwrap();
@@ -483,6 +484,11 @@ fn l2_persist_knobs() {
 
     let mut r = Runner::<LaneMock>::new(decode, &Settings::default()).unwrap();
     r.knobs(&empty, "sm_121");
+    r.ctx.reset(0, false);
+    r.submit(0..1).unwrap();
+    assert_eq!(*r.ctx.0.l2_persist.lock().unwrap(), vec![(0, 0, 0)]);
+
+    r.knobs(&on, "sm_121");
     r.ctx.reset(0, false);
     r.submit(0..1).unwrap();
     assert_eq!(
