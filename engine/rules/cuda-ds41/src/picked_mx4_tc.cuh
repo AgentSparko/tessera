@@ -21,15 +21,52 @@ static __device__ __forceinline__ float pmx4_e8m0(u32 eb) {
     return __uint_as_float(eb << 23u);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ u64 pmx4_ev_pol() {
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+#endif
+
 static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && PMX4_EVICT == 3
     u32 d0, d1, d2, d3;
-    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-        : "l"(p));
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "l"(p), "l"(pmx4_ev_pol()));
+    return make_uint4(d0, d1, d2, d3);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT >= 2
+    u32 d0, d1, d2, d3;
+    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "l"(p), "l"(pmx4_ev_pol()));
+    return make_uint4(d0, d1, d2, d3);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
+    u32 d0, d1, d2, d3;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) : "l"(p));
     return make_uint4(d0, d1, d2, d3);
 #else
     return __ldg(reinterpret_cast<const uint4*>(p));
+#endif
+}
+
+static __device__ __forceinline__ u32 pmx4_ld1(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && PMX4_EVICT == 3
+    u32 d0;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(d0) : "l"(p), "l"(pmx4_ev_pol()));
+    return d0;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT >= 2
+    u32 d0;
+    asm("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+        : "=r"(d0) : "l"(p), "l"(pmx4_ev_pol()));
+    return d0;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
+    u32 d0;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(d0) : "l"(p));
+    return d0;
+#else
+    return __ldg(reinterpret_cast<const u32*>(p));
 #endif
 }
 
@@ -64,6 +101,55 @@ static __device__ __forceinline__ uint4 pmx4_ld_safe(const u8* w, u64 off, u64 w
         else v3 |= b;
     }
     return make_uint4(v0, v1, v2, v3);
+}
+
+static __device__ __forceinline__ uint4 pmx4_ld_w4(const u8* w, u64 off, u64 w_total) {
+#if defined(PMX4_ALIGN16) && PMX4_ALIGN16 == 1
+    (void)w_total;
+    return pmx4_ld4(w + off);
+#else
+    return pmx4_ld_safe(w, off, w_total);
+#endif
+}
+
+static __device__ __forceinline__ void pmx4_add64(
+    mma::y_t* out, u64 base, const float* row, u32 rem, u32 lane) {
+#if defined(Y_BF16)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if ((reinterpret_cast<u64>(out) & 15ull) == 0ull && (base & 7ull) == 0ull && (rem & 7u) == 0u) {
+        u32 c8 = lane << 3u;
+        if (lane < 8u && c8 < rem) {
+            float4 v0 = *reinterpret_cast<const float4*>(row + c8);
+            float4 v1 = *reinterpret_cast<const float4*>(row + c8 + 4u);
+            u16* p = reinterpret_cast<u16*>(out) + base + u64(c8);
+            asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                         :: "l"(p),
+                         "r"(mma::f32x2_to_bf16x2(v0.x, v0.y)),
+                         "r"(mma::f32x2_to_bf16x2(v0.z, v0.w)),
+                         "r"(mma::f32x2_to_bf16x2(v1.x, v1.y)),
+                         "r"(mma::f32x2_to_bf16x2(v1.z, v1.w)) : "memory");
+        }
+        return;
+    }
+#endif
+    u32 c2 = lane << 1u;
+    if (c2 < rem) pmx4_add2(out, base + u64(c2), row[c2], row[c2 + 1u]);
+#else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u32 c4 = lane << 2u;
+    if (lane < 16u && c4 < rem) {
+        float4 v = *reinterpret_cast<const float4*>(row + c4);
+        float* p = reinterpret_cast<float*>(out) + base + u64(c4);
+        asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
+                     :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+    }
+#else
+    for (u32 c = lane; c < 64u && c < rem; c += 32u) {
+        float* p = reinterpret_cast<float*>(out) + base + u64(c);
+        asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(row[c]) : "memory");
+    }
+#endif
+#endif
 }
 
 static __device__ __forceinline__ float pmx4_swiglu(float g, float u, float lim) {
@@ -186,8 +272,8 @@ static __device__ __forceinline__ void pmx4_gu_tc_run(
         for (u32 idx = lane; idx < 16u * 17u; idx += 32u) {
             u32 r = idx / 17u, v = idx - r * 17u;
             u64 off = (w_row0 + r) * row_bytes + ch_off + (u64(v) << 4u);
-            *reinterpret_cast<uint4*>(&sm.wg[warp][r][v << 2u]) = pmx4_ld_safe(wg, off, w_total);
-            *reinterpret_cast<uint4*>(&sm.wu[warp][r][v << 2u]) = pmx4_ld_safe(wu, off, w_total);
+            *reinterpret_cast<uint4*>(&sm.wg[warp][r][v << 2u]) = pmx4_ld_w4(wg, off, w_total);
+            *reinterpret_cast<uint4*>(&sm.wu[warp][r][v << 2u]) = pmx4_ld_w4(wu, off, w_total);
         }
         __syncwarp();
         u32 k_ch0 = ch << 9u;
@@ -358,7 +444,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds4
     u32 n_v4 = (rem0 + 64u * rb + 15u) >> 4u;
     for (u32 i = tid; i < n_v4; i += PMX4_THREADS) {
         *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) =
-            pmx4_ld_safe(w, base_off + (u64(i) << 4u), w_total);
+            pmx4_ld_w4(w, base_off + (u64(i) << 4u), w_total);
     }
     prim::block_sync();
     if (nr <= 8u) {
@@ -368,44 +454,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds4
     }
     prim::block_sync();
     for (u32 r = warp; r < nr; r += PMX4_WARPS) {
-        u64 base = u64(sm.tok[r]) * u64(n) + u64(col_cta);
-#if defined(Y_BF16)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        if (lane < 8u && (reinterpret_cast<u64>(out) & 15ull) == 0ull && (n & 7u) == 0u) {
-            u32 c8 = lane << 3u;
-            float4 v0 = *reinterpret_cast<const float4*>(&sm.out[r][c8]);
-            float4 v1 = *reinterpret_cast<const float4*>(&sm.out[r][c8 + 4u]);
-            u16* p = reinterpret_cast<u16*>(out) + base + u64(c8);
-            asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                         :: "l"(p),
-                         "r"(mma::f32x2_to_bf16x2(v0.x, v0.y)),
-                         "r"(mma::f32x2_to_bf16x2(v0.z, v0.w)),
-                         "r"(mma::f32x2_to_bf16x2(v1.x, v1.y)),
-                         "r"(mma::f32x2_to_bf16x2(v1.z, v1.w)) : "memory");
-        } else if ((reinterpret_cast<u64>(out) & 15ull) != 0ull || (n & 7u) != 0u) {
-            pmx4_add2(out, base + u64(lane << 1u), sm.out[r][lane << 1u],
-                      sm.out[r][(lane << 1u) + 1u]);
-        }
-#else
-        pmx4_add2(out, base + u64(lane << 1u), sm.out[r][lane << 1u],
-                  sm.out[r][(lane << 1u) + 1u]);
-#endif
-#else
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        if (lane < 16u) {
-            u32 c4 = lane << 2u;
-            float4 v = *reinterpret_cast<const float4*>(&sm.out[r][c4]);
-            float* p = reinterpret_cast<float*>(out) + base + u64(c4);
-            asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
-                         :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-        }
-#else
-        for (u32 c = lane; c < 64u; c += 32u) {
-            float* p = reinterpret_cast<float*>(out) + base + u64(c);
-            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(sm.out[r][c]) : "memory");
-        }
-#endif
-#endif
+        pmx4_add64(out, u64(sm.tok[r]) * u64(n) + u64(col_cta), sm.out[r], n - col_cta, lane);
     }
 }
 #endif

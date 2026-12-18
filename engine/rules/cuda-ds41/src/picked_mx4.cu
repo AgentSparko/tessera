@@ -14,15 +14,6 @@ constexpr u32 PMX4_SORT_BLK = 2u;
 
 namespace {
 
-static __device__ __forceinline__ uint4 pmx4_ld_w4(const u8* w, u64 off, u64 w_total) {
-#if defined(PMX4_ALIGN16) && PMX4_ALIGN16 == 1
-    (void)w_total;
-    return pmx4_ld4(w + off);
-#else
-    return pmx4_ld_safe(w, off, w_total);
-#endif
-}
-
 static __device__ __forceinline__ uint4 pmx4_ld_chunk(
     const u8* w, u64 chunk_off, u64 w_total, u32 nb, u32 lane, u32& align_rem) {
     align_rem = static_cast<u32>(chunk_off & 15ull);
@@ -48,22 +39,22 @@ static __device__ __forceinline__ void pmx4_ld_pair(
 
 #if defined(PMX4_K32) && PMX4_K32 == 1
 static __device__ __forceinline__ void pmx4_ld32(
-    const u8* wg, const u8* wu, u64 off, u32 lane, uint4& pg, uint4& pu, uint4& pt) {
+    const u8* wg, const u8* wu, u64 off, u32 lane, uint4& pg, uint4& pu, u32& pt) {
     pg = pmx4_ld4(wg + off + (u64(lane) << 4u));
     pu = pmx4_ld4(wu + off + (u64(lane) << 4u));
-    pt = make_uint4(0u, 0u, 0u, 0u);
-    if (lane < 4u) {
-        const u8* tp = (lane < 2u) ? (wg + off) : (wu + off);
-        pt = pmx4_ld4(tp + 512ull + (u64(lane & 1u) << 4u));
+    pt = 0u;
+    if (lane < 16u) {
+        const u8* tp = (lane < 8u) ? (wg + off) : (wu + off);
+        pt = pmx4_ld1(tp + 512ull + (u64(lane & 7u) << 2u));
     }
 }
 
 static __device__ __forceinline__ void pmx4_st32(
-    u32* sm_g, u32* sm_u, u32 lane, uint4 pg, uint4 pu, uint4 pt) {
+    u32* sm_g, u32* sm_u, u32 lane, uint4 pg, uint4 pu, u32 pt) {
     *reinterpret_cast<uint4*>(sm_g + (lane << 2u)) = pg;
     *reinterpret_cast<uint4*>(sm_u + (lane << 2u)) = pu;
-    if (lane < 2u) *reinterpret_cast<uint4*>(sm_g + ((32u + lane) << 2u)) = pt;
-    else if (lane < 4u) *reinterpret_cast<uint4*>(sm_u + ((30u + lane) << 2u)) = pt;
+    if (lane < 8u) sm_g[128u + lane] = pt;
+    else if (lane < 16u) sm_u[120u + lane] = pt;
 }
 #endif
 
@@ -197,7 +188,7 @@ static __device__ __forceinline__ void pmx4_dual_steps(
         u32 qo0 = o0 + sub_off, qo1 = o1 + sub_off;
         u32 q0 = pmx4_sm_u32(sm0, qo0 >> 2u, ALIGNED ? aligned_sh : ((qo0 & 3u) << 3u));
         u32 q1 = pmx4_sm_u32(sm1, qo1 >> 2u, ALIGNED ? aligned_sh : ((qo1 & 3u) << 3u));
-        u64 col = (u64(b0 + step * 8u) << 5u) + u64(lane << 3u);
+        u32 col = ((b0 + step * 8u) << 5u) + (lane << 3u);
         float4 w0, w1;
         if constexpr (NR == 1u) {
             float4 xa, xb;
@@ -235,7 +226,7 @@ static __device__ __forceinline__ void pmx4_dual_steps(
 struct Pmx4GuPrefetch {
     uint4 pg, pu;
 #if defined(PMX4_K32) && PMX4_K32 == 1
-    uint4 pt;
+    u32 pt;
 #else
     u32 rg, ru;
 #endif
@@ -842,28 +833,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     }
     prim::block_sync();
     if (warp < nr) {
-        u64 base = u64(sm_tok[warp]) * u64(n) + u64(col_cta);
-#if defined(Y_BF16)
-        if (col_cta + (lane << 1u) < n) {
-            pmx4_add2(out, base + u64(lane << 1u), sm_out[warp][lane << 1u],
-                      sm_out[warp][(lane << 1u) + 1u]);
-        }
-#else
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        u32 c4 = lane << 2u;
-        if (lane < 16u && col_cta + c4 < n) {
-            float4 v = *reinterpret_cast<const float4*>(&sm_out[warp][c4]);
-            float* p = reinterpret_cast<float*>(out) + base + u64(c4);
-            asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
-                         :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-        }
-#else
-        for (u32 c = lane; c < 64u && col_cta + c < n; c += 32u) {
-            float* p = reinterpret_cast<float*>(out) + base + u64(c);
-            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(p), "f"(sm_out[warp][c]) : "memory");
-        }
-#endif
-#endif
+        pmx4_add64(out, u64(sm_tok[warp]) * u64(n) + u64(col_cta), sm_out[warp], n - col_cta, lane);
     }
 }
 #endif
