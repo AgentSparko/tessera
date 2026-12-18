@@ -12,6 +12,9 @@ mod moe_glu;
 mod moe_shared;
 #[cfg(test)]
 mod moe_test;
+mod picked_mxfp4;
+#[cfg(test)]
+mod picked_mxfp4_test;
 #[cfg(test)]
 mod rocm_test;
 #[cfg(test)]
