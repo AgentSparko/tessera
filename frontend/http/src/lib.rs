@@ -4,11 +4,12 @@ mod base64;
 pub mod client;
 #[cfg(test)]
 mod client_test;
+pub mod form;
 #[cfg(test)]
 mod lib_test;
 mod peer;
 
-pub use base64::{decode as base64_decode, encode as base64};
+pub use base64::{base64_decode_any, decode as base64_decode, encode as base64};
 pub use peer::Peer;
 use peer::{DISCONNECT_POLL, peer_closed};
 

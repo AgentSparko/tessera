@@ -94,6 +94,13 @@ fn keep_alive_stream() {
     }
     let big: Vec<u8> = (0..100).map(|i| (i * 37 + 13) as u8).collect();
     assert_eq!(crate::base64(&big).len(), 136);
+    let any = crate::base64_decode_any;
+    assert_eq!(any(" aGVs\n bG8= ").unwrap(), b"hello");
+    assert!(any("ab=c").is_err() && any("abc").is_err());
+    assert_eq!(any("-_8=").unwrap(), [0xfb, 0xff]);
+    assert!(crate::base64_decode("-_8=").is_err());
+    let big: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();
+    assert_eq!(crate::base64_decode(&crate::base64(&big)).unwrap(), big);
     assert_eq!(crate::decode_pct("a%20b%2Fc"), "a b/c");
 }
 

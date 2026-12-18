@@ -12,11 +12,11 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 use tessera_engine::metrics::{RunningGuard, enter_request};
+use tessera_http::base64_decode_any;
 use tessera_http::{Body, Request, Response, decode_pct};
 use tessera_tasks::api::{
     Model, Speech, SpeechInfo, SpeechParams, SpeechStep, TextSpeechReq, Tokens,
 };
-use tessera_tasks::vision::decode_base64;
 
 const DEFAULT_TEMPERATURE: f32 = 0.7;
 const DEFAULT_TOP_P: f32 = 0.7;
@@ -231,7 +231,7 @@ fn encode_ref(
             param,
         ));
     }
-    let wav_bytes = decode_base64(trimmed)
+    let wav_bytes = base64_decode_any(trimmed)
         .map_err(|e| bad(format!("invalid base64 in `{param}`: {e}"), param))?;
     let info = speech.info();
     let pcm = wav::decode_wav_rate(&wav_bytes, info.sample_rate).map_err(|e| bad(e, param))?;

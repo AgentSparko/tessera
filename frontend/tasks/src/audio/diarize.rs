@@ -2,12 +2,13 @@
 
 use super::{
     DIARIZE_INPUT_US, DIARIZE_SECONDS, TranscribeError, Transcription, decode_pcm, file_ext,
-    multipart_parts, secs_to_us, transcribe_audio, trim_field,
+    secs_to_us, transcribe_audio,
 };
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 use std::time::Instant;
 use tessera_engine::metrics::enter_request;
+use tessera_http::form::{multipart_parts, trim_field};
 
 /// Parsed audio transcription or diarization request fields.
 #[derive(Default)]

@@ -1,11 +1,11 @@
 //! HTTP request decoding and JSON rendering for `POST /v1/detect`.
 
 use crate::api::{DetectRequest, Model};
-use crate::audio::multipart_parts;
 use crate::vision::decode_uri;
 use serde_json::{Value, json};
 use std::time::Instant;
 use tessera_engine::metrics::enter_request;
+use tessera_http::form::multipart_parts;
 use tessera_http::pct_bytes;
 
 tessera_engine::metric!(

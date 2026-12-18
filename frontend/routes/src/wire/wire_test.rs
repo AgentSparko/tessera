@@ -250,8 +250,8 @@ fn embeddings_mrl_and_multimodal() {
     let mrl = json!({"input": "abc", "dimensions": 2, "encoding_format": "base64"});
     let (status, got) = json(&slot, "/v1/embeddings", Some(mrl));
     assert_eq!(status, 200);
-    let raw = tessera_tasks::vision::decode_base64(got["data"][0]["embedding"].as_str().unwrap())
-        .unwrap();
+    let raw =
+        tessera_http::base64_decode_any(got["data"][0]["embedding"].as_str().unwrap()).unwrap();
     assert_eq!(raw.len(), 8);
     let ids = json!({"input": [1, 2, 3]});
     assert_eq!(json(&slot, "/v1/embeddings", Some(ids)).0, 200);

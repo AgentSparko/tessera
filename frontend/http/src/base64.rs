@@ -1,4 +1,7 @@
-//! Standard RFC 4648 base64 encoding.
+//! RFC 4648 base64 encoding and decoding.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use tessera_engine::codec::{parallel_chunks, workers};
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -95,47 +98,170 @@ pub fn encode(bytes: &[u8]) -> String {
     unsafe { String::from_utf8_unchecked(out) }
 }
 
-fn dec_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
+const PAD: u8 = 64;
+const WS: u8 = 254;
+const BAD: u8 = 255;
+
+/// A 256-entry decode table. `url` adds the URL-safe `-` and `_`.
+const fn table(url: bool) -> [u8; 256] {
+    let mut lut = [BAD; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        lut[b'A' as usize + i] = i as u8;
+        lut[b'a' as usize + i] = (i + 26) as u8;
+        i += 1;
     }
+    i = 0;
+    while i < 10 {
+        lut[b'0' as usize + i] = (i + 52) as u8;
+        i += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    if url {
+        lut[b'-' as usize] = 62;
+        lut[b'_' as usize] = 63;
+    }
+    lut[b'=' as usize] = PAD;
+    lut[b' ' as usize] = WS;
+    lut[b'\t' as usize] = WS;
+    lut[b'\n' as usize] = WS;
+    lut[b'\r' as usize] = WS;
+    lut[0x0C] = WS;
+    lut
+}
+
+type Table = [u8; 256];
+
+const STANDARD: Table = table(false);
+const ANY: Table = table(true);
+
+/// Decodes unpadded 4-byte base64 chunks into 3-byte output chunks.
+fn quads(lut: &Table, src: &[u8], dst: &mut [u8]) -> Result<(), u8> {
+    let (in_quads, _) = src.as_chunks::<4>();
+    let (out_trips, _) = dst.as_chunks_mut::<3>();
+    for (s, o) in in_quads.iter().zip(out_trips.iter_mut()) {
+        let [a, b, c, d] = s.map(|x| lut[x as usize]);
+        if (a | b | c | d) >= 64 {
+            for code in [WS, PAD] {
+                if [a, b, c, d].contains(&code) {
+                    return Err(code);
+                }
+            }
+            return Err(BAD);
+        }
+        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+        o[0] = (n >> 16) as u8;
+        o[1] = (n >> 8) as u8;
+        o[2] = n as u8;
+    }
+    Ok(())
+}
+
+/// Decodes a clean base64 buffer with optional parallel body pass.
+fn clean(lut: &Table, src: &[u8]) -> Result<Vec<u8>, u8> {
+    if src.is_empty() {
+        return Ok(Vec::new());
+    }
+    let groups = src.len() / 4;
+    let body_groups = groups - 1;
+    let body_in = &src[..body_groups * 4];
+    let tail = &src[body_groups * 4..];
+    let pad2 = tail[2] == b'=';
+    let pad3 = tail[3] == b'=';
+    let extra = if pad2 {
+        1
+    } else if pad3 {
+        2
+    } else {
+        3
+    };
+    let mut out = vec![0u8; body_groups * 3 + extra];
+    let body_out = &mut out[..body_groups * 3];
+    let n = workers(body_in.len(), 256 * 1024);
+    if n <= 1 {
+        quads(lut, body_in, body_out)?;
+    } else {
+        let g_per = 16_384usize;
+        let err = AtomicU8::new(0);
+        parallel_chunks(body_out, g_per * 3, n, |idx, out_s| {
+            let start = idx * g_per * 4;
+            let len = (out_s.len() / 3) * 4;
+            if let Err(code) = quads(lut, &body_in[start..start + len], out_s) {
+                let _ = err.compare_exchange(0, code, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        });
+        let code = err.load(Ordering::Relaxed);
+        if code != 0 {
+            return Err(code);
+        }
+    }
+    let [a, b, c, d] = [tail[0], tail[1], tail[2], tail[3]].map(|x| lut[x as usize]);
+    if [a, b, c, d].contains(&WS) {
+        return Err(WS);
+    }
+    if a >= 64 || b >= 64 {
+        return Err(if a == PAD || b == PAD { PAD } else { BAD });
+    }
+    if pad2 && !pad3 {
+        return Err(PAD);
+    }
+    let cv = if pad2 {
+        0
+    } else if c < 64 {
+        c
+    } else {
+        return Err(BAD);
+    };
+    let dv = if pad3 {
+        0
+    } else if d < 64 {
+        d
+    } else {
+        return Err(BAD);
+    };
+    let v = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(cv) << 6) | u32::from(dv);
+    let base = body_groups * 3;
+    out[base] = (v >> 16) as u8;
+    if !pad2 {
+        out[base + 1] = (v >> 8) as u8;
+    }
+    if !pad3 {
+        out[base + 2] = v as u8;
+    }
+    Ok(out)
+}
+
+fn decode_with(lut: &Table, text: &str) -> Result<Vec<u8>, &'static str> {
+    let raw = text.as_bytes();
+    if raw.len().is_multiple_of(4) {
+        match clean(lut, raw) {
+            Ok(out) => return Ok(out),
+            Err(WS) => {}
+            Err(PAD) => return Err("unexpected base64 padding"),
+            Err(_) => return Err("invalid base64 character"),
+        }
+    }
+    let mut kept = raw.to_vec();
+    kept.retain(|b| !b.is_ascii_whitespace());
+    if kept.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !kept.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    clean(lut, &kept).map_err(|code| match code {
+        PAD => "unexpected base64 padding",
+        _ => "invalid base64 character",
+    })
 }
 
 /// Decodes standard RFC 4648 base64, ignoring ASCII whitespace.
 pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
-    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !bytes.len().is_multiple_of(4) {
-        return Err("invalid base64 length");
-    }
-    let chunks = bytes.as_chunks::<4>().0;
-    let mut out = Vec::with_capacity(chunks.len() * 3);
-    for (i, chunk) in chunks.iter().enumerate() {
-        let last = i + 1 == chunks.len();
-        let a = dec_val(chunk[0]).ok_or("invalid base64 character")?;
-        let b = dec_val(chunk[1]).ok_or("invalid base64 character")?;
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if last => out.push((a << 2) | (b >> 4)),
-            (c2, b'=') if last => {
-                let c = dec_val(c2).ok_or("invalid base64 character")?;
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-            }
-            (c2, c3) => {
-                let c = dec_val(c2).ok_or("invalid base64 character")?;
-                let d = dec_val(c3).ok_or("invalid base64 character")?;
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
+    decode_with(&STANDARD, input)
+}
+
+/// Decodes standard or URL-safe base64, ignoring ASCII whitespace.
+pub fn base64_decode_any(input: &str) -> Result<Vec<u8>, &'static str> {
+    decode_with(&ANY, input)
 }
