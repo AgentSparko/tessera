@@ -4,7 +4,7 @@ use crate::Error;
 use crate::dl::once;
 use crate::rtc_search::Search;
 use std::ffi::{CString, c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tessera_dl::Library;
 
 type Program = *mut c_void;
@@ -38,6 +38,8 @@ pub(crate) struct Rtc {
     /// The install hint when every library fails to load.
     pub(crate) install: &'static str,
     pub(crate) error: fn(String) -> Error,
+    /// Lets one compile run at a time in this process.
+    pub(crate) serial: Option<&'static Mutex<()>>,
     pub(crate) lib: OnceLock<Result<Fns, String>>,
 }
 
@@ -232,7 +234,12 @@ impl Rtc {
             c_opts.push(c_opt);
         }
         let opts: Vec<*const c_char> = c_opts.iter().map(|o| o.as_ptr()).collect();
-        let code = unsafe { (lib.compile)(program, opts.len() as c_int, opts.as_ptr()) };
+        let code = {
+            let _one = self
+                .serial
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            unsafe { (lib.compile)(program, opts.len() as c_int, opts.as_ptr()) }
+        };
         if code != SUCCESS {
             let log = program_log(lib, program);
             let prefix = self.prefix;

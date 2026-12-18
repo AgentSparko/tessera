@@ -34,6 +34,13 @@ fn compiles_ptx_offline() {
     let ptx = compile_ptx_with("sm_121", "ok_kernel", good, &[]).unwrap();
     let text = String::from_utf8_lossy(&ptx);
     assert!(text.contains(".entry ok_kernel"), "{text}");
+    let held = super::driver::NVRTC.serial.unwrap().lock().unwrap();
+    let src = good.replace("ok_kernel", "held_kernel");
+    let t = std::thread::spawn(move || compile_ptx_with("sm_121", "held_kernel", &src, &[]));
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!t.is_finished(), "NVRTC compiles one program at a time");
+    drop(held);
+    t.join().unwrap().unwrap();
 
     let bad = "extern \"C\" __global__ void bad_kernel(float* y) {\n    y[0] = missing_sym;\n}\n";
     let err = compile_ptx_with("sm_121", "bad_kernel", bad, &[])

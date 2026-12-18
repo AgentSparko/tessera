@@ -6,7 +6,7 @@ use crate::dl::once;
 use crate::rtc::Rtc;
 use crate::rtc_search::{Root, Search};
 use std::ffi::{c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tessera_dl::message;
 
 pub type CUresult = c_int;
@@ -274,8 +274,12 @@ pub(crate) static NVRTC: Rtc = Rtc {
     },
     install: "install the CUDA toolkit",
     error: Error::Cuda,
+    // NVRTC 13.0 corrupts memory when two threads compile at once.
+    serial: Some(&NVRTC_ONE),
     lib: OnceLock::new(),
 };
+
+static NVRTC_ONE: Mutex<()> = Mutex::new(());
 
 pub(crate) const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub(crate) const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;

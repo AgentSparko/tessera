@@ -272,5 +272,6 @@ pub(crate) static HIPRTC: Rtc = Rtc {
     },
     install: "install ROCm",
     error: Error::Rocm,
+    serial: None,
     lib: OnceLock::new(),
 };
