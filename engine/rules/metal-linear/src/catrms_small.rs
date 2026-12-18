@@ -4,12 +4,16 @@ use tessera_linear::Product;
 use tessera_lower::names;
 use tessera_lower::{Draft, Load, Needs, Read, Source, Tree};
 
-use crate::tiled_metal::{PostOp, cat_rms_drafts, peel_concat_k, peel_rms};
+use crate::tiled_metal::{cat_rms_drafts, peel_concat_k, peel_rms, tiled_post};
 
 const MAX_M: usize = 16;
 const MAX_N: usize = 128;
 const WIDE_GRID_LIMIT: usize = 128;
-const SOURCE: &str = include_str!("catrms_small.metal");
+const SOURCE: &str = concat!(
+    include_str!("post.metal"),
+    "\n",
+    include_str!("catrms_small.metal")
+);
 
 /// Needs of the single-pass small-M kernel.
 pub(crate) fn small_needs(threads: usize) -> Needs {
@@ -52,7 +56,7 @@ pub(crate) fn match_small(tree: &Tree, product: &Product, reads: &[Read]) -> Opt
     {
         return None;
     }
-    let post = PostOp::from_product(product)?;
+    let post = tiled_post(product)?;
     if post.has_other() {
         return None;
     }

@@ -1,6 +1,7 @@
 //! Metal bf16 matrix-unit matmul with adaptive tiles and fused post-ops.
 
 use crate::catrms_small::{small_load, small_needs, small_source};
+use crate::post::Post;
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
@@ -45,7 +46,11 @@ const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_N: usize = 8;
 const THIN_SPLIT_MAX_M: usize = 256;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = include_str!("tiled_metal.metal");
+const SOURCE: &str = concat!(
+    include_str!("post.metal"),
+    "\n",
+    include_str!("tiled_metal.metal")
+);
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
 
 /// Tile shape variant for `TiledMetal`.
@@ -85,43 +90,9 @@ impl TileKind {
     }
 }
 
-/// Elementwise post-op fused into `TiledMetal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u32)]
-pub(crate) enum PostOp {
-    None = 0,
-    Tanh = 1,
-    Sigmoid = 2,
-    SigmoidMul = 3,
-    TanhMul = 4,
-}
-
-impl PostOp {
-    pub(crate) fn from_product(product: &Product) -> Option<Self> {
-        match (
-            product.other_forms.as_slice(),
-            product.after.stages.as_slice(),
-        ) {
-            ([], []) => Some(Self::None),
-            ([], [MapStage::Act(Act::Tanh)]) => Some(Self::Tanh),
-            ([], [MapStage::Act(Act::Sigmoid)]) => Some(Self::Sigmoid),
-            ([other], [MapStage::Act(Act::Sigmoid), MapStage::Mul])
-                if other.name() == "f32" && product.after.sum == 0 =>
-            {
-                Some(Self::SigmoidMul)
-            }
-            ([other], [MapStage::Act(Act::Tanh), MapStage::Mul])
-                if other.name() == "f32" && product.after.sum == 0 =>
-            {
-                Some(Self::TanhMul)
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn has_other(self) -> bool {
-        matches!(self, Self::SigmoidMul | Self::TanhMul)
-    }
+/// Tiled post-ops: tanh or sigmoid, alone or times `other`.
+pub(crate) fn tiled_post(product: &Product) -> Option<Post> {
+    Post::from_product(product, false).filter(|p| p.code <= Post::TANH_MUL)
 }
 
 /// `x[m, k]` times bf16 `w[n, k]^T`, optional post-op.
@@ -142,7 +113,7 @@ impl PostOp {
 )]
 struct TiledMetal {
     product: Product,
-    post: PostOp,
+    post: Post,
     tile: TileKind,
     emu: bool,
 }
@@ -164,14 +135,14 @@ impl TiledMetal {
 }
 
 fn source(t: &TiledMetal) -> Source {
-    let pair = match t.tile {
-        TileKind::T8x64 => names!(["tiled_bf16_8x64"] "" "_gate"),
-        TileKind::T64x64 => names!(["tiled_metal_bf16_64x64"] "" "_gate"),
-        TileKind::T32x64 => names!(["tiled_metal_bf16"] "" "_gate"),
-        TileKind::T64x32 => names!(["tiled_metal_bf16_64x32"] "" "_gate"),
-        TileKind::T32x32 => names!(["tiled_metal_bf16_32x32"] "" "_gate"),
+    let entry = match t.tile {
+        TileKind::T8x64 => "tiled_bf16_8x64",
+        TileKind::T64x64 => "tiled_metal_bf16_64x64",
+        TileKind::T32x64 => "tiled_metal_bf16",
+        TileKind::T64x32 => "tiled_metal_bf16_64x32",
+        TileKind::T32x32 => "tiled_metal_bf16_32x32",
     };
-    Source::metal(SOURCE, pair[usize::from(t.post.has_other())])
+    Source::metal(SOURCE, entry)
 }
 
 fn needs(group_bytes: usize, tile: bool) -> Needs {
@@ -242,8 +213,7 @@ fn grid1d(across: usize) -> Shape {
 fn launches(t: &TiledMetal, step: &Step) -> Vec<Launch> {
     let Product { m, n, k, .. } = t.product;
     let (gm, gn) = groups(t);
-    t.product
-        .launch(step, &[m, n, k, t.post as usize], grid1d(gm * gn))
+    t.post.launch(step, &[m, n, k], grid1d(gm * gn))
 }
 
 pub(crate) fn cat_accepts(input: usize, form: &dyn Stored) -> bool {
@@ -279,7 +249,7 @@ struct TiledMetalCat {
     n: usize,
     k: usize,
     ka: usize,
-    post: PostOp,
+    post: Post,
     wide: bool,
     emu: bool,
 }
@@ -308,7 +278,7 @@ fn cat_launches(t: &TiledMetalCat, step: &Step) -> Vec<Launch> {
     let (bm, bn, _) = t.block();
     vec![Launch::plain(
         step,
-        &[t.m, t.n, t.k, t.ka, t.post as usize],
+        &[t.m, t.n, t.k, t.ka, t.post.code as usize],
         grid1d(t.m.div_ceil(bm) * t.n.div_ceil(bn)),
     )]
 }
@@ -345,7 +315,7 @@ struct TiledMetalCatRms {
     n: usize,
     k: usize,
     ka: usize,
-    post: PostOp,
+    post: Post,
     eps: f32,
     a_off: usize,
     a_stride: usize,
@@ -370,7 +340,7 @@ fn cat_rms_launches(t: &TiledMetalCatRms, step: &Step) -> Vec<Launch> {
     };
     let mut args = vec![step.read(0), step.read(1), step.read(2), step.out()];
     args.extend([t.m, t.n, t.k, t.ka].map(Arg::count));
-    args.extend([Arg::count(t.post as usize), Arg::value(&t.eps)]);
+    args.extend([Arg::count(t.post.code as usize), Arg::value(&t.eps)]);
     args.extend([t.a_off, t.a_stride, t.b_off, t.b_stride].map(Arg::count));
     vec![Launch { args, shape }]
 }
@@ -678,7 +648,7 @@ fn push_cat_drafts(
     tree: &Tree,
     product: &Product,
     reads: &[Read],
-    post: PostOp,
+    post: Post,
     tile: TileKind,
     drafts: &mut Vec<Draft>,
 ) {
@@ -724,7 +694,7 @@ pub(crate) fn cat_rms_drafts(
     product: &Product,
     [xa, xb]: [T; 2],
     w: Read,
-    (ka, post, eps, threads): (usize, PostOp, f32, Option<usize>),
+    (ka, post, eps, threads): (usize, Post, f32, Option<usize>),
     choice: usize,
 ) -> Vec<Draft> {
     let (m, kb, outputs) = (product.m, product.k - ka, product.outputs());
@@ -797,7 +767,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         || gain.after.sum != 0
         || gain_reads.len() != 3
         || gain_reads[0] != reads[0]
-        || PostOp::from_product(&gain) != Some(PostOp::TanhMul)
+        || tiled_post(&gain).map(|p| p.code) != Some(Post::TANH_MUL)
     {
         return None;
     }
@@ -890,7 +860,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
-    let post = PostOp::from_product(&product)?;
+    let post = tiled_post(&product)?;
     let tile = TileKind::pick(product.m, product.n);
     let outputs = product.outputs();
     let mut drafts = vec![

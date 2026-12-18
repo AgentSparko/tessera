@@ -6,7 +6,7 @@ static inline void lm_load8(device const bfloat *p, thread float4 &w0, thread fl
 }
 
 // Multi-row wide-N GEMV (M=2..9): 2 cols/SIMD, zero spills.
-template <uint M, bool HAS_OTHER>
+template <uint M>
 static inline void lm_mrow2c_body(
     device const float *x, device const bfloat *w, device const float *other,
     device float *out, uint n, uint k, uint post, float s0, float s1,
@@ -38,19 +38,19 @@ static inline void lm_mrow2c_body(
         float v0 = simd_sum(a0[r]), v1 = simd_sum(a1[r]);
         if (lane == 0u) {
             ulong i0 = ulong(r) * n + col0;
-            float o0 = HAS_OTHER ? other[i0] : 0.0f;
+            float o0 = ml_has_other(post) ? other[i0] : 0.0f;
             out[i0] = (post == 0u) ? v0 : ml_post(v0, post, s0, s1, o0);
             if (col0 + 1u < n) {
                 ulong i1 = i0 + 1u;
-                float o1 = HAS_OTHER ? other[i1] : 0.0f;
+                float o1 = ml_has_other(post) ? other[i1] : 0.0f;
                 out[i1] = (post == 0u) ? v1 : ml_post(v1, post, s0, s1, o1);
             }
         }
     }
 }
 
-#define LM_MROW(NAME, M, GATE)                                                            \
-    kernel void NAME(                                                                     \
+#define LM_MROW(M)                                                                        \
+    kernel void lm_mrow##M(                                                               \
         device const float *x [[buffer(0)]], device const bfloat *w [[buffer(1)]],        \
         device const float *other [[buffer(2)]], device float *out [[buffer(3)]],         \
         constant uint &n [[buffer(4)]], constant uint &k [[buffer(5)]],                   \
@@ -58,9 +58,8 @@ static inline void lm_mrow2c_body(
         constant float &s1 [[buffer(8)]],                                                 \
         uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
         uint tgsz [[threads_per_threadgroup]]) {                                          \
-        lm_mrow2c_body<M, GATE>(x, w, other, out, n, k, post, s0, s1, tg, tid, tgsz);      \
+        lm_mrow2c_body<M##u>(x, w, other, out, n, k, post, s0, s1, tg, tid, tgsz);         \
     }
 
-#define LM_MROW_PAIR(M) LM_MROW(lm_mrow##M, M##u, false) LM_MROW(lm_mrow##M##_g, M##u, true)
-LM_MROW_PAIR(2) LM_MROW_PAIR(3) LM_MROW_PAIR(4) LM_MROW_PAIR(5)
-LM_MROW_PAIR(6) LM_MROW_PAIR(7) LM_MROW_PAIR(8) LM_MROW_PAIR(9)
+LM_MROW(2) LM_MROW(3) LM_MROW(4) LM_MROW(5)
+LM_MROW(6) LM_MROW(7) LM_MROW(8) LM_MROW(9)

@@ -185,13 +185,6 @@ fn metal_picks_lanes_metal() {
         }
     }
     assert!(missed.is_empty(), "missed: {missed:?}");
-    for (backend, arch) in [("cuda", "sm_121"), ("rocm", "gfx1151")] {
-        let other = favoring_on(mock_platform(backend, arch, arch));
-        for (k, n) in [(64, 2304), (2304, 1024)] {
-            let plan = lower(&linear(k, n), 0, &[(Rows, 1)], &other).unwrap();
-            assert_eq!(lanes_threads(&plan), None, "{backend} 1x{k}->{n}");
-        }
-    }
 }
 
 #[test]

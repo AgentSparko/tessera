@@ -1,6 +1,6 @@
 //! Few-row Metal matmul on F32 simdgroup matrices, depth split.
 
-use crate::lanes_metal::Post;
+use crate::post::Post;
 use tessera_graph::Order;
 use tessera_linear::Product;
 use tessera_lower::form::{BF16_FORM, F32_FORM};

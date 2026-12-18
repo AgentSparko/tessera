@@ -66,7 +66,7 @@ kernel void fewrow_metal(
         for (uint q = 0; q < S; q++) t += shm[q * (NB * KC) + (e / NB) * NB + c];
         ulong off = ulong(r) * n + col0 + c;
         if constexpr (HAS_POST) {
-            float ov = (post == 3u || post == 4u || post >= 7u) ? other[off] : 0.0f;
+            float ov = ml_has_other(post) ? other[off] : 0.0f;
             t = ml_post(t, post, s0, s1, ov);
         }
         out[off] = t;

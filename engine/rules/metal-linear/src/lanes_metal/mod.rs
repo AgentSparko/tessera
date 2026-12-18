@@ -1,7 +1,6 @@
 //! Small-batch Metal GEMV for small-K, small-N and wide-N shapes.
 
 mod native;
-pub(crate) use native::Post;
 
 use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_codegen::prelude::*;

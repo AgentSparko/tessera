@@ -1,12 +1,6 @@
 #include <metal_stdlib>
 using namespace metal;
 
-static inline float cr_post(float v, uint post) {
-    if (post == 1u) return tanh(clamp(v, -10.0f, 10.0f));
-    if (post == 2u) return 1.0f / (1.0f + exp(-v));
-    return v;
-}
-
 template <uint NT>
 static inline float cr_sum(float v, uint tid, threadgroup float *tmp) {
     constexpr uint NSG = NT / 32u;
@@ -221,7 +215,7 @@ static inline void catrms_small_body(
         pb = cr_dot_scaled<NT>(xbp, wc + ka, kb, eps, tid, tmp, utmp);
     }
     if (tid == 0u) {
-        out[ulong(row) * n + col] = cr_post(pa + pb, post);
+        out[ulong(row) * n + col] = ml_post(pa + pb, post, 1.0f, 1.0f, 0.0f);
     }
 }
 
