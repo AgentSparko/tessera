@@ -67,12 +67,10 @@ impl<D: Device> IoStage<D> {
         if self.cap() >= need {
             return true;
         }
-        if self.used > 0 {
-            if self.ctx.finish().is_err() {
-                return false;
-            }
-            self.used = 0;
+        if self.used > 0 && self.ctx.finish().is_err() {
+            return false;
         }
+        self.used = 0;
         self.pin = None;
         self.pin = Pinned::open(self.ctx, need);
         self.failed = self.pin.is_none();
@@ -87,14 +85,7 @@ impl<D: Device> IoStage<D> {
         &mut self.pin.as_mut().expect("pinned stage").bytes_mut()[off..off + len]
     }
 
-    /// Stages `src` in pinned memory and queues async H2D DMA.
-    pub(crate) fn upload(&mut self, dev_ptr: u64, src: &[u8]) -> Result<bool, Error> {
-        if self.ctx.unified() || src.len() < MIN_STAGE_BYTES || self.ctx.capturing() {
-            return Ok(false);
-        }
-        if !self.ensure(src.len()) {
-            return Ok(false);
-        }
+    fn queue_bytes(&mut self, dev_ptr: u64, src: &[u8]) -> Result<(), Error> {
         let mut off = 0usize;
         while off < src.len() {
             let len = (src.len() - off).min(self.cap());
@@ -104,11 +95,25 @@ impl<D: Device> IoStage<D> {
             let at = self.used;
             self.slice_mut(at, len)
                 .copy_from_slice(&src[off..off + len]);
-            let pinned = self.slice(at, len);
-            self.ctx.queue_upload(dev_ptr + off as u64, pinned)?;
+            self.ctx
+                .queue_upload(dev_ptr + off as u64, self.slice(at, len))?;
             self.used = (at + len).next_multiple_of(ALIGN);
             off += len;
         }
+        Ok(())
+    }
+
+    /// Stages `src` in pinned memory and queues async H2D DMA.
+    #[cfg(test)]
+    pub(crate) fn upload(&mut self, dev_ptr: u64, src: &[u8]) -> Result<bool, Error> {
+        if self.ctx.unified()
+            || src.len() < MIN_STAGE_BYTES
+            || self.ctx.capturing()
+            || !self.ensure(src.len())
+        {
+            return Ok(false);
+        }
+        self.queue_bytes(dev_ptr, src)?;
         Ok(true)
     }
 
@@ -121,80 +126,121 @@ impl<D: Device> IoStage<D> {
         if self.ctx.unified() || self.ctx.capturing() || slots.is_empty() {
             return Ok(None);
         }
-        let mut metas = Vec::with_capacity(slots.len());
         let mut total = 0usize;
-        let mut aligned = 0usize;
-        for &slot in slots {
-            let plain = !slot.form.narrow()
-                && slot.form.block() == 1
-                && slot.form.bytes(1) == slot.form.dtype().bytes();
-            if !plain {
+        for &s in slots {
+            if s.form.narrow() || s.form.block() != 1 || s.form.bytes(1) != s.form.dtype().bytes() {
                 return Ok(None);
             }
-            let buf = device_buf::<D>(held.get(slot));
-            if buf.mapped().is_some() {
-                return Ok(None);
-            }
-            let bytes = slot.len * slot.form.dtype().bytes();
-            if slot
-                .start()
-                .checked_add(bytes)
-                .is_none_or(|e| e > buf.bytes())
-            {
-                return Ok(None);
-            }
-            metas.push((buf.device_ptr() + slot.start() as u64, bytes, slot));
-            total += bytes;
-            aligned += bytes.next_multiple_of(ALIGN);
+            total += s.len * s.form.dtype().bytes();
         }
         if total < MIN_STAGE_BYTES {
             return Ok(None);
         }
-        if aligned <= MAX_STAGE_BYTES && self.ensure(aligned) {
-            self.drain()?;
-            let ctx = self.ctx;
-            let mut cursor = 0usize;
-            let mut spans = Vec::with_capacity(metas.len());
-            for &(ptr, bytes, _) in &metas {
-                if bytes > 0 {
-                    let dst = self.slice_mut(cursor, bytes);
-                    ctx.queue_download(ptr, dst)?;
-                }
-                spans.push((cursor, bytes));
-                cursor += bytes.next_multiple_of(ALIGN);
-            }
-            ctx.finish()?;
-            let mut out = Vec::with_capacity(metas.len());
-            for ((_, _, slot), (at, bytes)) in metas.into_iter().zip(spans) {
-                let mut t = Tensor::zeros(vec![slot.len], slot.form.dtype());
-                if bytes > 0 {
-                    t.bytes_mut().copy_from_slice(self.slice(at, bytes));
-                }
-                out.push(t);
-            }
-            return Ok(Some(out));
+        let mut out: Vec<_> = slots
+            .iter()
+            .map(|&s| Tensor::zeros(vec![s.len], s.form.dtype()))
+            .collect();
+        let mut spans: Vec<_> = slots
+            .iter()
+            .zip(&mut out)
+            .map(|(&s, t)| (s, 0, t.bytes_mut()))
+            .collect();
+        Ok(self.download_spans(held, &mut spans)?.then_some(out))
+    }
+
+    fn span_ptrs(
+        &self,
+        held: &Held,
+        items: impl Iterator<Item = (Slot, usize, usize)>,
+    ) -> Option<(Vec<u64>, usize)> {
+        if self.ctx.unified() || self.ctx.capturing() {
+            return None;
         }
-        if !self.ensure(MAX_STAGE_BYTES) {
-            return Ok(None);
+        let (mut ptrs, mut aligned) = (Vec::new(), 0usize);
+        for (slot, off, len) in items {
+            let (buf, end) = (device_buf::<D>(held.get(slot)), off.checked_add(len)?);
+            if buf.mapped().is_some()
+                || end > held.span(slot)
+                || slot.start().checked_add(end)? > buf.bytes()
+            {
+                return None;
+            }
+            ptrs.push(buf.device_ptr() + (slot.start() + off) as u64);
+            aligned = aligned.saturating_add(len.next_multiple_of(ALIGN));
+        }
+        (!ptrs.is_empty()).then_some((ptrs, aligned))
+    }
+
+    /// Downloads arbitrary `(slot, byte_off, dst)` spans with batched pinned DMA.
+    pub(crate) fn download_spans(
+        &mut self,
+        held: &Held,
+        spans: &mut [(Slot, usize, &mut [u8])],
+    ) -> Result<bool, Error> {
+        let Some((ptrs, aligned)) =
+            self.span_ptrs(held, spans.iter().map(|&(s, o, ref d)| (s, o, d.len())))
+        else {
+            return Ok(false);
+        };
+        if !self.ensure(aligned.max(MIN_STAGE_BYTES)) {
+            return Ok(false);
         }
         self.drain()?;
-        let ctx = self.ctx;
-        let mut out = Vec::with_capacity(metas.len());
-        for (ptr, bytes, slot) in metas {
-            let mut t = Tensor::zeros(vec![slot.len], slot.form.dtype());
-            let dst_all = t.bytes_mut();
-            let mut off = 0usize;
-            while off < bytes {
-                let len = (bytes - off).min(self.cap());
-                let pinned = self.slice_mut(0, len);
-                ctx.queue_download(ptr + off as u64, pinned)?;
-                ctx.finish()?;
-                dst_all[off..off + len].copy_from_slice(self.slice(0, len));
-                off += len;
+        let (ctx, mut i) = (self.ctx, 0usize);
+        while i < spans.len() {
+            let (start, mut cursor, mut batch) = (i, 0usize, Vec::new());
+            if spans[i].2.len() > self.cap() {
+                let (ptr, dst, mut off) = (ptrs[i], &mut *spans[i].2, 0usize);
+                while off < dst.len() {
+                    let len = (dst.len() - off).min(self.cap());
+                    ctx.queue_download(ptr + off as u64, self.slice_mut(0, len))?;
+                    ctx.finish()?;
+                    dst[off..off + len].copy_from_slice(self.slice(0, len));
+                    off += len;
+                }
+                i += 1;
+                continue;
             }
-            out.push(t);
+            while i < spans.len() {
+                let (len, step) = (spans[i].2.len(), spans[i].2.len().next_multiple_of(ALIGN));
+                if cursor + step > self.cap() {
+                    break;
+                }
+                if len > 0 {
+                    ctx.queue_download(ptrs[i], self.slice_mut(cursor, len))?;
+                }
+                batch.push((cursor, len));
+                cursor += step;
+                i += 1;
+            }
+            ctx.finish()?;
+            for (k, (at, len)) in batch.into_iter().enumerate() {
+                if len > 0 {
+                    spans[start + k].2.copy_from_slice(self.slice(at, len));
+                }
+            }
         }
-        Ok(Some(out))
+        Ok(true)
+    }
+
+    /// Uploads arbitrary `(slot, byte_off, src)` spans with batched pinned DMA.
+    pub(crate) fn upload_spans(
+        &mut self,
+        held: &Held,
+        spans: &[(Slot, usize, &[u8])],
+    ) -> Result<bool, Error> {
+        let Some((ptrs, aligned)) =
+            self.span_ptrs(held, spans.iter().map(|&(s, o, d)| (s, o, d.len())))
+        else {
+            return Ok(false);
+        };
+        if !self.ensure(aligned.max(MIN_STAGE_BYTES)) {
+            return Ok(false);
+        }
+        for (&(_, _, src), ptr) in spans.iter().zip(ptrs) {
+            self.queue_bytes(ptr, src)?;
+        }
+        Ok(true)
     }
 }
 
@@ -216,21 +262,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if plain {
             let bytes = src.len() * src.dtype().bytes();
             if !self.ctx.unified() && !self.ctx.capturing() && bytes >= MIN_STAGE_BYTES {
-                let (mapped, ptr, cap) = {
-                    let buf = self.buffer(slot);
-                    (buf.mapped().is_some(), buf.device_ptr(), buf.bytes())
-                };
-                if !mapped && slot.start().checked_add(bytes).is_some_and(|e| e <= cap) {
-                    let raw = src.packed()?;
-                    if raw.len() <= self.base.held.span(slot)
-                        && self
-                            .io_stage
-                            .borrow_mut()
-                            .upload(ptr + slot.start() as u64, &raw)?
-                    {
-                        self.base.held.mark_slot_written(slot);
-                        return Ok(());
-                    }
+                let raw = src.packed()?;
+                if self
+                    .io_stage
+                    .borrow_mut()
+                    .upload_spans(&self.base.held, &[(slot, 0, &raw)])?
+                {
+                    self.base.held.mark_slot_written(slot);
+                    return Ok(());
                 }
             }
             return Ok(copy(src, &mut self.base.held.view_mut(slot))?);
@@ -247,16 +286,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     pub(super) fn read_staged(&self, slot: Slot) -> Result<Tensor, Error> {
         self.check_ready()?;
-        if let Some(mut v) = self
-            .io_stage
-            .borrow_mut()
-            .download_many(&self.base.held, &[slot])?
-        {
+        let mut io = self.io_stage.borrow_mut();
+        if let Some(mut v) = io.download_many(&self.base.held, &[slot])? {
             return Ok(v.pop().expect("one output slot"));
         }
-        if self.io_stage.borrow().has_pending() {
-            self.io_stage.borrow_mut().drain()?;
-        }
+        io.drain()?;
         if !slot.form.narrow() {
             return Ok(self.base.held.view(slot).to_tensor()?);
         }

@@ -1,9 +1,9 @@
 //! Periodic KV compaction and runtime bounded-frame state.
 
 use crate::bounded_io::{
-    KvMeta, RopeTables, apply_rope, decode_row, encode_row, fill_merged_k, for_each_parallel,
-    kv_slot, phys_row, read_table, rotate_k_raw, shift_k_mapped, shift_v_mapped,
-    stage_merge_download, stage_merge_upload, stream_bulk_layers,
+    KvMeta, RopeTables, apply_rope, batch_download_layers, decode_row, encode_row, fill_merged_k,
+    for_each_parallel, kv_slot, phys_row, read_table, rotate_k_raw, shift_k_mapped, shift_v_mapped,
+    stage_merge_download, stage_merge_upload, stream_bulk_layers, try_shift_layers,
 };
 use crate::bounded_kv::{
     BoundedKvConfig, BoundedKvMode, BoundedKvPlan, FRAME_CONTEXT, GlobalKvLayer,
@@ -17,7 +17,7 @@ use tessera_graph::{DType, DimName, Graph, Role};
 use tessera_host::ops::{dot_f32 as simd_dot_f32, mix_f32};
 use tessera_interp::Tensor;
 use tessera_lower::KeptInfo;
-use tessera_run::Run;
+use tessera_run::{KvBulkOp, Run};
 
 /// Exact integer `ln(w)` lookup table for `w in 1..256`.
 static LN_INT_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
@@ -744,7 +744,16 @@ impl BoundedState {
                         None,
                         max_threads,
                     );
-                } else if !meta.is_empty() {
+                } else if !meta.is_empty()
+                    && !try_shift_layers(
+                        runner,
+                        &meta,
+                        &self.plan,
+                        &self.tables,
+                        (tbl_ref, slot),
+                        (s + h, s, m + w),
+                    )?
+                {
                     self.stage.ensure_layers(meta.len());
                     stream_bulk_layers(
                         runner,
@@ -808,15 +817,45 @@ impl BoundedState {
                     self.slots[slot].pool_ready = true;
                 } else if !meta.is_empty() {
                     self.stage.ensure_layers(meta.len());
+                    let want_gpu = runner.kv_bulk(KvBulkOp::ProbeShift)?;
                     stage_merge_download(
                         runner,
                         &meta,
-                        tbl_ref,
-                        slot,
+                        (tbl_ref, slot),
                         &cfg,
-                        need_init,
+                        (need_init, !want_gpu),
                         &mut self.stage,
                     )?;
+                    let gpu_win = want_gpu
+                        && try_shift_layers(
+                            runner,
+                            &meta,
+                            &self.plan,
+                            &self.tables,
+                            (tbl_ref, slot),
+                            (s + m + h, s + m, w),
+                        )?;
+                    if want_gpu && !gpu_win {
+                        let spill = if need_init { m + h } else { h };
+                        for (li, km) in meta.iter().enumerate() {
+                            let (krb, vrb) = (
+                                km.1.width as usize * km.2.bytes(),
+                                km.4.width as usize * km.5.bytes(),
+                            );
+                            self.stage.k_in[li].resize((spill + w) * krb, 0);
+                            self.stage.v_in[li].resize((spill + w) * vrb, 0);
+                            self.stage.k_out[li].resize((m + w) * krb, 0);
+                            self.stage.v_out[li].resize((m + w) * vrb, 0);
+                        }
+                        batch_download_layers(
+                            runner,
+                            &meta,
+                            (tbl_ref, slot),
+                            s + m + h..c_max,
+                            (&mut self.stage.k_in, &mut self.stage.v_in),
+                            spill,
+                        )?;
+                    }
                     let (layers, tables, k_in, v_in) = (
                         &self.plan.layers,
                         &self.tables,
@@ -843,7 +882,8 @@ impl BoundedState {
                         merge_head_loaded(hp, spill_pos0, &cfg);
                     });
                     let slot_pools = &self.slots[slot].pools;
-                    let mut pack_jobs = Vec::with_capacity(meta.len() * 2);
+                    let mut pack_jobs =
+                        Vec::with_capacity(meta.len() * if gpu_win { 1 } else { 2 });
                     for (li, ((ko, vo), km)) in self
                         .stage
                         .k_out
@@ -859,7 +899,9 @@ impl BoundedState {
                         let (kg, kw) = ko.split_at_mut(m * k_rb);
                         let (vg, vw) = vo.split_at_mut(m * v_rb);
                         pack_jobs.push(BulkPackJob::Merged(li, kg, vg));
-                        pack_jobs.push(BulkPackJob::Window(li, kw, vw));
+                        if !gpu_win {
+                            pack_jobs.push(BulkPackJob::Window(li, kw, vw));
+                        }
                     }
                     for_each_parallel(&mut pack_jobs, max_threads, |job| match job {
                         BulkPackJob::Merged(li, kg, vg) => {
@@ -890,11 +932,10 @@ impl BoundedState {
                     stage_merge_upload(
                         runner,
                         &meta,
-                        tbl_ref,
-                        slot,
+                        (tbl_ref, slot),
                         &cfg,
-                        &self.stage.k_out,
-                        &self.stage.v_out,
+                        !gpu_win,
+                        (&self.stage.k_out, &self.stage.v_out),
                     )?;
                 }
 

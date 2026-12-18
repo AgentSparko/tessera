@@ -4,13 +4,9 @@ use crate::kernels::Pending;
 use crate::slice::filed;
 use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
-use std::{
-    collections::HashMap,
-    fmt,
-    ops::Range,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::{fmt, ops::Range, path::PathBuf};
 use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Reads, progress::Progress};
 use tessera_gpukit::Platform;
@@ -641,13 +637,16 @@ pub trait Run {
     fn tap_stage(&mut self, _op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         Ok(TapStageOut::Unsupported)
     }
+    /// Runs a batched KV compaction transfer or on-device shift.
+    fn kv_bulk(&mut self, _op: crate::KvBulkOp<'_, '_>) -> Result<bool, Error> {
+        Ok(false)
+    }
     /// How to launch from now on, where the device can.
     fn launching(&mut self, _: Launching) {}
     /// Active recipe knobs and chip arch for runtime execution.
     fn knobs(&mut self, _: &Knobs, _: &str) {}
     /// Runs resident steps through `grid` from now on.
-    fn persist(&mut self, grid: Box<dyn crate::Grid>) -> Result<(), Error> {
-        drop(grid);
+    fn persist(&mut self, _grid: Box<dyn crate::Grid>) -> Result<(), Error> {
         Err(Error::NoGrids)
     }
     /// Starts or stops timing each step.

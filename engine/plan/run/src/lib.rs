@@ -67,15 +67,32 @@ impl SavedKv {
     pub fn new<T: std::any::Any + Send + 'static>(pool: T) -> Self {
         Self(Box::new(pool))
     }
-
     /// Unwraps the pool if its concrete type matches.
     pub fn downcast<T: std::any::Any + Send + 'static>(self) -> Option<T> {
         self.0.downcast::<T>().ok().map(|b| *b)
     }
 }
 pub use sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
+pub use tessera_codegen::Precision;
+pub use tessera_gpukit::Platform;
 pub use tessera_gpukit::device::KernelAttrs;
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
+/// On-device KV shift and delta-RoPE descriptor.
+pub type KvShiftOp<'a> = (
+    tessera_lower::Slot,
+    tessera_mem::DType,
+    [u32; 7],
+    &'a [f32],
+    &'a [u32],
+    &'a [u32],
+);
+/// Bulk device operations for bounded-KV compaction.
+pub enum KvBulkOp<'a, 'b> {
+    ProbeShift,
+    Shift(&'a [KvShiftOp<'b>]),
+    Download(&'a mut [(tessera_lower::Slot, usize, &'b mut [u8])]),
+    Upload(&'a [(tessera_lower::Slot, usize, &'b [u8])]),
+}
 
 /// A failure while loading or running a plan.
 #[derive(Debug, thiserror::Error)]
@@ -173,18 +190,15 @@ pub enum Error {
 
 use std::sync::Arc;
 use tessera_codegen::ir::Param;
-use tessera_engine_comm::Pinning;
-use tessera_engine_settings::Backend;
-use tessera_engine_settings::Settings;
+use tessera_engine_comm::{Error as CommError, Pinned, Pinning};
+use tessera_engine_settings::{Backend, Settings};
 use tessera_lower::{Arg, Plan};
 
 /// This build's GPU, when it can run kernels here.
 pub fn gpu() -> Option<Backend> {
     check::backend().or_else(tessera_gpukit::backend::picked)
 }
-
 pub use tessera_gpukit::backend::{built, unbuilt};
-
 /// Why each built GPU runtime failed to load.
 pub fn missing() -> Option<String> {
     gpu()
@@ -192,7 +206,6 @@ pub fn missing() -> Option<String> {
         .then(tessera_gpukit::backend::missing)
         .flatten()
 }
-
 /// Applies cache, device and compiler settings to the GPU runtime.
 pub fn configure(settings: &Settings) {
     if let Some(ordinal) = settings.device {
@@ -201,22 +214,20 @@ pub fn configure(settings: &Settings) {
     tessera_gpukit::cache::configure(settings);
     tessera_gpukit::attic::configure(settings);
 }
-
 /// Picks the GPU ordinal opened on first context use.
 pub fn select(ordinal: usize) {
     tessera_gpukit::device::select(ordinal);
 }
-
 /// Host memory pressure and other users of the picked GPU.
 pub fn pressure(settings: &Settings) -> tessera_gpukit::pressure::Snapshot {
     tessera_gpukit::backend::pressure(settings.gpu(), settings.device.unwrap_or(0))
 }
-
 /// Pinned memory on the GPU `settings` picks, if any.
 pub fn pinning(settings: &Settings) -> Option<Arc<dyn Pinning>> {
     configure(settings);
-    let gpu = settings.gpu().filter(|b| b.pins());
-    tessera_gpukit::backend::dispatch(gpu, Pins).ok().flatten()
+    tessera_gpukit::backend::dispatch(settings.gpu().filter(|b| b.pins()), Pins)
+        .ok()
+        .flatten()
 }
 
 /// Unit structs whose `OnGpu` work is one expression over `D`.
@@ -255,19 +266,18 @@ pub fn close_gpu(settings: &Settings) -> Result<(), String> {
 
 /// The platform a runner for `settings` would report.
 pub(crate) fn asked(settings: &Settings) -> Option<tessera_gpukit::Platform> {
-    if let Some(platform) = check::platform() {
-        return Some(platform);
-    }
-    configure(settings);
-    tessera_gpukit::backend::dispatch(settings.gpu(), Asked).ok()?
+    check::platform().or_else(|| {
+        configure(settings);
+        tessera_gpukit::backend::dispatch(settings.gpu(), Asked)
+            .ok()
+            .flatten()
+    })
 }
-
 /// Free bytes on the GPU `settings` picks, if known.
 pub(crate) fn free(settings: &Settings) -> Option<u64> {
     configure(settings);
     tessera_gpukit::backend::dispatch(settings.gpu(), Free).ok()?
 }
-
 fn asked_lower(settings: &Settings) -> Option<tessera_gpukit::LowerPlatform> {
     asked(settings).map(Into::into)
 }
@@ -277,29 +287,23 @@ tessera_registry::register!(
 );
 
 struct Pin<D: GpuDevice>(&'static D);
-
 /// Converts a pinned `(host, device)` address pair for comm.
-fn pinned(
-    got: Result<(u64, u64), tessera_gpukit::Error>,
-) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
-    let (host, device) = got.map_err(|e| tessera_engine_comm::Error::Link(e.to_string()))?;
-    let host = host as *mut u8;
-    Ok(tessera_engine_comm::Pinned { host, device })
+fn pinned(got: Result<(u64, u64), tessera_gpukit::Error>) -> Result<Pinned, CommError> {
+    let (host, device) = got.map_err(|e| CommError::Link(e.to_string()))?;
+    Ok(Pinned {
+        host: host as *mut u8,
+        device,
+    })
 }
 impl<D: GpuDevice> Pinning for Pin<D> {
-    fn pin(&self, len: usize) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
+    fn pin(&self, len: usize) -> Result<Pinned, CommError> {
         pinned(self.0.pin(len))
     }
-
-    fn pin_fallback(
-        &self,
-        len: usize,
-    ) -> Result<tessera_engine_comm::Pinned, tessera_engine_comm::Error> {
+    fn pin_fallback(&self, len: usize) -> Result<Pinned, CommError> {
         pinned(self.0.pin_fallback(len))
     }
-
-    fn unpin(&self, pinned: tessera_engine_comm::Pinned) {
-        self.0.unpin(pinned.host as u64);
+    fn unpin(&self, p: Pinned) {
+        self.0.unpin(p.host as u64);
     }
 }
 
