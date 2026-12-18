@@ -125,8 +125,8 @@ static inline void tm_tx_body(
         sv + ulong(e) * n, extra, out, n, k, post, cap, 0u, ob, 0u, nr, tid,                     \
         scratch.ws, scratch.os, row_ids)
 
-#define TM_PICKTX_KERNEL(NAME, BOOK)                                                             \
-    kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
+#define TM_PICKTX_KERNEL(TAG, BOOK)                                                              \
+    kernel void tm_picktx_##TAG##_t(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {   \
         (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
         threadgroup union {                                                                      \
             half ws[128u * TM_TX_WS];                                                            \
@@ -136,11 +136,7 @@ static inline void tm_tx_body(
         TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, 0)                                              \
     }
 
-TM_PICKTX_KERNEL(tm_picktx_mcg_t, TM_BOOK_MCG)
-TM_PICKTX_KERNEL(tm_picktx_mul1_t, TM_BOOK_MUL1)
-TM_PICKTX_KERNEL(tm_picktx_pmcgx_t, TM_BOOK_PMCGX)
-TM_PICKTX_KERNEL(tm_picktx_pmul1x_t, TM_BOOK_PMUL1X)
-TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
+TM_EACH_BOOK(TM_PICKTX_KERNEL)
 
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \
@@ -162,9 +158,5 @@ TM_PICKTX_KERNEL(tm_picktx_pmul1xf16_t, TM_BOOK_PMUL1X_F16)
     TM_DENSETX_ONE(tm_densetx32_##TAG, BOOK, 32u)                                                \
     TM_DENSETX_ONE(tm_densetx_##TAG, BOOK, 64u)
 
-TM_DENSETX_SET(mcg, TM_BOOK_MCG)
-TM_DENSETX_SET(mul1, TM_BOOK_MUL1)
-TM_DENSETX_SET(pmcgx, TM_BOOK_PMCGX)
-TM_DENSETX_SET(pmul1x, TM_BOOK_PMUL1X)
-TM_DENSETX_SET(pmul1xf16, TM_BOOK_PMUL1X_F16)
+TM_EACH_BOOK(TM_DENSETX_SET)
 TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)

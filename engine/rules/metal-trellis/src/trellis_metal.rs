@@ -862,7 +862,7 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     };
     let shape = Shape::grid((across, down), THREADS);
     let mut args = p.site.args(step, p.bits, p.book);
-    if p.bm != GRP_BM {
+    if p.bm != GRP_BM && p.site.turned {
         args.push(Arg::value(&p.site.cap));
     }
     if let Some(at) = p.turned_at {
