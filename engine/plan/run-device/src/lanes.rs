@@ -1,136 +1,29 @@
 //! Lanes beside compute: their sync events and staged copies.
 
 use crate::paged::bound;
+use tessera_gpukit::Error as GpuError;
 use tessera_gpukit::device::COPY_LANE;
 use tessera_gpukit::device::{Device, DeviceBuffer};
-use tessera_lower::Step;
 use tessera_lower::kernels::{Batches, Ring};
 use tessera_mem::Backing;
 use tessera_run::Error;
-use tessera_steps::hazard::hazards;
+pub(crate) use tessera_steps::hazard::LaneSync;
 use tessera_steps::paging::{Forecast, Unknown};
 use tessera_steps::paging::{Lent, Loan};
 
 // The plan's copy lane is the device's copy stream.
 const _: () = assert!(tessera_steps::hazard::COPY_LANE == tessera_gpukit::device::COPY_LANE);
 
-/// Maximum distinct execution lanes tracked per plan.
-const MAX_LANES: usize = 4;
-
-/// Event records and waits keeping cross-lane buffer hazards ordered.
-#[derive(Debug, Default)]
-pub(crate) struct LaneSync {
-    pub(crate) active: bool,
-    /// Initial `(lane, event)` forks for unsynced secondary lanes.
-    pub(crate) forks: Vec<(u8, usize)>,
-    /// Event slots `step.lane` must wait on before running.
-    pub(crate) waits: Vec<Vec<usize>>,
-    /// Event slot `step.lane` records after running, if any.
-    pub(crate) records: Vec<Option<usize>>,
-    /// Event slots lane `0` waits on after the final step.
-    pub(crate) joins: Vec<usize>,
+/// Device calls that keep a [`LaneSync`]'s events.
+pub(crate) trait LaneEvents {
+    fn begin<D: Device>(&self, ctx: &D) -> Result<(), GpuError>;
+    fn before<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError>;
+    fn after<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError>;
+    fn finish<D: Device>(&self, ctx: &D) -> Result<(), GpuError>;
 }
 
-impl LaneSync {
-    /// Derives minimal cross-lane event records and waits for `steps`.
-    #[cfg(test)]
-    pub(crate) fn plan<'a>(steps: impl IntoIterator<Item = &'a Step>, turns: bool) -> Self {
-        let steps: Vec<&Step> = steps.into_iter().collect();
-        let lanes: Vec<u8> = steps.iter().map(|s| s.lane).collect();
-        let wait_of = vec![None; steps.len()];
-        Self::plan_with(&steps, &lanes, &wait_of, turns)
-    }
-
-    /// Derives minimal cross-lane event records and waits from `lanes`.
-    pub(crate) fn plan_with(
-        steps: &[&Step],
-        lanes: &[u8],
-        wait_of: &[Option<usize>],
-        turns: bool,
-    ) -> Self {
-        if !lanes.iter().any(|&l| l != 0) {
-            return Self::default();
-        }
-        let n = steps.len();
-        let mut waits = vec![Vec::new(); n];
-        let mut records: Vec<Option<usize>> = vec![None; n];
-        // Slots 0..2 are reserved for cross-runner overlap events.
-        let mut next_event = 2usize;
-        let mut new_event = || {
-            next_event += 1;
-            next_event - 1
-        };
-        let mut forks = Vec::new();
-        let mut forked = [false; MAX_LANES];
-        forked[0] = true;
-        let mut last_on: [Option<usize>; MAX_LANES] = [None; MAX_LANES];
-        // Latest step on `src` that `dst` ordered after.
-        let mut synced = [[None::<usize>; MAX_LANES]; MAX_LANES];
-        let mut synced_at = vec![[None::<usize>; MAX_LANES]; n];
-
-        for i in 0..n {
-            let dst = lanes[i] as usize;
-            assert!(dst < MAX_LANES, "lane {dst} exceeds {MAX_LANES}");
-            let mut need = [None::<usize>; MAX_LANES];
-            for j in (0..i).rev() {
-                let src = lanes[j] as usize;
-                if src == dst || need[src].is_some() {
-                    continue;
-                }
-                if synced[dst][src].is_some_and(|s| s >= j) {
-                    continue;
-                }
-                if step_hazards(steps, wait_of, j, i, turns) {
-                    need[src] = Some(j);
-                }
-            }
-            for src in 0..MAX_LANES {
-                let Some(j) = need[src] else {
-                    continue;
-                };
-                if synced[dst][src].is_some_and(|s| s >= j) {
-                    continue;
-                }
-                let ev = *records[j].get_or_insert_with(&mut new_event);
-                waits[i].push(ev);
-                if src == 0 || forked[src] {
-                    forked[dst] = true;
-                }
-                synced[dst][src] = Some(j);
-                for k in 0..MAX_LANES {
-                    if let Some(t) = synced_at[j][k] {
-                        synced[dst][k] = Some(synced[dst][k].map_or(t, |cur| cur.max(t)));
-                    }
-                }
-            }
-            if !forked[dst] {
-                forks.push((dst as u8, new_event()));
-                forked[dst] = true;
-            }
-            synced[dst][dst] = Some(i);
-            synced_at[i] = synced[dst];
-            last_on[dst] = Some(i);
-        }
-
-        let mut joins = Vec::new();
-        for lane in 1..MAX_LANES {
-            let Some(last) = last_on[lane] else {
-                continue;
-            };
-            if synced[0][lane].is_none_or(|s| s < last) {
-                joins.push(*records[last].get_or_insert_with(&mut new_event));
-            }
-        }
-        Self {
-            active: true,
-            forks,
-            waits,
-            records,
-            joins,
-        }
-    }
-
-    pub(crate) fn begin<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error> {
+impl LaneEvents for LaneSync {
+    fn begin<D: Device>(&self, ctx: &D) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }
@@ -141,12 +34,7 @@ impl LaneSync {
         Ok(())
     }
 
-    pub(crate) fn before<D: Device>(
-        &self,
-        ctx: &D,
-        rel: usize,
-        lane: u8,
-    ) -> Result<(), tessera_gpukit::Error> {
+    fn before<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }
@@ -157,12 +45,7 @@ impl LaneSync {
         Ok(())
     }
 
-    pub(crate) fn after<D: Device>(
-        &self,
-        ctx: &D,
-        rel: usize,
-        lane: u8,
-    ) -> Result<(), tessera_gpukit::Error> {
+    fn after<D: Device>(&self, ctx: &D, rel: usize, lane: u8) -> Result<(), GpuError> {
         if self.active
             && let Some(ev) = self.records[rel]
         {
@@ -171,11 +54,7 @@ impl LaneSync {
         Ok(())
     }
 
-    pub(crate) fn has_wait(&self, rel: usize) -> bool {
-        self.active && self.waits.get(rel).is_some_and(|w| !w.is_empty())
-    }
-
-    pub(crate) fn finish<D: Device>(&self, ctx: &D) -> Result<(), tessera_gpukit::Error> {
+    fn finish<D: Device>(&self, ctx: &D) -> Result<(), GpuError> {
         if !self.active {
             return Ok(());
         }
@@ -186,21 +65,6 @@ impl LaneSync {
         ctx.set_lane(0);
         Ok(())
     }
-}
-
-fn step_hazards(
-    steps: &[&Step],
-    wait_of: &[Option<usize>],
-    j: usize,
-    i: usize,
-    turns: bool,
-) -> bool {
-    hazards(steps[j], steps[i], turns)
-        || wait_of[j].is_some_and(|sj| hazards(steps[sj], steps[i], turns))
-        || wait_of[i].is_some_and(|si| hazards(steps[j], steps[si], turns))
-        || wait_of[j]
-            .zip(wait_of[i])
-            .is_some_and(|(sj, si)| hazards(steps[sj], steps[si], turns))
 }
 
 /// Where one paged weight lies now.

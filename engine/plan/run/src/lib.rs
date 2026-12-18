@@ -17,7 +17,7 @@ pub mod overrides;
 mod overrides_test;
 pub mod rank;
 pub mod run;
-mod sample;
+pub mod sample;
 pub mod sizer;
 pub mod slice;
 #[cfg(test)]
@@ -96,7 +96,7 @@ impl SavedKv {
         self.0.downcast::<T>().ok().map(|b| *b)
     }
 }
-pub use sample::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
+pub use sample::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
 pub use tessera_codegen::Precision;
 pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;

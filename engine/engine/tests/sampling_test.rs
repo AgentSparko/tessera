@@ -177,8 +177,7 @@ mod device {
     use tessera_gpukit::device::{Device, DeviceBuffer, cached_context};
     use tessera_gpukit::launch::Launch;
     use tessera_gpukit::testing;
-    use tessera_run::{NO_DRAFT, SampleRow, VerifyRow};
-    use tessera_run_device::DeviceSampler;
+    use tessera_run::{DeviceSampler, NO_DRAFT, SampleRow, VerifyRow};
 
     const VOCAB: usize = 200_058;
     const BATCH: usize = 128;

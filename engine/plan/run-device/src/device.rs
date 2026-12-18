@@ -1,7 +1,7 @@
 //! Replays a plan on any GPU over the device traits.
 
 use crate::cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph};
-use crate::lanes::LaneSync;
+use crate::lanes::{LaneEvents, LaneSync};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -48,7 +48,6 @@ mod tally;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
-pub use sample::DeviceSampler;
 
 pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
@@ -127,8 +126,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) tap_stage: crate::tap_stage::TapStage<D>,
     /// Reusable pinned host staging buffer for discrete GPU H2D/D2H transfers.
     pub(crate) io_stage: RefCell<io_stage::IoStage<D>>,
-    /// The token sampler, or `Some(None)` where it cannot compile.
-    sampler: Option<Option<sample::DeviceSampler<D>>>,
+    /// The token samplers, opened on first use.
+    sampler: sample::Samplers<D>,
     /// On-device KV shifter, or `Some(None)` if unavailable.
     kv_shift: Option<Option<kv_shift::KvShifter<D>>>,
     /// Per-runner recipe knobs for runtime execution policies.
@@ -224,7 +223,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             stash: crate::frame::FrameStash::default(),
             tap_stage: crate::tap_stage::TapStage::default(),
             io_stage: RefCell::new(io_stage::IoStage::new(ctx)),
-            sampler: None,
+            sampler: sample::Samplers::default(),
             kv_shift: None,
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),

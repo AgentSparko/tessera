@@ -23,7 +23,6 @@ mod tap_stage;
 mod tap_stage_test;
 pub mod testing;
 
-pub use device::DeviceSampler;
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;
