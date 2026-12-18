@@ -9,7 +9,7 @@ use tessera_lower::names;
 use tessera_lower::{Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
 
 const SOURCE: &str = concat!(
-    include_str!("../post.metal"),
+    include_str!("../dense.metal"),
     "\n",
     include_str!("lanes_bf16.metal")
 );

@@ -10,8 +10,3 @@ mod post;
 mod stacked_metal;
 mod tensor_mm_metal;
 mod tiled_metal;
-
-/// Emits only f32 values.
-pub(crate) fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
-    form.name() == "f32"
-}

@@ -48,7 +48,7 @@ fn lookup(form: &str) -> Option<(&'static str, bool)> {
     work = self.shape.rows * self.shape.n * self.shape.k,
     guess = GUESS,
     accepts = moe_accepts,
-    emits = crate::f32_only,
+    emits = tessera_linear::f32_only,
     needs = Needs::metal(THREADS, 0),
     order = Order::PerConfig,
     source = tessera_lower::Source::metal(SOURCE, self.entry),

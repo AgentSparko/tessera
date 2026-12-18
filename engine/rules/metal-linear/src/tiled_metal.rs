@@ -47,7 +47,7 @@ const THIN_MAX_N: usize = 8;
 const THIN_SPLIT_MAX_M: usize = 256;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
-    include_str!("post.metal"),
+    include_str!("dense.metal"),
     "\n",
     include_str!("tiled_metal.metal")
 );
@@ -669,7 +669,7 @@ fn push_cat_drafts(
         ka,
         post,
         wide: tile == TileKind::T64x64,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
     };
     drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
     if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
@@ -709,7 +709,7 @@ pub(crate) fn cat_rms_drafts(
         a_stride,
         b_off,
         b_stride,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
         threads,
     };
     let reads = [Read::Node(xa), Read::Node(xb), w];
@@ -781,7 +781,7 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
         m_off: 0,
         m_stride: product.n,
         small,
-        emu: !crate::mm_metal::native_bf16(&tree.chip),
+        emu: !tessera_lower::metal_native_bf16(&tree.chip),
     };
     let mut drafts = vec![Draft::new(plain_kernel, fused_reads, product.outputs()).choice(0)];
     let peel = |r: Read, top: bool| {
@@ -811,8 +811,10 @@ fn match_gate2(tree: &Tree, product: &Product, reads: &[Read], small: bool) -> O
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let plain = product.picked.is_none() && product.near.is_none();
-    if !plain || product.x_form.name() != "f32" || product.out_form.name() != "f32" {
+    if product.picked.is_some()
+        || product.x_form.name() != "f32"
+        || product.out_form.name() != "f32"
+    {
         return None;
     }
     let w_form = product.form.name();
@@ -869,7 +871,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 product: product.clone(),
                 post,
                 tile,
-                emu: !crate::mm_metal::native_bf16(&tree.chip),
+                emu: !tessera_lower::metal_native_bf16(&tree.chip),
             },
             reads.clone(),
             outputs,

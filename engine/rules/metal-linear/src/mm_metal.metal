@@ -6,6 +6,8 @@ using namespace metal;
 constant uint MM_BK = 32u;
 constant uint MM_BN = 64u;
 constant uint MM_STRIDE = 36u;
+// Row tiles that share one weight tile in cache.
+constant uint MM_BAND = 16u;
 
 enum MmKind : uint {
     MM_F16 = 0u, MM_FP8 = 1u, MM_MXFP8 = 2u, MM_Q8_0 = 3u,
@@ -236,10 +238,8 @@ static inline void mm_body_h16(
     constexpr uint TM = (BM / WM_WARPS) / 8u, TN = (BN / WN_WARPS) / 8u;
     threadgroup half (*sa)[HSTRIDE] = (threadgroup half (*)[HSTRIDE])raw_u;
     threadgroup half (*sb)[HSTRIDE] = (threadgroup half (*)[HSTRIDE])((threadgroup half *)raw_u + BM * HSTRIDE);
-    uint tiles_m = (m + BM - 1u) / BM, tiles_n = (n + BN - 1u) / BN, band = min(16u, tiles_m);
-    uint group = tg_id / (band * tiles_n), rem = tg_id - group * (band * tiles_n);
-    uint first_m = group * band, rows_in = min(band, tiles_m - first_m);
-    uint row0 = (first_m + rem % rows_in) * BM, col0 = (rem / rows_in) * BN;
+    uint2 origin = ml_tile_origin(tg_id, m, n, BM, BN, MM_BAND);
+    uint row0 = origin.x, col0 = origin.y;
     if (row0 >= m || col0 >= n) return;
     uint sg = tid >> 5u, wm = (sg / WN_WARPS) * (TM * 8u), wn = (sg % WN_WARPS) * (TN * 8u);
     simdgroup_float8x8 acc[TM][TN];
@@ -269,13 +269,8 @@ static inline void mm_body(
     constexpr uint THREADS = WM_WARPS * WN_WARPS * 32u;
     constexpr uint TM = (BM / WM_WARPS) / 8u, TN = (BN / WN_WARPS) / 8u;
     constexpr uint SUB_SHIFT = (BK == 16u) ? 1u : 2u;
-    uint tiles_m = (m + BM - 1u) / BM, tiles_n = (n + BN - 1u) / BN;
-    // Banded 16-row scheduling keeps weights hot in cache.
-    uint band = min(16u, tiles_m);
-    uint group = tg_id / (band * tiles_n), rem = tg_id - group * (band * tiles_n);
-    uint first_m = group * band, rows_in = min(band, tiles_m - first_m);
-    uint tile_n = rem / rows_in, tile_m = first_m + (rem - tile_n * rows_in);
-    uint row0 = tile_m * BM, col0 = tile_n * BN;
+    uint2 origin = ml_tile_origin(tg_id, m, n, BM, BN, MM_BAND);
+    uint row0 = origin.x, col0 = origin.y;
     if (row0 >= m || col0 >= n) return;
 
     uint sg = tid >> 5u;
@@ -436,10 +431,8 @@ static inline void mm_tx_body(
         if (tid < 64u) { uint b = tid << 2u; *(threadgroup float4 *)(&lut[b]) = mm_e4m3_4(uchar4(b, b + 1u, b + 2u, b + 3u)); }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    uint tiles_m = (m + BM - 1u) / BM, tiles_n = (n + BN - 1u) / BN, band = min(16u, tiles_m);
-    uint group = tg.x / (band * tiles_n), rem = tg.x - group * (band * tiles_n);
-    uint first_m = group * band, rows_in = min(band, tiles_m - first_m);
-    uint row0 = (first_m + rem % rows_in) * BM, col0 = (rem / rows_in) * BN;
+    uint2 origin = ml_tile_origin(tg.x, m, n, BM, BN, MM_BAND);
+    uint row0 = origin.x, col0 = origin.y;
     if (row0 >= m || col0 >= n) return;
     uint rem_m = min(BM, m - row0), rem_n = min(BN, n - col0);
     uint nsteps = k / MM_BK, chunk = (nsteps + ks - 1u) / ks;

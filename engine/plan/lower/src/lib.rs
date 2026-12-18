@@ -40,7 +40,7 @@ pub use tessera_kernel_registry::{
     kernel_base, kernel_header, knob_table, metal_source, module, names,
 };
 pub use tessera_mem::{Buffer, DType, Tensor, View};
-pub use tessera_platform::{Limits, LowerPlatform, Platform};
+pub use tessera_platform::{Limits, LowerPlatform, Platform, chips::metal_native_bf16};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,

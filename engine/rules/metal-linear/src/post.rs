@@ -1,4 +1,4 @@
-//! Elementwise post-ops the dense Metal kernels fuse, as in `post.metal`.
+//! Elementwise post-ops the dense Metal kernels fuse, as in `dense.metal`.
 
 use tessera_graph::Act;
 use tessera_linear::Product;

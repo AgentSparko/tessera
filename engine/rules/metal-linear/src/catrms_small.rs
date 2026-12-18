@@ -10,7 +10,7 @@ const MAX_M: usize = 16;
 const MAX_N: usize = 128;
 const WIDE_GRID_LIMIT: usize = 128;
 const SOURCE: &str = concat!(
-    include_str!("post.metal"),
+    include_str!("dense.metal"),
     "\n",
     include_str!("catrms_small.metal")
 );

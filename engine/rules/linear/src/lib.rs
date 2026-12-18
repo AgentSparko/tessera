@@ -32,6 +32,11 @@ use tessera_graph::DimName;
 use tessera_lower::Tree;
 use tessera_lower::module::Target;
 
+/// Emits only f32 values.
+pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
+    form.name() == "f32"
+}
+
 /// Knob target resolved against plan `Rows`, falling back to `fallback`.
 pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
     Target {

@@ -25,14 +25,6 @@ const SOURCE: &str = include_str!("attn_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;
 
-/// Apple9+ executes `simdgroup_bfloat8x8` in hardware, while Apple7/8 emulates it.
-pub(crate) fn native_bf16(arch: &str) -> bool {
-    !(arch.starts_with("apple7")
-        || arch.starts_with("apple8")
-        || arch.starts_with("applegpu_g13")
-        || arch.starts_with("applegpu_g14"))
-}
-
 fn pf_bq(width: usize) -> usize {
     if width <= 128 { BQ64 } else { BQ }
 }
@@ -486,7 +478,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && kept.name() == "dense"
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
-        && native_bf16(&tree.chip)
+        && tessera_lower::metal_native_bf16(&tree.chip)
     {
         return None;
     }

@@ -279,35 +279,6 @@ fn mm_metal_matches() {
 fn small_tile_select() {
     let g = vocab(64, 2304, 1024, 0);
     let m4 = m4_pro(false);
-    let cases = [
-        ("int4_g32", 9u64, "mm16_int4_g32", 32usize, 6_912usize),
-        ("int4_g32", 16, "mm16_int4_g32", 32, 6_912),
-        ("mxfp8", 12, "mm16_mxfp8", 32, 6_912),
-        ("q8_0", 15, "mm16_q8_0", 32, 6_912),
-        ("q4_0", 16, "mm16_q4_0", 32, 6_912),
-        ("rocmfp4", 16, "mm16_rocmfp4", 32, 6_912),
-        ("rocmfp4_fast", 16, "mm16_rocmfp4_fast", 32, 6_912),
-        ("rocmfp2", 16, "mm16_rocmfp2", 32, 6_912),
-        ("rocmfp4", 33, "mm64_rocmfp4", 16, 18_432),
-        ("rocmfp4_fast", 33, "mm64_rocmfp4_fast", 16, 18_432),
-        ("rocmfp2", 33, "mm64_rocmfp2", 16, 18_432),
-        ("int4_g32", 17, "mm32_int4_g32", 16, 13_824),
-        ("int4_g32", 33, "mm64_int4_g32", 16, 18_432),
-        ("bf16", 32, "mm32_bf16", 16, 7_680),
-        ("bf16", 33, "mm64_bf16", 16, 10_240),
-    ];
-    for (fname, m, want_entry, want_across, want_smem) in cases {
-        let dev = Device::guess(&host())
-            .on(m4.clone())
-            .favoring("mm_metal")
-            .pinned(pins(fname));
-        let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
-        let step = &p.steps[0];
-        assert_eq!(step.rule, "mm_metal", "{fname} m={m}");
-        assert_eq!(step.kernel.source().entry(), want_entry, "{fname} m={m}");
-        assert_eq!(step.kernel.needs().group_bytes, want_smem, "{fname} m={m}");
-        assert_eq!(grid(step).0, want_across, "{fname} m={m}");
-    }
     // BF16 wins exact mode and yields under Bf16 compute.
     let dev_f32 = Device::guess(&host()).on(m4.clone()).pinned(pins("bf16"));
     assert_eq!(

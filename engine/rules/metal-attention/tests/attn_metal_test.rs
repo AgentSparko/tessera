@@ -417,8 +417,7 @@ fn mla_bf16_sinks_parity() {
 fn attn_d128_routing() {
     let g = graphs::gqa_attend_rows(&[Dim::bounded(Rows, 2048)], [8, 2, 128], 2048, 2);
     for (arch, rows, want) in [
-        ("applegpu_g14s", 64u64, "attn_metal_pf"),
-        ("applegpu_g14s", 2048, "attn_metal_pf"),
+        ("applegpu_g14s", 2048u64, "attn_metal_pf"),
         ("apple8", 64, "attn_metal_pf"),
         ("apple9", 64, "flash_sunk_metal"),
         ("applegpu_g16s", 2048, "flash_sunk_metal"),

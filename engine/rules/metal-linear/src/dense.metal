@@ -23,3 +23,15 @@ static inline T ml_post(T v, uint post, float s0, float s1, T ov) {
     if (post == 9u) return v * ov;
     return v;
 }
+
+// Band-swizzled tile origin: `band` row tiles share each weight tile.
+static inline uint2 ml_tile_origin(uint group, uint m, uint n, uint bm, uint bn, uint band) {
+    uint tiles_m = (m + bm - 1u) / bm;
+    band = min(band, tiles_m);
+    uint per_band = band * ((n + bn - 1u) / bn);
+    uint first = (group / per_band) * band;
+    uint height = min(band, tiles_m - first);
+    uint row0 = (first + (group % per_band) % height) * bm;
+    uint col0 = ((group % per_band) / height) * bn;
+    return uint2(row0, col0);
+}

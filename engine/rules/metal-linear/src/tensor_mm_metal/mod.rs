@@ -21,7 +21,7 @@ const MIN_N: usize = 16;
 const MIN_K: usize = 64;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
-    include_str!("../post.metal"),
+    include_str!("../dense.metal"),
     "\n",
     include_str!("tensor_mm_metal.metal")
 );
@@ -84,7 +84,7 @@ struct TensorMmMetal {
     work = self.m * self.k,
     guess = GUESS,
     accepts = form.name() == "f32",
-    emits = crate::f32_only,
+    emits = tessera_linear::f32_only,
     needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(CAST_THREADS, 0) },
     order = Order::PerConfig,
     source = Source::metal(SOURCE, "tmm_cast_bf16"),
@@ -218,8 +218,7 @@ fn launches(t: &TensorMmMetal, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (product, reads) = Product::find(tree, at)?;
-    let plain = product.picked.is_none() && product.near.is_none();
-    if !plain
+    if product.picked.is_some()
         || product.x_form.name() != F32_FORM.name()
         || product.out_form.name() != F32_FORM.name()
         || product.form.name() != BF16_FORM.name()

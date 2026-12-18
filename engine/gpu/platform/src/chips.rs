@@ -51,3 +51,9 @@ pub fn chip(backend: &str, arch: &str, name: &str) -> Option<Chip> {
     }
     None
 }
+
+/// Whether a Metal arch runs `simdgroup_bfloat8x8` in hardware.
+pub fn metal_native_bf16(arch: &str) -> bool {
+    const EMULATED: [&str; 4] = ["apple7", "apple8", "applegpu_g13", "applegpu_g14"];
+    !EMULATED.iter().any(|p| arch.starts_with(p))
+}

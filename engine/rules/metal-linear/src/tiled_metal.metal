@@ -17,16 +17,9 @@ static inline float4 tl_tanh4(float4 v) {
     return tanh(clamp(v, float4(-10.0f), float4(10.0f)));
 }
 
-// Band-swizzled tile origin so groups share a weight block.
+// Wide outputs keep all row tiles in one band.
 static inline uint2 tl_tile_origin(uint group, uint m, uint n, uint bm, uint bn) {
-    uint tiles_m = (m + bm - 1u) / bm;
-    uint band = (n >= 2u * m) ? tiles_m : min(TL_BAND, tiles_m);
-    uint per_band = band * ((n + bn - 1u) / bn);
-    uint first = (group / per_band) * band;
-    uint height = min(band, tiles_m - first);
-    uint row0 = (first + (group % per_band) % height) * bm;
-    uint col0 = ((group % per_band) / height) * bn;
-    return uint2(row0, col0);
+    return ml_tile_origin(group, m, n, bm, bn, (n >= 2u * m) ? m : TL_BAND);
 }
 
 // Stages one full BMx32 F32 activation tile as BF16.

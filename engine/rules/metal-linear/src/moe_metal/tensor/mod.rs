@@ -45,7 +45,7 @@ impl MoeTxShape {
     work = self.shape.rows * self.shape.n * self.shape.k,
     guess = GUESS,
     accepts = matches!((input, form.name()), (0 | 2, "f32") | (1, "bf16")),
-    emits = crate::f32_only,
+    emits = tessera_linear::f32_only,
     needs = tx_needs(),
     order = Order::PerConfig,
     source = Source::metal(SOURCE, "pm_bf16_tx"),

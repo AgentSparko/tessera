@@ -12,8 +12,3 @@ mod trellis_picked_sk;
 mod trellis_tensor;
 
 pub use trellis_metal::group_draft;
-
-/// Emits only f32 values.
-pub(crate) fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
-    form.name() == "f32"
-}

@@ -12,18 +12,6 @@ constant constexpr uint TMM_BAND = 8u;
 using TmmDevB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>;
 using TmmDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
 
-// Band-swizzled tile origin for L2 weight reuse.
-static inline uint2 tmm_tile_origin(uint group, uint m, uint n, uint bm, uint bn) {
-    uint tiles_m = (m + bm - 1u) / bm;
-    uint band = (n >= 2u * m) ? tiles_m : min(TMM_BAND, tiles_m);
-    uint per_band = band * ((n + bn - 1u) / bn);
-    uint first = (group / per_band) * band;
-    uint height = min(band, tiles_m - first);
-    uint row0 = (first + (group % per_band) % height) * bm;
-    uint col0 = ((group % per_band) / height) * bn;
-    return uint2(row0, col0);
-}
-
 kernel void tmm_cast_bf16(
     device const float *x [[buffer(0)]],
     device bfloat *y [[buffer(1)]],
@@ -54,7 +42,7 @@ static inline void tmm_body(
     float s0,
     float s1,
     uint group) {
-    uint2 origin = tmm_tile_origin(group, m, n, BM, BN);
+    uint2 origin = ml_tile_origin(group, m, n, BM, BN, (n >= 2u * m) ? m : TMM_BAND);
     uint row0 = origin.x;
     uint col0 = origin.y;
     uint rem_m = min(BM, m - row0);

@@ -18,7 +18,7 @@ tessera_lower::knob_table! {
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
-    include_str!("post.metal"),
+    include_str!("dense.metal"),
     "\n",
     include_str!("fewrow_metal.metal")
 );
@@ -125,7 +125,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (cols, splits) = (tune.cols(), tune.splits());
     let post = Post::from_product(&product, true)?;
     let forms = product.picked.is_none()
-        && product.near.is_none()
         && product.form.name() == BF16_FORM.name()
         && product.x_form.name() == F32_FORM.name()
         && product.out_form.name() == F32_FORM.name();

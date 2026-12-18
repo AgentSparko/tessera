@@ -604,14 +604,12 @@ fn knobs_scoped_rows_chip() {
         run_spec(&g, "apple9", 1, specs),
         (12, "sunk_dec_metal_q32".into())
     );
-    assert_eq!(
-        run_spec(&g, "apple8", 1, specs),
-        run_spec(&g, "apple8", 1, &[])
-    );
-    assert_eq!(
-        run_spec(&g, "apple9", 4, specs),
-        run_spec(&g, "apple9", 4, &[])
-    );
+    for (arch, rows) in [("apple8", 1), ("apple9", 4)] {
+        assert_eq!(
+            run_spec(&g, arch, rows, specs),
+            run_spec(&g, arch, rows, &[])
+        );
+    }
 
     // Plan Rows (4) wins over local rows (1).
     let g_fixed = tessera_testkit::freeze_local_rows(g, 1);

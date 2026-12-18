@@ -9,11 +9,15 @@ use tessera_lower::{
 
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
+    include_str!("dense.metal"),
+    "\n",
     include_str!("rocmfpx.metal"),
     include_str!("mm_metal.metal")
 );
 const TX_SOURCE: &str = concat!(
-    "// tessera:safe_math\n// tessera:metal4\n",
+    include_str!("metal4.metal"),
+    include_str!("dense.metal"),
+    "\n",
     include_str!("rocmfpx.metal"),
     include_str!("mm_metal.metal")
 );
@@ -106,14 +110,6 @@ fn io_entry(bf16: bool, m32: bool, aligned: bool, x: bool, y: bool) -> &'static 
     ];
     T[usize::from(bf16)][(usize::from(x) << 1) | usize::from(y)]
         [(usize::from(aligned) << 1) | usize::from(m32)]
-}
-
-/// True on Apple9+ with native `simdgroup_bfloat8x8`.
-pub(crate) fn native_bf16(arch: &str) -> bool {
-    !(arch.starts_with("apple7")
-        || arch.starts_with("apple8")
-        || arch.starts_with("applegpu_g13")
-        || arch.starts_with("applegpu_g14"))
 }
 
 /// Activation and output forms by io code.
@@ -379,7 +375,9 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
     let &(fname, base_bk, min_m, e16, e32, e64) =
         ENTRIES.iter().find(|e| e.0 == site.form.name())?;
     let compute = tree.compute_at(at);
-    let bf16_h16 = fname == "bf16" && compute == Compute::Bf16 && !native_bf16(&tree.chip);
+    let bf16_h16 = fname == "bf16"
+        && compute == Compute::Bf16
+        && !tessera_lower::metal_native_bf16(&tree.chip);
     let f16_io = x_fmt == 1 || y_fmt == 1 || mid_fmt == 1 || (epi & EPI_O_F16) != 0;
     let bf16_io = x_fmt == 2
         || y_fmt == 2
@@ -457,13 +455,11 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
             drafts.push(tmm.choice(choice));
             choice += 1;
         }
-        if m >= 9
-            && let Some(tx_k) = tx_kernel(
-                &site,
-                kernel,
-                MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m)),
-            )
-        {
+        if let Some(tx_k) = tx_kernel(
+            &site,
+            kernel,
+            MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m)),
+        ) {
             let splits = tx_k.splits;
             drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
             if splits > 1 {

@@ -212,7 +212,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         },
         _ => (rel, rel, 0),
     };
-    let emulated_bf16 = !crate::attn_metal::native_bf16(&tree.chip);
+    let emulated_bf16 = !tessera_lower::metal_native_bf16(&tree.chip);
     Some(vec![Draft::new(
         SunkMetal {
             sunk,
