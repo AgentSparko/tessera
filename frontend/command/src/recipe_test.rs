@@ -132,8 +132,8 @@ fn remote_flags_classified() {
     use std::collections::BTreeSet;
     use tessera_serve::{ranks, start};
     let loc: BTreeSet<&str> = "also api_key api_key_file asr bounded_kv_pool clip codec_path \
-        cors_origin diarizer group head host join_timeout kernel_cache lora mentat mentat_shape \
-        overlay peer_port peers port port_file rank ranks recall_embed recall_lru_mb \
+        cors_origin dense_overlay diarizer group head host join_timeout kernel_cache lora mentat \
+        mentat_shape overlay peer_port peers port port_file rank ranks recall_embed recall_lru_mb \
         recall_max_chars recall_store recall_tier recall_top_k ring script trust_chat_template \
         tts tune vad verbs"
         .split_whitespace()

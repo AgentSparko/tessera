@@ -239,6 +239,24 @@ fn dense_dirs(subdir: &str, overrides: &[String]) -> Vec<String> {
     dirs
 }
 
+/// Sorted layer indices of `exlr8-dense-NNN.safetensors` across `dense/` and overrides.
+pub(crate) fn dense_layers(dir: &Path, overrides: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for sub in dense_dirs("dense/", overrides) {
+        for s in dir_stems(dir, &sub) {
+            if let Some(n) = s.strip_prefix("exlr8-dense-")
+                && !n.contains('-')
+                && let Ok(idx) = n.parse::<usize>()
+            {
+                out.push(idx);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Lists `.safetensors` stems directly in `dir/subdir`.
 fn dir_stems(dir: &Path, subdir: &str) -> Vec<String> {
     std::fs::read_dir(dir.join(subdir))
@@ -345,6 +363,30 @@ impl Dense {
         })
     }
 
+    /// Builds `Dense` metadata when `exlr8-vocab` is absent (dense-only overlay).
+    pub(crate) fn without_vocab(
+        single: Option<(String, Option<String>)>,
+        first: Option<(Option<String>, bool)>,
+        mut extras: Vec<String>,
+        overrides: Vec<String>,
+    ) -> Self {
+        let (single_path, single_prefix) = single.map_or((None, None), |(p, f)| (Some(p), f));
+        extras.extend(single_path.clone());
+        extras.sort();
+        Self {
+            prefix: single_prefix
+                .or_else(|| first.as_ref().and_then(|x| x.0.clone()))
+                .unwrap_or_else(|| "model.layers.".into()),
+            dense_full_names: single_path.is_none() && first.as_ref().is_some_and(|x| x.1),
+            vocab_prefix: String::new(),
+            vocab: Vec::new(),
+            single: single_path,
+            extras,
+            overrides,
+            ..Self::default()
+        }
+    }
+
     /// Empty dense metadata for multi-group manifests.
     pub(crate) fn empty(prefix: &str) -> Self {
         Self {
@@ -366,6 +408,64 @@ impl Dense {
     /// Layer `layer`'s stored name for `local`, at its picked width.
     pub(crate) fn stored(&self, layer: usize, local: &str) -> String {
         self.layer_key(layer, &stored_width(&self.widths, layer, local))
+    }
+
+    /// Every shard in this layout, probed by `exists`.
+    pub(crate) fn shards(&self, dir: Option<&Path>, exists: impl Fn(&str) -> bool) -> Vec<Shard> {
+        let resolve = |base: &str| resolve_dense_in(&self.overrides, base, &exists);
+        let vocab_file = resolve("dense/exlr8-vocab");
+        let mut out = Vec::new();
+        if exists(&vocab_file) {
+            out.push(Shard {
+                renames: self.vocab.clone(),
+                ..Shard::new(vocab_file, self.vocab_prefix.clone())
+            });
+        }
+        for extra in &self.extras {
+            out.push(Shard {
+                plain: self.plain,
+                ..Shard::new(extra.clone(), String::new())
+            });
+        }
+        let layers = match dir {
+            Some(dir) => dense_layers(dir, &self.overrides),
+            None => {
+                let mut found = Vec::new();
+                for layer in 0.. {
+                    if !exists(&resolve(&format!("dense/exlr8-dense-{layer:03}"))) {
+                        break;
+                    }
+                    found.push(layer);
+                }
+                for &(layer, _) in self.widths.keys() {
+                    let f = resolve(&format!("dense/exlr8-dense-{layer:03}"));
+                    if !found.contains(&layer) && exists(&f) {
+                        found.push(layer);
+                    }
+                }
+                found.sort_unstable();
+                found.dedup();
+                found
+            }
+        };
+        for layer in layers {
+            let file = resolve(&format!("dense/exlr8-dense-{layer:03}"));
+            let mut shard = Shard::new(
+                file,
+                if self.dense_full_names {
+                    String::new()
+                } else {
+                    format!("{}{layer}.", self.prefix)
+                },
+            );
+            for ((at, matrix), k) in &self.widths {
+                if *at == layer {
+                    shard.picked.push((self.layer_key(layer, matrix), *k));
+                }
+            }
+            out.push(shard);
+        }
+        out
     }
 }
 

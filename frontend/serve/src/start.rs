@@ -44,6 +44,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
     "[--dtype <spot>=<dtype>]...",
     "[--shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
     "[--overlay <spec>]...",
+    "[--dense-overlay <dir>]",
     "[--lora <spec>]...",
     "[--require-favored]",
     "[--explain-lowering]",
@@ -361,6 +362,12 @@ impl Options {
                 trial.push(value.clone());
                 OverlayConfig::parse_all(&trial).ok()?;
                 self.overlays.push(value);
+            }
+            "--dense-overlay" => {
+                if value.is_empty() {
+                    return None;
+                }
+                self.config.set_dense_overlay(value.into());
             }
             "--lora" => {
                 let parsed = OverlayConfig::parse_loras(&[value]).ok()?;

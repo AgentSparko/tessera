@@ -476,6 +476,7 @@ pub const REMOTE_EXTRA: &[&str] = &[
     "asr",
     "clip",
     "codec_path",
+    "dense_overlay",
     "diarizer",
     "draft",
     "tts",

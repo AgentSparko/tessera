@@ -64,4 +64,13 @@ fn vision_path_spec_flags() {
     };
     let r = open_towers(&follower, Some(vis), None, &def_s).unwrap();
     assert!(r.0.is_none());
+    // `--dense-overlay` sets `Overrides` and rejects empty values.
+    let mut dov = Options::default();
+    assert!(dov.flag("--dense-overlay", String::new()).is_none());
+    dov.flag("--dense-overlay", "/models/dense-ov".into())
+        .unwrap();
+    assert_eq!(
+        config_with_vision(&dov, &def_s).dense_overlay(),
+        Some(Path::new("/models/dense-ov"))
+    );
 }

@@ -368,7 +368,9 @@ pub(crate) fn drafter(name: &str) -> bool {
 
 /// Whether `names` is an exlr8 release.
 pub(crate) fn is_exlr8(names: &[String]) -> bool {
-    names.iter().any(|n| n == EXLR8 || n.starts_with(MANIFESTS))
+    names
+        .iter()
+        .any(|n| n == EXLR8 || n.starts_with(MANIFESTS) || dense::is_layer_shard(n))
 }
 
 /// Files to fetch, leaving out the drafter unless `draft`.

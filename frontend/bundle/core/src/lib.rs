@@ -288,6 +288,7 @@ pub struct Overrides {
     tree_verify: bool,
     vision_path: Option<PathBuf>,
     target_vocab: Option<PathBuf>,
+    dense_overlay: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
     draft_head: Option<String>,
 }
@@ -342,6 +343,16 @@ impl Overrides {
     /// Explicit target vocabulary shard override path, when set.
     pub fn target_vocab(&self) -> Option<&Path> {
         self.target_vocab.as_deref()
+    }
+
+    /// Sets an external exlr8 dense overlay directory path.
+    pub fn set_dense_overlay(&mut self, path: PathBuf) {
+        self.dense_overlay = Some(path);
+    }
+
+    /// External exlr8 dense overlay directory path, when set.
+    pub fn dense_overlay(&self) -> Option<&Path> {
+        self.dense_overlay.as_deref()
     }
 
     /// Sets an explicit draft output head form override.
@@ -747,17 +758,17 @@ pub fn offer(
     Ok(tessera_checkpoint::open(dir, manifest)?)
 }
 
-/// As `offer`, honoring `overrides.target_vocab()` when set.
+/// As `offer`, honoring `overrides.target_vocab()` and `overrides.dense_overlay()`.
 pub fn offer_for(
     dir: &Path,
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
-    Ok(tessera_exlr8::open_with_vocab(
-        dir,
-        manifest,
-        overrides.target_vocab(),
-    )?)
+    let base = tessera_exlr8::open_with_vocab(dir, manifest, overrides.target_vocab())?;
+    match overrides.dense_overlay() {
+        Some(overlay) => Ok(tessera_exlr8::overlay_dense(base, overlay, manifest)?),
+        None => Ok(base),
+    }
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.

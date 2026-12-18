@@ -104,7 +104,7 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     let cfg = parse_config(ask.json, ask.sizes)?;
-    let offer = tessera_bundle_core::offer(ask.dir, ask.manifest)?;
+    let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let slices = offer.slices();
     let make = (FAMILY.rules)(&slices);
     let hosted = !ask.overrides.uses_device_embed()

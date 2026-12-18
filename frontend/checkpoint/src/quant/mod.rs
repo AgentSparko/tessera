@@ -263,7 +263,7 @@ fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
 }
 
 /// Wraps `shards` in `Quant` when quantized or fused tensors exist.
-pub(crate) fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
+pub fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
     wrap_with(shards, dir_scheme(dir))
 }
 

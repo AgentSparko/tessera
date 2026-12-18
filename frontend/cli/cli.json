@@ -123,6 +123,10 @@
           "takes": true
         },
         {
+          "flag": "--dense-overlay",
+          "takes": true
+        },
+        {
           "flag": "--lora",
           "takes": true
         },
@@ -550,6 +554,10 @@
         },
         {
           "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--dense-overlay",
           "takes": true
         },
         {
@@ -1059,6 +1067,10 @@
           "takes": true
         },
         {
+          "flag": "--dense-overlay",
+          "takes": true
+        },
+        {
           "flag": "--lora",
           "takes": true
         },
@@ -1564,6 +1576,10 @@
         },
         {
           "flag": "--overlay",
+          "takes": true
+        },
+        {
+          "flag": "--dense-overlay",
           "takes": true
         },
         {
@@ -2247,6 +2263,10 @@
               "takes": true
             },
             {
+              "flag": "--dense-overlay",
+              "takes": true
+            },
+            {
               "flag": "--lora",
               "takes": true
             },
@@ -2829,6 +2849,7 @@
       "asr",
       "clip",
       "codec_path",
+      "dense_overlay",
       "diarizer",
       "draft",
       "tts",

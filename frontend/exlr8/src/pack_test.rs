@@ -1,4 +1,7 @@
-use crate::testing::{Tensor, write_meta};
+use crate::testing::{
+    Entry, Tensor, bf16_bytes, halves, ramp, refs, trellis_record, write, write_manifest,
+    write_meta,
+};
 use std::path::Path;
 use tessera_checkpoint::Offer;
 use tessera_engine::{E4M3, block, storage::Form};
@@ -76,5 +79,114 @@ fn exlr8_quant_overlay() {
         let mo = tessera_checkpoint::open(dir, Some("a")).unwrap();
         let p = mo.packed(dw).unwrap();
         assert_eq!((p[0], p[1], mo.floats(dw).unwrap()[0]), (128, c1, 2.0));
+    }
+}
+
+fn write_hybrid(nat_dir: &Path, ov_dir: &Path, vocab: bool) {
+    std::fs::write(nat_dir.join("params.json"), r#"{"dim":128}"#).unwrap();
+    let ns = "tok_embeddings:4 output:128 layers.0.attention.wq:128 layers.0.attention.w_decay:4 layers.5.attention.wq:128 layers.5.shared_experts.w1:128 layers.7.attention.wq:128 mtp_layers.0.shared_experts.w1:128";
+    let mut nat: Vec<Entry> = Vec::new();
+    for sp in ns.split_whitespace() {
+        let (n, r) = sp.split_once(':').unwrap();
+        let r: usize = r.parse().unwrap();
+        let b = bf16_bytes(&vec![0.25; r * 128]);
+        nat.push((format!("{n}.weight"), "BF16", vec![r, 128], b));
+    }
+    let e = "layers.5.experts.0.w1";
+    nat.push((format!("{e}.weight"), "U8", vec![128, 64], ramp(8192, 7)));
+    nat.push((
+        format!("{e}.weight_scale"),
+        "U8",
+        vec![128, 4],
+        vec![127; 512],
+    ));
+    write(
+        &nat_dir.join("consolidated-00001-of-00001.safetensors"),
+        &refs(&nat),
+    );
+    let (m, s) = ([("tensor_prefix", "layers.")], halves(&[0.5; 128]));
+    let b = "dense-000|attention.wq:4:.pmcgx:12 dense-005|shared_experts.w1:4:.mul1:13 dense-007|attention.wq.k3:3:.pmcgx:14,attention.wq.k4:4:.pmcgx:15,attention.wv:3:.pmcgx:16";
+    let p = if vocab {
+        format!("vocab|output:4:.pmcgx:11 {b}")
+    } else {
+        b.into()
+    };
+    for item in p.split_whitespace() {
+        let (tag, specs) = item.split_once('|').unwrap();
+        let mut xs = Vec::new();
+        for sp in specs.split(',') {
+            let f: Vec<&str> = sp.split(':').collect();
+            let (nm, k, sd) = (f[0], f[1].parse().unwrap(), f[3].parse().unwrap());
+            let (n, tk) = (2048 * (k as usize), format!("{nm}.trellis{}", f[2]));
+            xs.push((format!("{nm}.record"), "I64", vec![8], trellis_record(k)));
+            xs.push((tk, "U8", vec![1, n], ramp(n, sd)));
+            xs.push((format!("{nm}.suh"), "F16", vec![128], s.clone()));
+            xs.push((format!("{nm}.svh"), "F16", vec![128], s.clone()));
+        }
+        write_meta(
+            &ov_dir.join(format!("dense/exlr8-{tag}.safetensors")),
+            &m,
+            &refs(&xs),
+        );
+    }
+    let man = r#"{"dense":{"5":{"shared_experts.w1":4},"7":{"attention.wq":3}}}"#;
+    write_manifest(ov_dir, "mixk", man);
+}
+
+#[test]
+fn dense_overlay_modes() {
+    let chk = |o: &dyn Offer, spec: &str, pk: &str| {
+        let sl = o.slices();
+        for (n, w) in spec.split_whitespace().map(|p| p.split_once('=').unwrap()) {
+            let s = sl.iter().find(|x| x.name == format!("{n}.weight")).unwrap();
+            assert_eq!(s.stored.name(), w, "{n}");
+        }
+        assert!(o.raw_span("tok_embeddings.weight").unwrap().is_some());
+        for n in pk.split_whitespace() {
+            assert!(!o.packed(&format!("{n}.weight")).unwrap().is_empty());
+        }
+    };
+    let tail = "layers.0.attention.wq=trellis_k4_pmcgx_rot layers.5.shared_experts.w1=trellis_k4_mul1_rot layers.7.attention.wq=trellis_k3_pmcgx_rot layers.7.attention.wv=trellis_k3_pmcgx_rot tok_embeddings=bf16 layers.0.attention.w_decay=bf16 layers.5.attention.wq=bf16 layers.5.experts.0.w1=mxfp4 mtp_layers.0.shared_experts.w1=bf16";
+    let pk = "layers.0.attention.wq layers.5.shared_experts.w1 layers.7.attention.wq layers.5.experts.0.w1";
+    let d = Scratch::new("exlr8-hybrid-mistral5");
+    write_hybrid(&d, &d, true);
+    let o1 = tessera_checkpoint::open(&d, Some("mixk")).unwrap();
+    chk(
+        &*o1,
+        &format!("output=trellis_k4_pmcgx_rot {tail}"),
+        &format!("output {pk}"),
+    );
+    let r = crate::open_manifest(&d, Some("mixk")).unwrap();
+    assert!(r.raw_location("tok_embeddings.weight").unwrap().is_some());
+    std::fs::remove_file(d.join("dense/exlr8-vocab.safetensors")).unwrap();
+    let o2 = tessera_checkpoint::open(&d, Some("mixk")).unwrap();
+    chk(&*o2, &format!("output=bf16 {tail}"), pk);
+    let (base, ov) = (Scratch::new("exlr8-base"), Scratch::new("exlr8-ov"));
+    let (emp, mix, vonly) = (
+        Scratch::new("exlr8-emp"),
+        Scratch::new("exlr8-mix"),
+        Scratch::new("exlr8-vonly"),
+    );
+    write_hybrid(&base, &ov, false);
+    assert!(!crate::is_release(&base) && crate::is_release(&ov));
+    let b0 = tessera_checkpoint::open(&base, None).unwrap();
+    let sep = crate::overlay_dense(b0, &ov, Some("mixk")).unwrap();
+    chk(&*sep, &format!("output=bf16 {tail}"), pk);
+    write_hybrid(&Scratch::new("exlr8-mix-b"), &mix, true);
+    write_hybrid(&Scratch::new("exlr8-vo-b"), &vonly, true);
+    for e in std::fs::read_dir(vonly.join("dense")).unwrap() {
+        let p = e.unwrap().path();
+        if p.file_name().unwrap() != "exlr8-vocab.safetensors" {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    for bad in [&*emp, &base.join("missing")] {
+        let b = tessera_checkpoint::open(&base, None).unwrap();
+        assert!(crate::overlay_dense(b, bad, None).is_err());
+    }
+    for bad in [&*mix, &*vonly] {
+        let b = tessera_checkpoint::open(&base, None).unwrap();
+        let err = crate::overlay_dense(b, bad, Some("mixk")).err().unwrap();
+        assert!(err.to_string().contains("exlr8-vocab"), "{err}");
     }
 }

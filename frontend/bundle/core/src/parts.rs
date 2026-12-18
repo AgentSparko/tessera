@@ -170,6 +170,10 @@ impl<C: Clone + Send + Sync + 'static> Family<C> {
     pub fn build(&self, ask: &Ask, is_step: bool) -> Result<Built> {
         let cfg = (self.config)(ask.json, ask.sizes)?;
         let offer = (self.open)(ask.dir, ask.manifest, &cfg)?;
+        let offer = match ask.overrides.dense_overlay() {
+            Some(overlay) => tessera_exlr8::overlay_dense(offer, overlay, ask.manifest)?,
+            None => offer,
+        };
         let make = (self.rules)(&offer.slices());
         arch::streamed(offer, ask, is_step, cfg, self.stack, make, self.traces)
     }

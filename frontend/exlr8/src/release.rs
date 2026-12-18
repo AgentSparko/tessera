@@ -6,8 +6,8 @@ use crate::format::{self, codes, halves, matrix, packed_dense, packed_dense_axis
 use crate::overlay::{self, Overlay, View};
 use crate::pack::open_local;
 use crate::shard::{
-    self, Dense, Groups, Shard, check_local_dense_overrides, expert_layers, layer_prefix,
-    merge_extras, offered, parse_dense_field, past, resolve_dense_in, scan_extras,
+    self, Dense, Groups, Shard, check_local_dense_overrides, dense_layers, expert_layers,
+    layer_prefix, merge_extras, offered, parse_dense_field, past, resolve_dense_in, scan_extras,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -178,11 +178,23 @@ impl Release {
                 }
                 return Ok(Layout::Groups(g));
             }
-            if subdir == "dense/" && (has_vocab || (overrides.is_empty() && self.found(WHOLE)?)) {
+            if subdir == "dense/"
+                && (has_vocab
+                    || (overrides.is_empty() && self.found(WHOLE)?)
+                    || self.has_dense(overrides))
+            {
                 return Ok(Layout::Dense(self.read_dense(overrides).map_err(named)?));
             }
         }
         Ok(Layout::Groups(Groups::fallback()))
+    }
+
+    /// Whether any local `dense/exlr8-dense-NNN.safetensors` exists.
+    fn has_dense(&self, overrides: &[String]) -> bool {
+        match &self.at {
+            Where::Dir(dir) => !dense_layers(dir, overrides).is_empty(),
+            Where::Url(_) => false,
+        }
     }
 
     /// Resolves a `dense/` shard stem through `overrides` (later wins).
@@ -226,7 +238,7 @@ impl Release {
     /// The `dense/` layout's names, if the release has that layout.
     fn read_dense(&self, overrides: &[String]) -> Result<Dense, Error> {
         let vocab_file = self.resolve_dense(overrides, VOCAB);
-        if !self.found(&vocab_file)? && overrides.is_empty() {
+        if !self.found(&vocab_file)? && overrides.is_empty() && self.found(WHOLE)? {
             return self.read_whole();
         }
         let single_file = self.resolve_dense(overrides, "dense/exlr8-dense");
@@ -234,11 +246,16 @@ impl Release {
             .with(&single_file, |f| Ok(layer_prefix(f)))
             .ok()
             .map(|p| (single_file, p));
-        let first_file = self.resolve_dense(overrides, "dense/exlr8-dense-000");
+        let first_idx = match &self.at {
+            Where::Dir(dir) => dense_layers(dir, overrides).into_iter().next().unwrap_or(0),
+            Where::Url(_) => 0,
+        };
+        let first_file =
+            self.resolve_dense(overrides, &format!("dense/exlr8-dense-{first_idx:03}"));
         let first = self
             .with(&first_file, |f| {
                 let p = layer_prefix(f);
-                let l0 = format!("{}0.", p.as_deref().unwrap_or("model.layers."));
+                let l0 = format!("{}{first_idx}.", p.as_deref().unwrap_or("model.layers."));
                 Ok((p, f.slices().iter().any(|s| s.name.starts_with(&l0))))
             })
             .ok();
@@ -246,9 +263,20 @@ impl Release {
             Where::Dir(dir) => scan_extras(dir, "dense/", overrides),
             Where::Url(_) => Vec::new(),
         };
-        self.with(&vocab_file, |f| {
-            Dense::from_files(f, &vocab_file, single, first, extras, overrides.to_vec())
-        })
+        if self.has(&vocab_file) {
+            self.with(&vocab_file, |f| {
+                Dense::from_files(f, &vocab_file, single, first, extras, overrides.to_vec())
+            })
+        } else if single.is_some() || first.is_some() || !extras.is_empty() {
+            Ok(Dense::without_vocab(
+                single,
+                first,
+                extras,
+                overrides.to_vec(),
+            ))
+        } else {
+            Err(Error::Missing(vocab_file))
+        }
     }
 
     /// The manifests a local release holds, by name.
@@ -612,7 +640,16 @@ impl Release {
 
     /// Byte offset, dtype and shape for a plain tensor.
     pub fn raw_location(&self, name: &str) -> Result<Option<RawSpan>, Error> {
-        self.try_view(name, format::raw_span)
+        if let Some(span) = self.try_view(name, format::raw_span)? {
+            return Ok(Some(span));
+        }
+        if self.row_trellis(name)?.is_some() {
+            return Ok(None);
+        }
+        match &self.at {
+            Where::Dir(dir) => crate::pack::native_raw_span(dir, name, self.reads),
+            Where::Url(_) => Ok(None),
+        }
     }
 
     /// Byte offset, codebook, width, and scales for row trellis.
@@ -689,7 +726,14 @@ impl Release {
             && let Some((layer, local)) = rest.split_once('.')
             && let Ok(layer) = layer.parse::<usize>()
         {
-            return (self.dense_layer(d, layer), d.stored(layer, local));
+            let file = self.dense_layer(d, layer);
+            let picked = d.stored(layer, local);
+            let plain = d.layer_key(layer, local);
+            if picked != plain && !self.has_tensor(&file, &picked) && self.has_tensor(&file, &plain)
+            {
+                return (file, plain);
+            }
+            return (file, picked);
         }
         let vocab = self.resolve_dense(&d.overrides, VOCAB);
         if let Some((stem, end)) = d.vocab.iter().find_map(|(s, h)| Some((s, past(name, h)?))) {
@@ -740,47 +784,14 @@ impl Release {
 
     /// Every shard, and how its names become HF names.
     pub(crate) fn shards(&self) -> Vec<Shard> {
-        let d = match &self.layout {
-            Layout::Groups(g) => {
-                return g.shards(|file| self.exists(file));
-            }
-            Layout::Dense(d) => d,
+        let dir = match &self.at {
+            Where::Dir(dir) => Some(dir.as_path()),
+            Where::Url(_) => None,
         };
-        let vocab = self.resolve_dense(&d.overrides, VOCAB);
-        let mut out = Vec::new();
-        if self.exists(&vocab) {
-            out.push(Shard {
-                renames: d.vocab.clone(),
-                ..Shard::new(vocab, d.vocab_prefix.clone())
-            });
+        match &self.layout {
+            Layout::Groups(g) => g.shards(|file| self.exists(file)),
+            Layout::Dense(d) => d.shards(dir, |file| self.exists(file)),
         }
-        for extra in &d.extras {
-            out.push(Shard {
-                plain: d.plain,
-                ..Shard::new(extra.clone(), String::new())
-            });
-        }
-        for layer in 0.. {
-            let file = self.dense_layer(d, layer);
-            if !self.exists(&file) {
-                break;
-            }
-            let mut shard = Shard::new(
-                file,
-                if d.dense_full_names {
-                    String::new()
-                } else {
-                    format!("{}{layer}.", d.prefix)
-                },
-            );
-            for ((at, matrix), k) in &d.widths {
-                if *at == layer {
-                    shard.picked.push((d.layer_key(layer, matrix), *k));
-                }
-            }
-            out.push(shard);
-        }
-        out
     }
 
     /// Scans shards once, returning offered slices and gap notes.

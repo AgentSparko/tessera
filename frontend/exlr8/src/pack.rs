@@ -262,6 +262,111 @@ fn wrap_exlr8_quant(dir: &Path, release: crate::Release) -> Result<Box<dyn Offer
     )))
 }
 
+/// Native non-exlr8 `.safetensors` shards sitting directly in `dir`.
+fn native_shard_paths(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|x| x == "safetensors")
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    !name.starts_with("exlr8-") && name != "model-nonexperts.safetensors"
+                })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Plain tensor span from native shards sitting directly in `dir`.
+pub(crate) fn native_raw_span(
+    dir: &Path,
+    name: &str,
+    reads: Reads,
+) -> Result<Option<tessera_checkpoint::RawSpan>, Error> {
+    let paths = native_shard_paths(dir);
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let files = paths
+        .iter()
+        .map(|p| File::open_with(p, reads))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shards = Shards::from_files(files);
+    Offer::raw_span(&shards, name)
+}
+
+/// Overlays exlr8 tensors on native shards in `dir`.
+fn overlay_native_shards(
+    dir: &Path,
+    top: Box<dyn Offer>,
+    reads: Reads,
+) -> Result<Box<dyn Offer>, Error> {
+    let paths = native_shard_paths(dir);
+    if paths.is_empty() {
+        return Ok(top);
+    }
+    let files = paths
+        .iter()
+        .map(|p| File::open_with(p, reads))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base = tessera_checkpoint::quant_wrap(dir, Shards::from_files(files))?;
+    Ok(Box::new(OfferOverlay::new(top, base)))
+}
+
+fn is_layer_tensor(name: &str) -> bool {
+    name.match_indices("layers.")
+        .any(|(at, stem)| name[at + stem.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Overlays an external exlr8 `dense/` directory on top of `base`.
+pub fn overlay_dense(
+    base: Box<dyn Offer>,
+    overlay: &Path,
+    manifest: Option<&str>,
+) -> Result<Box<dyn Offer>, Error> {
+    if overlay.is_file() || !crate::is_release(overlay) {
+        return Err(Error::Format(format!(
+            "{}: dense overlay must be an exlr8 directory with dense/ shards",
+            overlay.display()
+        )));
+    }
+    let reads = tessera_frontend_settings::current_reads();
+    let release = crate::open_with(overlay, manifest, reads)?;
+    let has_vocab = overlay.join("exlr8-vocab.safetensors").is_file()
+        || overlay.join("dense/exlr8-vocab.safetensors").is_file()
+        || release.dense_overrides().iter().any(|opt| {
+            overlay
+                .join(format!("dense/{opt}/exlr8-vocab.safetensors"))
+                .is_file()
+        });
+    if has_vocab {
+        return Err(Error::Format(format!(
+            "{}: dense overlay must not contain exlr8-vocab.safetensors",
+            overlay.display()
+        )));
+    }
+    let top = wrap_exlr8_quant(overlay, release)?;
+    let slices = top.slices();
+    if let Some(bad) = slices.iter().find(|s| !is_layer_tensor(&s.name)) {
+        return Err(Error::Format(format!(
+            "{}: dense overlay must contain body layers only (found {})",
+            overlay.display(),
+            bad.name
+        )));
+    }
+    if slices.is_empty() {
+        return Err(Error::Format(format!(
+            "{}: dense overlay needs at least one dense layer tensor",
+            overlay.display()
+        )));
+    }
+    Ok(Box::new(OfferOverlay::new(top, base)))
+}
+
 /// Opens weights, replacing an exlr8 vocabulary shard.
 pub fn open_with_vocab(
     path: &Path,
@@ -280,7 +385,8 @@ pub fn open_with_vocab(
     }
     let reads = tessera_frontend_settings::current_reads();
     let release = crate::release::open_with_vocab(path, manifest, Some(vocab), reads)?;
-    wrap_exlr8_quant(path, release)
+    let top = wrap_exlr8_quant(path, release)?;
+    overlay_native_shards(path, top, reads)
 }
 
 /// Opens release `path` with routed experts at width `width`.
@@ -292,12 +398,15 @@ pub fn open_width(
 ) -> Result<Box<dyn Offer>, Error> {
     let reads = tessera_frontend_settings::current_reads();
     let release = crate::release::open_with_vocab(path, manifest, vocab, reads)?;
-    wrap_exlr8_quant(path, release.width(width))
+    let top = wrap_exlr8_quant(path, release.width(width))?;
+    overlay_native_shards(path, top, reads)
 }
 
 fn open_exlr8(path: &Path, manifest: Option<&str>, reads: Reads) -> tessera_checkpoint::Opened {
-    (!path.is_file() && crate::is_release(path))
-        .then(|| wrap_exlr8_quant(path, crate::open_with(path, manifest, reads)?))
+    (!path.is_file() && crate::is_release(path)).then(|| {
+        let top = wrap_exlr8_quant(path, crate::open_with(path, manifest, reads)?)?;
+        overlay_native_shards(path, top, reads)
+    })
 }
 
 tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);
