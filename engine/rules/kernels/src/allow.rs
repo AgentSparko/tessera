@@ -16,6 +16,7 @@ fn allow(
     #[form(out_form)] mut out: BufMut<Dyn>,
     len: u32,
     width: u32,
+    first: u32,
     words: u32,
     stride: u32,
     count: u32,
@@ -29,7 +30,7 @@ fn allow(
         if gid() >= len / WIDE {
             return;
         }
-        let col = (gid() % quads) * WIDE;
+        let col = first + (gid() % quads) * WIDE;
         let row = (gid() / quads) * stride;
         let word = bits[(row + col / 32) as u64];
         let nibble = (word >> (col % 32)) & 15u32;
@@ -76,7 +77,7 @@ fn allow(
         if gid() >= len {
             return;
         }
-        let col = gid() % width;
+        let col = first + gid() % width;
         let row = (gid() / width) * stride;
         let word = bits[(row + col / 32) as u64];
         let mut v = if (word >> (col % 32)) & 1 == 0 {
@@ -128,6 +129,7 @@ fn allow(
 pub(crate) struct Allow {
     pub len: usize,
     pub width: usize,
+    pub first: usize,
     pub words: usize,
     pub stride: usize,
     pub count: usize,
@@ -153,17 +155,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (Stage::Allow, Some((_, all))) = (&site.stage, site.operand) else {
         return None;
     };
-    let words = site.width.div_ceil(32);
+    let (first, whole) = tree.row_share(site.x);
+    let words = whole.div_ceil(32);
     let stride = all / (site.len / site.width).max(1);
     let count = stride.saturating_sub(words) / 3;
     let kernel = Allow {
         len: site.len,
         width: site.width,
+        first,
         words,
         stride,
         count,
         steps: (usize::BITS - count.leading_zeros()) as usize,
-        wide: count == 0 && site.width.is_multiple_of(WIDE as usize),
+        wide: count == 0
+            && first.is_multiple_of(WIDE as usize)
+            && site.width.is_multiple_of(WIDE as usize),
         x_form: plain(tree.node(site.x).form),
         out_form: match tree.node(at).form.name() {
             "bf16" | "f16" if tree.node(at).form.stores() => tree.node(at).form,

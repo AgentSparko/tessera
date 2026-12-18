@@ -7,8 +7,8 @@ mod ragged;
 mod summed_k;
 
 use coalesce::{
-    attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, leave_region, overlap_misfit,
-    scale_fits,
+    attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, gather_target, leave_region,
+    overlap_misfit, scale_fits,
 };
 use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
@@ -667,12 +667,10 @@ fn gather(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
         let id = NodeId(at as u32);
         at += 1;
         let node = out.node(id);
-        let returned = (out.entries.iter().flat_map(|e| &e.outputs)).any(|o| o.node == id);
-        let weight = node.args.get(1).copied();
-        let Some(weight) = weight.filter(|_| returned && node.op == Op::Matmul) else {
+        let Some(weight) = node.args.get(1).copied().filter(|_| node.op == Op::Matmul) else {
             continue;
         };
-        if !whole_weight(out, weight, 2) {
+        if !whole_weight(out, weight, 2) || gather_target(out, id).is_none() {
             continue;
         }
         let Some(readers) = gather_readers(out, weight) else {
@@ -691,12 +689,12 @@ fn gather(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
             leave_region(&mut tried, reader, false);
         }
         if adopt(out, tried, fit, 0, Some(whole)) {
-            at += 1;
+            at += readers.iter().filter(|&&r| r <= id).count();
         }
     }
 }
 
-/// Returned matmul readers if every reader of `weight` matches.
+/// Gather targets if every reader of `weight` matches.
 fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
     let w = &g.node(weight).op;
     let mut readers = Vec::new();
@@ -705,17 +703,16 @@ fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
             continue;
         }
         let id = NodeId(i as u32);
-        let returned = (g.entries.iter().flat_map(|e| &e.outputs)).any(|o| o.node == id);
-        let ok = returned
-            && n.op == Op::Matmul
+        let ok = n.op == Op::Matmul
             && n.args.len() >= 2
             && g.node(n.args[0]).op != *w
             && g.node(n.args[1]).op == *w;
         if !ok {
             return None;
         }
-        readers.push(id);
+        readers.push(gather_target(g, id)?);
     }
+    readers.sort_unstable();
     (!readers.is_empty()).then_some(readers)
 }
 

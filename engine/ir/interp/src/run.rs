@@ -374,7 +374,7 @@ fn all_reduce(num: &Numerics, parts: &[Tensor]) -> Result<Tensor, Error> {
         };
         sum = Some(match sum {
             None => p,
-            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p))?,
+            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p), (0, 0))?,
         });
     }
     sum.ok_or_else(|| Error::Mismatch("a sum over no ranks".into()))
@@ -515,12 +515,12 @@ fn run_on(
         }
         shares.push(own);
     }
-    let ctx = |r: usize, first: usize| Context {
+    let ctx = |r: usize, share: (usize, usize)| Context {
         sizes: &sizes,
         entry,
         inputs,
         weights: &shares[r],
-        first,
+        share,
     };
     let picked = picked(g, &needed, e.outputs.iter().map(|o| o.node));
     let order = order(g, &needed, &picked);
@@ -716,10 +716,10 @@ fn run_on(
                                 qsa::qsa_rows_cached(q, a, ids, mr_full.as_ref(), c, bk)
                             })?
                         } else {
-                            ctx(r, first).eval(&num, &n.op, &args)?
+                            ctx(r, (first, whole_col)).eval(&num, &n.op, &args)?
                         }
                     } else {
-                        ctx(r, first).eval(&num, &n.op, &args)?
+                        ctx(r, (first, whole_col)).eval(&num, &n.op, &args)?
                     }
                 }
                 Op::Select(Select::TopK { .. }) => {
@@ -731,9 +731,9 @@ fn run_on(
                 }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");
-                    ctx(r, 0).stages(&num, &row.0[..at], &args)?
+                    ctx(r, (first, whole_col)).stages(&num, &row.0[..at], &args)?
                 }
-                op => ctx(r, first).eval(&num, op, &args)?,
+                op => ctx(r, (first, whole_col)).eval(&num, op, &args)?,
             });
         }
         if let Op::Row(row) = &n.op
@@ -749,7 +749,7 @@ fn run_on(
             let rest = &row.0[at + 1..];
             // Stages past the sum are operand-free.
             outs = (0..ranks)
-                .map(|r| ctx(r, 0).stages(&num, rest, &[&sums[r]]))
+                .map(|r| ctx(r, (0, 0)).stages(&num, rest, &[&sums[r]]))
                 .collect::<Result<_, _>>()?;
         }
         for (r, out) in outs.into_iter().enumerate() {
@@ -793,9 +793,9 @@ fn split_range(
     parts: &Parts,
     r: usize,
 ) -> Result<(usize, usize), Error> {
-    if matches!(n.op, Op::Select(Select::TopK { .. } | Select::Take))
-        && let Some(x) = n.args.first().map(|a| g.node(*a))
-    {
+    let has_share = matches!(&n.op, Op::Select(Select::TopK { .. } | Select::Take))
+        || matches!(&n.op, Op::Row(r) if r.0.contains(&Stage::Allow));
+    if has_share && let Some(x) = n.args.first().map(|a| g.node(*a)) {
         let last = x.ty.rank().saturating_sub(1) as u32;
         let whole = *sizes.shape(&x.ty.shape)?.last().unwrap_or(&0);
         if let Placement::Split { axis, groups } = x.ty.placement
@@ -890,8 +890,8 @@ struct Context<'a> {
     entry: usize,
     inputs: &'a [Tensor],
     weights: &'a [Cow<'a, Tensor>],
-    /// This rank's first row of a routed table.
-    first: usize,
+    /// This rank's `(first, whole)` share on a split axis.
+    share: (usize, usize),
 }
 
 impl Context<'_> {
@@ -952,8 +952,8 @@ impl Context<'_> {
             }
             Op::Mask(mask) => cpu::masked(*mask, args[0]),
             Op::Row(row) => self.stages(num, &row.0, args),
-            Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.first),
-            Op::Select(Select::Take) => cpu::take(args[0], args[1], self.first),
+            Op::Select(Select::Gather) => cpu::gather(args[0], args[1], self.share.0),
+            Op::Select(Select::Take) => cpu::take(args[0], args[1], self.share.0),
             Op::Select(Select::TopK { k }) => {
                 let width = args[0].rows().1;
                 cpu::top_k(args[0], self.sizes.expr(k)?, 0, width)
@@ -975,7 +975,7 @@ impl Context<'_> {
         let mut rest = args[1..].iter();
         for s in stages {
             let operand = (s.operands() == 1).then(|| *rest.next().expect("verified"));
-            x = cpu::stage(num, s, &x, operand)?;
+            x = cpu::stage(num, s, &x, operand, self.share)?;
         }
         Ok(x)
     }

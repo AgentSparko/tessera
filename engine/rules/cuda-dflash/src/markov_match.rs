@@ -335,6 +335,30 @@ fn build_argmax(
     })
 }
 
+/// Strips an out-of-range `-inf` pad around `Take(x, idx)`.
+fn unpad_val(tree: &Tree, t: T, idx_f: T) -> (T, Option<(T, f32)>) {
+    let n = tree.node(t);
+    let (Term::Stage(Stage::Add), [raw, p]) = (&n.term, &n.args[..]) else {
+        return (t, None);
+    };
+    let mut p = *p;
+    for s in [Stage::Scale(1e10), Stage::Scale(-1e30), Stage::Max(0.0)] {
+        if tree.root(p) || !matches!(&tree.node(p).term, Term::Stage(st) if *st == s) {
+            return (t, None);
+        }
+        p = tree.node(p).args[0];
+    }
+    if !tree.root(p)
+        && !tree.root(*raw)
+        && let Term::Stage(Stage::Shift(b)) = tree.node(p).term
+        && tree.node(p).args == [idx_f]
+    {
+        (*raw, Some((p, b)))
+    } else {
+        (t, None)
+    }
+}
+
 /// Matches `shard_topk_from` pre-`AllGather` `[val, global_idx_f]` pair.
 pub(crate) fn match_argmax_pair(
     tree: &Tree,
@@ -355,13 +379,35 @@ pub(crate) fn match_argmax_pair(
     }
     let rows = n.shape[0];
     let v_t = peel_reshapes(tree, n.args[0]);
-    let i_t = peel_reshapes(tree, n.args[1]);
-    if tree.root(v_t) || tree.root(i_t) {
+    let (mut idx_user, mut i_t) = (at, n.args[1]);
+    while matches!(tree.node(i_t).term, Term::Op(Op::View(View::Reshape(_)))) {
+        if tree.root(i_t) {
+            return None;
+        }
+        idx_user = i_t;
+        i_t = tree.node(i_t).args[0];
+    }
+    if tree.root(v_t) {
         return None;
     }
+    let out_bf16 = form_bf16(tree.node(v_t).form)?;
+    let (v_t, pad) = unpad_val(tree, v_t, i_t);
+    let bias = match pad {
+        None => (!tree.root(i_t)).then_some(None)?,
+        Some((shift_t, b)) => {
+            let users = tree.users(i_t);
+            let is_out = tree.outputs.iter().any(|(o, _)| *o == i_t);
+            let only_pair = !is_out
+                && users.len() == 2
+                && users.contains(&shift_t)
+                && users.contains(&idx_user);
+            only_pair.then_some(Some(b))?
+        }
+    };
     let v_n = tree.node(v_t);
     let i_n = tree.node(i_t);
     if v_n.term != Term::Op(Op::Select(Select::Take))
+        || form_bf16(v_n.form) != Some(out_bf16)
         || i_n.term != Term::Op(Op::Cast(DType::F32))
         || i_n.form.name() != "f32"
     {
@@ -384,10 +430,14 @@ pub(crate) fn match_argmax_pair(
     else {
         return None;
     };
-    if tx != x || trows != rows || tree.row_share(x).0 != first {
+    if tx != x
+        || trows != rows
+        || tree.row_share(x).0 != first
+        || bias.is_some_and(|b| b != -((whole.saturating_sub(1)) as f32))
+    {
         return None;
     }
-    let flags = pack_flags(&[form_bf16(tree.node(x).form)?, form_bf16(v_n.form)?]);
+    let flags = pack_flags(&[form_bf16(tree.node(x).form)?, out_bf16]);
     build_argmax(tree, x, (rows, width, first, whole), flags, true, cfg, tune)
 }
 

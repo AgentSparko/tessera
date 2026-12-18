@@ -520,6 +520,24 @@ pub(super) fn leave_region(g: &mut Graph, id: NodeId, named_only: bool) {
     }
 }
 
+/// Gather target: returned matmul or sole `Allow` user.
+pub(super) fn gather_target(g: &Graph, id: NodeId) -> Option<NodeId> {
+    let ret = |n| {
+        g.entries
+            .iter()
+            .flat_map(|e| &e.outputs)
+            .any(|o| o.node == n)
+    };
+    if ret(id) {
+        return Some(id);
+    }
+    let mut users = (id.0 as usize + 1..g.nodes.len()).filter(|&j| g.nodes[j].args.contains(&id));
+    let only = NodeId(users.next().filter(|_| users.next().is_none())? as u32);
+    let n = g.node(only);
+    let ok = matches!(&n.op, Op::Row(r) if r.0 == [Stage::Allow]) && n.args[0] == id && ret(only);
+    ok.then_some(only)
+}
+
 /// Replaces full-vocab `TopK(1)(AllGather(Split(1)))` with per-rank argmax gather.
 pub(super) fn shard_argmax(out: &mut Graph, fit: &Fit) {
     let mut start = 0usize;
@@ -538,43 +556,40 @@ fn shard_argmax_from(out: &mut Graph, fit: &Fit, start: usize) -> Option<usize> 
     }
     let gather_op = Op::Row(Row(vec![Stage::AllGather]));
     let val = |d: &DimExpr| d.value(&out.dims, &|_| None);
-    let (local_id, cands_id, n_expr) =
-        out.nodes
+    let mut found = None;
+    for (i, n) in out.nodes.iter().enumerate().skip(start) {
+        let (Op::Select(Select::TopK { k }), [gather_id]) = (&n.op, &n.args[..]) else {
+            continue;
+        };
+        let gnode = out.node(*gather_id);
+        let Some(local_id) = (gnode.op == gather_op).then(|| gnode.args[0]) else {
+            continue;
+        };
+        let lnode = out.node(local_id);
+        let (Placement::Split { axis: 1, groups }, 2) = (lnode.ty.placement, lnode.ty.rank())
+        else {
+            continue;
+        };
+        let cands_id = NodeId(i as u32);
+        let (Some(vocab), Some(1)) = (val(&lnode.ty.shape.0[1]), val(k)) else {
+            continue;
+        };
+        let in_reg = out
+            .regions
             .iter()
-            .enumerate()
-            .skip(start)
-            .find_map(|(i, n)| {
-                let (Op::Select(Select::TopK { k }), [gather_id]) = (&n.op, &n.args[..]) else {
-                    return None;
-                };
-                let gnode = out.node(*gather_id);
-                let local_id = (gnode.op == gather_op).then(|| gnode.args[0])?;
-                let lnode = out.node(local_id);
-                let (Placement::Split { axis: 1, groups }, 2) =
-                    (lnode.ty.placement, lnode.ty.rank())
-                else {
-                    return None;
-                };
-                let cands_id = NodeId(i as u32);
-                let (Some(vocab), Some(1)) = (val(&lnode.ty.shape.0[1]), val(k)) else {
-                    return None;
-                };
-                let in_reg = out
-                    .regions
-                    .iter()
-                    .any(|r| r.start <= cands_id && r.end > cands_id);
-                let bad_split = fit
-                    .parts
-                    .split_counts(vocab as usize, groups)
-                    .is_none_or(|c| c.contains(&0));
-                let takes = out
-                    .nodes
-                    .iter()
-                    .any(|u| u.op == Op::Select(Select::Take) && u.args == [*gather_id, cands_id]);
-                (vocab <= (1u64 << 24) && !in_reg && !bad_split && !takes)
-                    .then(|| (local_id, cands_id, lnode.ty.shape.0[0].clone()))
-            })?;
-    let (mut tried, pos, mut built) = (out.clone(), cands_id.0 as usize, Vec::with_capacity(15));
+            .any(|r| r.start <= cands_id && r.end > cands_id);
+        let bad = fit
+            .parts
+            .split_counts(vocab as usize, groups)
+            .is_none_or(|c| c.contains(&0));
+        let take = |u: &Node| u.op == Op::Select(Select::Take) && u.args == [*gather_id, cands_id];
+        if vocab <= (1u64 << 24) && !in_reg && !bad && !out.nodes.iter().any(take) {
+            found = Some((local_id, cands_id, lnode.ty.shape.0[0].clone(), vocab));
+            break;
+        }
+    }
+    let (local_id, cands_id, n_expr, vocab) = found?;
+    let (mut tried, pos, mut built) = (out.clone(), cands_id.0 as usize, Vec::with_capacity(17));
     let dummy = TensorType::new(Vec::<DimExpr>::new(), DType::F32);
     let mut push = |op: Op, args: Vec<NodeId>, reduces: bool| -> NodeId {
         let id = NodeId((pos + built.len()) as u32);
@@ -599,8 +614,19 @@ fn shard_argmax_from(out: &mut Graph, fit: &Fit, start: usize) -> Option<usize> 
     let pair_in = Shape(vec![n_expr.clone(), rk.clone(), DimExpr::Const(1)]);
     let flat = Shape(vec![n_expr, rk.clone()]);
     let local_idx = push(topk(rk), vec![local_id], false);
-    let local_val = push(Op::Select(Select::Take), vec![local_id, local_idx], false);
+    let raw_val = push(Op::Select(Select::Take), vec![local_id, local_idx], false);
     let local_idx_f = push(Op::Cast(DType::F32), vec![local_idx], false);
+    let pad = {
+        use Stage::*;
+        vec![
+            Shift(-((vocab - 1) as f32)),
+            Max(0.0),
+            Scale(-1e30),
+            Scale(1e10),
+        ]
+    };
+    let mask = push(Op::Row(Row(pad)), vec![local_idx_f], false);
+    let local_val = push(Op::Row(Row(vec![Stage::Add])), vec![raw_val, mask], false);
     let val_3 = push(rs(pair_in.clone()), vec![local_val], false);
     let idx_3 = push(rs(pair_in), vec![local_idx_f], false);
     let both_3 = push(Op::View(View::Concat), vec![val_3, idx_3], false);

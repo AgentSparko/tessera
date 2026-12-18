@@ -623,8 +623,8 @@ fn keeps_zero_pure(s: &Stage) -> bool {
 fn whole(p: Placement, last: u32, s: &Stage) -> Result<(), TypeError> {
     let ok = match p {
         Placement::Replicated => true,
-        Placement::Split { axis, .. }
-        | Placement::Owned { axis }
+        Placement::Split { axis, .. } => axis < last || matches!(s, Stage::Allow),
+        Placement::Owned { axis }
         | Placement::Group {
             axis,
             outer: Outer::Replicated,

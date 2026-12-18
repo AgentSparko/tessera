@@ -7,6 +7,7 @@ pub mod d2d;
 pub mod drift;
 mod drive;
 pub mod guided;
+pub mod guided_head;
 mod gumbel;
 mod helpers;
 pub mod ple;

@@ -31,3 +31,9 @@ fn bounded_dflash_parity() {
     let run = tessera_speculate_cases::testing::guided::bounded_dflash_parity;
     run();
 }
+
+#[test]
+fn guided_head_ranks() {
+    tessera_speculate_cases::testing::guided_head::guided_head_ranks();
+    tessera_speculate_cases::testing::guided_head::guided_head_cuda();
+}

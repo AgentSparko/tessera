@@ -549,6 +549,7 @@ pub(crate) fn stage(
     s: &Stage,
     x: &Tensor,
     operand: Option<&Tensor>,
+    share: (usize, usize),
 ) -> Result<Tensor, Error> {
     let acc = Acc::new(n.accumulate)?;
     let mut out = x.floats()?.to_vec();
@@ -662,18 +663,19 @@ pub(crate) fn stage(
         }
         Stage::Allow => {
             let bits = operand()?.indices()?;
-            let words = width.div_ceil(32);
+            let (first, words) = (share.0, share.1.max(width).div_ceil(32));
             let stride = bits.len() / (out.len() / width).max(1);
             let n = stride.saturating_sub(words) / 3;
             for (row, mask) in out.chunks_mut(width).zip(bits.chunks(stride.max(1))) {
                 for (i, v) in row.iter_mut().enumerate() {
-                    if mask[i / 32] >> (i % 32) & 1 == 0 {
+                    if mask[(first + i) / 32] >> ((first + i) % 32) & 1 == 0 {
                         *v = f32::NEG_INFINITY;
                     }
                 }
                 let packed = &mask[words..];
                 for j in 0..n {
-                    let Some(v) = row.get_mut(packed[j]) else {
+                    let Some(v) = packed[j].checked_sub(first).and_then(|at| row.get_mut(at))
+                    else {
                         continue;
                     };
                     let bits = |at: usize| f32::from_bits(packed[at] as u32);
