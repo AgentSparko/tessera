@@ -81,13 +81,7 @@ impl Config {
     }
 }
 
-pub struct Resnet {
-    pub norm1: Norm,
-    pub conv1: Affine,
-    pub norm2: Norm,
-    pub conv2: Affine,
-    pub shortcut: Option<Affine>,
-}
+pub type Resnet = crate::vae::Resnet<Norm>;
 
 /// One block of residuals, then the upsampling step.
 pub struct Up {
@@ -161,13 +155,8 @@ pub fn declare(m: &Model, c: &Config) -> Decoder {
 }
 
 impl Resnet {
-    fn apply(&self, x: &Tensor, ids: &Tensor, [pixels, cin, cout]: [u64; 3]) -> Tensor {
-        let h = x.rms_norm(&self.norm1, EPS).act(Act::Silu);
-        let h = self.conv1.conv(&h, ids, [pixels, cin]);
-        let h = h.rms_norm(&self.norm2, EPS).act(Act::Silu);
-        let h = self.conv2.conv(&h, ids, [pixels, cout]);
-        let x = self.shortcut.as_ref().map_or(x.clone(), |s| s.apply(x));
-        x.add(&h)
+    fn apply(&self, x: &Tensor, ids: &Tensor, dims: [u64; 3]) -> Tensor {
+        self.apply_with(x, ids, dims, |n, t, _| t.rms_norm(n, EPS))
     }
 }
 

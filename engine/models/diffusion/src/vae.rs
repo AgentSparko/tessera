@@ -91,10 +91,10 @@ pub struct GroupNorm {
     pub bias: Vector,
 }
 
-pub struct Resnet {
-    pub norm1: GroupNorm,
+pub struct Resnet<N = GroupNorm> {
+    pub norm1: N,
     pub conv1: Affine,
-    pub norm2: GroupNorm,
+    pub norm2: N,
     pub conv2: Affine,
     pub shortcut: Option<Affine>,
 }
@@ -257,14 +257,26 @@ impl GroupNorm {
     }
 }
 
-impl Resnet {
-    fn apply(&self, x: &Tensor, ids: &Tensor, [pixels, cin, cout]: [u64; 3]) -> Tensor {
-        let h = self.norm1.apply(x, [pixels, cin]).act(Act::Silu);
+impl<N> Resnet<N> {
+    pub(crate) fn apply_with(
+        &self,
+        x: &Tensor,
+        ids: &Tensor,
+        [pixels, cin, cout]: [u64; 3],
+        norm: impl Fn(&N, &Tensor, [u64; 2]) -> Tensor,
+    ) -> Tensor {
+        let h = norm(&self.norm1, x, [pixels, cin]).act(Act::Silu);
         let h = self.conv1.conv(&h, ids, [pixels, cin]);
-        let h = self.norm2.apply(&h, [pixels, cout]).act(Act::Silu);
+        let h = norm(&self.norm2, &h, [pixels, cout]).act(Act::Silu);
         let h = self.conv2.conv(&h, ids, [pixels, cout]);
         let x = self.shortcut.as_ref().map_or(x.clone(), |s| s.apply(x));
         x.add(&h)
+    }
+}
+
+impl Resnet {
+    fn apply(&self, x: &Tensor, ids: &Tensor, dims: [u64; 3]) -> Tensor {
+        self.apply_with(x, ids, dims, GroupNorm::apply)
     }
 }
 
