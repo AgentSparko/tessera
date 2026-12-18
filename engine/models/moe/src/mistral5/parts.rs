@@ -199,22 +199,7 @@ impl MistralExperts for CodedExperts {
 }
 
 /// Latent-space routed MoE paired with a shared expert.
-#[derive(Weights)]
-pub struct LatentMoe<E: MistralExperts> {
-    #[shape(Hidden, Experts)]
-    pub router: Linear,
-    #[shape(Experts)]
-    pub router_bias: Vector,
-    #[shape(Hidden, ROUTED_HIDDEN)]
-    pub down_proj: Linear,
-    #[flatten]
-    pub experts: E,
-    #[shape(ROUTED_HIDDEN)]
-    pub routed_norm: Norm,
-    #[shape(ROUTED_HIDDEN, Hidden)]
-    pub up_proj: Linear,
-    pub shared: SharedMlp,
-}
+pub type LatentMoe<E> = crate::kimi_k31::MoeOf<E, SharedMlp>;
 
 impl<E: MistralExperts> LatentMoe<E> {
     pub(super) fn apply(&self, m: &Model, c: &Config, x_ffn: &Tensor, route_in: &Tensor) -> Tensor {

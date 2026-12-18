@@ -279,7 +279,7 @@ pub fn eval_situ(m: &Model, mlp: &Swiglu, h: &Tensor, beta: f32, linear_beta: f3
 
 /// Latent MoE with down/up projections, routed norm, shared experts.
 #[derive(Weights)]
-pub struct MoeOf<E: ExpertSet> {
+pub struct MoeOf<E: Weights, S: Weights = Swiglu> {
     #[shape(Hidden, Experts)]
     pub router: Linear,
     #[shape(Experts)]
@@ -294,7 +294,7 @@ pub struct MoeOf<E: ExpertSet> {
     #[shape(ROUTED_HIDDEN, Hidden)]
     pub up_proj: Linear,
     #[shape(Hidden, SHARED_FFN)]
-    pub shared: Swiglu,
+    pub shared: S,
 }
 
 pub type Moe = MoeOf<PlainExperts>;
