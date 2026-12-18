@@ -1,5 +1,9 @@
 //! Streaming decode GEMV for BF16, F32, MXFP8 and INT4 weights.
 
+mod relu2;
+#[cfg(test)]
+mod relu2_test;
+
 use crate::epi::{gemv_launch, gemv_load_for};
 use crate::{Backend, WARPS, cuda_rule, needs, rocm_rule, trip};
 use tessera_graph::{Act, Op, Order, Stage};
@@ -59,6 +63,10 @@ tessera_lower::knob_table! {
     kernel "rocm_gemv" as RocmGemvTune;
     waves_per_eu, knob 1..=16, unset;
 }
+
+const R4_ROWS: usize = 2;
+const R4_SMEM: usize = WARPS * size_of::<f32>();
+const R4_STEP: f64 = 2048.0;
 
 const GEMV: &str = include_str!("gemv.cu");
 const ROCM_GEMV: &str = include_str!("rocm.cu");
@@ -223,7 +231,7 @@ fn spec(k: &FastGemv) -> Spec {
         }
         (true, Bf16 | Bf16R4 | Bf16R2) => {
             let (entry, rows, smem) = match kind {
-                Bf16R4 => ("rocm_gemv_bf16_r4", 2, 8 * 4),
+                Bf16R4 => ("rocm_gemv_bf16_r4", R4_ROWS, R4_SMEM),
                 Bf16R2 => ("rocm_gemv_bf16_r2", 4, 0),
                 _ => ("rocm_gemv_bf16", 16, 0),
             };
@@ -411,14 +419,14 @@ fn gemv_load(k: &FastGemv, _: usize) -> Option<Load> {
     let step = match k.kind {
         GemvKind::Bf16 | GemvKind::Bf16R2 => 256.0,
         GemvKind::Bf16Narrow | GemvKind::Bf16Narrow4 => (k.warps * 256) as f64,
-        GemvKind::Bf16R4 => 2048.0,
+        GemvKind::Bf16R4 => R4_STEP,
         GemvKind::F32 => 128.0,
         GemvKind::F32Narrow => (k.warps * 128) as f64,
         GemvKind::Mxfp8 | GemvKind::Int4 | GemvKind::Q4_0 => 1024.0,
     };
     let spec = k.spec();
     let total_groups = match (k.rocm, k.kind) {
-        (true, GemvKind::Bf16R4) => k.n.div_ceil(2),
+        (true, GemvKind::Bf16R4) => k.n.div_ceil(R4_ROWS),
         (true, GemvKind::Bf16R2) => k.n.div_ceil(4),
         _ => spec.groups,
     };
@@ -535,6 +543,22 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
     Some(Ok((kind, x, x_bf16, rms_eps)))
 }
 
+fn rocm_bf16_kind(tune: &RocmBf16Tune<'_>, n: usize, k: usize) -> GemvKind {
+    if k >= tune.coop_min_k() {
+        if n <= tune.narrow_max_n() {
+            GemvKind::Bf16Narrow
+        } else if n <= tune.narrow4_max_n() {
+            GemvKind::Bf16Narrow4
+        } else {
+            GemvKind::Bf16R4
+        }
+    } else if k >= 256 {
+        GemvKind::Bf16R2
+    } else {
+        GemvKind::Bf16
+    }
+}
+
 /// The RDNA 3/3.5 kind, or why none fits.
 fn rocm_kind(
     tree: &Tree,
@@ -558,17 +582,8 @@ fn rocm_kind(
         return None;
     }
     let tune = RocmBf16Tune::at(&tree.knobs, crate::plan_target(tree, 1));
-    let coop_min_k = tune.coop_min_k();
     let kind = match w_form {
-        "bf16" if k.is_multiple_of(8) && n <= tune.narrow_max_n() && k >= coop_min_k => {
-            GemvKind::Bf16Narrow
-        }
-        "bf16" if k.is_multiple_of(8) && n <= tune.narrow4_max_n() && k >= coop_min_k => {
-            GemvKind::Bf16Narrow4
-        }
-        "bf16" if k.is_multiple_of(8) && k >= coop_min_k => GemvKind::Bf16R4,
-        "bf16" if k.is_multiple_of(8) && k >= 256 => GemvKind::Bf16R2,
-        "bf16" if k.is_multiple_of(8) => GemvKind::Bf16,
+        "bf16" if k.is_multiple_of(8) => rocm_bf16_kind(&tune, n, k),
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
         "f32" if k.is_multiple_of(4) && n <= 128 && k >= 256 => GemvKind::F32Narrow,
         "f32" if k.is_multiple_of(4) => GemvKind::F32,
