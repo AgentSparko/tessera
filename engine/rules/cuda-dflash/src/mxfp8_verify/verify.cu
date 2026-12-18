@@ -27,6 +27,9 @@
 #ifndef MV_ONE_CHUNK
 #define MV_ONE_CHUNK 0
 #endif
+#ifndef MV_SHORT_K
+#define MV_SHORT_K 0
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -116,6 +119,11 @@ template <u32 M_PAD, bool ONE_CH>
 union alignas(16) MvSmem {
 #if MV_K512
     u32 sw[ONE_CH ? 1 : 2][16][140];
+#elif MV_SHORT_K
+    struct {
+        u32 sw[16][156];
+        u8 w_ph[16];
+    } s;
 #else
     struct {
         u32 sw[2][16][140];
@@ -146,46 +154,64 @@ TESSERA_FN void mv_load_w(const u8* __restrict__ w, u32 n0, u32 r_base, u32 n, u
         }
     }
 #else
+#if MV_SHORT_K
+    (void)nblk; (void)ch; (void)nchunks;
+    u32 bytes = u32(row_bytes);
+    u64 l16 = u64(lane) << 4u;
+#define MV_TAIL_LANES 28u
+#define MV_ROW_BASE(GR) (u64(GR) * u64(bytes))
+#define MV_FAST (n - n0 > 15u && u64(n - n0 - 15u) * u64(bytes) >= 624ull)
+#else
     u32 b0 = ch << 4u, nb = min(16u, nblk - b0), bytes = nb * 33u;
     u64 b_off = u64(b0) * 33ull, l16 = u64(lane) << 4u;
-    if (ch + 1u < nchunks && n0 + 16u <= n) {
-        if (lane < 4u) ph_out = u8((u64(n0 + r_base + lane) * row_bytes + b_off) & 15ull);
+#define MV_TAIL_LANES 8u
+#define MV_ROW_BASE(GR) (u64(GR) * row_bytes + b_off)
+#define MV_FAST (ch + 1u < nchunks && n0 + 16u <= n)
+#endif
+    if (MV_FAST) {
+        if (lane < 4u) ph_out = u8(MV_ROW_BASE(n0 + r_base + lane) & 15ull);
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) {
-            u64 base = u64(n0 + r_base + r) * row_bytes + b_off;
+            u64 base = MV_ROW_BASE(n0 + r_base + r);
             cur[r] = mv_ld_evict4(w + (base & ~15ull) + l16, pol);
         }
-        if (lane < 8u) {
-            u64 base = u64(n0 + r_base + (lane & 3u)) * row_bytes + b_off;
-            u32 tc = 32u + (lane >> 2u);
-            cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(tc) << 4u), pol);
+        if (lane < MV_TAIL_LANES) {
+            u64 base = MV_ROW_BASE(n0 + r_base + (lane & 3u));
+            cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(32u + (lane >> 2u)) << 4u), pol);
         }
     } else {
         if (lane < 4u) {
             u32 gr = n0 + r_base + lane;
-            ph_out = (gr < n) ? u8((u64(gr) * row_bytes + b_off) & 15ull) : 0u;
+            ph_out = (gr < n) ? u8(MV_ROW_BASE(gr) & 15ull) : 0u;
         }
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) {
             u32 gr = n0 + r_base + r; uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (gr < n) {
-                u64 base = u64(gr) * row_bytes + b_off;
+                u64 base = MV_ROW_BASE(gr);
                 if (lane < ((u32(base & 15ull) + bytes + 15u) >> 4u))
                     v = mv_safe_evict4(w, (base & ~15ull) + l16, w_total, pol);
             }
             cur[r] = v;
         }
         uint4 tv = make_uint4(0u, 0u, 0u, 0u);
-        if (lane < 8u) {
+        if (lane < MV_TAIL_LANES) {
             u32 gr = n0 + r_base + (lane & 3u), tc = 32u + (lane >> 2u);
             if (gr < n) {
-                u64 base = u64(gr) * row_bytes + b_off;
+                u64 base = MV_ROW_BASE(gr);
                 if (tc < ((u32(base & 15ull) + bytes + 15u) >> 4u))
+#if MV_SHORT_K
+                    tv = mv_safe_evict4(w, (base & ~15ull) + (u64(tc) << 4u), w_total, pol);
+#else
                     tv = mv_safe_tail4(w, (base & ~15ull) + (u64(tc) << 4u), w_total);
+#endif
             }
         }
         cur[4] = tv;
     }
+#undef MV_FAST
+#undef MV_ROW_BASE
+#undef MV_TAIL_LANES
 #endif
 }
 #if MV_K512
@@ -382,6 +408,24 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     uint4 cur[5]; u8 cur_ph = 0u;
+#if !MV_K512 && MV_SHORT_K
+    (void)ch0; (void)ch1; (void)p;
+    if (!MV_EARLY) TESSERA_PDL();
+    mv_load_w(w, n0, r_base, n, nblk, row_bytes, u64(n) * row_bytes, 0u, nchunks, lane, pol, cur, cur_ph);
+    if (MV_EARLY) TESSERA_PDL();
+    if (lane < 4u) sm.s.w_ph[r_base + lane] = cur_ph;
+#pragma unroll
+    for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.s.sw[r_base + r][lane << 2u]) = cur[r];
+    if (lane < 28u) *reinterpret_cast<uint4*>(&sm.s.sw[r_base + (lane & 3u)][(32u + (lane >> 2u)) << 2u]) = cur[4];
+    prim::block_sync();
+    const u32 *sw0 = sm.s.sw[g], *sw1 = sm.s.sw[g + 8u];
+    u32 ph0 = u32(sm.s.w_ph[g]), ph1 = u32(sm.s.w_ph[g + 8u]);
+    mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nblk, x, x_row, m, k, 0u, g, t, acc);
+    mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nblk, x, x_row, m, k, 0u, g, t, acc);
+    mv_mma_blk<NT, 2u>(sw0, sw1, warp, ph0, ph1, nblk, x, x_row, m, k, 0u, g, t, acc);
+    mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nblk, x, x_row, m, k, 0u, g, t, acc);
+    mv_mma_blk<NT, 4u>(sw0, sw1, warp, ph0, ph1, nblk, x, x_row, m, k, 0u, g, t, acc);
+#else
     if constexpr (ONE_CH) {
 #if MV_K512
         if (!MV_EARLY) TESSERA_PDL();
@@ -460,6 +504,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
     }
     }
+#endif
     prim::block_sync();
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {

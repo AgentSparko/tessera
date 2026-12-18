@@ -137,6 +137,12 @@ fn verify_wins() {
         assert_eq!(meta(&lo(3584, 7168, m, true, 0, &d120)).0, es[base]);
     }
     assert_eq!(meta(&lo(1280, 5120, 12, true, 0, &d121)).0, es[1]);
+    let mut ds = d121.clone();
+    let sk = |d: &Device, n, k, e| meta(&lo(n, k, 6, true, e, d)).1.contains("MV_SHORT_K 1");
+    assert!(!sk(&d120, 5120, 576, 0) && sk(&ds, 5120, 576, 2) && sk(&ds, 64, 32, 0));
+    assert!(!sk(&ds, 5120, 2048, 0) && !sk(&ds, 512, 5120, 0));
+    ps(&mut ds, "cuda_mxfp8_verify:short_k=0");
+    assert!(!sk(&ds, 5120, 576, 0));
 }
 
 #[test]
@@ -154,9 +160,17 @@ fn verify_parity() {
     let (mx8, mut rng) = (named("mxfp8").unwrap(), Noise(0x5B08_F816));
     let p = Pins::default().pin("w", mx8).activations(BF16_FORM);
     let dev = d0.pinned(p.outputs(BF16_FORM)).with_compute(Compute::Bf16);
-    let a = [(5, 3584, 7168, 0), (6, 7168, 576, 0)];
-    let b = [(16, 1535, 7168, 2), (5, 128, 6144, 0)];
-    for (m, n, k, e) in [a, b].concat() {
+    let a = [
+        (5, 3584, 7168, 0, 0),
+        (6, 7168, 576, 0, 0),
+        (16, 1535, 7168, 2, 0),
+    ];
+    let b = [
+        (5, 128, 6144, 0, 0),
+        (6, 5120, 576, 2, 1),
+        (12, 5120, 576, 0, 1),
+    ];
+    for (m, n, k, e, sk) in [a.as_slice(), &b, &[(6, 65, 576, 0, 1), (5, 17, 32, 0, 1)]].concat() {
         let mut t = |r: u64, c: u64, f: &dyn Load| {
             let v: Vec<f32> = (0..(r * c) as usize).map(|_| rng.draw() * 0.5).collect();
             let sh = vec![r as usize, c as usize];
@@ -168,20 +182,25 @@ fn verify_parity() {
         let res = run(&graph(None, n, k, false, e), &ws, 0, &ri[..ni]).unwrap();
         let vs: Vec<_> = gi[..ni].iter().map(Tensor::view).collect();
         let want = res[0].view().to_f32().unwrap();
-        let evs: &[Option<u32>] = if e == 0 {
-            &[None, Some(2), Some(3)]
-        } else {
-            &[None]
+        let evs: &[Option<u32>] = match (sk, e) {
+            (1, _) => &[Some(3)],
+            (0, 0) => &[None, Some(2), Some(3)],
+            _ => &[None],
         };
+        let rule = "cuda_mxfp8_verify";
         for &ev in evs {
-            let mut d = dev.clone();
+            let mut d = if sk == 1 {
+                dev.clone().favoring(rule)
+            } else {
+                dev.clone()
+            };
+            let kp = |d: &mut Device, s: &str| d.knobs.parse(s).unwrap();
+            kp(&mut d, &format!("{rule}:short_k={sk}"));
             if let Some(v) = ev {
-                d.knobs
-                    .parse(&format!("cuda_mxfp8_verify:evict={v}"))
-                    .unwrap();
+                kp(&mut d, &format!("{rule}:evict={v}"));
             }
             let pl = lo(n, k, m, true, e, &d);
-            assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify");
+            assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify", "{m}x{n}x{k}");
             let mut rt = open(pl, &set).unwrap();
             rt.load(0, ws[0].view()).unwrap();
             let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();

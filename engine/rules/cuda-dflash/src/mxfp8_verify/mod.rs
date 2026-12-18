@@ -36,6 +36,8 @@ tessera_device::device_module!(
 tessera_kernel_registry::knob_table! {
     kernel "cuda_mxfp8_verify" as VerifyTune;
     evict, knob 0..=3, unset;
+    short_k = 0, knob 0..=1;
+    short_k = 1, chip "sm_121";
     splits, knob 1..=16, unset;
     min_groups = 128, knob 1..=2048;
     min_groups = 192, chip "sm_120";
@@ -66,6 +68,10 @@ pub(super) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
 
 pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
     ks > 1 && k.is_multiple_of(512) && ks == k / 512
+}
+
+pub(super) fn short_k_ok(k: usize, ks: usize) -> bool {
+    ks == 1 && !k.is_multiple_of(512) && k <= 576
 }
 
 pub(super) fn smem_bytes(k: usize, ks: usize) -> usize {
@@ -140,7 +146,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     emits = x_accepts(self.bf16[1], form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, smem_bytes(self.dims[2], self.ks), THREADS)
+        ..needs(Backend::Cuda, ver_smem(self), THREADS)
     },
     order = Order::PerConfig,
     source = ver_source(self),
@@ -155,6 +161,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
             self.evict,
             self.min_blocks,
             self.early,
+            self.short_k,
         ),
     )),
     pdl,
@@ -170,6 +177,15 @@ struct CudaMxfp8Verify {
     evict: Option<u32>,
     min_blocks: Option<u32>,
     early: bool,
+    short_k: bool,
+}
+
+fn ver_smem(k: &CudaMxfp8Verify) -> usize {
+    if k.short_k {
+        16 * 156 * 4 + 16
+    } else {
+        smem_bytes(k.dims[2], k.ks)
+    }
 }
 
 pub(super) const BLK_DEFS: [&str; 4] = ["MV_M8_BLK", "MV_M16_BLK", "MV_SK_M8_BLK", "MV_SK_M16_BLK"];
@@ -209,6 +225,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (k.mid_bf16, "MV_MID_BF16"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (k.short_k, "MV_SHORT_K"),
         (k.early, "MV_EARLY"),
     ] {
         defs.extend(on.then_some((name, 1)));
@@ -311,7 +328,9 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         reads.push(sk_bytes);
         written += sk_bytes;
     }
-    mv_load(m, kk, k.ks, nb * k.ks, x_bf16, reads, written)
+    let mut load = mv_load(m, kk, k.ks, nb * k.ks, x_bf16, reads, written)?;
+    load.group_bytes = ver_smem(k) as f64;
+    Some(load)
 }
 
 pub(super) fn has_blocking_knobs(tree: &Tree, m: usize, n: usize, k: usize) -> bool {
@@ -457,6 +476,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
         early: tree.weighed(site.w_t),
+        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks),
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);
