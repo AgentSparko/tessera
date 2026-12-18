@@ -9,6 +9,7 @@ mod flash_mma512;
 mod gqa512;
 mod group_index;
 mod group_tree;
+mod indexer;
 mod norm_rope;
 mod split_q;
 mod stage;
@@ -16,17 +17,19 @@ mod stage;
 mod stage_test;
 mod tune;
 
+#[cfg(test)]
+use indexer::{check_indexer, check_rocm_indexer, rocm_indexer_source};
 pub use stage::{KeptSpan, io_forms, kept_stride, page_shift, parse_span};
 use stage::{StageHost, kept_context};
 pub use tune::wave_splits;
 
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
-use tessera_graph::{DType, Op, Order, Stage};
+use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
-    Tree, sites,
+    Tree,
 };
 
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
@@ -123,7 +126,7 @@ const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
 
-fn attend_entry(
+pub(crate) fn attend_entry(
     entry: &'static str,
     wide: bool,
     defs: impl IntoIterator<Item = (&'static str, usize)>,
@@ -722,217 +725,3 @@ cuda_rule!("fast_mla_attend", check = check_mla);
 cuda_rule!("fast_mla_attend_fallback", check = check_mla_fallback);
 cuda_rule!("fast_mla_attend_64", check = check_mla64);
 cuda_rule!("fast_gqa_attend", check = check_gqa);
-
-const IDX_SM_WORDS: usize = 4608;
-const IDX_SMEM: usize = IDX_SM_WORDS * 8 + 128 * 4;
-const IDX_QT_SMEM: usize = 2 * 64 * 128 * 2 + 256 * 4 * 4 + 112;
-const IDX_MAX_HEADS: usize = 128;
-
-fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Option<&'static str> {
-    match (kv, qt, fp8_q) {
-        ("fp8", false, true) if dim == 128 && heads <= 64 => Some("tessera_indexer_mx8"),
-        ("fp8", false, _) => Some("tessera_indexer_fp8"),
-        ("bf16", false, _) => Some("tessera_indexer_bf16"),
-        ("f32", false, _) => Some("tessera_indexer_f32"),
-        ("fp8", true, true) => Some("tessera_indexer_qt_mx8"),
-        ("fp8", true, false) => Some("tessera_indexer_qt_fp8"),
-        ("bf16", true, _) => Some("tessera_indexer_qt_bf16"),
-        ("f32", true, _) => Some("tessera_indexer_qt_f32"),
-        _ => None,
-    }
-}
-
-/// Tensor-Core Lightning Indexer over dense, ring, or paged keys.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "fast_indexer",
-    sizes = [self.idx.rows, self.idx.out_keys, self.idx.heads, self.idx.dim],
-    work = self.idx.work(),
-    accepts = idx_accepts,
-    emits = idx_emits,
-    needs = idx_needs(self),
-    order = Order::PerConfig,
-    source = {
-        let mb = if self.qt {
-            self.qt_min_blocks.map(|v| ("IDX_QT_MIN_BLOCKS", v as usize))
-        } else {
-            self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
-        };
-        let defs = mb.into_iter().chain(self.store_cs.then_some(("IDX_STORE_CS", 1)));
-        attend_entry(self.entry, false, io_defs(defs, self.idx.q_bf16, self.idx.y_bf16, self.idx.w_bf16))
-    },
-    launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.idx.rows, self.idx.out_keys, self.idx.keys, self.idx.context, self.idx.kept.name(), self.idx.heads), (self.idx.dim, self.masked, self.qt, self.idx.tile_keys, self.min_blocks, self.qt_min_blocks), (self.idx.k_form.name(), self.entry, self.idx.q_bf16, self.idx.y_bf16, self.store_cs))),
-    unproven,
-)]
-struct FastIndexer {
-    idx: tessera_attention::indexer::TiledIndexer,
-    masked: bool,
-    qt: bool,
-    min_blocks: Option<u32>,
-    qt_min_blocks: Option<u32>,
-    store_cs: bool,
-    entry: &'static str,
-}
-
-fn idx_accepts(k: &FastIndexer, input: usize, form: &dyn Stored) -> bool {
-    k.idx.accepts(input, form, |f| f.name() == "u32")
-}
-
-fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
-    k.idx.emits(form)
-}
-
-fn idx_needs(k: &FastIndexer) -> Needs {
-    Needs {
-        fp16_tile: true,
-        ..needs(
-            Backend::Cuda,
-            if k.qt { IDX_QT_SMEM } else { IDX_SMEM },
-            if k.qt { 256 } else { 128 },
-        )
-    }
-}
-
-fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
-    let group = if k.qt { 256 } else { 128 };
-    let trips = k.idx.tile_keys.div_ceil(if k.qt { 32 } else { 64 }) as f64
-        * k.idx.heads.div_ceil(16) as f64;
-    k.idx.load(k.qt, group, trips, 1024.0)
-}
-
-fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
-    let shape = k.idx.grid(k.qt, if k.qt { 256 } else { 128 });
-    let page_shift = page_shift(k.idx.kept);
-    let table = step
-        .kept_for(k.idx.kept, true)
-        .unwrap_or_else(|| step.read(3));
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        step.read(3),
-        step.read(4),
-        step.out(),
-        Arg::count(k.idx.rows),
-        Arg::count(k.idx.out_keys),
-        Arg::size(k.idx.keys),
-        Arg::count(k.idx.context),
-        Arg::count(k.idx.heads),
-        Arg::count(k.idx.dim),
-        Arg::count(usize::from(k.masked)),
-        Arg::count(k.idx.tile_keys),
-        table,
-        Arg::count(page_shift),
-    ];
-    vec![Launch { args, shape }]
-}
-
-/// Matches stepped ragged Lightning Indexer over keys.
-fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let node = tree.node(at);
-    let (masked_pos, cur) = match &node.term {
-        Term::Stage(Stage::Causal) => (Some(node.args[1]), node.args[0]),
-        Term::Op(Op::Matmul) => (None, at),
-        _ => return None,
-    };
-    let sites::Hits {
-        rows,
-        out_keys,
-        heads,
-        dim,
-        q,
-        by_head,
-        keys: k_append,
-        kept: ki,
-        slots,
-    } = tree.site(cur)?;
-    let (q_node, k_node) = (tree.node(q), tree.node(k_append));
-    let per_row = |t: T| tree.elements(t) == rows && tree.node(t).form.dtype() == DType::U32;
-    if tree.elements(at) != rows * out_keys || !per_row(slots) || !masked_pos.is_none_or(per_row) {
-        return None;
-    }
-    let (_, raw_ctx) = tree.kept_rows(ki)?;
-    require!(io tree, "output" at, "query" q, "head weight" by_head);
-    let x_bf16 = tree.node(q).form.name() == "bf16";
-    let y_bf16 = tree.node(at).form.name() == "bf16";
-    let o_bf16 = tree.node(by_head).form.name() == "bf16";
-    require!(!q_node.extents[0].runtime(), "query rows are runtime-sized");
-    let fits = matches!(heads, 4 | 8)
-        || ((16..=IDX_MAX_HEADS).contains(&heads) && heads.is_multiple_of(16));
-    require!(
-        fits,
-        "heads={heads} (requires 4, 8, or n*16, max {IDX_MAX_HEADS})"
-    );
-    let fits = dim >= 16 && dim.is_multiple_of(16);
-    require!(fits, "dim={dim} (requires a multiple of 16)");
-    let fits = heads.max(64) * (dim / 2 + 2) <= IDX_SM_WORDS;
-    require!(fits, "heads={heads}, dim={dim} exceed shared memory");
-    let kf = k_node.form.name();
-    let tune = tune::indexer(tree, rows);
-    let min_qt_rows = if kf == "bf16" {
-        tune.qt_bf16_min_rows()
-            .unwrap_or_else(|| tune.qt_min_rows())
-    } else {
-        tune.qt_min_rows()
-    };
-    let qt = rows >= min_qt_rows && heads == 32 && dim == 128;
-    let tile_keys = if let Some(v) = tune.tile_keys() {
-        v
-    } else if qt {
-        tune.qt_tile_keys(|| tune::indexer_qt_tile(rows, out_keys, tune))
-    } else if rows <= tune.small_rows() {
-        tune.small_tile_keys()
-    } else {
-        tune.large_tile_keys()
-    };
-    let align = if qt { 32 } else { 16 };
-    require!(
-        tile_keys >= align && tile_keys.is_multiple_of(align),
-        "tile_keys={tile_keys} (requires a multiple of {align})"
-    );
-    let fp8_q = tune.fp8_q() != 0;
-    let entry = idx_kv_entry(kf, qt, fp8_q, heads, dim);
-    require!(entry.is_some(), "key form {kf} (supports fp8, bf16, f32)");
-    let paged = kept_stride(tree.kept, raw_ctx);
-    let layout = tree.kept.name();
-    require!(
-        paged.is_some(),
-        "kv layout {layout} is neither dense, ring, nor paged"
-    );
-    let ((context, kept), entry) = (paged?, entry?);
-    let keys = k_node.extents[1];
-    let (masked, positions) = match masked_pos {
-        Some(pos) => (true, pos),
-        None => {
-            require!(!keys.runtime(), "runtime key count needs a causal mask");
-            (false, slots)
-        }
-    };
-    let kernel = FastIndexer {
-        idx: tessera_attention::indexer::TiledIndexer {
-            rows,
-            out_keys,
-            keys,
-            context,
-            kept,
-            heads,
-            dim,
-            tile_keys,
-            q_bf16: x_bf16,
-            w_bf16: o_bf16,
-            y_bf16,
-            k_form: k_node.form,
-        },
-        masked,
-        qt,
-        min_blocks: tune.min_blocks().map(|v| v as u32),
-        qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
-        store_cs: tune.store_cs() != 0,
-        entry,
-    };
-    let reads = [q, k_append, by_head, slots, positions];
-    Some(Ok(vec![Draft::new(kernel, reads, rows * out_keys)]))
-}
-
-cuda_rule!("fast_indexer", check = check_indexer);

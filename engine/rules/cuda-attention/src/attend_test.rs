@@ -1,8 +1,8 @@
 use super::*;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{
-    Act, Attend, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role, Select,
-    TensorType, View,
+    Act, Attend, DType, Dim, Entry, EntryKind, Graph, Mask, Node, NodeId, Op, Output, Port, Role,
+    Select, Stage, TensorType, View,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
 use tessera_lower::{Device, Pins, Tree, kept};
@@ -327,7 +327,11 @@ fn mla_fp8_opt() {
 }
 
 fn indexer_graph() -> Graph {
-    let mut g = base_graph(8, 32, 1, 128);
+    indexer_graph_for(32, 128)
+}
+
+fn indexer_graph_for(heads: u64, dim: u64) -> Graph {
+    let mut g = base_graph(8, heads, 1, dim);
     let kept_ty = f32_ty(&[Seqs, Context, HeadDim]);
     let ids = TensorType::new([Rows], DType::U32);
     let (hc, rc) = (f32_ty(&[Rows, Heads, Context]), f32_ty(&[Rows, Context]));
@@ -729,93 +733,206 @@ fn mla_wht128_fused() {
     chk(MLA_LATENT, 16, 1, true);
 }
 
-#[test]
-fn indexer_slot_group_parity() {
+type IdxCase<'a> = (&'a str, &'a [u32], &'a [u32], &'a str, f32);
+
+fn run_idx_parity(
+    target: (Backend, &str, &[&str]),
+    shape: (u64, u64),
+    pins: Pins,
+    warmup: &[u32],
+    cases: &[IdxCase<'_>],
+) {
     use tessera_attention as _;
-    use tessera_gpukit::backend::{Backend, picked};
+    use tessera_gpukit::backend::picked;
     use tessera_interp::{Store, Tensor, run_kept};
     use tessera_run::open;
-    let mut runs = tessera_run_device::testing::runs().into_iter();
-    let s = runs.find(|s| s.gpu() == Some(Backend::Cuda));
-    let Some(s) = s.filter(|_| picked() == Some(Backend::Cuda)) else {
-        return;
-    };
-    let (mut g, seqs, ctx) = (indexer_graph(), 4u64, 512u64);
-    let b = Dim::bounded;
-    (g.dims[0], g.dims[1], g.dims[2]) = (b(Seqs, seqs), b(Rows, 16), b(Context, ctx));
+    let ((backend, rule, knobs), (heads, ctx)) = (target, shape);
+    let s = tessera_run_device::testing::runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(backend))
+        .filter(|_| picked() == Some(backend));
+    let Some(s) = s else { return };
+    let (mut g, seqs, b) = (
+        indexer_graph_for(heads, 128),
+        warmup.len() as u64,
+        Dim::bounded,
+    );
+    (g.dims[0], g.dims[1], g.dims[2]) = (b(Seqs, seqs), b(Rows, 24), b(Context, ctx));
     let low = |r, d: &Device| {
         tessera_lower::lower(&g, 0, &[(Rows, r), (Seqs, seqs), (Context, ctx)], d).unwrap()
     };
     let plat = open(low(1, &Device::guess(&s)), &s).unwrap().platform();
-    if plat.fp16_tile().is_none() {
+    let d0 = Device::guess(&s).on(plat);
+    if (backend == Backend::Cuda && d0.platform.fp16_tile().is_none())
+        || (backend == Backend::Rocm
+            && (d0.platform.limits.lanes != 32 || d0.platform.tile().is_none()))
+    {
         return;
     }
+    let dev = knobs.iter().fold(d0.pinned(pins), |d, k| with_knob(d, k));
+    let (mut rng, mut store) = (tessera_testkit::Noise(4242 + heads), Store::default());
+    let mk = |n, sl: Vec<u32>, pos: Vec<u32>, r: &mut tessera_testkit::Noise| {
+        let mut f = |sh: &[usize], sc: f32| {
+            Tensor::f32(
+                sh.to_vec(),
+                (0..sh.iter().product()).map(|_| r.draw() * sc).collect(),
+            )
+        };
+        vec![
+            f(&[n, heads as usize, 128], 0.25),
+            f(&[n, 128], 0.25),
+            f(&[n, 1, heads as usize], 0.5),
+            Tensor::u32(vec![n], sl),
+            Tensor::u32(vec![n], pos),
+        ]
+    };
+    let mut run = open(low(8, &dev), &s).unwrap();
+    for (sl, &lim) in warmup.iter().enumerate() {
+        for b0 in (0..lim).step_by(8) {
+            let inp = mk(8, vec![sl as u32; 8], (b0..b0 + 8).collect(), &mut rng);
+            let _ = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
+            let v: Vec<_> = inp.iter().map(Tensor::view).collect();
+            let _ = run.run(&v).unwrap();
+        }
+    }
+    for &(tag, sl, pos, want, tol) in cases {
+        let plan = low(sl.len() as u64, &dev);
+        let st = plan.steps.iter().find(|x| x.rule == rule).unwrap();
+        assert!(st.kernel.source().entry().contains(want), "h={heads} {tag}");
+        run.replan(&plan).unwrap();
+        let inp = mk(sl.len(), sl.to_vec(), pos.to_vec(), &mut rng);
+        let w = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
+        let v: Vec<_> = inp.iter().map(Tensor::view).collect();
+        let g_out = run.run(&v).unwrap();
+        let (wv, gv) = (w[0].floats().unwrap(), g_out[0].floats().unwrap());
+        let (wc, mut max_abs, mut dot, mut n1, mut n2) =
+            (wv.len() / sl.len(), 0.0f32, 0.0f64, 0.0f64, 0.0f64);
+        for (r, &p) in pos.iter().enumerate() {
+            for j in 0..ctx as usize {
+                let gv0 = gv[r * ctx as usize + j];
+                if j > p as usize {
+                    assert_eq!(gv0, f32::NEG_INFINITY, "h={heads} {tag} r={r} j={j}");
+                } else {
+                    let refv = wv[r * wc + j];
+                    max_abs = max_abs.max((refv - gv0).abs());
+                    dot += f64::from(refv) * f64::from(gv0);
+                    n1 += f64::from(refv) * f64::from(refv);
+                    n2 += f64::from(gv0) * f64::from(gv0);
+                }
+            }
+        }
+        let cos = dot / (n1.sqrt() * n2.sqrt());
+        assert!(
+            max_abs <= tol && cos >= 0.999,
+            "h={heads} {tag} ({want}): max_abs={max_abs} cos={cos}"
+        );
+    }
+}
+
+#[test]
+fn indexer_slot_group_parity() {
     let s1: &[u32] = &[0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3];
     let p1: &[u32] = &[96, 97, 98, 48, 49, 50, 160, 161, 162, 32, 33, 34];
     let s2: &[u32] = &[0, 1, 0, 2, 1, 2, 0, 3];
     let p2: &[u32] = &[99, 51, 100, 163, 52, 164, 101, 35];
     let p3: &[u32] = &[165, 166, 167, 168, 169, 170, 171, 172];
-    let cases = [
-        ("c4_12", s1, p1),
-        ("inter_8", s2, p2),
-        ("same_8", &[2; 8][..], p3),
-    ];
-    let forms = [
+    for (kv, want, tol) in [
         (FP8_FORM, "tessera_indexer_qt_mx8", 0.35f32),
         (BF16_FORM, "tessera_indexer_qt_bf16", 0.08),
         (F32_FORM, "tessera_indexer_qt_f32", 0.08),
+    ] {
+        let pins = Pins::default().kept(kv).activations(BF16_FORM);
+        let cases = [
+            ("c4_12", s1, p1, want, tol),
+            ("inter_8", s2, p2, want, tol),
+            ("same_8", &[2; 8][..], p3, want, tol),
+        ];
+        run_idx_parity(
+            (
+                Backend::Cuda,
+                "fast_indexer",
+                &["fast_indexer:qt_tile_keys=64"],
+            ),
+            (32, 512),
+            pins,
+            &[96, 48, 160, 32],
+            &cases,
+        );
+    }
+}
+
+#[test]
+fn rocm_indexer_plan() {
+    use tessera_attention as _;
+    for tag in ["fp8", "bf16", "f32"] {
+        assert!(rocm_indexer_source().contains(&format!("ROCM_IDX_FMT_SUITE({tag},")));
+    }
+    let mk = |arch: &str, lanes: usize| {
+        let mut lim = tessera_lower::Limits::assumed();
+        (lim.lanes, lim.group_bytes, lim.group_threads, lim.compiler) = (lanes, 65536, 1024, true);
+        let mut p = tessera_lower::LowerPlatform::host(lim);
+        (p.name, p.backend, p.arch, p.units, p.bandwidth) =
+            (arch.into(), "rocm".into(), arch.into(), 40, 256e9);
+        p
+    };
+    let (p1151, p942) = (mk("gfx1151", 32), mk("gfx942", 64));
+    let (bf, fp, f3) = (BF16_FORM, FP8_FORM, F32_FORM);
+    let g4 = indexer_graph_for(4, 128);
+    let d1151 = kept_dev(bf).on(p1151.clone());
+    let t1 = ring_tree(&g4, &d1151, 1);
+    assert!(check_rocm_indexer(&t1, t1.outputs[0].0).unwrap().is_err());
+    for (h, r, kv, w) in [
+        (4u64, 1u64, bf, "row_bf16"),
+        (4, 16, bf, "qt4_bf16"),
+        (8, 8, fp, "qt8_fp8"),
+        (32, 4, f3, "qt32_f32"),
+        (64, 1, bf, "wide_bf16"),
+    ] {
+        let mut g = indexer_graph_for(h, 128);
+        g.dims[1] = Dim::bounded(Rows, r.max(8));
+        let dev = with_knob(kept_dev(kv).on(p1151.clone()), "rocm_indexer:min_rows=1");
+        let d = draft_out(&ring_tree(&g, &dev, r), check_rocm_indexer);
+        assert_eq!(d[0].kernel.source().entry(), format!("rocm_idx_{w}"));
+        assert!(d[0].kernel.needs().fits(&p1151) && !d[0].kernel.needs().fits(&p942));
+    }
+    let dev942 = kept_dev(bf).on(p942);
+    let plan = tessera_lower::lower(&g4, 0, &[(Rows, 4), (Seqs, 2), (Context, 512)], &dev942);
+    let steps = &plan.unwrap().steps;
+    assert!(steps.iter().all(|s| s.rule != "rocm_indexer"));
+    assert!(steps.iter().any(|s| s.rule == "indexer"));
+    let kdev = with_knob(d1151, "rocm_indexer:qt_waves_per_eu=4");
+    let dk = draft_out(&ring_tree(&g4, &kdev, 8), check_rocm_indexer);
+    let Source::Fixed { text, .. } = dk[0].kernel.source() else {
+        panic!()
+    };
+    assert!(text[Backend::Rocm].contains("#define ROCM_IDX_QT_WAVES 4"));
+}
+
+#[test]
+fn rocm_indexer_parity() {
+    let sl19: &[u32] = &[0, 0, 1, 0, 2, 1, 2, 0, 0, 1, 2, 2, 0, 1, 1, 2, 0, 2, 1];
+    let p19: &[u32] = &[
+        72, 73, 48, 74, 121, 49, 122, 75, 76, 50, 123, 124, 77, 51, 52, 125, 78, 126, 53,
     ];
-    for (kv, want, tol) in forms {
-        let mut pins = Pins::default().kept(kv);
-        pins.activations = BF16_FORM;
-        let d0 = Device::guess(&s).on(plat.clone()).pinned(pins);
-        let dev = with_knob(d0, "fast_indexer:qt_tile_keys=64");
-        let (mut rng, mut store) = (tessera_testkit::Noise(4242), Store::default());
-        let mk = |n, sl: Vec<u32>, pos: Vec<u32>, r: &mut tessera_testkit::Noise| {
-            let mut f = |sh: &[usize], sc: f32| {
-                let k = sh.iter().product();
-                Tensor::f32(sh.to_vec(), (0..k).map(|_| r.draw() * sc).collect())
-            };
-            vec![
-                f(&[n, 32, 128], 0.25),
-                f(&[n, 128], 0.25),
-                f(&[n, 1, 32], 0.5),
-                Tensor::u32(vec![n], sl),
-                Tensor::u32(vec![n], pos),
-            ]
-        };
-        let mut run = open(low(8, &dev), &s).unwrap();
-        for (sl, lim) in [96u32, 48, 160, 32].into_iter().enumerate() {
-            for b0 in (0..lim).step_by(8) {
-                let inp = mk(8, vec![sl as u32; 8], (b0..b0 + 8).collect(), &mut rng);
-                let _ = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
-                let v: Vec<_> = inp.iter().map(Tensor::view).collect();
-                let _ = run.run(&v).unwrap();
-            }
-        }
-        for &(tag, sl, pos) in &cases {
-            let (rows, plan) = (sl.len(), low(sl.len() as u64, &dev));
-            let mut it = plan.steps.iter();
-            let st = it.find(|x| x.rule == "fast_indexer").unwrap();
-            assert!(st.kernel.source().entry().contains(want), "{tag}");
-            run.replan(&plan).unwrap();
-            let inp = mk(rows, sl.to_vec(), pos.to_vec(), &mut rng);
-            let w = run_kept(&g, &[], &mut store, 0, &inp).unwrap();
-            let v: Vec<_> = inp.iter().map(Tensor::view).collect();
-            let g_out = run.run(&v).unwrap();
-            let (wv, gv) = (w[0].floats().unwrap(), g_out[0].floats().unwrap());
-            let (wc, mut diff) = (wv.len() / rows, 0.0f32);
-            for (r, &p) in pos.iter().enumerate() {
-                for j in 0..ctx as usize {
-                    let gv0 = gv[r * ctx as usize + j];
-                    if j > p as usize {
-                        assert_eq!(gv0, f32::NEG_INFINITY, "{tag} r={r} j={j}");
-                    } else {
-                        diff = diff.max((wv[r * wc + j] - gv0).abs());
-                    }
-                }
-            }
-            assert!(diff <= tol, "{tag} ({want}): diff={diff} > {tol}");
-        }
+    let (bf, fp, f3) = (BF16_FORM, FP8_FORM, F32_FORM);
+    let tgt = (
+        Backend::Rocm,
+        "rocm_indexer",
+        &["rocm_indexer:min_rows=1", "rocm_indexer:qt_tile_keys=64"][..],
+    );
+    for (h, io, kv, wd, wq, tol) in [
+        (4u64, bf, bf, "row_bf16", "qt4_bf16", 0.08f32),
+        (4, f3, fp, "row_fp8", "qt4_fp8", 0.35),
+        (8, bf, f3, "row_f32", "qt8_f32", 0.08),
+        (32, bf, fp, "wide_fp8", "qt32_fp8", 0.35),
+        (64, f3, bf, "wide_bf16", "wide_bf16", 0.08),
+    ] {
+        let pins = Pins::default().kept(kv).activations(io).outputs(io);
+        let (ed, eq) = (format!("rocm_idx_{wd}"), format!("rocm_idx_{wq}"));
+        let cases = [
+            ("dec1", &[2u32][..], &[120u32][..], ed.as_str(), tol),
+            ("qt19", sl19, p19, eq.as_str(), tol),
+        ];
+        run_idx_parity(tgt, (h, 384), pins, &[72, 48, 120], &cases);
     }
 }
