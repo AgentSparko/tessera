@@ -272,10 +272,9 @@ fn asked_lower(settings: &Settings) -> Option<tessera_gpukit::LowerPlatform> {
     asked(settings).map(Into::into)
 }
 
-tessera_lower::rule::scatter! {
-    #[scatter(tessera_lower::ASKERS)]
-    static ASK: tessera_lower::Ask = asked_lower;
-}
+tessera_registry::register!(
+    [tessera_lower::ASKERS]: Detect<tessera_lower::Ask>, "tessera-run" => asked_lower
+);
 
 struct Pin<D: GpuDevice>(&'static D);
 
