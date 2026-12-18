@@ -5,7 +5,7 @@ mod runner;
 #[cfg(test)]
 mod runner_test;
 
-pub use runner::{DiarError, DiarOutput, DiarStep, NemotronDiarRunner, NemotronDiarSession};
+pub use runner::{DiarError, DiarOutput, NemotronDiarRunner, NemotronDiarSession};
 pub use tessera_engine::nemotron_diar::DiarStreamMode;
 
 use offer::{DiarOffer, diar_rules};

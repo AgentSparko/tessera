@@ -4,7 +4,7 @@ use super::{Finish, Tokens};
 use crate::Error;
 use std::sync::Arc;
 pub use tessera_engine::codec::audio::{
-    Diarization, DiarizeRequest, SpeakerSegment, WordTimestamp,
+    DiarFrameChunk, Diarization, DiarizeRequest, SpeakerSegment, WordTimestamp,
 };
 
 /// Segments audio by speaker, with optional transcription.
@@ -162,9 +162,6 @@ pub trait AsrStream: Send {
         Vec::new()
     }
 }
-
-/// One streaming diarization probability chunk.
-pub type DiarFrameChunk = tessera_bundle::family::nemotron_diar::DiarStep;
 
 /// Stateful per-session streaming speaker diarizer.
 pub trait DiarStream: Send {

@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_bundle_core::{Overrides, pull};
+use tessera_engine::codec::audio::DiarFrameChunk;
 use tessera_engine::nemotron_asr_stream::mel::{MelExtractor, StreamMel};
 use tessera_engine::nemotron_diar::{DiarStreamMode, StandaloneConfig, StreamingModes, program};
 use tessera_engine::nemotron_transcribe::align::{DiarSpan, diarization_segments};
@@ -46,16 +47,6 @@ pub struct DiarOutput {
     pub num_speakers: usize,
     pub frame_sec: f64,
     pub segments: Vec<DiarSpan>,
-}
-
-/// One incremental chunk emitted by a streaming diarization session.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiarStep {
-    pub start_frame: usize,
-    pub frames: usize,
-    pub num_speakers: usize,
-    pub frame_ms: u32,
-    pub probs: Vec<f32>,
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -593,7 +584,7 @@ impl NemotronDiarSession {
         num_embeds: usize,
         valid_mels: usize,
         lookahead: usize,
-    ) -> Result<DiarStep, DiarError> {
+    ) -> Result<DiarFrameChunk, DiarError> {
         let enc = &self.cfg.diar.encoder;
         let (sub, h) = (enc.subsampling as usize, enc.hidden as usize);
         let ns = self.cfg.diar.num_speakers as usize;
@@ -640,7 +631,7 @@ impl NemotronDiarSession {
         let probs: Vec<f32> = logits[l0..l1].iter().map(|&x| sigmoid(x)).collect();
         let start_frame = self.emitted_frames;
         self.emitted_frames += out_mels;
-        Ok(DiarStep {
+        Ok(DiarFrameChunk {
             start_frame,
             frames: out_mels,
             num_speakers: ns,
@@ -650,7 +641,7 @@ impl NemotronDiarSession {
     }
 
     /// Feeds 16 kHz mono PCM and emits diarization chunks.
-    pub fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<DiarStep>, DiarError> {
+    pub fn push_pcm_16k(&mut self, pcm_16k: &[f32]) -> Result<Vec<DiarFrameChunk>, DiarError> {
         let new_mels = self.stream_mel.push(&self.mel_ext, pcm_16k);
         self.mel_queue.extend_from_slice(&new_mels);
         self.project_ready();
@@ -668,7 +659,7 @@ impl NemotronDiarSession {
     }
 
     /// Flushes remaining buffered audio with zero look-ahead.
-    pub fn flush(&mut self) -> Result<Vec<DiarStep>, DiarError> {
+    pub fn flush(&mut self) -> Result<Vec<DiarFrameChunk>, DiarError> {
         let tail_mels = self.stream_mel.flush(&self.mel_ext);
         self.mel_queue.extend_from_slice(&tail_mels);
         self.project_ready();
