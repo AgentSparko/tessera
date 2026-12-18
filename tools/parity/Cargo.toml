@@ -25,6 +25,7 @@ tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-tasks = { workspace = true }
 tessera-lower = { workspace = true }
+tessera-registry = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
