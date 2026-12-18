@@ -48,8 +48,10 @@ tessera_device::device_module!(
             self.form.name(),
             self.evict,
             self.min_blocks,
+            self.early,
         ),
     )),
+    pdl,
     unproven,
 )]
 struct HcDownInjectVerify {
@@ -68,6 +70,7 @@ struct HcDownInjectVerify {
     form: &'static dyn Stored,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    early: bool,
 }
 
 impl HcDownInjectVerify {
@@ -92,6 +95,7 @@ fn hc_di_src(k: &HcDownInjectVerify) -> Source {
         (one_chunk(k.k, k.ks), "MV_ONE_CHUNK"),
         (k.dn_bf16, "DN_BF16"),
         (k.inj_bf16, "INJ_BF16"),
+        (k.early, "MV_EARLY"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -267,6 +271,7 @@ fn propose_hc_down_inject(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form: w_dn_node.form,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        early: tree.weighed(w_dn) && tree.weighed(w_inj),
     };
     let mut draft = Draft::new(kernel, [x, w_dn, w_inj], main).also(other.0, other.1);
     if ks > 1 {

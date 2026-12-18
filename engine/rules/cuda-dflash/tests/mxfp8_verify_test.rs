@@ -84,7 +84,11 @@ fn verify_wins() {
                     let pl = lo(n, k, m, b, 0, &d);
                     let (e, t) = meta(&pl);
                     let ok = pl.steps.len() == 1 && e == es[usize::from(m <= 8) * 2 + sk];
-                    assert!(ok && t.contains("MV_PLAIN 1") && t.contains("MV_K512 1") == (k5 == 1));
+                    assert!(
+                        ok && t.contains("MV_PLAIN 1")
+                            && t.contains("MV_K512 1") == (k5 == 1)
+                            && t.contains("MV_EARLY 1")
+                    );
                 }
             }
         }
@@ -113,6 +117,13 @@ fn verify_wins() {
     let (_, t2) = meta(&lo(128, 6144, 5, true, 0, &dk));
     assert!(e7 == es[3] && meta(&c(8, 0, &dk)).0 == es[2] && t7.contains("MV_SK_M8_BLK 2"));
     assert!(e1 == es[3] && t1.contains("MV_ONE_CHUNK 1") && !t2.contains("MV_ONE_CHUNK 1"));
+    for (s, want) in [
+        ("cuda_mxfp8_verify:evict=2", "MV_EVICT 2"),
+        ("cuda_mxfp8_verify:evict=3", "MV_EVICT 3"),
+    ] {
+        ps(&mut dk, s);
+        assert!(meta(&c(7, 0, &dk)).1.contains(want));
+    }
     let (d120, d121) = (
         dev_p("sm_120", 188, 1792e9, true, true, Compute::Bf16),
         dev_p("sm_121", 48, 273e9, true, true, Compute::Bf16),
@@ -155,16 +166,29 @@ fn verify_parity() {
         let ((w, _), (xr, xg), (rr, rg)) = (t(n, k, mx8), t(m, k, BF16_FORM), t(m, n, BF16_FORM));
         let (ws, ri, gi, ni) = ([w], [xr, rr], [xg, rg], 1 + usize::from(e == 2));
         let res = run(&graph(None, n, k, false, e), &ws, 0, &ri[..ni]).unwrap();
-        let pl = lo(n, k, m, true, e, &dev);
-        assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify");
-        let mut rt = open(pl, &set).unwrap();
-        rt.load(0, ws[0].view()).unwrap();
         let vs: Vec<_> = gi[..ni].iter().map(Tensor::view).collect();
         let want = res[0].view().to_f32().unwrap();
-        let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();
-        let d2: f32 = want.iter().zip(&got).map(|(x, y)| (x - y) * (x - y)).sum();
-        let w2: f32 = want.iter().map(|x| x * x).sum();
-        assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
+        let evs: &[Option<u32>] = if e == 0 {
+            &[None, Some(2), Some(3)]
+        } else {
+            &[None]
+        };
+        for &ev in evs {
+            let mut d = dev.clone();
+            if let Some(v) = ev {
+                d.knobs
+                    .parse(&format!("cuda_mxfp8_verify:evict={v}"))
+                    .unwrap();
+            }
+            let pl = lo(n, k, m, true, e, &d);
+            assert_eq!(pl.steps[0].rule, "cuda_mxfp8_verify");
+            let mut rt = open(pl, &set).unwrap();
+            rt.load(0, ws[0].view()).unwrap();
+            let got = rt.run(&vs).unwrap()[0].view().to_f32().unwrap();
+            let d2: f32 = want.iter().zip(&got).map(|(x, y)| (x - y) * (x - y)).sum();
+            let w2: f32 = want.iter().map(|x| x * x).sum();
+            assert!(cosine_f32(&want, &got) >= 0.994 && (d2 / w2.max(1e-12)).sqrt() <= 0.10);
+        }
     }
 }
 

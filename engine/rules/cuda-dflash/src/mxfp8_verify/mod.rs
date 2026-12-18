@@ -35,7 +35,7 @@ tessera_device::device_module!(
 
 tessera_kernel_registry::knob_table! {
     kernel "cuda_mxfp8_verify" as VerifyTune;
-    evict, knob 0..=1, unset;
+    evict, knob 0..=3, unset;
     splits, knob 1..=16, unset;
     min_groups = 128, knob 1..=2048;
     min_groups = 192, chip "sm_120";
@@ -149,8 +149,15 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     load = ver_load,
     load_key = load_key((
         (self.dims, self.ks, self.mode, self.bf16),
-        (self.mid_bf16, self.form.name(), self.evict, self.min_blocks),
+        (
+            self.mid_bf16,
+            self.form.name(),
+            self.evict,
+            self.min_blocks,
+            self.early,
+        ),
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8Verify {
@@ -162,6 +169,7 @@ struct CudaMxfp8Verify {
     form: &'static dyn Stored,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    early: bool,
 }
 
 pub(super) const BLK_DEFS: [&str; 4] = ["MV_M8_BLK", "MV_M16_BLK", "MV_SK_M8_BLK", "MV_SK_M16_BLK"];
@@ -201,6 +209,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (k.mid_bf16, "MV_MID_BF16"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (k.early, "MV_EARLY"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -447,6 +456,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form: site.form,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        early: tree.weighed(site.w_t),
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);

@@ -121,6 +121,7 @@ TESSERA_FN void mv_hc_di_run(const mma::x_t* __restrict__ x, const u8* __restric
     u32 ch1 = SPLIT ? u32((u64(p + 1u) * u64(nchunks)) / u64(ks)) : nchunks;
     __shared__ MvSmem<M_PAD, ONE_CH> sm; __shared__ u32 is_last;
     if (ob >= nb_dn) {
+        TESSERA_PDL();
         mv_inj_tile<NT, SPLIT>(x, w_inj, inj_out, part, cnt, m, n_inj, k, (ob - nb_dn) << 4u,
                                ob, p, ks, ch0, ch1, s1_inj, s2_inj, is_last);
         return;

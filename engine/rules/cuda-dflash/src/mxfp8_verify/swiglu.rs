@@ -51,8 +51,10 @@ tessera_device::device_module!(
             self.form.name(),
             self.evict,
             self.min_blocks,
+            self.early,
         ),
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8VerifySwiglu {
@@ -65,6 +67,7 @@ struct CudaMxfp8VerifySwiglu {
     form: &'static dyn Stored,
     evict: Option<u32>,
     min_blocks: Option<u32>,
+    early: bool,
 }
 
 fn sg_smem_bytes(k: usize, ks: usize) -> usize {
@@ -86,6 +89,7 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
         (true, "MV_PLAIN"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (k.early, "MV_EARLY"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -356,6 +360,7 @@ fn propose_swiglu(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form,
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
+        early: tree.weighed(w_gate) && tree.weighed(w_up),
     };
     let nb = n.div_ceil(BN);
     let draft = Draft::new(kernel, [x_t, w_gate, w_up], m * n)
