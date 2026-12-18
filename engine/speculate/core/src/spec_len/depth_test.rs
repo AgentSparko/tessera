@@ -297,3 +297,11 @@ fn prune_favors_confident() {
     let kept = prune_batch_depths(&specs, &[4, 4], &lps, None, ProbeHold::None);
     assert!(kept[0] > kept[1]);
 }
+
+#[test]
+fn batch_depth_caps() {
+    let caps = |policy| [1, 2, 3, 4, 16].map(|n| super::batch_cap(policy, n).min(3));
+    assert_eq!(caps(0), [3; 5]);
+    assert_eq!(caps(1), [3, 2, 1, 0, 0]);
+    assert_eq!(caps(2), [3, 2, 1, 1, 1]);
+}

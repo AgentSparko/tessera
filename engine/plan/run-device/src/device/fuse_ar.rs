@@ -167,12 +167,30 @@ pub(super) fn direct_slot(idx: usize, count: usize) -> usize {
     if idx + 1 == count { 2 } else { idx % 2 }
 }
 
+impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
+    /// Each argument by position, in the device's form.
+    pub(super) fn bound(
+        &self,
+        args: &[Arg],
+        sub: Option<(Slot, u64)>,
+    ) -> Result<KernelArgs, Error> {
+        bind_args(
+            args,
+            sub,
+            |s| self.buffer(s).device_ptr(),
+            |k| self.kv.host_ptr(k),
+            |s| self.mx4_kn_ptr(s),
+        )
+    }
+}
+
 /// Binds launch arguments with optional direct-stage output substitution.
 pub(super) fn bind_args(
     args: &[Arg],
     subst: Option<(Slot, u64)>,
     dev_ptr: impl Fn(Slot) -> u64,
     host_ptr: impl Fn(Slot) -> u64,
+    mx4_kn_ptr: impl Fn(Slot) -> u64,
 ) -> Result<KernelArgs, Error> {
     let mut bound = KernelArgs::new();
     for arg in args {
@@ -187,6 +205,13 @@ pub(super) fn bind_args(
                 bound.device_ptr(ptr)
             }
             Arg::KeptHost(slot) => bound.device_ptr(host_ptr(*slot)),
+            Arg::Mx4Kn(slot) => {
+                let ptr = mx4_kn_ptr(*slot);
+                if ptr == 0 {
+                    return Err(tessera_gpukit::Error::Gpu("missing mxfp4_kn weight buffer").into());
+                }
+                bound.device_ptr(ptr)
+            }
             Arg::Value(bytes) => bound.bytes(bytes),
             Arg::Size(_) | Arg::Buffer(..) => return Err(tessera_lower::Error::Unbound.into()),
         };

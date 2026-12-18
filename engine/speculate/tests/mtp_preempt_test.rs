@@ -31,11 +31,11 @@ fn preempt_prompts(page: usize, p2_len: usize, lens: [usize; 3]) -> [(Vec<u32>, 
     ]
 }
 
-/// Masked indexed MLA target and MTP graphs with three slots.
-fn masked_pair(ctx: usize) -> (Graph, Graph) {
+/// Masked indexed MLA target and MTP graphs.
+fn masked_pair(ctx: usize, slots: u64) -> (Graph, Graph) {
     let mut t_cfg = mla_cfg(true, 16);
     t_cfg.stack.steps = Steps::Masked;
-    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (3, ctx as u64);
+    (t_cfg.stack.max_seqs, t_cfg.stack.max_context) = (slots, ctx as u64);
     let m_cfg = mtp::config(&t_cfg, true);
     (
         mla::stepper::<mla::Moe>(&t_cfg),
@@ -56,7 +56,7 @@ fn run_and_check(
 fn batch_mtp_preempts() {
     // Pool holds two pages, smaller than two active runs.
     let (paged, page, ctx) = tight_paged(2, 3);
-    let (t_graph, m_graph) = masked_pair(ctx);
+    let (t_graph, m_graph) = masked_pair(ctx, 3);
     let t_weights = weights(&t_graph, &mut Noise(211));
     let m_weights = weights(&m_graph, &mut Noise(223));
     let settings = host_settings();
@@ -236,7 +236,7 @@ fn run_tp_preempt(
 #[test]
 fn tp_asym_store_preempt() {
     let (paged, page, ctx) = tight_paged(2, 3);
-    let (t_graph, m_graph) = masked_pair(ctx);
+    let (t_graph, m_graph) = masked_pair(ctx, 3);
     let settings = host_settings();
     let (_tmp, t_kv, m_kv) = ssd_stores("mtp-tp-asym");
 
@@ -265,12 +265,7 @@ fn step_shared(
     expected: &[Vec<u32>],
     tag: &str,
 ) {
-    let mut rxs = Vec::new();
-    for r in asks(prompts) {
-        let (s, rx) = sink();
-        batch.submit(r, s);
-        rxs.push(rx);
-    }
+    let rxs = submit_all(batch, asks(prompts));
     let mut got = vec![Vec::new(); rxs.len()];
     while batch.step().unwrap() {
         let (mut writers, mut drafted) = (0, 0);
@@ -537,4 +532,49 @@ fn mtp_headless_spill() {
     let evs = run_each(&mut batch, vec![req(&evict, 2), req(&p0_ext, 6)]).remove(1);
     assert!(kept_count(&evs) >= page, "expected SSD restore for p0_ext");
     assert_eq!(collect_ids(&evs), want_ext);
+}
+
+fn submit_all(
+    batch: &mut BatchMtp<'_>,
+    reqs: Vec<Request>,
+) -> Vec<std::sync::mpsc::Receiver<Event>> {
+    let mut rxs = Vec::new();
+    for r in reqs {
+        let (s, rx) = sink();
+        batch.submit(r, s);
+        rxs.push(rx);
+    }
+    rxs
+}
+
+#[test]
+fn batch_mtp_depth_resume() {
+    let (tg, mg) = masked_pair(64, 4);
+    let (tw, mw) = (weights(&tg, &mut Noise(211)), weights(&mg, &mut Noise(223)));
+    let settings = host_settings();
+    let prompts = [0, 1, 2, 3].map(|i| ([i, 3, 6, 9, 12, 15, 2], if i == 0 { 10 } else { 24 }));
+    let expected = greedy_answers(&mut open_target(&tg, &tw, 64, &settings), &prompts);
+    for (pack, policy) in [(0, 1), (0, 2), (1, 1), (1, 2)] {
+        let mut te = open_target(&tg, &tw, 64, &settings);
+        let mut dr = common::open_mtp(&mg, &mw, 64, &settings);
+        let mut batch = BatchMtp::new(&mut te, &mut dr, 2)
+            .unwrap()
+            .with_knobs(|k, n| match (k, n) {
+                ("spec", "pack_prefill") => Some(pack),
+                ("spec", "batch_depth") => Some(policy),
+                _ => None,
+            });
+        let answers = submit_all(&mut batch, asks(&prompts));
+        for (n, depth) in [(4, policy - 1), (3, 1)] {
+            while batch.active.len() != n {
+                assert!(batch.step().unwrap(), "pack={pack} policy={policy} n={n}");
+            }
+            let last = &batch.active.last().unwrap().seq;
+            assert_eq!(last.drafts.len(), depth, "pack={pack} n={n}");
+        }
+        while batch.step().unwrap() {}
+        for (rx, want) in answers.into_iter().zip(&expected) {
+            assert_eq!(&collect_ids(&rx.try_iter().collect::<Vec<_>>()), want);
+        }
+    }
 }

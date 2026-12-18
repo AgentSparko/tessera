@@ -15,7 +15,7 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::{Arg, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::{Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_profile::Marks;
 use tessera_profile::marks;
@@ -52,7 +52,7 @@ pub use sample::DeviceSampler;
 
 pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
-    base: Base,
+    pub(crate) base: Base,
     /// Each step's running kernel: a file's, else the plan's.
     kernels: Vec<D::Kernel>,
     /// Each step's kernel as planned.
@@ -83,7 +83,7 @@ pub(crate) struct Runner<D: Device> {
     /// Replaced buffers waiting on graph eviction and sync.
     retired: Vec<Buffer>,
     /// Set when a failure left bindings or retirement incomplete.
-    dirty: bool,
+    pub(crate) dirty: bool,
     /// Set when a late failure could not drain the context.
     pub(crate) poisoned: bool,
     /// Shared fence synchronizing host-mapped buffers after `queue()`.
@@ -115,6 +115,8 @@ pub(crate) struct Runner<D: Device> {
     spills: HashSet<String>,
     /// Hot-cold expert weight pager, opened on VRAM overflow.
     pub(crate) pager: Option<Pager<D>>,
+    /// Cached GPU-repacked MXFP4 weight buffers.
+    pub(crate) mx4_kn: crate::mx4_kn::Mx4KnCache<D>,
     /// Pinned host staging and `TIER_HOST` KV pool.
     kv: KvMem<D>,
     /// Per-slot device and host-landmark snapshots of recurrent kept state.
@@ -216,6 +218,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             log_attrs: settings.profile.is_some() || settings.kernels.is_some(),
             spills: HashSet::new(),
             pager: None,
+            mx4_kn: crate::mx4_kn::Mx4KnCache::default(),
             kv: KvMem::default(),
             snaps: crate::kv::StateSnaps::default(),
             stash: crate::frame::FrameStash::default(),
@@ -246,16 +249,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .bound()
             .map(|b| device_buf::<D>(b).device_ptr())
             .collect()
-    }
-
-    /// Each argument by position, in the device's form.
-    fn bound(&self, args: &[Arg]) -> Result<KernelArgs, Error> {
-        fuse_ar::bind_args(
-            args,
-            None,
-            |s| self.buffer(s).device_ptr(),
-            |k| self.kv.host_ptr(k),
-        )
     }
 
     fn fire(
@@ -299,12 +292,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 let base_shared = self.base.plan.steps[step].kernel.needs().dynamic_shared as u32;
                 let (shape, shared) =
                     overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
-                let mut args = fuse_ar::bind_args(
-                    &launch.args,
-                    sub,
-                    |s| self.buffer(s).device_ptr(),
-                    |k| self.kv.host_ptr(k),
-                )?;
+                let mut args = self.bound(&launch.args, sub)?;
                 let overridden = self
                     .overrides
                     .as_ref()
@@ -447,6 +435,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<(Option<f64>, Option<usize>), Error> {
         self.check_ready()?;
         self.reread_with(sums.as_deref_mut())?;
+        self.ensure_mx4_kn(sums.as_deref_mut())?;
         let (end, profiled) = (steps.end, self.base.profile.is_some());
         if let Some(pager) = &mut self.pager {
             let ends = end >= self.base.plan.forward().end;
@@ -813,6 +802,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
+        self.invalidate_mx4_kn(Some((at, bytes)))?;
         self.base.held.mark_slot_written(dst);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {
@@ -824,6 +814,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         self.check_ready()?;
         self.reread_with(None)?;
+        self.ensure_mx4_kn(None)?;
         self.ctx.finish()?;
         let start = Instant::now();
         let launches = self.base.launches(step)?;

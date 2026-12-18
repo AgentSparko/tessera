@@ -4,12 +4,16 @@ use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen};
 use crate::spec_len::SpecStats;
 use std::time::Instant;
-use tessera_speculate_core::spec_len::ProbeHold;
+use tessera_speculate_core::spec_len::{ProbeHold, batch_cap};
 
 /// A round's start and its paused sequence count.
 pub(crate) type Mark = (Instant, usize);
 
 impl BatchMtp<'_> {
+    pub(crate) fn batch_cap(&self, streams: usize) -> usize {
+        batch_cap(self.draft.batch_depth, streams)
+    }
+
     /// Hash of anchors, drafts, and accept counts so far.
     pub fn digest(&self) -> u32 {
         self.core.hash
@@ -105,10 +109,14 @@ impl BatchMtp<'_> {
             jobs.iter().map(|j| j.committed.len()),
             cap,
         ) {
-            let chunk =
-                self.apply_batch_mtp(&jobs[r.clone()], raw_taps, &depths[r], hold, false, |j| {
-                    (j.active_idx, j.job())
-                });
+            let chunk = self.apply_batch_mtp(
+                &jobs[r.clone()],
+                raw_taps,
+                &depths[r],
+                hold,
+                (false, survivors),
+                |j| (j.active_idx, j.job()),
+            );
             let (ex, kp) = tessera_speculate_core::follow::sync_adopt(self.core.target, chunk)?;
             executed.extend(ex);
             kept.extend(kp);

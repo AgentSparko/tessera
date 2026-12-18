@@ -174,7 +174,7 @@ pub fn table(
                 });
                 buf_index += 1;
             }
-            Arg::KeptHost(_) => values.push(0),
+            Arg::KeptHost(_) | Arg::Mx4Kn(_) => values.push(0),
             arg => values.push(arg.u32().ok_or(tessera_lower::Error::Unbound)?),
         }
     }

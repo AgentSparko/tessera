@@ -85,6 +85,7 @@ impl<D: Device> Runner<D> {
         std::mem::forget(self.ledger.take());
         std::mem::forget(self.stamps.take());
         std::mem::forget(self.pager.take());
+        std::mem::forget(std::mem::take(&mut self.mx4_kn));
         std::mem::forget(std::mem::take(&mut self.kv));
         std::mem::forget(std::mem::take(&mut self.snaps));
         std::mem::forget(std::mem::take(&mut self.tap_stage));
@@ -107,6 +108,8 @@ impl<D: Device> Drop for Runner<D> {
             || self.ledger.is_some()
             || self.stamps.is_some()
             || self.pager.is_some()
+            || !self.mx4_kn.entries.is_empty()
+            || self.mx4_kn.kernel.is_some()
             || self.kv.stage.is_some()
             || self.snaps.has_device_bufs()
             || self.tap_stage.alloc_bytes() > 0
@@ -123,6 +126,7 @@ impl<D: Device> Drop for Runner<D> {
         self.graphs.clear();
         self.evicted.clear();
         self.retired.clear();
+        self.mx4_kn = Default::default();
         let _ = self.grid.get_mut().take();
     }
 }
@@ -190,7 +194,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let start = Instant::now();
             let (shape, shared) =
                 overrides::apply_launch(launch.shape, base_shared, self.override_launch(step));
-            let mut args = self.bound(&launch.args)?;
+            let mut args = self.bound(&launch.args, None)?;
             self.ctx.programmatic(false);
             self.fire(kernel, shape, shared, &mut args).map_err(|e| {
                 let name = self.base.plan.steps[step].kernel.name().to_string();
@@ -529,7 +533,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match level {
             CacheTrim::None => CacheTrim::None,
             CacheTrim::Full => {
-                if self.graphs.len() > 1 || !self.plans.is_empty() || plans_len > 1 {
+                if self.graphs.len() > 1
+                    || !self.plans.is_empty()
+                    || plans_len > 1
+                    || self.has_idle_kn()
+                {
                     CacheTrim::Full
                 } else {
                     CacheTrim::None
@@ -617,6 +625,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     grid.reclaim_scratch()?;
                 }
                 self.clear_plans();
+                self.trim_mx4_kn()?;
                 self.apply_unified_excess(0);
                 tessera_gpukit::heap::trim_heap();
                 Ok(())
@@ -668,6 +677,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if let Some(g) = sum.as_deref_mut() {
             g.pause()?;
         }
+        let mut dead_kn = Vec::new();
+        if !self.retired.is_empty() && !self.mx4_kn.entries.is_empty() {
+            for b in &self.retired {
+                let db = device_buf::<D>(b);
+                dead_kn.extend(
+                    self.mx4_kn
+                        .take_overlapping(db.device_ptr(), db.size())
+                        .into_iter()
+                        .map(|buf| tessera_mem::Buffer::new(b.zone, buf)),
+                );
+            }
+        }
+        self.retired.extend(dead_kn);
         if clear_all {
             self.evict_all();
         } else if !self.retired.is_empty() {
@@ -710,7 +732,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             match captured {
                 Err(Capture::Err(e))
                     if !freed
-                        && (!self.graphs.is_empty() || !self.plans.is_empty())
+                        && (!self.graphs.is_empty()
+                            || !self.plans.is_empty()
+                            || self.has_idle_kn())
                         && is_alloc_oom(&e) =>
                 {
                     eprintln!("warning: graph capture out of memory, freeing cached graphs: {e}");
@@ -718,6 +742,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     if let Some(grid) = sums.as_deref_mut() {
                         grid.reclaim_scratch().map_err(Capture::Err)?;
                     }
+                    self.trim_mx4_kn().map_err(Capture::Err)?;
                     self.clear_plans();
                     tessera_gpukit::heap::trim_heap();
                     freed = true;
@@ -728,7 +753,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Clears all graphs after syncing. Keeps ownership on sync error.
-    pub(super) fn clear_graphs(&mut self) -> Result<(), Error> {
+    pub(crate) fn clear_graphs(&mut self) -> Result<(), Error> {
         if self.graphs.is_empty() && self.evicted.is_empty() {
             return Ok(());
         }
@@ -871,10 +896,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.resident[step] {
             return self.resident_marks(step);
         }
+        self.ensure_mx4_kn(None)?;
         let (entry, text, over) = self.step_source(step);
         let flags = launch_flags(over.as_ref());
         let launches = self.base.launches(step)?;
-        let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args)).collect();
+        let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args, None)).collect();
         let mut args = args?;
         let ctx = self.ctx;
         let mut found = Marks::default();

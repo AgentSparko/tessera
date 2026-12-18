@@ -8,7 +8,9 @@
 
 constexpr u32 PMX4_SORT_THREADS = 256u;
 constexpr u32 PMX4_SORT_BLK = 2u;
-#ifndef PMX4_BLK
+#if defined(PMX4_BLK)
+#define PMX4_BLK_SET 1
+#else
 #define PMX4_BLK 4
 #endif
 
@@ -102,6 +104,11 @@ static __device__ __forceinline__ void pmx4_decode8_raw(u32 q, float4& w0, float
     w1 = make_float4(mma::f16_to_f32(h04 >> 16u), mma::f16_to_f32(h15 >> 16u),
                      mma::f16_to_f32(h26 >> 16u), mma::f16_to_f32(h37 >> 16u));
 #endif
+}
+
+static __device__ __forceinline__ float pmx4_ld_gate(const void* gates, u32 p_idx, u32 g_bf16) {
+    return g_bf16 ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
+                  : __ldg(static_cast<const float*>(gates) + p_idx);
 }
 
 static __device__ __forceinline__ void pmx4_cp_x8(mma::x_t* dst, const mma::x_t* src) {
@@ -637,11 +644,6 @@ static __device__ __forceinline__ float pmx4_dmix_blk(
     float4 w0, w1;
     pmx4_decode8_raw(pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u), w0, w1);
     return sc * pmx4_dot8(w0, w1, xa, xb);
-}
-
-static __device__ __forceinline__ float pmx4_ld_gate(const void* gates, u32 p_idx, u32 g_bf16) {
-    return g_bf16 ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
-                  : __ldg(static_cast<const float*>(gates) + p_idx);
 }
 
 // Fused MXFP4 down_proj + top-k weighted mix, 2 rows/warp.

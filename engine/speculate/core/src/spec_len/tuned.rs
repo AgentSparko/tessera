@@ -83,3 +83,44 @@ impl SpecLen {
         out
     }
 }
+
+/// Speculation knobs safe to swap without relowering or reopen.
+const LIVE_SPEC: &[&str] = &[
+    "headroom_rows",
+    "solo_least",
+    "tail_answers",
+    "depth_probe",
+    "suffix_min",
+    "suffix_max",
+    "suffix_bypass",
+    "prefill_slices",
+    "gumbel_coupled",
+    "draft_temp_cap",
+    "pack_prefill",
+    "draft_mode",
+    "draft_chain",
+    "chain_conf",
+    "chain_refill",
+    "max_k",
+    "lp_scale",
+    "cal_prior",
+    "cal_pos_decay",
+    "skip_min",
+    "skip_max",
+    "zero_streak",
+];
+
+/// Whether `spec:<name>` applies live without relowering.
+pub fn is_live_spec(name: &str) -> bool {
+    LIVE_SPEC.contains(&name)
+}
+
+/// Caps draft depth by active streams without timing probes.
+pub fn batch_cap(policy: usize, streams: usize) -> usize {
+    match (policy, streams) {
+        (0, _) | (_, 0..=1) => usize::MAX,
+        (_, 2) => 2,
+        (_, 3) => 1,
+        _ => policy - 1,
+    }
+}

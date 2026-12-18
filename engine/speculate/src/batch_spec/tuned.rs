@@ -11,6 +11,7 @@ use tessera_models::dflash_beam::{
 };
 use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 use tessera_speculate_core::spec_len::LoadDepth;
+pub use tessera_speculate_core::spec_len::is_live_spec;
 
 // Admit headroom, solo mode, then rounds between MTP depth probes.
 tessera_kernel_registry::knob_table! {
@@ -18,6 +19,8 @@ tessera_kernel_registry::knob_table! {
     headroom_rows = Headroom::DEFAULT_ROWS, knob 0..=1_048_576;
     solo_least = Lone::DEFAULT_LEAST, knob 1..=65_536;
     tail_answers = Lone::DEFAULT_NEAR, knob 0..=4_096;
+    // At four streams: 0 normal, 1 off, 2 single.
+    batch_depth = 0, knob 0..=2;
     depth_probe = LoadDepth::DEFAULT_PROBE, knob 0..=u64::MAX;
     suffix_min = SuffixCfg::DEFAULT_MIN, knob 0..=64;
     suffix_max = SuffixCfg::DEFAULT_MAX, knob 0..=u64::MAX;
@@ -56,37 +59,6 @@ tessera_kernel_registry::knob_table! {
     zero_streak = 5, knob 1..=64;
     dual_dwell = 8, knob 1..=256;
     dual_margin = 80, knob 0..=1000;
-}
-
-/// Speculation knobs safe to swap without relowering or reopen.
-pub(crate) const LIVE_SPEC: &[&str] = &[
-    "headroom_rows",
-    "solo_least",
-    "tail_answers",
-    "depth_probe",
-    "suffix_min",
-    "suffix_max",
-    "suffix_bypass",
-    "prefill_slices",
-    "gumbel_coupled",
-    "draft_temp_cap",
-    "pack_prefill",
-    "draft_mode",
-    "draft_chain",
-    "chain_conf",
-    "chain_refill",
-    "max_k",
-    "lp_scale",
-    "cal_prior",
-    "cal_pos_decay",
-    "skip_min",
-    "skip_max",
-    "zero_streak",
-];
-
-/// Whether `spec:<name>` applies live without relowering.
-pub fn is_live_spec(name: &str) -> bool {
-    LIVE_SPEC.contains(&name)
 }
 
 /// Reads `kernel:name` from the recipe of the target.
@@ -185,6 +157,10 @@ impl BatchMtp<'_> {
         self.core.tune(&knob);
         if self.draft.dual.is_none() {
             self.cfg.tune_spec_len(&knob);
+            self.draft.batch_depth = knob("spec", "batch_depth").unwrap_or(0);
+            if self.draft.batch_depth != 0 {
+                self.draft.load = None;
+            }
         }
         self.draft.coalesce_cuts.tune(&knob);
         self.draft.mode = lone(&knob);

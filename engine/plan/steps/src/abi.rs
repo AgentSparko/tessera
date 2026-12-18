@@ -18,6 +18,8 @@ pub enum Arg {
     Buffer(Slot, Extent),
     /// Device-mapped pinned host pointer for kept `Slot`, or zero.
     KeptHost(Slot),
+    /// Repacked MXFP4 weight pointer for `Slot`.
+    Mx4Kn(Slot),
     /// A plain value by its bytes, any `repr(C)` type.
     Value(Vec<u8>),
     /// A u32 read from a dimension at launch.

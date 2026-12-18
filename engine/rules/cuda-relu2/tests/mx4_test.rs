@@ -13,14 +13,14 @@ use moe::{
 };
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Graph, Op, Row, Stage};
+use tessera_graph::{Act, Graph, NodeId, Op, PathSeg, Row, Select, Stage, Weight as GWeight};
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, named};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, Weight, lower};
 use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
 use tessera_rule_cases::testing::trellis::{scope_node, scoped_recipe};
 use tessera_rule_cases::testing::{gpu_runs, run_on};
-use tessera_run::open;
+use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
@@ -401,5 +401,151 @@ fn relu2_single_round() {
         let error =
             tessera_testkit::max_abs_diff(reference.floats().unwrap(), fused.floats().unwrap());
         assert_eq!(error, 0.0, "bm={bm}");
+    }
+}
+
+fn check_sparse(g: &Graph, exe: Box<dyn Run>, mx4: &'static dyn Load, bf16: bool) {
+    let c = MoeParity {
+        dims: [4, 8, 4, 256, 1024],
+        bf16,
+        add_b: false,
+        hot: false,
+        min_cos: if bf16 { 0.998 } else { 0.99999 },
+    };
+    moe::check_mix(g, exe, mx4, &mut Noise(7123), c, "sparse", true)
+}
+
+fn relu2_moe(ex: u64, tk: u64, hid: u64, ffn: u64) -> Graph {
+    let mut g = moe_down_graph(128, [ex, tk, hid, ffn], 0.0);
+    let (mix, down) = (g.nodes.pop().unwrap(), g.nodes.pop().unwrap());
+    let ty = g.nodes[down.args[0].0 as usize].ty.clone();
+    let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
+    let r = push_node(&mut g, relu, vec![down.args[0]], ty.clone());
+    let sq = push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty);
+    let d = push_node(&mut g, down.op, vec![sq, down.args[1]], down.ty);
+    g.entries[0].outputs[0].node = push_node(&mut g, mix.op, vec![d, mix.args[1]], mix.ty);
+    g
+}
+
+#[test]
+fn ds41_pmx4_zskip_lowering() {
+    let mx4 = named("mxfp4").unwrap();
+    let dev = mx_dev("sm_121", mx4, Compute::Bf16);
+    let last_of = |g, r, d| lower(g, 0, &[(Rows, r)], d).unwrap().steps.pop().unwrap();
+    let with_k = |base: &Device, ks: &[(&str, u64)]| {
+        let mut d = base.clone();
+        for &(k, v) in ks {
+            d.knobs.set(k, v).unwrap();
+        }
+        d
+    };
+    let g_m5 = relu2_moe(128, 10, 768, 4096);
+    assert_eq!(last_of(&g_m5, 1, &dev).kernel.name(), "ds41_pmx4_dmix");
+    assert_eq!(last_of(&g_m5, 4, &dev).kernel.name(), "ds41_pmx4_dgrp");
+    let on = with_k(&dev, &[("cuda_ds41_pmx4:zskip", 1)]);
+    let chk = |rows, want, mr, d: &Device| {
+        let mut st = lower(&g_m5, 0, &[(Rows, rows)], d).unwrap().steps;
+        let (r, z) = (st.pop().unwrap(), st.pop().unwrap());
+        let got_r = (r.kernel.name(), r.launches()[0].args[3].u32());
+        assert_eq!(got_r, ("ds41_pmx4_zskip_red", Some(mr)));
+        assert_eq!((z.kernel.name(), z.launches().len()), (want, 1));
+        assert!(matches!(z.launches()[0].args[1], tessera_lower::Arg::Mx4Kn(s) if s == z.reads[1]));
+        z
+    };
+    let s1 = chk(1, "ds41_pmx4_dmix_zskip", 40, &on);
+    chk(4, "ds41_pmx4_dgrp_zskip", 40, &on);
+    chk(31, "ds41_pmx4_dgrp_zskip", 40, &on);
+    chk(32, "ds41_pmx4_dgrp_zskip", 10, &on);
+    let ungrp = with_k(
+        &on,
+        &[
+            ("cuda_ds41_pmx4:dmix_grp", 0),
+            ("cuda_ds41_pmx4:down_mix_max_rows", 32),
+        ],
+    );
+    chk(32, "ds41_pmx4_dmix_zskip", 40, &ungrp);
+    let ks4 = with_k(&on, &[("cuda_ds41_pmx4:zskip_ks", 4)]);
+    chk(31, "ds41_pmx4_dgrp_zskip", 40, &ks4);
+    chk(32, "ds41_pmx4_dgrp_zskip", 10, &ks4);
+    let m84 = &[
+        ("cuda_ds41_pmx4:zskip_ks,rows=1..3", 8),
+        ("cuda_ds41_pmx4:zskip_ks,rows=4..32", 4),
+    ];
+    let (g84, u84) = (with_k(&on, m84), with_k(&ungrp, m84));
+    chk(1, "ds41_pmx4_dmix_zskip", 80, &g84);
+    chk(2, "ds41_pmx4_dgrp_zskip", 40, &g84);
+    chk(32, "ds41_pmx4_dgrp_zskip", 10, &g84);
+    chk(3, "ds41_pmx4_dmix_zskip", 80, &u84);
+    chk(4, "ds41_pmx4_dmix_zskip", 40, &u84);
+    chk(32, "ds41_pmx4_dmix_zskip", 40, &u84);
+    let f32_d = on
+        .clone()
+        .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(F32_FORM));
+    chk(4, "ds41_pmx4_dgrp_zskip", 40, &f32_d);
+    assert!(
+        matches!(s1.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("ds41_pmx4_zskip_red") && !text[Backend::Cuda].contains("pmx4_zskip_red8"))
+    );
+    let mut g2 = g_m5.clone();
+    let m1 = g_m5.entries[0].outputs[0].node;
+    let a = |n: NodeId| &g_m5.nodes[n.0 as usize].args;
+    let t = |n: NodeId| g_m5.nodes[n.0 as usize].ty.clone();
+    let (d1, gates) = (a(m1)[0], a(m1)[1]);
+    let (sq, pd1) = (a(d1)[0], a(d1)[1]);
+    let (wd1, ids) = (a(pd1)[0], a(pd1)[1]);
+    let wi = g2.weights.len() as u32;
+    g2.weights.push(GWeight {
+        path: vec![PathSeg::Field("wd2".into())],
+        ty: t(wd1),
+    });
+    let wd2 = push_node(&mut g2, Op::Weight(wi), vec![], t(wd1));
+    let pd2 = push_node(&mut g2, Op::Select(Select::Gather), vec![wd2, ids], t(pd1));
+    let d2 = push_node(&mut g2, Op::Matmul, vec![sq, pd2], t(d1));
+    let m2 = push_node(&mut g2, Op::Mix(1), vec![d2, gates], t(m1));
+    let add = Op::Row(Row(vec![Stage::Add]));
+    g2.entries[0].outputs[0].node = push_node(&mut g2, add, vec![m1, m2], t(m1));
+    let cnt = |d: &Device| {
+        let s = lower(&g2, 0, &[(Rows, 1)], d).unwrap().steps;
+        let n = |k| s.iter().filter(|x| x.kernel.name() == k).count();
+        (n("ds41_pmx4_dmix_zskip"), n("ds41_pmx4_dmix"))
+    };
+    assert_eq!(cnt(&on), (2, 0));
+    let cap1 = with_k(&on, &[("cuda_ds41_pmx4:zskip_max_layers", 1)]);
+    assert_eq!(cnt(&cap1), (1, 1));
+    let g_pre = relu2_moe(8, 4, 768, 4096);
+    let g_swi = moe_down_graph(16, [32, 6, 768, 4096], 10.0);
+    assert_eq!(last_of(&g_pre, 64, &on).kernel.name(), "ds41_mx4_dmix");
+    assert_eq!(last_of(&g_swi, 1, &on).kernel.name(), "ds41_pmx4_dmix");
+}
+
+#[test]
+fn ds41_pmx4_zskip_parity() {
+    let mx4 = named("mxfp4").unwrap();
+    let g = relu2_moe(8, 4, 256, 1024);
+    let gpu = runs().into_iter().find(|s| {
+        s.gpu() == Some(Backend::Cuda)
+            && tessera_run::sizer::platform(s).backend == Backend::Cuda.name()
+    });
+    for io in [F32_FORM, BF16_FORM] {
+        for (grp, ks) in [(0, 1), (0, 4), (0, 8), (1, 4)] {
+            let mut d = mx_dev("sm_121", mx4, Compute::Bf16)
+                .pinned(Pins::all(mx4).activations(io).outputs(io));
+            if let Some(s) = &gpu {
+                d.platform = Device::guess(s).platform;
+            }
+            d.knobs.set("cuda_ds41_pmx4:zskip", 1).unwrap();
+            d.knobs.set("cuda_ds41_pmx4:zskip_ks", ks).unwrap();
+            d.knobs.set("cuda_ds41_pmx4:dmix_grp", grp).unwrap();
+            let plan = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
+            let want = ["ds41_pmx4_dmix_zskip", "ds41_pmx4_dgrp_zskip"][grp as usize];
+            assert_eq!(plan.steps[plan.steps.len() - 2].kernel.name(), want);
+            if let Some(s) = &gpu {
+                check_sparse(
+                    &g,
+                    open(plan, s).unwrap(),
+                    mx4,
+                    io.name() == BF16_FORM.name(),
+                );
+            }
+        }
     }
 }

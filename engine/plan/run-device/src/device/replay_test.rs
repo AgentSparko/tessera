@@ -37,6 +37,7 @@ struct LaneState {
     launches: AtomicUsize,
     fail_on: AtomicUsize,
     fail_finish: AtomicBool,
+    fail_alloc: AtomicBool,
     finishes: AtomicUsize,
     unified: AtomicBool,
     local_queue: AtomicBool,
@@ -98,6 +99,9 @@ impl Device for LaneMock {
         self.0.unified.load(Ordering::SeqCst)
     }
     fn alloc(&self, _: usize) -> Result<u64, GpuError> {
+        if self.0.fail_alloc.swap(false, Ordering::SeqCst) {
+            return Err(GpuError::Gpu("out of memory"));
+        }
         Ok(4096)
     }
     fn free(&self, _: u64) {}
@@ -264,7 +268,13 @@ impl Kernel for OneLaunch {
             .iter()
             .chain(step.table.iter())
             .chain(std::iter::once(&step.write))
-            .map(|&s| Arg::at(s, 0))
+            .map(|&s| {
+                if self.0 == "kn" {
+                    Arg::Mx4Kn(s)
+                } else {
+                    Arg::at(s, 0)
+                }
+            })
             .collect();
         vec![Launch {
             args,
@@ -794,4 +804,169 @@ fn stage_upload_download() {
     let mut uni = IoStage::new(ctx);
     assert!(!uni.upload(4096, &data).unwrap());
     assert_eq!(ctx.0.pin_calls.load(Ordering::SeqCst), 1);
+}
+
+fn kn_plan() -> (Plan, Slot) {
+    let form = tessera_lower::form::named("mxfp4").unwrap();
+    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
+    let w = Slot {
+        buffer: 1,
+        offset: 512,
+        len: 4 * 768 * 1024,
+        form,
+        dims,
+        shape,
+    };
+    let mut s = mk_step(0, vec![w, w], Slot::floats(2, 768), None);
+    s.kernel = KernelRef::new(OneLaunch("kn"));
+    let plan = Plan {
+        steps: vec![s],
+        buffers: vec![64, w.start() + w.bytes(), 768 * 4],
+        zones: vec![0; 3],
+        ..Default::default()
+    };
+    (plan, w)
+}
+
+#[test]
+fn mx4_kn_cache() {
+    let ctx = LaneMock::default();
+    let (plan, w) = kn_plan();
+    let mut c = crate::mx4_kn::Mx4KnCache::<LaneMock>::default();
+    c.bind_plan(&plan);
+    assert!(c.ensure(&ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
+    assert!(
+        c.ensure(&ctx, |_| 0x2000, |_| w.bytes(), || Ok(()))
+            .unwrap()
+    );
+    assert!(
+        !c.ensure(&ctx, |_| 0x2000, |_| w.bytes(), || Ok(()))
+            .unwrap()
+    );
+    assert_eq!(ctx.0.launches.load(Ordering::SeqCst), 1);
+    assert_ne!(c.ptr(0x2000, w), 0);
+    assert_eq!(c.bytes(), w.bytes() as u64);
+    assert!(c.ensure(&ctx, |_| 0x2000, |_| 64, || Ok(())).is_err());
+    assert_eq!(c.take_overlapping(0x2040, 64).len(), 1);
+    assert_eq!(c.ptr(0x2000, w), 0);
+    assert_eq!(c.bytes(), 0);
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = Runner::<LaneMock>::new(plan, &Settings::default()).unwrap();
+    r.ctx.reset(0, false);
+    r.base.budget = Some(r.base.held.total());
+    assert!(matches!(
+        r.ensure_mx4_kn(None),
+        Err(RunError::OverBudget { .. })
+    ));
+    assert_eq!(r.mx4_kn.bytes(), 0);
+    r.base.budget = None;
+    r.ensure_mx4_kn(None).unwrap();
+    r.trim_mx4_kn().unwrap();
+    assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
+    r.mx4_kn.bind_plan(&Plan::default());
+    r.trim_caches_with(None, tessera_run::CacheTrim::Partial)
+        .unwrap();
+    assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
+    r.ctx.reset(0, true);
+    assert!(r.trim_mx4_kn().is_err());
+    assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
+    r.ctx.reset(0, false);
+    r.trim_caches_with(None, tessera_run::CacheTrim::Full)
+        .unwrap();
+    assert_eq!(r.mx4_kn.bytes(), 0);
+}
+
+fn kn_runner() -> Runner<LaneMock> {
+    let mut r = Runner::<LaneMock>::new(kn_plan().0, &Settings::default()).unwrap();
+    r.ctx.reset(0, false);
+    r.ensure_mx4_kn(None).unwrap();
+    assert!(r.mx4_kn.bytes() > 0);
+    r
+}
+
+#[test]
+fn mx4_kn_cache_retry() {
+    check_bind_budget(true);
+}
+
+#[test]
+fn mx4_kn_cache_rounding() {
+    check_bind_budget(false);
+}
+
+fn check_bind_budget(fail_alloc: bool) {
+    use tessera_run::{TapStageOp, TapStageOut};
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = kn_runner();
+    let TapStageOut::Addr { epoch, .. } = r
+        .tap_stage(TapStageOp::Alloc { slot: 0, bytes: 8 })
+        .unwrap()
+    else {
+        panic!("tap not allocated");
+    };
+    r.tap_stage(TapStageOp::Write {
+        slot: 0,
+        epoch,
+        dst_off: 0,
+        src: &[7],
+    })
+    .unwrap();
+    // A two-byte weight needs a four-byte minimum physical allocation.
+    let slot = Slot {
+        form: tessera_lower::form::BF16_FORM,
+        ..Slot::floats(0, 1)
+    };
+    let next = Plan {
+        buffers: vec![2],
+        zones: vec![0],
+        weights: vec![Loaded {
+            weight: 0,
+            slot,
+            share: None,
+            part: None,
+            bytes: None,
+        }],
+        ..Default::default()
+    };
+    let estimated = r.base.held.plan_bytes(&next, |_, _| None);
+    let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + r.mx4_kn.bytes();
+    r.base.budget = Some(budget);
+    r.ctx.0.fail_alloc.store(fail_alloc, Ordering::SeqCst);
+    r.replan(&next).unwrap();
+    assert!(!r.ctx.0.fail_alloc.load(Ordering::SeqCst));
+    assert_eq!(r.base.held.total(), estimated + 2);
+    assert_eq!(r.mx4_kn.bytes(), 0);
+    assert_eq!(r.tap_stage.alloc_bytes(), 4096);
+}
+
+#[test]
+fn mx4_kn_cache_dirty() {
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = kn_runner();
+    let next = Plan {
+        buffers: vec![8192],
+        zones: vec![0],
+        ..Default::default()
+    };
+    let bytes = r.mx4_kn.bytes();
+    r.ctx.reset(0, true);
+    assert!(r.replan(&next).is_err());
+    assert!(r.dirty);
+    assert_eq!(r.base.held.bound_indices().len(), 1);
+    assert!(r.has_idle_kn());
+    assert!(r.trim_caches().is_err());
+    assert_eq!(r.mx4_kn.bytes(), bytes);
+    r.ctx.reset(0, false);
+    r.trim_caches().unwrap();
+    assert_eq!(r.mx4_kn.bytes(), 0);
+}
+
+#[test]
+fn mx4_kn_cache_cold() {
+    let _guard = MOCK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = kn_runner();
+    let next = lane_plan();
+    r.base.budget = Some(r.base.held.total() + r.base.stage);
+    r.replan(&next).unwrap();
+    assert_eq!(r.mx4_kn.bytes(), 0);
 }

@@ -23,7 +23,7 @@ pub use length::{
 };
 use length::{pow2_levels, row_bucket_levels};
 pub use taps::{StagedTaps, TapAccum};
-pub use tuned::SkipCfg;
+pub use tuned::{SkipCfg, batch_cap, is_live_spec};
 
 tessera_engine_settings::declare_registry!(SPEC = "speculative");
 tessera_engine_settings::declare_metric!(

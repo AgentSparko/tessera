@@ -11,6 +11,7 @@ mod kv_test;
 mod lanes;
 #[cfg(test)]
 mod lanes_test;
+mod mx4_kn;
 mod paged;
 #[cfg(test)]
 mod paged_test;

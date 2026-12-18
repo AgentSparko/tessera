@@ -10,6 +10,7 @@ mod body;
 mod extent;
 pub mod hazard;
 mod kernel;
+pub mod mx4_kn;
 pub mod paging;
 #[cfg(test)]
 mod paging_test;

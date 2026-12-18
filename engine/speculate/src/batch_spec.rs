@@ -366,6 +366,7 @@ pub struct Mtp<'a> {
     pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
     /// Highest row written per slot for exact-tail retirement.
     pub(crate) peak: Vec<usize>,
+    pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
 }
 
@@ -406,6 +407,7 @@ impl<'a> Mtp<'a> {
         core.visual_reuse = core.target.rank().is_none();
         let draft = Self {
             drafter,
+            batch_depth: 0,
             load: dual
                 .is_none()
                 .then(|| LoadDepth::new(LoadDepth::DEFAULT_PROBE)),
@@ -786,6 +788,9 @@ impl BatchMtp<'_> {
         sync_adopt(self.core.target, tail)?;
         let drafted = self.draft_prefill_final(&mut act, pos0, n, shifted, taps);
         sync_adopt(self.core.target, drafted)?;
+        debug_assert!(
+            self.core.draft_off || act.seq.room(self.core.max_ctx) == 0 || act.d.mtp_valid == n
+        );
         act.d.d_tail = pre.d_buf;
         self.active.push(act);
         Ok(())

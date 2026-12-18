@@ -882,7 +882,8 @@ impl BatchMtp<'_> {
             return Ok(());
         }
         let hold = tessera_speculate_core::spec_len::ProbeHold::None;
-        let _ = self.apply_batch_mtp(jobs, raw_taps, &depths, hold, true, |j| {
+        let mode = (true, self.active.len());
+        self.apply_batch_mtp(jobs, raw_taps, &depths, hold, mode, |j| {
             (
                 j.active_idx,
                 MtpJob {

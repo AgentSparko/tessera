@@ -170,13 +170,16 @@ fn fuse_ar_checks() {
     let args = [
         Arg::Buffer(other, zero),
         Arg::Buffer(target, Extent::Fixed(16)),
+        Arg::Mx4Kn(other),
     ];
     let face = Some((target, 0x8000_0000));
     let scale = |s: Slot| (s.buffer as u64 + 1) * 0x1000;
     let base = |s: Slot| s.buffer as u64;
-    let bound = bind_args(&args, face, scale, base).unwrap();
+    let kn = |s: Slot| (s.buffer as u64 + 1) * 0x9000;
+    let bound = bind_args(&args, face, scale, base, kn).unwrap();
     let ptrs: Vec<u64> = bound.bound().map(ptr).collect();
-    assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32]);
+    assert_eq!(ptrs, vec![0x3000, 0x8000_0000 + 32, 0x1_b000]);
+    assert!(bind_args(&[Arg::Mx4Kn(other)], None, scale, base, |_| 0).is_err());
 }
 
 #[test]

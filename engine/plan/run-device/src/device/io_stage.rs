@@ -256,6 +256,11 @@ impl<D: Device> Drop for IoStage<D> {
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(super) fn write_staged(&mut self, slot: Slot, src: View) -> Result<(), Error> {
         self.check_ready()?;
+        if !self.mx4_kn.entries.is_empty() && slot.form.name() == "mxfp4" {
+            let ptr = self.buffer(slot).device_ptr() + slot.start() as u64;
+            let span = self.base.held.span(slot);
+            self.invalidate_mx4_kn(Some((ptr, span)))?;
+        }
         let plain = slot.form.block() == 1
             && src.dtype() == slot.form.dtype()
             && slot.form.bytes(1) == src.dtype().bytes();

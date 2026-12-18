@@ -137,17 +137,32 @@ pub struct MoeParity {
 
 pub fn check_moe_parity(
     g: &Graph,
-    mut exe: Box<dyn Run>,
+    exe: Box<dyn Run>,
     mx4: &'static dyn Load,
     rng: &mut Noise,
     c: MoeParity,
     label: &str,
 ) {
+    check_mix(g, exe, mx4, rng, c, label, false)
+}
+
+pub fn check_mix(
+    g: &Graph,
+    mut exe: Box<dyn Run>,
+    mx4: &'static dyn Load,
+    rng: &mut Noise,
+    c: MoeParity,
+    label: &str,
+    sparse: bool,
+) {
     let [rows, ex, tk, hid, ffn] = c.dims;
     let (wg_r, wg) = pack_wt(mx4, vec![ex, ffn, hid], rng);
     let (wu_r, wu) = pack_wt(mx4, vec![ex, ffn, hid], rng);
     let (wd_r, wd) = pack_wt(mx4, vec![ex, hid, ffn], rng);
-    let xr: Vec<f32> = (0..rows * hid).map(|_| rng.draw() * 0.5).collect();
+    let mut xr: Vec<f32> = (0..rows * hid).map(|_| rng.draw() * 0.5).collect();
+    if sparse {
+        xr[..hid].fill(0.0);
+    }
     let xt = Tensor::f32(
         vec![rows, hid],
         if c.bf16 { BF16_FORM.roundtrip(&xr) } else { xr },
@@ -167,7 +182,13 @@ pub fn check_moe_parity(
     let gt = Tensor::f32(
         vec![rows, tk],
         (0..rows * tk)
-            .map(|i| 0.1 + 0.05 * (i % 5) as f32)
+            .map(|i| {
+                if sparse && i % tk == 0 {
+                    0.0
+                } else {
+                    0.1 + 0.05 * (i % 5) as f32
+                }
+            })
             .collect(),
     );
     let mut ins = vec![xt, it, gt];
@@ -179,11 +200,35 @@ pub fn check_moe_parity(
         ));
     }
     let want = run(g, &[wg_r, wu_r, wd_r], 0, &ins).unwrap();
+    if sparse {
+        // Invalid experts must contribute zero even with a nonzero gate.
+        ins[1] = Tensor::u32(
+            vec![rows, tk],
+            (0..rows * tk)
+                .map(|i| {
+                    if i % tk == 0 {
+                        ex as u32
+                    } else {
+                        ((i * 7 + 3) % ex) as u32
+                    }
+                })
+                .collect(),
+        );
+        ins[2] = Tensor::f32(
+            vec![rows, tk],
+            (0..rows * tk)
+                .map(|i| 0.1 + 0.05 * (i % 5) as f32)
+                .collect(),
+        );
+    }
     for (i, w) in [&wg, &wu, &wd].into_iter().enumerate() {
         exe.load_weight(i as u32, w).unwrap();
     }
     let views: Vec<_> = ins.iter().map(Tensor::view).collect();
     let got = exe.run(&views).unwrap().remove(0);
+    if sparse {
+        assert!(got.floats().unwrap()[..hid].iter().all(|&x| x == 0.0));
+    }
     let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(cos > c.min_cos, "{label} cos={cos}");
 }

@@ -1,5 +1,7 @@
 //! Fused MXFP4 gate+up+SwiGLU and down+mix CUDA decode rules.
 
+mod zskip;
+
 use crate::grouped_mx4::{match_mix, match_mx4_pick, match_swiglu_pair};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
@@ -9,7 +11,11 @@ use tessera_lower::{
     plan_target,
 };
 
-const KERNEL: &str = include_str!("picked_mx4.cu");
+const KERNEL: &str = concat!(
+    include_str!("picked_mx4.cu"),
+    "\n",
+    include_str!("picked_mx4/zskip.cuh"),
+);
 const TC_CUH: &str = include_str!("picked_mx4_tc.cuh");
 const PMX4_LOCAL: &[(&str, &str)] = &[("picked_mx4_tc.cuh", TC_CUH)];
 const WARPS: usize = 4;
@@ -56,6 +62,9 @@ tessera_lower::knob_table! {
     evict, knob 0..=3, unset;
     gu_min_blocks, knob 1..=6, unset;
     dmix_min_blocks, knob 1..=6, unset;
+    zskip = 0, knob 0..=1;
+    zskip_ks = 4, knob 1..=64;
+    zskip_max_layers = 0, knob 0..=256;
 }
 
 fn group_sizes(rows: usize, count: usize, bm: usize) -> Option<(usize, usize)> {
@@ -639,6 +648,9 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let tune = Pmx4Tune::at(&tree.knobs, plan_target(tree, m.x_rows));
     if tune.enabled() == 0 {
         return None;
+    }
+    if let Some(drafts) = zskip::propose(tree, &m, &site, &tune, y_bf16) {
+        return Some(drafts);
     }
     let mb = tune.dmix_min_blocks().map(|v| v as u32);
     let bf16_red_ok = !y_bf16 || tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 90);

@@ -216,9 +216,14 @@ impl BatchMtp<'_> {
         }
         let depths: Vec<usize> = jobs.iter().map(|j| j.avail).collect();
         let hold = ProbeHold::None;
-        self.apply_batch_mtp(&jobs, taps, &depths, hold, false, |j| {
-            (j.active_idx, j.job())
-        })
+        self.apply_batch_mtp(
+            &jobs,
+            taps,
+            &depths,
+            hold,
+            (false, self.active.len()),
+            |j| (j.active_idx, j.job()),
+        )
         .map(|_| ())
     }
 

@@ -577,7 +577,7 @@ impl<'a> BatchMtp<'a> {
         taps: &mut TapsBuf,
         depths: &[usize],
         hold: tessera_speculate_core::spec_len::ProbeHold,
-        dual_spec: bool,
+        (dual_spec, streams): (bool, usize),
         project: impl Fn(&'b T) -> (usize, MtpJob<'b>),
     ) -> Result<(Vec<usize>, Vec<usize>), Error> {
         let mut jobs = Vec::with_capacity(items.len());
@@ -587,7 +587,8 @@ impl<'a> BatchMtp<'a> {
             active_idxs.push(idx);
             jobs.push(job);
         }
-        if !dual_spec {
+        let cap = self.batch_cap(streams);
+        if !dual_spec && cap == usize::MAX {
             let dir = self.try_direct_suffix(&active_idxs, &jobs, taps);
             if sync_adopt(self.core.target, dir)? {
                 let kept = active_idxs
@@ -597,7 +598,7 @@ impl<'a> BatchMtp<'a> {
                 return Ok((vec![0; active_idxs.len()], kept));
             }
         }
-        let mut depths = depths.to_vec();
+        let mut depths: Vec<_> = depths.iter().map(|&d| d.min(cap)).collect();
         let paged = self.draft.drafter.lanes().is_some();
         if self.draft.drafter.has_head() {
             let mut min_d = depths.iter().copied().min().unwrap_or(0);
@@ -636,7 +637,7 @@ impl<'a> BatchMtp<'a> {
             active_idxs.iter().zip(&jobs).zip(drafts_all).zip(lps_all)
         {
             kept.push(drafts.len());
-            let lim = self.core.suffix_room(&self.active[idx].seq, n);
+            let lim = self.core.suffix_room(&self.active[idx].seq, n).min(cap);
             let Slot { seq, d: mtp, .. } = &mut self.active[idx];
             seq.drafts = drafts;
             mtp.mtp_valid = job.new_start;
@@ -673,21 +674,20 @@ impl<'a> BatchMtp<'a> {
         mut taps: TapsBuf,
     ) -> Result<(), Error> {
         let slot = act.seq.slot;
-        let mut avail = if self.core.draft_off {
-            0
-        } else {
-            self.draft.depth.min(act.seq.room(self.core.max_ctx))
-        };
+        let cap = self.batch_cap(self.active.len() + 1);
+        let room = act.seq.room(self.core.max_ctx);
+        if self.core.draft_off || room == 0 {
+            act.seq.drafts = Vec::new();
+            return self.write_final(act, pos0, &shifted, &taps);
+        }
+        // Zero draft depth still needs prompt KV.
+        let mut avail = self.draft.depth.min(room).min(cap);
         if avail >= 2 && self.draft.drafter.lanes().is_some() {
             match self.ensure_slot_pages(slot, n + avail - 1, Some(&mut taps)) {
                 Ok(()) => {}
                 Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => avail = 1,
                 Err(e) => return Err(e),
             }
-        }
-        if avail == 0 {
-            act.seq.drafts = Vec::new();
-            return self.write_final(act, pos0, &shifted, &taps);
         }
         let hidden = self.draft.drafter.hidden();
         let (old_start, tokens, taps) = if self.draft.dual.is_none() && shifted.len() > 1 {
@@ -728,7 +728,7 @@ impl<'a> BatchMtp<'a> {
         let seq = &mut act.seq;
         seq.drafts = got.pop().unwrap_or_default();
         if self.draft.dual.is_none() {
-            let lim = self.core.suffix_room(seq, self.active.len() + 1);
+            let lim = self.core.suffix_room(seq, self.active.len() + 1).min(cap);
             if seq.suffix.extend(&seq.history, &mut seq.drafts, lim) && self.core.target.has_ple() {
                 warm_batch_ple(
                     self.core.target,
