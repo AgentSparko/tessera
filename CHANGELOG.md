@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.8.10](https://github.com/kindlingai/tessera/compare/v0.8.9...v0.8.10) (2026-12-18)
+
+
+### Features
+
+* **exlr8,serve,recipe:** support standalone dense EXLR8 overlays via --dense-overlay ([#3735](https://github.com/kindlingai/tessera/issues/3735)) ([4e7f0ca](https://github.com/kindlingai/tessera/commit/4e7f0ca2f50bfef4d54748015181daaddb59f8bf))
+
+
+### Bug Fixes
+
+* **checkpoint:** wrap EXLR8 UE8M0 FP8 and MXFP4 shards through Quant overlay ([#3591](https://github.com/kindlingai/tessera/issues/3591)) ([d87cb10](https://github.com/kindlingai/tessera/commit/d87cb109deff68de8a54b4d66f4892618c569962))
+* **ds41:** mask 22 BOS-spine MoE experts on non-BOS tokens for DS4.1-Flash-1214 ([#3614](https://github.com/kindlingai/tessera/issues/3614)) ([9ed6f63](https://github.com/kindlingai/tessera/commit/9ed6f63bf9583e5633c2a7630a0c9f49a9f89a93))
+* **graph:** propagate matmul_weights through row-preserving views ([#3581](https://github.com/kindlingai/tessera/issues/3581)) ([7cef1fa](https://github.com/kindlingai/tessera/commit/7cef1faa8f26d861960345d53cfd0925d1aecfb6))
+* **speculate:** grow dynamic paged KV pools before solo capacity checks ([#3415](https://github.com/kindlingai/tessera/issues/3415)) ([59a6e13](https://github.com/kindlingai/tessera/commit/59a6e13997aacd71aea1c0ee8bf4927e8fab0eae))
+
+
+### Performance
+
+* **cuda-dflash:** add single-pass short-K path to mxfp8_verify ([#3728](https://github.com/kindlingai/tessera/issues/3728)) ([2c5b807](https://github.com/kindlingai/tessera/commit/2c5b80700b677dd7fb7a8f1a1a0e713d81b877f8))
+* **cuda-dflash:** refine ver_load split-K writes and held registers ([#3733](https://github.com/kindlingai/tessera/issues/3733)) ([5033480](https://github.com/kindlingai/tessera/commit/5033480a39b73f8af68e1f42f0ecac372d284626))
+* **cuda-fitq:** 8.8x decode and 2.3x prefill speedup via K-parallel warps, split-K, and Radix-4 WHT ([#3725](https://github.com/kindlingai/tessera/issues/3725)) ([89fb237](https://github.com/kindlingai/tessera/commit/89fb23783633b9a6ec64f082d09e09a6e6585499))
+* **cuda-linear:** specialize picked MXFP4 decode for K=768 ([#3736](https://github.com/kindlingai/tessera/issues/3736)) ([2a9ebff](https://github.com/kindlingai/tessera/commit/2a9ebfffba85458037360825d9f5496ba1fcaa8f))
+* **cuda-mhc,ds41:** fuse mhc_post_rms with pre-mix RMSNorm ([#3734](https://github.com/kindlingai/tessera/issues/3734)) ([85395a7](https://github.com/kindlingai/tessera/commit/85395a76efbd498b74a25633200a010be5f69967))
+* **cuda-relu2:** fuse clamped ReLU squared and MXFP8 quantization in grouped prefill ([#3730](https://github.com/kindlingai/tessera/issues/3730)) ([4e9f1ff](https://github.com/kindlingai/tessera/commit/4e9f1ff949fa34da2794e44223950795f5ed596c))
+* **cuda-relu2:** skip zero MXFP4 tiles and cap speculative batch depth ([#3731](https://github.com/kindlingai/tessera/issues/3731)) ([734b1fa](https://github.com/kindlingai/tessera/commit/734b1faf69d146addc589428a1dbfbb9e407b2d8))
+* **engine,hooks:** broadcast PLE prefetch hint to follower ranks ([#3720](https://github.com/kindlingai/tessera/issues/3720)) ([5214aa0](https://github.com/kindlingai/tessera/commit/5214aa0f96506d986a535d43edf3945812d687fd))
+* **engine:** add two-tier unified-memory cache trim ([#3640](https://github.com/kindlingai/tessera/issues/3640)) ([9efff5c](https://github.com/kindlingai/tessera/commit/9efff5c72f777ccc13879d75b85a06a970e8bf0c))
+* **graph,lower,ds41:** enable own_rows_attn for ragged DualAttend ([#3717](https://github.com/kindlingai/tessera/issues/3717)) ([c5e50a2](https://github.com/kindlingai/tessera/commit/c5e50a21ff44e8fa4e03b321ebe963104f1a9012))
+
 ## [0.8.9](https://github.com/kindlingai/tessera/compare/v0.8.8...v0.8.9) (2026-12-18)
 
 
