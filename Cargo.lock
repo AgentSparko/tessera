@@ -4246,6 +4246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-weightmap"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-bundle-core",
+ "tessera-http",
+ "ureq",
+]
+
+[[package]]
 name = "tessera-work"
 version = "0.1.0"
 

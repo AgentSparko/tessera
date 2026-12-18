@@ -35,6 +35,7 @@ members = [
     "tools/publish",
     "tools/ranks",
     "tools/references",
+    "tools/weightmap",
 ]
 # These directories hold crates and are not crates.
 exclude = ["frontend/bundle", "frontend/chat"]

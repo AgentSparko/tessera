@@ -309,6 +309,56 @@ fn chunked(want: Option<&Vec<usize>>, slice: &Slice, cursor: &mut usize) -> Opti
     })
 }
 
+/// The matches of one `resolve` call, for coverage reports.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub weights: Vec<String>,
+    /// Each weight's shape, where every axis is a constant.
+    pub shapes: Vec<Option<Vec<usize>>>,
+    /// Each weight's claim, or none when it did not resolve.
+    pub claims: Vec<Option<Claim>>,
+    /// Slices the matched weights use.
+    pub used: Vec<String>,
+    pub missing: Vec<String>,
+    pub misfit: Vec<(String, String)>,
+    pub ambiguous: Vec<(String, Vec<String>)>,
+}
+
+/// One entry per `resolve` call while `PROBING` is set.
+pub static PROBES: std::sync::Mutex<Vec<Probe>> = std::sync::Mutex::new(Vec::new());
+
+/// Turns on recording into `PROBES`.
+pub static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn probe(g: &Graph, claims: &[Claim], marks: &[usize], failed: &Unresolved) {
+    if !PROBING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let mut used = Vec::new();
+    for c in claims {
+        match c.parts.is_empty() {
+            true => used.push(c.name.clone()),
+            false => used.extend(c.parts.iter().cloned()),
+        }
+    }
+    let weights = g.weights.iter().map(|w| PathSeg::dotted(&w.path)).collect();
+    let shapes = g.weights.iter().map(|w| wanted(g, &w.ty.shape)).collect();
+    PROBES.lock().expect("no probe panics").push(Probe {
+        weights,
+        shapes,
+        claims: (0..marks.len())
+            .map(|i| {
+                let end = marks.get(i + 1).copied().unwrap_or(claims.len());
+                (end > marks[i]).then(|| claims[marks[i]].clone())
+            })
+            .collect(),
+        used,
+        missing: failed.missing.clone(),
+        misfit: failed.misfit.clone(),
+        ambiguous: failed.ambiguous.clone(),
+    });
+}
+
 /// The slice for every weight, in the graph's order.
 pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Claim>, Unresolved> {
     let roles: BTreeMap<&str, &[&[&str]]> = ROLES.iter().copied().collect();
@@ -316,7 +366,9 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
     let mut out = Vec::with_capacity(g.weights.len());
     let mut failed = Unresolved::new("slice");
     let mut cursors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut marks = Vec::with_capacity(g.weights.len());
     for w in &g.weights {
+        marks.push(out.len());
         let r = role(&w.path);
         let want = wanted(g, &w.ty.shape);
         // The last rule naming the path decides.
@@ -415,6 +467,7 @@ pub fn resolve(g: &Graph, slices: &[Slice], rules: &[&[Rule]]) -> Result<Vec<Cla
                 .push((name.clone(), format!("{name} used {used} of {total} rows")));
         }
     }
+    probe(g, &out, &marks, &failed);
     match failed.is_empty() {
         true => Ok(out),
         false => Err(failed),

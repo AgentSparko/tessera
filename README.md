@@ -308,4 +308,5 @@ for offline analysis.
 <tr><td>&emsp;<a href="tools/publish">publish/</a></td><td>tessera-publish</td><td>Merges the workspace crates into the crates that go to crates.io</td></tr>
 <tr><td>&emsp;<a href="tools/ranks">ranks/</a></td><td>tessera-ranks</td><td>Runs one rank of a sharded Qwen3 forward pass, joined over TCP</td></tr>
 <tr><td>&emsp;<a href="tools/references">references/</a></td><td>tessera-references</td><td>Fetches the reference files the parity tests read</td></tr>
+<tr><td>&emsp;<a href="tools/weightmap">weightmap/</a></td><td>tessera-weightmap</td><td>Measures weight name rules over a header-only checkpoint corpus</td></tr>
 </table>
