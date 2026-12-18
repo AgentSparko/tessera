@@ -130,7 +130,11 @@ fn append(s: &mut TcpStream, raw: &[u8]) {
     send_frame(s, 0x1, m.as_bytes());
 }
 impl Chat for Mock {
-    fn render(&self, messages: &[tessera_chat::Message], _: bool) -> Result<String, Error> {
+    fn render_options(
+        &self,
+        messages: &[tessera_chat::Message],
+        _: &tessera_chat::RenderOptions,
+    ) -> Result<String, Error> {
         Ok(messages
             .iter()
             .filter_map(|m| m.content.as_deref())

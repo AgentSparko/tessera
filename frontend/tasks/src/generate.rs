@@ -148,14 +148,6 @@ impl Tokens for Generate {
 }
 
 impl Chat for Generate {
-    fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
-        let options = RenderOptions {
-            think: (!think).then_some(false),
-            ..RenderOptions::default()
-        };
-        self.render_options(messages, &options)
-    }
-
     fn render_options(
         &self,
         messages: &[Message],
@@ -440,8 +432,7 @@ impl Queued {
             if params.loop_guard == Ask::Server {
                 return Ok(None);
             }
-            let why = "loop_guard needs think markers of 4 tokens or fewer";
-            return Err(Box::new(Refused(why.into(), "loop_guard")));
+            return Err(Box::new(scopes::no_markers("loop_guard")));
         };
         let phrase = generate.tokenizer.encode(&spec.text)?;
         let limit = scopes::think_limit(response, &generate.tokenizer, params)?;

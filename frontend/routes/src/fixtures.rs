@@ -52,9 +52,6 @@ impl TemplateChat {
     }
 }
 impl Chat for TemplateChat {
-    fn render(&self, messages: &[Message], think: bool) -> Result<String, Error> {
-        Ok(self.template.render(messages, think)?)
-    }
     fn render_options(
         &self,
         messages: &[Message],

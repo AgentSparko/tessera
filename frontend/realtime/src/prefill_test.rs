@@ -1,12 +1,12 @@
 use crate::prefill::Prompt;
-use tessera_chat::Message;
+use tessera_chat::{Message, RenderOptions};
 use tessera_tasks::Error;
 use tessera_tasks::api::{Chat, LiveSequence, Params, Sink};
 
 /// Bytes as tokens. Lines are `role:text`.
 pub(crate) struct Bytes;
 impl Chat for Bytes {
-    fn render(&self, messages: &[Message], _: bool) -> Result<String, Error> {
+    fn render_options(&self, messages: &[Message], _: &RenderOptions) -> Result<String, Error> {
         let line = |m: &Message| format!("{}:{}\n", m.role, m.content.as_deref().unwrap_or(""));
         Ok(messages.iter().map(line).collect())
     }

@@ -39,15 +39,11 @@ pub trait Tokens: Send + Sync {
 
 /// Messages to one prompt, in the model's chat layout.
 pub trait Chat: Send + Sync {
-    fn render(&self, messages: &[Message], think: bool) -> Result<String, Error>;
-
     fn render_options(
         &self,
         messages: &[Message],
         options: &RenderOptions<'_>,
-    ) -> Result<String, Error> {
-        self.render(messages, options.think.unwrap_or(true))
-    }
+    ) -> Result<String, Error>;
 
     fn render_multimodal(
         &self,

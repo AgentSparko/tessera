@@ -7,7 +7,11 @@ pub(crate) struct MockChat {
     pub response: Option<ResponseParser>,
 }
 impl Chat for MockChat {
-    fn render(&self, messages: &[Message], _think: bool) -> Result<String, Error> {
+    fn render_options(
+        &self,
+        messages: &[Message],
+        options: &RenderOptions<'_>,
+    ) -> Result<String, Error> {
         let mut out = String::new();
         for m in messages {
             out.push_str(&m.role);
@@ -16,14 +20,6 @@ impl Chat for MockChat {
                 out.push_str(&content);
             }
         }
-        Ok(out)
-    }
-    fn render_options(
-        &self,
-        messages: &[Message],
-        options: &RenderOptions<'_>,
-    ) -> Result<String, Error> {
-        let mut out = self.render(messages, options.think.unwrap_or(true))?;
         if !options.tools.is_empty() {
             out.push_str("|tools");
         }

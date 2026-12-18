@@ -237,6 +237,12 @@ pub(crate) fn think_markers(
     Some((seq(m.think_open)?, seq(m.think_close)?))
 }
 
+/// Refuses `field`: the think markers are too long.
+pub(crate) fn no_markers(field: &'static str) -> Refused {
+    let why = format!("{field} needs think markers of {LONGEST} tokens or fewer");
+    Refused(why, field)
+}
+
 /// The engine's limit for `params.thinking_budget`, if set.
 pub(crate) fn think_limit(
     parser: Option<&ResponseParser>,
@@ -246,18 +252,15 @@ pub(crate) fn think_limit(
     let Some(budget) = params.thinking_budget else {
         return Ok(None);
     };
-    match think_markers(parser, tokenizer) {
-        Some((open, close)) => Ok(Some(ThinkLimit {
-            open,
-            close,
-            budget,
-            inside: params.starts_thinking,
-        })),
-        None => Err(Refused(
-            format!("thinking_budget needs think markers of {LONGEST} tokens or fewer"),
-            "thinking_budget",
-        )),
-    }
+    let markers = think_markers(parser, tokenizer);
+    let (open, close) = markers.ok_or_else(|| no_markers("thinking_budget"))?;
+    let inside = params.starts_thinking;
+    Ok(Some(ThinkLimit {
+        open,
+        close,
+        budget,
+        inside,
+    }))
 }
 
 /// The engine's phase tracker for `params.sampling.think_temperature`, if set.
@@ -269,17 +272,14 @@ pub(crate) fn think_phase(
     if params.sampling.think_temperature.is_none() {
         return Ok(None);
     }
-    match think_markers(parser, tokenizer) {
-        Some((open, close)) => Ok(Some(ThinkPhase {
-            open,
-            close,
-            inside: params.starts_thinking,
-        })),
-        None => Err(Refused(
-            format!("think_temperature needs think markers of {LONGEST} tokens or fewer"),
-            "think_temperature",
-        )),
-    }
+    let markers = think_markers(parser, tokenizer);
+    let (open, close) = markers.ok_or_else(|| no_markers("think_temperature"))?;
+    let inside = params.starts_thinking;
+    Ok(Some(ThinkPhase {
+        open,
+        close,
+        inside,
+    }))
 }
 
 /// The scoped guide for an answer to `prompt`.

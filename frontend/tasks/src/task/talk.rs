@@ -4,13 +4,18 @@ use super::{Run, Sink, Task, Usage};
 use crate::Error;
 use crate::api::{Format, Model, Params, Refused, channel, collect};
 use std::borrow::Cow;
-use tessera_chat::Message;
+use tessera_chat::{Message, RenderOptions};
 
 impl Model {
     /// The messages as one prompt, by the model's template.
     pub fn render(&self, messages: &[Message]) -> Result<String, Error> {
         let none = || Refused("the model has no chat template".into(), "messages");
-        self.chat.as_ref().ok_or_else(none)?.render(messages, false)
+        let options = RenderOptions {
+            think: Some(false),
+            ..RenderOptions::default()
+        };
+        let chat = self.chat.as_ref().ok_or_else(none)?;
+        chat.render_options(messages, &options)
     }
 
     /// The answer to `prompt`, each piece passed to `each`.

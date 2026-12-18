@@ -300,12 +300,12 @@ fn layout(model: &Model, d: Decide) -> Result<(Vec<Question>, Laid), Refusal> {
         Some(other) => other.to_string(),
     };
     let questions = questions(d.questions.as_ref())?;
-    let chat = model.chat.as_ref();
-    let chat = chat.ok_or_else(|| refuse(404, "the model has no chat template", None))?;
+    let none = || refuse(404, "the model has no chat template", None);
+    model.chat.as_ref().ok_or_else(none)?;
     let system = system(&questions, text(d.instructions.as_ref()).as_deref());
     let said = |role: &str, content: String| Message::text(role, content);
     let failed = |e: tessera_tasks::Error| refuse(400, e.to_string(), None);
-    let prompt = chat.render(&[said("system", system), said("user", state)], false);
+    let prompt = model.render(&[said("system", system), said("user", state)]);
     let mut tokens = model
         .tokens
         .encode_chat(&prompt.map_err(failed)?)
