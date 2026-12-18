@@ -42,6 +42,57 @@ impl Default for Spinning {
     }
 }
 
+/// Paces one wait. The limit runs from the round's start.
+pub(crate) struct Waiting {
+    /// Idle turns between polls while awake.
+    pub every: u32,
+    /// Time waited before the first nap.
+    pub awake: Duration,
+    pub nap: Duration,
+    limit: Duration,
+    spins: u32,
+    since: Instant,
+    begun: Option<Instant>,
+    quiet: bool,
+}
+
+impl Waiting {
+    /// A wait that gives a begun round `limit`.
+    pub(crate) fn new(limit: Duration) -> Self {
+        Self {
+            every: 1024,
+            awake: Duration::from_millis(200),
+            nap: Duration::from_micros(200),
+            limit,
+            spins: 0,
+            since: Instant::now(),
+            begun: None,
+            quiet: false,
+        }
+    }
+
+    /// Time spent waiting so far.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.since.elapsed()
+    }
+
+    /// The next step. None: a begun round is late.
+    pub(crate) fn idle(&mut self, begun: impl FnOnce() -> bool) -> Option<Step> {
+        self.spins = self.spins.wrapping_add(1);
+        if !self.quiet && !self.spins.is_multiple_of(self.every) {
+            return Some(Step::Spin);
+        }
+        if begun() && self.begun.get_or_insert_with(Instant::now).elapsed() > self.limit {
+            return None;
+        }
+        self.quiet = self.since.elapsed() > self.awake;
+        match self.quiet {
+            true => Some(Step::Nap(self.nap)),
+            false => Some(Step::Poll),
+        }
+    }
+}
+
 impl Pace for Spinning {
     fn worked(&mut self) {
         self.busy = Instant::now();

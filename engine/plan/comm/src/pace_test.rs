@@ -1,4 +1,4 @@
-use crate::pace::{Pace, Spinning, Step};
+use crate::pace::{Pace, Spinning, Step, Waiting};
 use std::time::Duration;
 
 #[test]
@@ -20,4 +20,15 @@ fn spinning_naps_quiet() {
     assert_eq!(pace.idle(false), Step::Spin);
     std::thread::sleep(Duration::from_millis(1));
     assert_eq!(pace.idle(false), Step::Nap(pace.nap));
+}
+
+#[test]
+fn waiting_limits_begun() {
+    let mut wait = Waiting::new(Duration::from_millis(50));
+    (wait.every, wait.awake) = (1, Duration::ZERO);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(wait.idle(|| false), Some(Step::Nap(wait.nap)));
+    assert_eq!(wait.idle(|| true), Some(Step::Nap(wait.nap)));
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(wait.idle(|| true), None, "a begun round is late");
 }
