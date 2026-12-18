@@ -97,7 +97,7 @@ pub(crate) fn mm_prefill_launches(
     name = if self.mxfp8 { "cuda_mm_mxfp8_reduce" } else { "cuda_mm_bf16_n256_reduce" },
     sizes = [self.m, self.n, self.ks],
     work = (self.m as f64) * (self.n as f64) * (self.ks as f64),
-    accepts = split_red_accepts,
+    accepts = if input == 0 { form.name() == "f32" } else { epi_accepts(self.mode, input, 1, self.o_bf16, form) },
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         fp16_tile: !self.mxfp8,
@@ -139,13 +139,6 @@ fn split_red_source(r: &CudaSplitReduce) -> Source {
         _ => "cuda_bf16_red_epi",
     };
     bf16_n256::bf16_n256_source_with(entry, defs)
-}
-
-fn split_red_accepts(r: &CudaSplitReduce, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => form.name() == "f32",
-        _ => epi_accepts(r.mode, input, 1, r.o_bf16, form),
-    }
 }
 
 fn split_red_launches(r: &CudaSplitReduce, step: &Step) -> Vec<Launch> {
@@ -400,13 +393,13 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     name = if self.big { "cuda_mm_mxfp8_256x128" } else if self.ks > 1 { "cuda_mm_mxfp8_128_sk" } else { "cuda_mm_mxfp8_128" },
     sizes = [self.m, self.n, self.k],
     work = (self.m as f64) * (self.n as f64) * (self.k as f64),
-    accepts = mm_accepts,
+    accepts = match input { 0 if self.inline_x => x_accepts(self.x_bf16, form), 0 => form.name() == "f32", 1 => form.name() == if self.w_f32 { "f32" } else { self.form.name() }, _ => epi_accepts(self.mode, input, 2, self.o_bf16, form) },
     emits = x_accepts(self.y_bf16, form),
-    needs = mm_needs(self),
+    needs = Needs { mxfp8_tile: true, dynamic_shared: if self.big { smem_256(self.k) } else { 0 }, ..needs(Backend::Cuda, if self.big { 0 } else { smem_128(self.k) }, if self.big { 512 } else { 256 }) },
     order = Order::PerConfig,
     source = mm128_source(mm_entry(self), self.k, self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
-    launches = mm_launches,
-    shape = mm_shape(self),
+    launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
+    shape = Shape::grid((self.n.div_ceil(128) * self.ks, self.m.div_ceil(if self.big { 256 } else { 128 })), if self.big { 512 } else { 256 }),
     load = mm_load,
     load_key = load_key((self.big, self.m, self.n, self.k, self.ks, self.mode, [self.y_bf16, self.o_bf16, self.w_f32, self.inline_x, self.x_bf16], self.evict, self.form.name(), self.min_blocks)),
     row_plan = (!self.w_f32).then_some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: u16::from(self.inline_x) | if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: u16::from(!self.inline_x), packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
@@ -462,38 +455,6 @@ fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
         (false, false, false, true) => "cuda_mxfp8_128_plain",
         (false, false, false, false) => "cuda_mxfp8_128_epi",
     }
-}
-
-fn mm_needs(k: &CudaMxfp8Mm) -> Needs {
-    let (smem, dyn_smem, th) = if k.big {
-        (0, smem_256(k.k), 512)
-    } else {
-        (smem_128(k.k), 0, 256)
-    };
-    Needs {
-        mxfp8_tile: true,
-        dynamic_shared: dyn_smem,
-        ..needs(Backend::Cuda, smem, th)
-    }
-}
-
-fn mm_shape(k: &CudaMxfp8Mm) -> Shape {
-    let (bm, th) = if k.big { (256, 512) } else { (128, 256) };
-    Shape::grid((k.n.div_ceil(128) * k.ks, k.m.div_ceil(bm)), th)
-}
-
-fn mm_accepts(k: &CudaMxfp8Mm, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 if k.inline_x => x_accepts(k.x_bf16, form),
-        0 => form.name() == "f32",
-        1 => form.name() == if k.w_f32 { "f32" } else { k.form.name() },
-        _ => epi_accepts(k.mode, input, 2, k.o_bf16, form),
-    }
-}
-
-fn mm_launches(k: &CudaMxfp8Mm, step: &Step) -> Vec<Launch> {
-    let shape = k.shape().expect("a grid");
-    mm_prefill_launches(step, shape, k.m, k.n, k.k, k.ks, k.mode)
 }
 
 pub(crate) fn prefill_base_load(

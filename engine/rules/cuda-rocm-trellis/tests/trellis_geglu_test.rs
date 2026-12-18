@@ -1,6 +1,5 @@
 //! Fused GeGLU trellis prefill lowering and live CUDA parity tests.
 
-use tessera_cuda_linear as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Ffn, Hidden, Rows};

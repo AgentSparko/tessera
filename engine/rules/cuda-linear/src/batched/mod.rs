@@ -81,8 +81,8 @@ fn flag_bytes(flags: u8, slot: u8, elems: usize) -> f64 {
     name = "cuda_batched",
     sizes = [self.batches, self.m, self.n, self.k],
     work = self.batches * self.m * self.n * self.k,
-    accepts = bm_accepts,
-    emits = bm_emits,
+    accepts = matches!(input, 0 | 1) && plain_fmt(form) == Some(slot_fmt(self.flags, input as u8)),
+    emits = plain_fmt(form) == Some(slot_fmt(self.flags, 2)),
     needs = needs(Backend::Cuda, 0, self.threads()),
     order = Order::PerConfig,
     source = batched_source_with(dot_entry(self.mt), self.defs()),
@@ -162,14 +162,6 @@ impl CudaBatched {
         }
         out
     }
-}
-
-fn bm_accepts(k: &CudaBatched, i: usize, f: &dyn Stored) -> bool {
-    matches!(i, 0 | 1) && plain_fmt(f) == Some(slot_fmt(k.flags, i as u8))
-}
-
-fn bm_emits(k: &CudaBatched, f: &dyn Stored) -> bool {
-    plain_fmt(f) == Some(slot_fmt(k.flags, 2))
 }
 
 fn bm_launches(k: &CudaBatched, step: &Step) -> Vec<Launch> {

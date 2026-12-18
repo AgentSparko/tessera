@@ -117,7 +117,6 @@ fn mxfp8_decode_rejects_wrap() {
 #[test]
 fn picked_mxfp4_rejects_wrap() {
     use crate::picked_mxfp4 as pm;
-
     assert!(pm::check_bounds(0, 64, 32, 4, 64, 0, 1, 0).is_none());
     assert!(pm::check_bounds(8, 0, 32, 4, 64, 0, 1, 0).is_none());
     assert!(pm::check_bounds(8, 64, 0, 4, 64, 0, 1, 0).is_none());
@@ -146,13 +145,11 @@ fn fp8_g128_lowers() {
     use tessera_lower::form::named;
     use tessera_lower::{Device, Limits, Pins, Platform, explain};
     use tessera_trace::{EntryKind, Linear, Model, Role, Weights, declare};
-
     #[derive(Weights)]
     struct W {
         #[shape(Hidden, Ffn)]
         w: Linear,
     }
-
     let form = named("fp8_g128").expect("fp8_g128 form");
     let m = Model::new(vec![
         Dim::bounded(Rows, 16),

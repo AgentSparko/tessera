@@ -2,20 +2,18 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
-};
-
-use tessera_cuda_linear as _;
-
 use common::with_knobs;
 use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
+use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+};
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
@@ -40,7 +38,7 @@ fn f32_port(d: Vec<DimExpr>) -> Port {
     }
 }
 
-fn hc_up_graph_batch(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
+fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
     let up = Linear::of(m.weight(
         &[PathSeg::Field("up".into())],
@@ -78,11 +76,7 @@ fn hc_up_graph_batch(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<
     m.finish([(Role::Logits, &out)])
 }
 
-fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool) -> Graph {
-    hc_up_graph_batch(hc, h, k, expose_mix_w, None)
-}
-
-fn mm_graph_batch(n: u64, k: u64, batch: Option<u64>) -> Graph {
+fn mm_graph(n: u64, k: u64, batch: Option<u64>) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 4096)]);
     let w = Linear::of(m.weight(
         &[PathSeg::Field("w".into())],
@@ -90,10 +84,6 @@ fn mm_graph_batch(n: u64, k: u64, batch: Option<u64>) -> Graph {
     ));
     let [x] = m.entry(EntryKind::Forward, [f32_port(row_dims(batch, &[k.into()]))]);
     m.finish([(Role::Logits, &x.matmul(&w))])
-}
-
-fn mm_graph(n: u64, k: u64) -> Graph {
-    mm_graph_batch(n, k, None)
 }
 
 fn cuda_live() -> Option<Settings> {
@@ -166,7 +156,10 @@ fn mxfp8_k32_guards() {
         (cuda_platform("sm_70", "Tesla V100"), true),
         (cuda_platform("sm_61", "NVIDIA GTX 1080 Ti"), false),
     ];
-    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false), mm_graph(256, 320));
+    let (g_hc, g_mm) = (
+        hc_up_graph(4, 64, 320, false, None),
+        mm_graph(256, 320, None),
+    );
     let has_early = |st: &tessera_lower::Step| {
         assert!(st.kernel.pdl());
         let ls = st.kernel.launches(st);
@@ -178,7 +171,6 @@ fn mxfp8_k32_guards() {
             .pinned(pins.clone())
             .with_compute(c)
     };
-
     for act in [F32_FORM, BF16_FORM] {
         let pins = Pins::all(act).pin("up", mx8).pin("w", mx8);
         for compute in [Compute::Exact, Compute::Bf16] {
@@ -202,21 +194,19 @@ fn mxfp8_k32_guards() {
             }
         }
     }
-
     let dev = mk_dev(
         &gb10,
         &Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8),
         Compute::Bf16,
     );
     // Multi-consumer mix_w must not fuse.
-    let p_exp = lower(&hc_up_graph(4, 64, 320, true), 0, &[(Rows, 3)], &dev).unwrap();
+    let p_exp = lower(&hc_up_graph(4, 64, 320, true, None), 0, &[(Rows, 3)], &dev).unwrap();
     assert!(p_exp.steps.iter().all(|s| s.rule != "cuda_hc_up_mix_mxfp8"));
-
     // K % 256 == 0 skips mm_k32, but fuses hc_up_mix.
-    let g_mm256 = mm_graph(2560, 256);
+    let g_mm256 = mm_graph(2560, 256, None);
     let (g_hc256, g_hc512) = (
-        hc_up_graph(4, 2048, 256, false),
-        hc_up_graph(4, 64, 512, false),
+        hc_up_graph(4, 2048, 256, false, None),
+        hc_up_graph(4, 64, 512, false, None),
     );
     for m in [1u64, 3, 64] {
         let p_mm = lower(&g_mm256, 0, &[(Rows, m)], &dev).expect("lower mm256");
@@ -226,7 +216,6 @@ fn mxfp8_k32_guards() {
             assert_eq!(p.steps[0].rule, "cuda_hc_up_mix_mxfp8");
         }
     }
-
     // Non-weighed Entry inputs never lower to mxfp8 k32 rules.
     let m1 = Model::new(vec![Dim::bounded(Rows, 64)]);
     let [d, hn, up] = m1.entry(
@@ -257,7 +246,7 @@ fn mxfp8_k32_edges() {
         return;
     };
     let mx8 = named("mxfp8").expect("mxfp8 form");
-    let g = mm_graph(32, 96);
+    let g = mm_graph(32, 96, None);
     let pins = Pins::all(F32_FORM).pin("w", mx8);
     for &(m, compute) in &[
         (1usize, Compute::Exact),
@@ -270,7 +259,6 @@ fn mxfp8_k32_edges() {
             .favoring("cuda_mm_mxfp8_k32");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower edge");
         assert_eq!(plan.steps[0].rule, "cuda_mm_mxfp8_k32");
-
         // Large finite values must not overflow or produce NaN.
         let x_big = Tensor::f32(vec![m, 96], vec![131072.0f32; m * 96]);
         let w_unit = Tensor::f32(vec![32, 96], mx8.roundtrip(&vec![0.5f32; 32 * 96]));
@@ -282,7 +270,6 @@ fn mxfp8_k32_edges() {
         let want = 96.0 * 131072.0 * 0.5;
         let rel = (vals[0] - want).abs() / want;
         assert!(rel < 0.05, "m={m} got={} want={want}", vals[0]);
-
         // Row 0 NaN must not poison row 1.
         let mut x_nan_v = vec![1.0f32; m * 96];
         x_nan_v[7] = f32::NAN;
@@ -328,12 +315,12 @@ fn hc_up_mxfp8_parity() {
         (33, 2, 64, 640, Compute::Bf16, true),
         (19, 4, 32, 32, Compute::Exact, false),
     ] {
-        let (g, hn) = (hc_up_graph(hc, h, k, false), (hc * h) as usize);
+        let (g, hn) = (hc_up_graph(hc, h, k, false, None), (hc * h) as usize);
         let c = (compute, bf16, 100 + m as u64 + k);
         let rule = ("up", "cuda_hc_up_mix_mxfp8");
         check_k32(&s, &g, rule, (m, hn, &[k as usize, hn]), c, [0.05, 0.02]);
     }
-    let paired = hc_up_graph_batch(4, 64, 320, false, Some(2));
+    let paired = hc_up_graph(4, 64, 320, false, Some(2));
     let c = (Compute::Bf16, true, 7);
     let rule = ("up", "cuda_hc_up_mix_mxfp8");
     check_k32(&s, &paired, rule, (3, 256, &[320, 256]), c, [0.05, 0.02]);
@@ -343,12 +330,11 @@ fn hc_up_mxfp8_parity() {
 fn check_hc4_tc_rounding(settings: &Settings) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let (hc, h, k) = (4u64, 64u64, 32u64);
-    let g = hc_up_graph(hc, h, k, false);
+    let g = hc_up_graph(hc, h, k, false, None);
     let pins = Pins::all(BF16_FORM).pin("up", mx8);
     let dev = Device::guess(settings)
         .pinned(pins)
         .with_compute(Compute::Bf16);
-
     // Exact MXFP8 inputs isolate BF16 rounding flags.
     let down_row: Vec<f32> = (0..k as usize)
         .map(|i| [1.0, -0.5, 0.0078125, 0.25][i % 4])
@@ -360,7 +346,6 @@ fn check_hc4_tc_rounding(settings: &Settings) {
         .map(|i| 8.0 + ((i % 7) as f32) * 1.25)
         .collect();
     let up_t = Tensor::f32(vec![(hc * h) as usize, k as usize], up_raw);
-
     let run_rows = |m: usize| -> Vec<f32> {
         let down = down_row.repeat(m);
         let hn = hn_row.repeat(m);
@@ -373,7 +358,6 @@ fn check_hc4_tc_rounding(settings: &Settings) {
         let out = runner.run(&[down_t.view(), hn_t.view()]).unwrap().remove(0);
         out.floats().unwrap().to_vec()
     };
-
     let ref_m1 = run_rows(1);
     for m in [7usize, 16, 17, 32, 48, 64, 65] {
         let got = run_rows(m);
@@ -416,7 +400,14 @@ fn mm_mxfp8_k32_parity() {
                 (compute, bf16, 200 + m as u64 + k),
             );
             let dims = (m, n as usize, &[k as usize][..]);
-            check_k32(&settings, &mm_graph(n, k), rule, dims, c, [0.25, 0.05]);
+            check_k32(
+                &settings,
+                &mm_graph(n, k, None),
+                rule,
+                dims,
+                c,
+                [0.25, 0.05],
+            );
         }
     }
 }
@@ -428,9 +419,11 @@ fn mxfp8_k32_knobs_scope() {
         .on(cuda_platform("sm_121", "NVIDIA GB10"))
         .pinned(Pins::all(F32_FORM).pin("up", mx8).pin("w", mx8))
         .with_compute(Compute::Bf16);
-    let (g_hc, g_mm) = (hc_up_graph(4, 64, 320, false), mm_graph(256, 320));
+    let (g_hc, g_mm) = (
+        hc_up_graph(4, 64, 320, false, None),
+        mm_graph(256, 320, None),
+    );
     let step = |g, r, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap().steps.remove(0);
-
     let tuned = with_knobs(
         base.clone(),
         "mxfp8_k32",
@@ -449,7 +442,6 @@ fn mxfp8_k32_knobs_scope() {
         }
         assert_ne!(s0.kernel.load_key(), s1.kernel.load_key());
     }
-
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
         ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_tc"]
@@ -461,14 +453,12 @@ fn mxfp8_k32_knobs_scope() {
     );
     let dev_n16_64 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=64"]);
     assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
-
-    let g_mm_wide = mm_graph(6144, 320);
+    let g_mm_wide = mm_graph(6144, 320, None);
     assert_eq!(
         [8u64, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
         ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
     );
     assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
-
     let base_mm128 = with_knobs(base.clone(), "mxfp8_k32", &["mm_128_min_ctas=0"]);
     let dev_lo = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
     let dev_hi = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
@@ -485,10 +475,9 @@ fn mxfp8_k32_knobs_scope() {
         assert_ne!(s64.kernel.load_key(), s64_lo.kernel.load_key());
         assert_ne!(s65.kernel.load_key(), s65_hi.kernel.load_key());
     }
-
     let (d_hc, d_mm) = (
-        hc_up_graph_batch(4, 64, 320, false, Some(2)),
-        mm_graph_batch(256, 320, Some(2)),
+        hc_up_graph(4, 64, 320, false, Some(2)),
+        mm_graph(256, 320, Some(2)),
     );
     let dev_sc = with_knobs(
         base_mm128,
@@ -548,7 +537,10 @@ fn bench_qwen38_mxfp8_k32() {
             );
         }
     };
-    let (g1, g2) = (hc_up_graph(4, 2560, 320, false), mm_graph(2560, 320));
+    let (g1, g2) = (
+        hc_up_graph(4, 2560, 320, false, None),
+        mm_graph(2560, 320, None),
+    );
     bench(
         "hc_up",
         &g1,

@@ -13,6 +13,7 @@ mod prep_fuse;
 mod prep_fuse_test;
 mod reduce;
 mod rocm_mma;
+mod trellis_geglu;
 mod tune;
 
 use tune::PreSkTune;

@@ -2,15 +2,9 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::ref_out, cuda::step_text, cuda::without_prefix, names,
-};
-
-use tessera_cuda_linear as _;
-
-use tessera_device_linear as _;
-
 use common::{act_in, assert_close, gpu_out, rand_tensor};
+use tessera_cuda_linear as _;
+use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage, TensorType,
@@ -18,6 +12,9 @@ use tessera_graph::{
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::ref_out, cuda::step_text, cuda::without_prefix, names,
+};
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
 

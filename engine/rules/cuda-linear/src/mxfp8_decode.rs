@@ -120,11 +120,11 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     name = self.kind.name(),
     sizes = self.dims,
     work = self.dims[0] * self.dims[1] * self.dims[2],
-    accepts = dec_accepts,
+    accepts = if input >= 2 { epi_accepts(self.mode, input, 2, self.bf16[2], form) } else { weight_x_accepts(input, self.bf16[0], self.form, form) },
     emits = x_accepts(self.bf16[1], form),
     needs = needs(Backend::Cuda, self.kind.smem(self.dims[0], self.wide_warps), self.kind.warps(self.wide_warps) * 32),
     order = Order::PerConfig,
-    source = dec_source(self),
+    source = dec_source_for(self, self.kind.entry(self.dims[0])),
     launches = dec_launches,
     shape = Shape::grid(
         (self.kind.groups(self.dims[1], self.wide_warps), 1),
@@ -179,17 +179,6 @@ fn dec_source_for(k: &CudaMxfp8Decode, entry: &'static str) -> Source {
         defs.push((name, blk as usize));
     }
     mxfp8_decode_source_with(entry, io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]))
-}
-
-fn dec_source(k: &CudaMxfp8Decode) -> Source {
-    dec_source_for(k, k.kind.entry(k.dims[0]))
-}
-
-fn dec_accepts(k: &CudaMxfp8Decode, input: usize, form: &dyn Stored) -> bool {
-    match input >= 2 {
-        true => epi_accepts(k.mode, input, 2, k.bf16[2], form),
-        false => weight_x_accepts(input, k.bf16[0], k.form, form),
-    }
 }
 
 fn dec_launches(k: &CudaMxfp8Decode, step: &Step) -> Vec<Launch> {
@@ -376,7 +365,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     sizes = [self.m, self.total_n(), self.k],
     work = self.m * self.total_n() * self.k,
     guess = GUESS * 0.1,
-    accepts = dm_accepts,
+    accepts = (input == 0 && x_accepts(self.x_bf16, form)) || ((1..=self.count as usize).contains(&input) && form.name() == self.form.name()),
     emits = x_accepts(self.y_bf16, form),
     emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     needs = needs(Backend::Cuda, self.wide_warps * SMEM_U32_PER_WARP * 4, self.wide_warps * 32),
@@ -384,7 +373,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     source = dm_source(self),
     launches = dm_launches,
     shape = Shape::grid((self.total_n().div_ceil(self.wide_warps), 1), self.wide_warps * 32),
-    load = dm_load,
+    load = dec_load(&self.as_single(), len),
     load_key = load_key(((self.count, self.m, self.ns, self.k, self.form.name()), (self.x_bf16, self.y_bf16, self.wide_warps, self.evict, self.min_blocks, self.early))),
     pdl,
 )]
@@ -422,11 +411,6 @@ impl CudaMxfp8DecodeMulti {
             early: self.early,
         }
     }
-}
-
-fn dm_accepts(k: &CudaMxfp8DecodeMulti, input: usize, form: &dyn Stored) -> bool {
-    (input == 0 && x_accepts(k.x_bf16, form))
-        || ((1..=k.count as usize).contains(&input) && form.name() == k.form.name())
 }
 
 fn dm_source(k: &CudaMxfp8DecodeMulti) -> Source {
@@ -471,10 +455,6 @@ fn dm_launches(k: &CudaMxfp8DecodeMulti, step: &Step) -> Vec<Launch> {
         args,
         shape: k.shape().expect("a grid"),
     }]
-}
-
-fn dm_load(k: &CudaMxfp8DecodeMulti, depth: usize) -> Option<Load> {
-    dec_load(&k.as_single(), depth)
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {

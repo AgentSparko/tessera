@@ -10,9 +10,7 @@ use tessera_linear::io::{epi_accepts, mx8_code, push_epi_reads, weight_x_accepts
 use tessera_linear::{MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::{
-    Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree, load_key,
-};
+use tessera_lower::{Compute, Draft, Kernel, Load, Needs, Read, Shape, T, Tree, load_key};
 
 pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
@@ -118,7 +116,7 @@ pub(crate) fn check_bounds(
     name = if self.ks > 1 { "cuda_mm_bf16_n256_sk" } else { "cuda_mm_bf16_n256" },
     sizes = [self.m, self.n, self.k],
     work = self.m * self.n * self.k,
-    accepts = bf_accepts,
+    accepts = if input >= 2 { epi_accepts(self.mode, input, 2, self.o_bf16, form) } else { weight_x_accepts(input, self.x_bf16, self.form, form) },
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         fp16_tile: true,
@@ -145,7 +143,7 @@ pub(crate) fn check_bounds(
             .chain((self.stages != 3).then_some(("CBF_STAGES", self.stages as usize)))
             .chain(mx8_code(self.form)),
     ),
-    launches = bf_launches,
+    launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
     shape = Shape::grid((self.ks, self.m.div_ceil(128)), 512),
     load = bf_load,
     load_key = load_key((
@@ -173,18 +171,6 @@ struct CudaBf16N256 {
     form: &'static dyn Stored,
     evict: Option<u32>,
     stages: u32,
-}
-
-fn bf_accepts(k: &CudaBf16N256, input: usize, form: &dyn Stored) -> bool {
-    if input >= 2 {
-        return epi_accepts(k.mode, input, 2, k.o_bf16, form);
-    }
-    weight_x_accepts(input, k.x_bf16, k.form, form)
-}
-
-fn bf_launches(k: &CudaBf16N256, step: &Step) -> Vec<Launch> {
-    let shape = k.shape().expect("a grid");
-    mm_prefill_launches(step, shape, k.m, k.n, k.k, k.ks, k.mode)
 }
 
 fn bf_load(k: &CudaBf16N256, _: usize) -> Option<Load> {

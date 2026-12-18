@@ -2,17 +2,10 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::cuda_sized, cuda::push_weight, cuda::ref_out, cuda::step_entry,
-    cuda::step_text,
-};
-
-use tessera_cuda_linear as _;
-
-use tessera_device_linear as _;
-
 use common::{act_in, assert_close, cuda_settings_strict, gpu_out};
 use common::{push_relu2, rand_tensor};
+use tessera_cuda_linear as _;
+use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     DType, Dim, DimExpr, Graph, NodeId, Op, Output, Placement, Port, Role, Select, TensorType, View,
@@ -20,6 +13,10 @@ use tessera_graph::{
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Platform, Settings, Shape, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::push_weight, cuda::ref_out, cuda::step_entry,
+    cuda::step_text,
+};
 use tessera_run::{Run, open};
 use tessera_testkit::graphs::{push_node, push_picked_entry};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
@@ -29,10 +26,6 @@ const NAR4: &str = "cuda_picked_mxfp4_dec_nar4";
 const NAR8: &str = "cuda_picked_mxfp4_dec_nar8";
 const GROUP: &str = "cuda_picked_mxfp4_group";
 const GRP4: &str = "cuda_picked_mxfp4_grp4";
-
-fn cuda_platform(arch: &str, name: &str, units: usize, bw: f64) -> Platform {
-    cuda_sized(arch, name, units, bw, None)
-}
 
 /// MXFP4 `w`, `up` and `down` with BF16 or F32 activations.
 fn mx4_pins(bf16: bool) -> Pins {
@@ -139,11 +132,7 @@ fn push_entry(g: &mut Graph, x_ty: TensorType, ids_ty: TensorType, out: NodeId) 
     );
 }
 
-fn picked_graph(s: PickSpec) -> Graph {
-    picked_graph_rows(s, None)
-}
-
-fn picked_graph_rows(s: PickSpec, fixed_rows: Option<u64>) -> Graph {
+fn picked_graph(s: PickSpec, fixed_rows: Option<u64>) -> Graph {
     let dt = if s.bf16 { DType::Bf16 } else { DType::F32 };
     let dims = fixed_rows
         .is_none()
@@ -164,7 +153,6 @@ fn picked_graph_rows(s: PickSpec, fixed_rows: Option<u64>) -> Graph {
         TensorType::new(vec![row.clone(), tk.clone()], DType::U32),
     );
     let (x_in, ids_in) = push_inputs(&mut g, &x_ty, &ids_ty);
-
     let ex = DimExpr::Const(s.experts);
     let w = add_weight(
         &mut g,
@@ -242,20 +230,18 @@ fn ergo_moe_graph(experts: u64, top_k: u64, hidden: u64, ffn: u64, bf16: bool, e
 #[test]
 fn picked_mxfp4_lowers() {
     let plats = [
-        cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9),
-        cuda_platform("sm_120a", "NVIDIA RTX 5090", 170, 1792e9),
-        cuda_platform("sm_75", "NVIDIA T4", 40, 300e9),
+        cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None),
+        cuda_sized("sm_120a", "NVIDIA RTX 5090", 170, 1792e9, None),
+        cuda_sized("sm_75", "NVIDIA T4", 40, 300e9, None),
     ];
-
     for plat in &plats {
         for compute in [Compute::Bf16, Compute::Exact] {
             for bf16 in [false, true] {
                 let dev = mxfp4_dev(plat, bf16, compute);
-
                 // C=1 Ergo decode: wide direct kernel.
                 for (n, k, rep) in [(4096u64, 8192u64, true), (8192, 4096, false)] {
                     let m = u8::from(bf16) | if rep { 0 } else { 8 };
-                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m));
+                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m), None);
                     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 1);
                     assert_eq!(plan.steps[0].rule, "cuda_picked_mxfp4");
@@ -265,11 +251,10 @@ fn picked_mxfp4_lowers() {
                         Some(Shape::grid(((n as usize).div_ceil(4), 8), 128))
                     );
                 }
-
                 // Narrow-N direct decode: nar4 and nar8.
                 for (k, want_entry, want_threads) in [(2048u64, NAR4, 128usize), (4096, NAR8, 256)]
                 {
-                    let g = picked_graph(PickSpec::new(64, 8, 128, k).fl(u8::from(bf16)));
+                    let g = picked_graph(PickSpec::new(64, 8, 128, k).fl(u8::from(bf16)), None);
                     let plan = lower(&g, 0, &[(Rows, 1)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 1);
                     assert_eq!(step_entry(&plan.steps[0]), want_entry);
@@ -278,7 +263,6 @@ fn picked_mxfp4_lowers() {
                         Some(Shape::grid((128, 8), want_threads))
                     );
                 }
-
                 // Batched / prefill: grouped kernel.
                 for (tok, n, k, rep) in [
                     (16u64, 4096u64, 8192u64, true),
@@ -286,7 +270,7 @@ fn picked_mxfp4_lowers() {
                     (64, 8192, 4096, false),
                 ] {
                     let m = u8::from(bf16) | if rep { 0 } else { 8 };
-                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m));
+                    let g = picked_graph(PickSpec::new(256, 8, n, k).fl(m), None);
                     let plan = lower(&g, 0, &[(Rows, tok)], &dev).expect("lowers");
                     assert_eq!(plan.steps.len(), 2);
                     assert_eq!(step_entry(&plan.steps[0]), GROUP);
@@ -295,9 +279,8 @@ fn picked_mxfp4_lowers() {
             }
         }
     }
-
     // Knobs control group_min_rows, narrow_max_n, and clamped min_blocks.
-    let plat = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
+    let plat = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
     let dev_sfx = |sfx: &str| {
         let mut d = mxfp4_dev(&plat, true, Compute::Bf16);
         let tail = if sfx.is_empty() {
@@ -315,7 +298,7 @@ fn picked_mxfp4_lowers() {
     let mut dev = dev_sfx("");
     assert!(dev.knobs.parse("cuda_picked_mxfp4:min_blocks=7").is_err());
     let small_spec = PickSpec::new(64, 8, 128, 4096).fl(1);
-    let g_small = picked_graph(small_spec);
+    let g_small = picked_graph(small_spec, None);
     let p = lower(&g_small, 0, &[(Rows, 2)], &dev).expect("lowers");
     assert_eq!(step_entry(&p.steps[0]), WIDE);
     assert!(step_text(&p.steps[0]).contains("#define MX4_WIDE_BLK 6"));
@@ -328,14 +311,13 @@ fn picked_mxfp4_lowers() {
     let pn = lower(&g_small, 0, &[(Rows, 1)], &dev).expect("lowers");
     assert_eq!(step_entry(&pn.steps[0]), NAR8);
     assert!(step_text(&pn.steps[0]).contains("#define MX4_NAR8_BLK 3"));
-
     // Plan Rows=2 matches `rows=2..2` despite `site.m=16`, and respects `chip=`.
     let base_dev = mxfp4_dev(&plat, true, Compute::Bf16);
     let base_grp = lower(&g_small, 0, &[(Rows, 2)], &base_dev).unwrap().steps[1]
         .kernel
         .load_key();
     let scoped = dev_sfx("rows=2..2,chip=sm_121a");
-    let mut g_fixed = picked_graph_rows(small_spec, Some(2));
+    let mut g_fixed = picked_graph(small_spec, Some(2));
     for (gc, dims) in [(&g_small, &[(Rows, 2)][..]), (&g_fixed, &[][..])] {
         let p = lower(gc, 0, dims, &scoped).expect("scoped");
         assert_eq!(step_entry(&p.steps[0]), WIDE);
@@ -354,11 +336,10 @@ fn picked_mxfp4_lowers() {
         assert_eq!(step_entry(&pm.steps[1]), GRP4);
         assert_eq!(pm.steps[1].kernel.load_key(), base_grp);
     }
-
     // sm_121 defaults: evict=2 and bf16 narrow up to N=1024.
-    let gb10 = cuda_platform("sm_121", "NVIDIA GB10", 48, 273e9);
+    let gb10 = cuda_sized("sm_121", "NVIDIA GB10", 48, 273e9, None);
     for (bf16, want) in [(true, NAR8), (false, WIDE)] {
-        let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(u8::from(bf16)));
+        let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(u8::from(bf16)), None);
         let d512 = mxfp4_dev(&gb10, bf16, Compute::Bf16);
         let p512 = lower(&g512, 0, &[(Rows, 1)], &d512).unwrap();
         assert_eq!(step_entry(&p512.steps[0]), want);
@@ -366,14 +347,14 @@ fn picked_mxfp4_lowers() {
     }
     let mut ov = mxfp4_dev(&gb10, true, Compute::Bf16);
     ov.knobs.parse("cuda_picked_mxfp4:narrow_max_n=0").unwrap();
-    let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(1));
+    let g512 = picked_graph(PickSpec::new(16, 8, 512, 4096).fl(1), None);
     let pov = lower(&g512, 0, &[(Rows, 1)], &ov).unwrap();
     assert_eq!(step_entry(&pov.steps[0]), WIDE);
 }
 
 #[test]
 fn picked_mxfp4_ergo_moe() {
-    let plat = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
+    let plat = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
     for bf16 in [false, true] {
         for ep in [false, true] {
             let g = ergo_moe_graph(256, 8, 8192, 4096, bf16, ep);
@@ -381,12 +362,10 @@ fn picked_mxfp4_ergo_moe() {
             if ep {
                 dev = dev.ranked(vec![0; 8]).as_rank(2);
             }
-
             // C=1 decode: fused up + plain down.
             let p1 = lower(&g, 0, &[(Rows, 1)], &dev).expect("lowers");
             let e1: Vec<_> = p1.steps.iter().map(step_entry).collect();
             assert_eq!(e1, [WIDE, WIDE], "bf16={bf16} ep={ep}");
-
             // C=16 and C=64: shared grouper emitted once.
             for tok in [16u64, 64] {
                 let p = lower(&g, 0, &[(Rows, tok)], &dev).expect("lowers");
@@ -399,9 +378,8 @@ fn picked_mxfp4_ergo_moe() {
 
 #[test]
 fn picked_mxfp4_declines() {
-    let gb10 = cuda_platform("sm_121a", "NVIDIA GB10", 48, 273e9);
-    let g = picked_graph(PickSpec::new(16, 4, 128, 256));
-
+    let gb10 = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
+    let g = picked_graph(PickSpec::new(16, 4, 128, 256), None);
     // Non-MXFP4 form declines cuda_picked_mxfp4.
     let mx8 = named("mxfp8").expect("mxfp8");
     let dev_mx8 = Device::default()
@@ -409,21 +387,18 @@ fn picked_mxfp4_declines() {
         .pinned(Pins::default().pin("w", mx8));
     let p_mx8 = lower(&g, 0, &[(Rows, 1)], &dev_mx8).expect("lowers");
     assert!(p_mx8.steps.iter().all(|s| s.rule != "cuda_picked_mxfp4"));
-
     // ROCm backend declines cuda_picked_mxfp4.
     let mut rocm = gb10.clone();
     rocm.backend = "rocm".into();
     let dev_rocm = mxfp4_dev(&rocm, false, Compute::Bf16);
     let p_rocm = lower(&g, 0, &[(Rows, 1)], &dev_rocm).expect("lowers");
     assert!(p_rocm.steps.iter().all(|s| s.rule != "cuda_picked_mxfp4"));
-
     // Unaligned k rejected by mxfp4 alignment.
     let dev_mx4 = mxfp4_dev(&gb10, false, Compute::Bf16);
-    let g_bad_k = picked_graph(PickSpec::new(8, 2, 64, 48));
+    let g_bad_k = picked_graph(PickSpec::new(8, 2, 64, 48), None);
     assert!(lower(&g_bad_k, 0, &[(Rows, 1)], &dev_mx4).is_err());
-
     // Shared matmul must not fuse ReLU^2 away.
-    let mut g_shared = picked_graph(PickSpec::new(8, 2, 64, 128).fl(2));
+    let mut g_shared = picked_graph(PickSpec::new(8, 2, 64, 128).fl(2), None);
     let mm_idx = g_shared
         .nodes
         .iter()
@@ -497,18 +472,15 @@ fn run_cuda_picked(
     if let Some((ranks, r)) = rank {
         dev = dev.ranked(vec![0; ranks]).as_rank(r);
     }
-    let g = picked_graph(s);
+    let g = picked_graph(s, None);
     let plan = lower(&g, 0, &[(Rows, tok_rows as u64)], &dev).expect("lower");
-    assert!(
-        plan.steps
-            .iter()
-            .any(|st| st.rule == "cuda_picked_mxfp4" && step_entry(st) == want_entry),
-        "expected {want_entry}, got {:?}",
-        plan.steps
-            .iter()
-            .map(|st| (st.rule, step_entry(st)))
-            .collect::<Vec<_>>()
-    );
+    let got: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|st| (st.rule, step_entry(st)))
+        .collect();
+    let want = ("cuda_picked_mxfp4", want_entry);
+    assert!(got.contains(&want), "expected {want_entry}, got {got:?}");
     let x_shape = if s.repeat {
         vec![tok_rows, s.k as usize]
     } else {
@@ -553,7 +525,6 @@ fn picked_mxfp4_cuda_parity() {
         (p(64, 4, 256, 2048).fl(12), 8, e4(3), 2, GRP4),
         (p(1100, 4, 32, 64), 8, None, 0, GRP4),
     ];
-
     for (ci, &(s, tok_rows, ep, oob_mode, want_entry)) in cases.iter().enumerate() {
         let name = format!("{want_entry} {s:?} tok={tok_rows} ep={ep:?} oob={oob_mode}");
         let rows = tok_rows * s.top_k as usize;
@@ -573,7 +544,6 @@ fn picked_mxfp4_cuda_parity() {
             .map(|_| rng.draw() * 0.5)
             .collect();
         let x_rt = act.roundtrip(&x_raw);
-
         let ids: Vec<u32> = (0..rows)
             .map(|r| match oob_mode {
                 0 => ((r * 7 + (r / 3)) % local_count) as u32,
@@ -586,7 +556,6 @@ fn picked_mxfp4_cuda_parity() {
                 _ => (first + local_count + (r % 4)) as u32,
             })
             .collect();
-
         let expected = cpu_picked_reference(&w_rt, &x_rt, &ids, s, tok_rows, (first, local_count));
         let got = run_cuda_picked(
             &settings,
@@ -623,7 +592,6 @@ fn picked_mxfp4_cuda_parity() {
             );
         }
     }
-
     // Verify Ergo up+relu2+down against tessera_interp.
     for (tok_rows, bf16) in [(1usize, false), (1, true), (8, false), (8, true)] {
         let g_ref = ergo_moe_graph(16, 4, 512, 256, false, false);
@@ -642,7 +610,6 @@ fn picked_mxfp4_cuda_parity() {
             &[w_up.clone(), w_dn.clone()],
             &[x_ref, ids_t.clone()],
         );
-
         let dev = Device::guess(&settings).pinned(mx4_pins(bf16));
         let plan = lower(&g_dev, 0, &[(Rows, tok_rows as u64)], &dev).expect("lower");
         let x_in = act_in(vec![tok_rows, 512], &x_rt, bf16);
@@ -670,7 +637,6 @@ fn picked_mxfp4_codes_scale() {
     ];
     let (w_tiny, x_huge, want_ext) = (2.0f32.powi(-96), 2.0f32.powi(125), 2.0f32.powi(29));
     assert_eq!(mx4.roundtrip(&[w_tiny; 32])[0], w_tiny);
-
     let configs = [
         (1usize, 4u64, 300u64, 128u64, WIDE),
         (1, 4, 300, 576, WIDE),
@@ -768,7 +734,6 @@ fn picked_mxfp4_bench_rtx5090() {
         ("C64_dn_EP8_512x8192x4096", dn_ep, 64, e8, 64, 15),
         ("C64_up_dense_512x4096x8192", up_tp, 64, None, 512, 10),
     ];
-
     // Reusable 32-expert MXFP4 packed buffer (570 MB).
     let local_ex = 32usize;
     let mut w_bytes = vec![0u8; ((local_ex * 4096 * 8192) / 32) * 17];
@@ -777,7 +742,6 @@ fn picked_mxfp4_bench_rtx5090() {
         let pat = ((bi as u8).wrapping_mul(37)) | 0x11;
         blk[1..].fill(pat);
     }
-
     let time_rt = |rt: &mut dyn Run, x_in: &Tensor, ids_in: &Tensor, iters: usize| -> f64 {
         rt.feed(&[x_in.view(), ids_in.view()]).expect("feed");
         let nsteps = rt.plan().steps.len();
@@ -788,7 +752,6 @@ fn picked_mxfp4_bench_rtx5090() {
             .map(|i| rt.repeat(i, iters).expect("repeat") * 1e6)
             .sum()
     };
-
     eprintln!(
         "Note: summed isolated-step Run::repeat means; uniq_w_GB/s = unique active expert weight bytes / cuda_step_us (not measured DRAM traffic)."
     );
@@ -821,8 +784,7 @@ fn picked_mxfp4_bench_rtx5090() {
             })
             .collect();
         let ids_in = Tensor::u32(vec![tok_rows, s.top_k as usize], ids);
-
-        let g = picked_graph(s);
+        let g = picked_graph(s, None);
         let mk_dev = |use_cuda: bool| {
             let mut dev = Device::guess(&settings).pinned(
                 Pins::default()
@@ -854,7 +816,6 @@ fn picked_mxfp4_bench_rtx5090() {
         let mut rt_cuda = open(p_cuda, &settings).unwrap();
         rt_scalar.load_packed(0, &w_bytes).unwrap();
         rt_cuda.load_packed(0, &w_bytes).unwrap();
-
         let s1 = time_rt(&mut *rt_scalar, &x_in, &ids_in, iters.min(5));
         let c1 = time_rt(&mut *rt_cuda, &x_in, &ids_in, iters);
         let c2 = time_rt(&mut *rt_cuda, &x_in, &ids_in, iters);

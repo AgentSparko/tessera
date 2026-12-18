@@ -109,7 +109,6 @@ fn check_guards() {
         Compute::Bf16,
     );
     assert_eq!(names(&low_2048(Epi::Plain, DType::Bf16, &sm90)), SK);
-
     let mut small_smem = cuda_plat("sm_121", "NVIDIA GB10", 32 * 1024);
     small_smem.limits.group_bytes = 32 * 1024;
     let mut no_fp16 = cuda_plat("sm_61", "NVIDIA P40", 99 * 1024);
@@ -120,7 +119,6 @@ fn check_guards() {
         let dev_bad = bf_dev(unsupported, bf(), Compute::Bf16).favoring(N256);
         assert!(avoids(&low_2048(Epi::Plain, DType::Bf16, &dev_bad), N256));
     }
-
     // Compute::Exact rejects F32 activation (device-wide and scoped).
     let f32_pins = pins_bf(F32_FORM, F32_FORM);
     let g_f32 = with_matmul_layer(bf_graph(256, 8192, Epi::Plain, DType::F32));
@@ -131,7 +129,6 @@ fn check_guards() {
         let p = lower(&g_f32, 0, &[(Rows, 2048)], &dev.favoring(N256)).expect("exact lowers");
         assert!(avoids(&p, N256));
     }
-
     // Pinned BF16 intermediates must decline epilogue fusion.
     let mid = pins_bf(BF16_FORM, F32_FORM);
     for (pins, epi, dt) in [
@@ -163,7 +160,6 @@ fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower parity");
     let got_entries: Vec<_> = plan.steps.iter().map(step_entry).collect();
     assert_eq!(got_entries, want_entries, "m={m} n={n} k={k}");
-
     let mut rng = Noise(7100 + m as u64 + n as u64 + k as u64);
     let w_t = rand_tensor(&mut rng, vec![n, k], 0.25, BF16_FORM);
     let x_raw: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.5).collect();

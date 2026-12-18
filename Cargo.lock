@@ -2631,7 +2631,6 @@ dependencies = [
  "tessera-composites",
  "tessera-cuda-kernels",
  "tessera-cuda-rocm-trellis",
- "tessera-cuda-trellis-a8",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",
@@ -2749,6 +2748,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]

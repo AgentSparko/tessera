@@ -56,7 +56,7 @@ fn load_hint_for(hint: Option<usize>, chip: &str) -> usize {
     guess = GUESS * 0.1,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
-    accepts = kernel_accepts,
+    accepts = input == 0 && plain_bf16(form) == Some(self.x_bf16) || (1..=self.count as usize).contains(&input) && form.name() == self.form.name(),
     emits = x_accepts(self.y_bf16, form),
     emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
     source = kernel_source(self),
@@ -86,11 +86,6 @@ impl Mxfp8Gemv {
     fn smem(self) -> usize {
         self.cfg[0] * 268 * 4 + [4096, self.cfg[0] * 4][usize::from(self.count == 1)]
     }
-}
-
-fn kernel_accepts(k: &Mxfp8Gemv, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && plain_bf16(form) == Some(k.x_bf16)
-        || (1..=k.count as usize).contains(&input) && form.name() == k.form.name()
 }
 
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
@@ -429,7 +424,7 @@ cuda_rule!("cuda_gemv_mxfp8_multi", propose_multi);
     guess = GUESS * 0.08,
     order = Order::PerConfig,
     needs = needs(Backend::Cuda, self.smem(), self.cfg[0] * 32),
-    accepts = hc_di_accepts,
+    accepts = match input { 0 => plain_bf16(form) == Some(self.x_bf16), 1 => form.name() == self.form.name(), 2 => form.name() == BF16_FORM.name(), _ => false },
     emits = hc_di_emits_at(self, 0, form),
     emits_at = hc_di_emits_at,
     source = hc_di_source(self),
@@ -457,15 +452,6 @@ struct HcDownInjectMx8 {
 impl HcDownInjectMx8 {
     fn smem(self) -> usize {
         self.cfg[0] * 268 * 4 + self.cfg[0] * 4
-    }
-}
-
-fn hc_di_accepts(k: &HcDownInjectMx8, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == k.form.name(),
-        2 => form.name() == BF16_FORM.name(),
-        _ => false,
     }
 }
 

@@ -25,3 +25,4 @@ tessera-interp = { workspace = true }
 tessera-run = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

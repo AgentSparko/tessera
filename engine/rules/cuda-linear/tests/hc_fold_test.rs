@@ -3,13 +3,12 @@
 use tessera_cuda_kernels as _;
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-use tessera_kernels as _;
-use tessera_linear as _;
-
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_run::open;

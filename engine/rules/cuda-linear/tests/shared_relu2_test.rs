@@ -1,14 +1,8 @@
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::step_entry,
-    cuda::without_prefix, names,
-};
-
-use tessera_cuda_linear as _;
-
 use common::rule_steps;
 use common::{cuda_asked, push_relu2};
+use tessera_cuda_linear as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -21,6 +15,10 @@ use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, ZoneKind, lower};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::{
+    cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::step_entry,
+    cuda::without_prefix, names,
+};
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, moe_routed, push_node};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
@@ -268,7 +266,6 @@ fn defs_and_needs() {
         .with_compute(Compute::Bf16);
     assert!(!sr2_steps(&g2, 1, &d89).is_empty(), "sm_89 decode");
     assert!(sr2_steps(&g2, 64, &d89).is_empty(), "sm_89 prefill");
-
     for (g, m) in [
         (&g1, 1u64),
         (&g2, 1),
@@ -394,82 +391,6 @@ fn eval_packed(plan: Plan, set: &tessera_lower::Settings, pk: &[Weight], x: &Ten
     r.run(&[x.view()]).unwrap().remove(0)
 }
 
-fn check_cuda_parity(k: usize, h: usize, dn: bool, cases: &[(u64, bool)]) {
-    let Some((set, gpu)) = cuda_runner() else {
-        return;
-    };
-    let mut rng = Noise(0x5A2E_1024);
-    for &(m, bf) in cases {
-        if m >= 17 && gpu.mxfp8_tile().is_none() {
-            continue;
-        }
-        let [plan, uplan] = parity_plans(&gpu, (k as u64, h as u64), dn, m, bf);
-        let (ws, pk) = mul1_weights(k, h, dn, &mut rng);
-        let (xr, xg) = x_pair(m as usize, k, bf, &mut rng);
-        let ry = run(&r2_graph(k as u64, h as u64, dn), &ws, 0, &[xr])
-            .unwrap()
-            .remove(0);
-        let got = eval_packed(plan, &set, &pk, &xg);
-        let unf = eval_packed(uplan, &set, &pk, &xg);
-        let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
-        assert!(
-            gf.iter().all(|v| v.is_finite()),
-            "{dn} {m} {bf}: non-finite"
-        );
-        let (cu, cr) = (cosine_f32(gf, uf), cosine_f32(gf, ry.floats().unwrap()));
-        let (u_min, r_min) = if m >= 17 {
-            (0.995, 0.995)
-        } else {
-            (0.9999, 0.999)
-        };
-        assert!(cu >= u_min && cr >= r_min, "{dn} {m} {bf}: cu={cu} cr={cr}");
-    }
-}
-
-fn check_cuda_range(dn: bool, scale: f32) {
-    let Some((set, gpu)) = cuda_runner() else {
-        return;
-    };
-    let mut rng = Noise(0x7A2E_9001);
-    let (ws, pk) = mul1_weights(512, 256, dn, &mut rng);
-    // Exercises FP16 overflow (large) and underflow (tiny) scaling.
-    for (m, bf) in [(1u64, false), (1, true), (16, true), (64, true)] {
-        if m >= 17 && gpu.mxfp8_tile().is_none() {
-            continue;
-        }
-        let [plan, _] = parity_plans(&gpu, (512, 256), dn, m, bf);
-        let elems = m as usize * 512;
-        let x_vals: Vec<f32> = (0..elems)
-            .map(|i| scale * (1.0 + 0.125 * ((i % 5) as f32 - 2.0)))
-            .collect();
-        let (xr, xg) = x_pair_of(vec![m as usize, 512], x_vals, bf);
-        let ry = run(&r2_graph(512, 256, dn), &ws, 0, &[xr])
-            .unwrap()
-            .remove(0);
-        let got = eval_packed(plan, &set, &pk, &xg);
-        let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
-        assert!(
-            gf.iter().all(|v| v.is_finite()),
-            "range({scale:e}) dn={dn} m={m} bf={bf}: non-finite"
-        );
-        let g_max = gf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-        let r_max = rf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-        assert!(
-            g_max > 0.0 && r_max > 0.0,
-            "range({scale:e}) dn={dn} m={m}: collapsed to zero"
-        );
-        let ratio = g_max / r_max;
-        let tol = if m >= 32 { 0.15 } else { 0.05 };
-        assert!(
-            (ratio - 1.0).abs() < tol,
-            "range({scale:e}) dn={dn} m={m}: max ratio={ratio}"
-        );
-        let cr = cosine_f32(gf, rf);
-        let r_min = if m >= 32 { 0.99 } else { 0.999 };
-        assert!(cr >= r_min, "range({scale:e}) dn={dn} m={m}: cr={cr}");
-    }
-}
-
 #[test]
 fn source_entries() {
     let src = include_str!("../src/shared_relu2.cu");
@@ -489,6 +410,9 @@ fn ergo_shared_matches() {
 
 #[test]
 fn cuda_parity() {
+    let Some((set, gpu)) = cuda_runner() else {
+        return;
+    };
     for (k, h, dn, cases) in [
         (512, 256, false, &[(1, false), (4, true)][..]),
         (512, 256, false, &[(64, false), (192, true)]),
@@ -502,15 +426,80 @@ fn cuda_parity() {
             &[(24, true), (32, false), (48, true), (64, true), (128, true)],
         ),
     ] {
-        check_cuda_parity(k, h, dn, cases);
+        let mut rng = Noise(0x5A2E_1024);
+        for &(m, bf) in cases {
+            if m >= 17 && gpu.mxfp8_tile().is_none() {
+                continue;
+            }
+            let [plan, uplan] = parity_plans(&gpu, (k as u64, h as u64), dn, m, bf);
+            let (ws, pk) = mul1_weights(k, h, dn, &mut rng);
+            let (xr, xg) = x_pair(m as usize, k, bf, &mut rng);
+            let ry = run(&r2_graph(k as u64, h as u64, dn), &ws, 0, &[xr])
+                .unwrap()
+                .remove(0);
+            let got = eval_packed(plan, &set, &pk, &xg);
+            let unf = eval_packed(uplan, &set, &pk, &xg);
+            let (gf, uf) = (got.floats().unwrap(), unf.floats().unwrap());
+            assert!(
+                gf.iter().all(|v| v.is_finite()),
+                "{dn} {m} {bf}: non-finite"
+            );
+            let (cu, cr) = (cosine_f32(gf, uf), cosine_f32(gf, ry.floats().unwrap()));
+            let (u_min, r_min) = if m >= 17 {
+                (0.995, 0.995)
+            } else {
+                (0.9999, 0.999)
+            };
+            assert!(cu >= u_min && cr >= r_min, "{dn} {m} {bf}: cu={cu} cr={cr}");
+        }
     }
 }
 
 #[test]
 fn cuda_range() {
+    let Some((set, gpu)) = cuda_runner() else {
+        return;
+    };
     for dn in [false, true] {
         for scale in [8192.0, 2.0f32.powi(-32)] {
-            check_cuda_range(dn, scale);
+            let mut rng = Noise(0x7A2E_9001);
+            let (ws, pk) = mul1_weights(512, 256, dn, &mut rng);
+            // Exercises FP16 overflow (large) and underflow (tiny) scaling.
+            for (m, bf) in [(1u64, false), (1, true), (16, true), (64, true)] {
+                if m >= 17 && gpu.mxfp8_tile().is_none() {
+                    continue;
+                }
+                let [plan, _] = parity_plans(&gpu, (512, 256), dn, m, bf);
+                let elems = m as usize * 512;
+                let x_vals: Vec<f32> = (0..elems)
+                    .map(|i| scale * (1.0 + 0.125 * ((i % 5) as f32 - 2.0)))
+                    .collect();
+                let (xr, xg) = x_pair_of(vec![m as usize, 512], x_vals, bf);
+                let ry = run(&r2_graph(512, 256, dn), &ws, 0, &[xr])
+                    .unwrap()
+                    .remove(0);
+                let got = eval_packed(plan, &set, &pk, &xg);
+                let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
+                assert!(
+                    gf.iter().all(|v| v.is_finite()),
+                    "range({scale:e}) dn={dn} m={m} bf={bf}: non-finite"
+                );
+                let g_max = gf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                let r_max = rf.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                assert!(
+                    g_max > 0.0 && r_max > 0.0,
+                    "range({scale:e}) dn={dn} m={m}: collapsed to zero"
+                );
+                let ratio = g_max / r_max;
+                let tol = if m >= 32 { 0.15 } else { 0.05 };
+                assert!(
+                    (ratio - 1.0).abs() < tol,
+                    "range({scale:e}) dn={dn} m={m}: max ratio={ratio}"
+                );
+                let cr = cosine_f32(gf, rf);
+                let r_min = if m >= 32 { 0.99 } else { 0.999 };
+                assert!(cr >= r_min, "range({scale:e}) dn={dn} m={m}: cr={cr}");
+            }
         }
     }
 }
@@ -589,7 +578,6 @@ fn sr2_pmul1x_f16() {
     let pre = sr2_steps(&g, 64, &base);
     assert_eq!(pre.len(), 2);
     assert!(pre[0].1.contains("#define SR2_BOOK 3"));
-
     let Some((set, gpu)) = cuda_runner() else {
         return;
     };

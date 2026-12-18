@@ -22,9 +22,6 @@ const KRED: &str = "cuda_mm_mxfp8_reduce";
 fn cuda_platform(arch: &str, name: &str, dyn_smem: usize) -> Platform {
     cuda_host(arch, name, dyn_smem, true, Some(arch.starts_with("sm_12")))
 }
-fn gb10() -> Platform {
-    cuda_gb10("sm_121")
-}
 fn pins_mx8(act: &'static dyn Stored, out: &'static dyn Stored) -> Pins {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let mut pins = Pins::all(act).pin("w", mx8);
@@ -36,7 +33,7 @@ fn dev_on(p: Platform, act: &'static dyn Stored, out: &'static dyn Stored, c: Co
     base.pinned(pins_mx8(act, out)).with_compute(c)
 }
 fn gb10_dev(act: &'static dyn Stored, out: &'static dyn Stored) -> Device {
-    dev_on(gb10(), act, out, Compute::Bf16)
+    dev_on(cuda_gb10("sm_121"), act, out, Compute::Bf16)
 }
 fn sm90_bf16() -> Device {
     let p = cuda_platform("sm_90", "NVIDIA H100", 227 * 1024);
@@ -88,7 +85,7 @@ fn multi_dev(ws: &[&str]) -> Device {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let pins = ws.iter().fold(Pins::all(BF16_FORM), |p, n| p.pin(n, mx8));
     Device::guess(&Settings::default())
-        .on(gb10())
+        .on(cuda_gb10("sm_121"))
         .pinned(pins)
         .with_compute(Compute::Bf16)
 }
@@ -145,7 +142,7 @@ fn arch_and_smem_guards() {
     }
     // Dynamic and static SMEM caps distinguish aligned-K vs K32 footprints.
     let p_dyn = cuda_platform("sm_121", "NVIDIA GB10", 88 * 1024);
-    let mut p_st = gb10();
+    let mut p_st = cuda_gb10("sm_121");
     p_st.limits.group_bytes = 40 * 1024;
     for (plat, m, kern) in [(p_dyn, 2048, K256), (p_st, 256, K128)] {
         let dev = dev_on(plat, BF16_FORM, BF16_FORM, Compute::Bf16).favoring(kern);
@@ -165,7 +162,7 @@ fn mxfp8_exact_rejects_prefill() {
     ];
     // Device-level Compute::Exact rejects both prefill rules.
     for (act, dt) in [(F32_FORM, DType::F32), (BF16_FORM, DType::Bf16)] {
-        let base = dev_on(gb10(), act, act, Compute::Exact);
+        let base = dev_on(cuda_gb10("sm_121"), act, act, Compute::Exact);
         for &(m, n, k, rule) in &cases {
             for add in [false, true] {
                 let g = mm_graph(n, k, add, dt);
@@ -178,7 +175,7 @@ fn mxfp8_exact_rejects_prefill() {
     }
     // Scoped Compute::Exact override rejects both rules.
     let scoped = Device::guess(&Settings::default())
-        .on(gb10())
+        .on(cuda_gb10("sm_121"))
         .with(&exact_layer0(pins_mx8(BF16_FORM, BF16_FORM)));
     for &(m, n, k, rule) in &cases {
         for add in [false, true] {
@@ -223,7 +220,7 @@ fn mxfp8_bf16_declines_fusion() {
     // F32 matmul -> BF16 sigmoid -> F32 mul declines fusion.
     let mid_pins = pins_mx8(BF16_FORM, F32_FORM).site(Site::Matmul, F32_FORM);
     let dev_mid = Device::guess(&Settings::default())
-        .on(gb10())
+        .on(cuda_gb10("sm_121"))
         .pinned(mid_pins)
         .with_compute(Compute::Bf16);
     for &(m, n, k, rule, tail, fused) in &cases {

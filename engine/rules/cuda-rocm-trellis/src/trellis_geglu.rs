@@ -1,9 +1,10 @@
 //! Fused GeGLU activation and trellis prefill activation prep rule.
 
-use crate::plain_bf16;
-use tessera_cuda_rocm_trellis::{DtrTune, TrellisPreMma, plan_target, pre_sk_splits, resolve_tile};
+use crate::{
+    DtrTune, TrellisPreMma, cuda_rule, f32_only, plan_target, pre_sk_splits, resolve_tile, sm_arch,
+};
 use tessera_cuda_trellis_a8::{A8_CUH, dense_mode};
-use tessera_device::{cuda_rule, f32_only, sm_arch};
+use tessera_device::form_bf16;
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::io::{BLOCK, RocmSource, THREADS, cuda_needs, x_accepts};
 use tessera_linear::trellis_form::{dense_pick_cuda, find_matmul, is_k2_form};
@@ -53,8 +54,8 @@ fn match_geglu(tree: &Tree, at: T, elems: usize) -> Option<(T, bool, T, bool)> {
             continue;
         }
         let (Some(g_bf16), Some(u_bf16)) = (
-            plain_bf16(tree.node(gate).form),
-            plain_bf16(tree.node(b).form),
+            form_bf16(tree.node(gate).form),
+            form_bf16(tree.node(b).form),
         ) else {
             continue;
         };

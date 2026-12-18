@@ -12,11 +12,11 @@ mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod picked_mxfp4;
 mod shared_relu2;
-mod trellis_geglu;
 
+pub use tessera_device::form_bf16 as plain_bf16;
 use tessera_device::module_text as kernel_text;
 use tessera_graph::Op;
-use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, writable};
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{T, Term, Tree};
 
 tessera_kernel_registry::kernel_header!("cuda-linear", "mxfp8_k32_tc.cuh");
@@ -40,14 +40,6 @@ pub struct MatmulSite {
     pub k: usize,
     pub x_bf16: bool,
     pub y_bf16: bool,
-}
-
-pub fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        n if n == F32_FORM.name() => Some(false),
-        n if n == BF16_FORM.name() => Some(true),
-        _ => None,
-    }
 }
 
 pub fn flag(cond: bool, bit: u32) -> u32 {

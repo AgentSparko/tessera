@@ -269,7 +269,7 @@ pub(crate) fn check_grid(grid: Shape) -> Option<()> {
         fp16_tile: true,
         ..needs(Backend::Cuda, self.mode.smem(true, self.blackwell), self.mode.threads(true))
     },
-    accepts = hc_accepts,
+    accepts = match input { 0 => plain_bf16(form) == Some((self.flags & FLAG_X_BF16) != 0), 1 => form.name() == self.form.name(), 2 => plain_bf16(form) == Some((self.flags & FLAG_HN_BF16) != 0), _ => false },
     emits = x_accepts(self.flags & FLAG_Y_BF16 != 0, form),
     source = PORT.source((self.tune, mx8_code(self.form)), self.mode.entry(true)),
     launches = hc_launches,
@@ -299,15 +299,6 @@ struct HcUpMixMx8 {
     blackwell: bool,
     form: &'static dyn Stored,
     tune: base::Tune,
-}
-
-fn hc_accepts(k: &HcUpMixMx8, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => plain_bf16(form) == Some((k.flags & FLAG_X_BF16) != 0),
-        1 => form.name() == k.form.name(),
-        2 => plain_bf16(form) == Some((k.flags & FLAG_HN_BF16) != 0),
-        _ => false,
-    }
 }
 
 fn hc_launches(k: &HcUpMixMx8, step: &Step) -> Vec<Launch> {

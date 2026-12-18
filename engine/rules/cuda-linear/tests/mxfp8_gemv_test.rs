@@ -2,20 +2,18 @@
 
 mod common;
 
-use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::cuda_sized, cuda::opt_bf16_x, cuda::ref_out, cuda::step_entry,
-    cuda::step_text,
-};
-
+use common::{act_in, gpu_out, push_relu2};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
-
-use common::{act_in, gpu_out, push_relu2};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Dim, Graph, NodeId};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_rule_cases::testing::{
+    cuda::cuda_settings, cuda::cuda_sized, cuda::opt_bf16_x, cuda::ref_out, cuda::step_entry,
+    cuda::step_text,
+};
 use tessera_testkit::graphs::linear;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
@@ -154,7 +152,6 @@ fn decode_cuda_parity() {
         }
         let w_t = Tensor::f32(vec![n, k], form.roundtrip(&w_raw));
         let x_f32 = Tensor::f32(vec![1, k], F32_FORM.roundtrip(&x_raw));
-
         // BF16 intermediate rounding preserves bf16(1 + 1/256)^2 == 1.0.
         let (g_bf, _, _) = relu2_graph(k as u64, n as u64, true);
         let dev_bf = Device::guess(&settings).pinned(mxfp8_pins(true, true));
@@ -163,7 +160,6 @@ fn decode_cuda_parity() {
         let x_bf = act_in(vec![1, k], &x_raw, true);
         let bf = gpu_out(plan_bf, &settings, &[&w_t], &[x_bf]);
         assert_eq!((bf[0], bf[1]), (1.0, 0.0), "bf16 mid/relu failed");
-
         // F32 path matches interpreter directly.
         let want = ref_out(&g, std::slice::from_ref(&w_t), std::slice::from_ref(&x_f32));
         let dev_f = Device::guess(&settings).pinned(mxfp8_pins(false, false));
