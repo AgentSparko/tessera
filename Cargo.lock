@@ -2694,13 +2694,16 @@ dependencies = [
 name = "tessera-cuda-relu2"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-ds41",
  "tessera-cuda-linear",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",
  "tessera-cuda-trellis-moe",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-gpukit",
  "tessera-graph",
+ "tessera-hca",
  "tessera-interp",
  "tessera-kernel-registry",
  "tessera-kernels",

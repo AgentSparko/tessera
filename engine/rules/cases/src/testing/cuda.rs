@@ -5,9 +5,11 @@ use tessera_gpukit::platform::{Asked, Platform};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph, NodeId, Op, PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, lower};
+use tessera_lower::form::{BF16_FORM, Load, Pins};
+use tessera_lower::{Compute, Device, Limits, Plan, Settings, Source, Step, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
+use tessera_testkit::Noise;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x};
 
 pub fn cuda_host(
@@ -90,6 +92,49 @@ pub fn cuda_dev(arch: &str, compute: Compute) -> Device {
             memory: 128 << 30,
         }))
         .with_compute(compute)
+}
+
+/// A GB10 device with `kept` caches and BF16 activations.
+pub fn gb10_dev(kept: &'static dyn Load) -> Device {
+    let p = Platform::new(Asked {
+        backend: "cuda",
+        arch: "sm_121".into(),
+        name: "GB10".into(),
+        driver: String::new(),
+        limits: Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
+            ..Limits::assumed()
+        },
+        units: 48,
+        bandwidth: 273e9,
+        integrated: true,
+        memory: 128 << 30,
+    });
+    let mut pins = Pins::default().kept(kept);
+    pins.activations = BF16_FORM;
+    Device::default().on(p).pinned(pins)
+}
+
+/// A GB10 device on `arch`, with `form` weights.
+pub fn mx_dev(arch: &str, form: &'static dyn Load, comp: Compute) -> Device {
+    let mut d = gb10_dev(BF16_FORM);
+    d.platform.arch = arch.into();
+    if arch == "sm_121" {
+        d.platform.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    }
+    d.pinned(Pins::all(form).activations(BF16_FORM).outputs(BF16_FORM))
+        .with_compute(comp)
+}
+
+/// Quarter-scale draws packed in `form`: reference and upload.
+pub fn pack_wt(form: &'static dyn Load, shape: Vec<usize>, rng: &mut Noise) -> (Tensor, Weight) {
+    let raw: Vec<f32> = (0..shape.iter().product())
+        .map(|_| rng.draw() * 0.25)
+        .collect();
+    let bytes = form.pack(&raw);
+    let t = Tensor::f32(shape, form.unpack_all(&bytes));
+    (t, Weight::Packed(form, bytes))
 }
 
 /// The CUDA run settings of this machine.

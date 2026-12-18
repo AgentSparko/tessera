@@ -2,19 +2,21 @@
 
 use tessera_cuda_ds41 as _;
 use tessera_cuda_linear as _;
+use tessera_cuda_relu2 as _;
 use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-mod common;
+mod moe;
 
-use common::{MoeParity, check_moe_parity, moe_down_graph, with_bias_out};
+use moe::{MoeParity, check_moe_parity, moe_down_graph, with_bias_out};
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::rows as platform_rows;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
 use tessera_lower::{Compute, Device, Limits, LowerPlatform, Plan, lower};
+use tessera_rule_cases::testing::cuda::pack_wt;
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -396,11 +398,11 @@ fn share_prep_parity() {
                 assert_eq!(count_entry(&plan, want_gu), 1);
             }
             let mut exe = run_plan(plan);
-            let (wg_r, wg) = common::pack_wt(mx4, vec![16, 576, 512], &mut rng);
-            let (wu_r, wu) = common::pack_wt(mx4, vec![16, 576, 512], &mut rng);
-            let (wd_r, wd) = common::pack_wt(mx4, vec![16, 512, 576], &mut rng);
-            let (s0_r, s0) = common::pack_wt(mx8, vec![512, 512], &mut rng);
-            let (s1_r, s1) = common::pack_wt(mx8, vec![512, 512], &mut rng);
+            let (wg_r, wg) = pack_wt(mx4, vec![16, 576, 512], &mut rng);
+            let (wu_r, wu) = pack_wt(mx4, vec![16, 576, 512], &mut rng);
+            let (wd_r, wd) = pack_wt(mx4, vec![16, 512, 576], &mut rng);
+            let (s0_r, s0) = pack_wt(mx8, vec![512, 512], &mut rng);
+            let (s1_r, s1) = pack_wt(mx8, vec![512, 512], &mut rng);
             for (i, w) in [&wg, &wu, &wd, &s0, &s1].into_iter().enumerate() {
                 exe.load_weight(i as u32, w).unwrap();
             }

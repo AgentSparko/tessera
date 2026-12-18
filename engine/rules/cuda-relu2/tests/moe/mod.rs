@@ -1,4 +1,4 @@
-//! Shared MoE graph builders and parity helpers for DS4.1 tests.
+//! Shared MXFP4 MoE graph builders and parity helpers.
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -6,8 +6,8 @@ use tessera_graph::{
     Weight as GWeight,
 };
 use tessera_interp::{Tensor, run};
-use tessera_lower::Weight;
 use tessera_lower::form::{BF16_FORM, Load};
+use tessera_rule_cases::testing::cuda::pack_wt;
 use tessera_run::Run;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
@@ -121,15 +121,6 @@ pub fn with_bias_out(mut g: Graph, hid: u64) -> Graph {
     g.entries[0].outputs[0].node =
         push_node(&mut g, Op::Row(Row(vec![Stage::Add])), vec![prev, b], ty);
     g
-}
-
-pub fn pack_wt(form: &'static dyn Load, shape: Vec<usize>, rng: &mut Noise) -> (Tensor, Weight) {
-    let raw: Vec<f32> = (0..shape.iter().product())
-        .map(|_| rng.draw() * 0.25)
-        .collect();
-    let bytes = form.pack(&raw);
-    let t = Tensor::f32(shape, form.unpack_all(&bytes));
-    (t, Weight::Packed(form, bytes))
 }
 
 pub struct MoeParity {
