@@ -1,10 +1,10 @@
-// Native CUDA multi-Householder Gated DeltaProduct kernels.
+// Native CUDA/ROCm multi-Householder Gated DeltaProduct kernels.
 
 #include <tessera/1/core>
 
 using namespace tessera;
 
-#if defined(TESSERA_CUDA)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 #if !defined(CDH_THREADS)
 #define CDH_THREADS 128
@@ -13,17 +13,37 @@ using namespace tessera;
 #define CDH_C64_GROUPS 6
 #endif
 
+#if defined(TESSERA_HIP)
+#if defined(ROCM_CDH_WAVES)
+#define ROCM_CDH_BOUNDS \
+    __launch_bounds__(CDH_THREADS) __attribute__((amdgpu_waves_per_eu(ROCM_CDH_WAVES, 16)))
+#else
+#define ROCM_CDH_BOUNDS __launch_bounds__(CDH_THREADS)
+#endif
+#endif
+
 namespace {
 
+TESSERA_FN u32 cdh_min(u32 a, u32 b) { return a < b ? a : b; }
 TESSERA_FN u32 cdh_warp_min(u32 v) {
+#if defined(TESSERA_HIP)
+    return prim::wave_min_u32(v);
+#else
 #pragma unroll
-    for (u32 off = 16u; off > 0u; off >>= 1u) v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    for (u32 off = 16u; off > 0u; off >>= 1u) v = cdh_min(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
     return v;
+#endif
 }
 TESSERA_FN float cdh_sum(float x) {
+#if defined(TESSERA_HIP)
+    x += prim::wave_xor_f32(x, 4u);
+    x += prim::wave_xor_f32(x, 8u);
+    return x + prim::wave_xor_f32(x, 16u);
+#else
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 4);
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 8);
     return x + __shfl_xor_sync(0xFFFFFFFFu, x, 16);
+#endif
 }
 template <u32 N> struct alignas(4 * N) CdhVec {
     float v[N];
@@ -129,7 +149,8 @@ TESSERA_FN u32 cdh_first_row(
     u32 best = cdh_warp_min(hit);
     if ((tid & 31u) == 0u) sm.first_sg[tid >> 5u] = best;
     __syncthreads();
-    return min(min(sm.first_sg[0], sm.first_sg[1]), min(sm.first_sg[2], sm.first_sg[3]));
+    return cdh_min(cdh_min(sm.first_sg[0], sm.first_sg[1]),
+                   cdh_min(sm.first_sg[2], sm.first_sg[3]));
 }
 
 template <u32 CHUNK, bool SINGLE_PASS, bool HAS_BF16>
@@ -213,8 +234,8 @@ TESSERA_FN void cdh_run(
         if (commit) cdh_store<I_PER>(st, keep + st_off, width);
         return;
     } else {
-        bool ready = false;
-        u32 prev_pos = 0xFFFFFFFFu;
+        bool ready = false, has_prev = false;
+        u32 prev_pos = 0u;
         while (cursor < rows) {
             u32 n = cdh_collect<CHUNK, SINGLE_PASS, HAS_BF16>(
                 sm, slots, positions, decay, seq, head, heads, rows, cursor, tid, bf_dec);
@@ -230,8 +251,8 @@ TESSERA_FN void cdh_run(
             if (in_bounds) {
                 for (u32 c = 0u; c < n; c++) {
                     u32 pos = sm.pos[c], row = sm.r[c];
-                    if (pos == 0u && prev_pos != 0xFFFFFFFFu && prev_pos != 0u) cdh_zero<I_PER>(st);
-                    if (pos != prev_pos) {
+                    if (pos == 0u && has_prev && prev_pos != 0u) cdh_zero<I_PER>(st);
+                    if (!has_prev || pos != prev_pos) {
                         u64 q_off = u64(row * kv_heads + kv_head) * u64(DK) + u64(i_base);
                         u64 k_base = u64(row * kv_heads + kv_head) * u64(hh);
                         u64 h_base = u64(row * heads + head) * u64(hh);
@@ -239,6 +260,7 @@ TESSERA_FN void cdh_run(
                             st, q, k, v, rate, k_base, q_off, h_base,
                             width, i_base, j_col, hh, sm.fade[c], scale, io);
                         prev_pos = pos;
+                        has_prev = true;
                     }
                     if (i_slice == 0u) {
                         u64 o_off = u64(row * heads + head) * u64(width) + u64(j_col);
@@ -254,24 +276,44 @@ TESSERA_FN void cdh_run(
 
 }  // namespace
 
-#define CDH_KERNEL(SYM, MG, DK, CH, VL, DEC, ONE, BF)                                             \
-    extern "C" __global__ __launch_bounds__(CDH_THREADS, MG) void SYM(                            \
+#if defined(TESSERA_CUDA)
+#define DH_ENTER() TESSERA_PDL()
+#elif defined(TESSERA_HIP)
+#define DH_ENTER() ((void)0)
+#endif
+
+#define DH_KERNEL(SYM, BOUNDS, DK, CH, VL, DEC, ONE, BF)                                          \
+    extern "C" __global__ BOUNDS void SYM(                                                        \
         const float* q, const float* k, const float* v, const float* g, const float* b,           \
         const u32* sl, const u32* pos, const float* st, float* y, float* keep,                    \
         float sc, u32 nseq, u32 nh, u32 nkv, u32 dv, u32 nr, u32 flags) {                         \
-        TESSERA_PDL();                                                                            \
+        DH_ENTER();                                                                               \
         cdh_run<DK, CH, VL, DEC, ONE, BF>(q, k, v, g, b, sl, pos, st, y, keep, sc, nseq, nh, nkv, \
                                           dv, nr, flags);                                         \
     }
 
-#define CDH_PAIR(BASE, MG, DK, CH, VL, DEC, ONE)                                                  \
-    CDH_KERNEL(BASE, MG, DK, CH, VL, DEC, ONE, false)                                             \
-    CDH_KERNEL(BASE##_bf16, MG, DK, CH, VL, DEC, ONE, true)
+#define DH_PAIR(BASE, BOUNDS, DK, CH, VL, DEC, ONE)                                               \
+    DH_KERNEL(BASE, BOUNDS, DK, CH, VL, DEC, ONE, false)                                          \
+    DH_KERNEL(BASE##_bf16, BOUNDS, DK, CH, VL, DEC, ONE, true)
 
-CDH_PAIR(cuda_delta_hh_one128, CDH_DEC_GROUPS, 128u, 16u, 4u, true, true)
-CDH_PAIR(cuda_delta_hh_dec128, CDH_DEC_GROUPS, 128u, 16u, 4u, true, false)
-CDH_PAIR(cuda_delta_hh_wide128, CDH_DEC_GROUPS, 128u, 16u, 4u, false, false)
-CDH_PAIR(cuda_delta_hh_128, CDH_C128_GROUPS, 128u, 8u, 2u, false, false)
-CDH_PAIR(cuda_delta_hh_64, CDH_C64_GROUPS, 64u, 8u, 2u, false, false)
+#if defined(TESSERA_CUDA)
 
-#endif  // defined(TESSERA_CUDA)
+DH_PAIR(cuda_delta_hh_one128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, true)
+DH_PAIR(cuda_delta_hh_dec128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, true, false)
+DH_PAIR(cuda_delta_hh_wide128, __launch_bounds__(CDH_THREADS, CDH_DEC_GROUPS), 128u, 16u, 4u, false, false)
+DH_PAIR(cuda_delta_hh_128, __launch_bounds__(CDH_THREADS, CDH_C128_GROUPS), 128u, 8u, 2u, false, false)
+DH_PAIR(cuda_delta_hh_64, __launch_bounds__(CDH_THREADS, CDH_C64_GROUPS), 64u, 8u, 2u, false, false)
+
+#elif defined(TESSERA_HIP)
+
+DH_PAIR(rocm_delta_hh_one128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, true, true)
+DH_PAIR(rocm_delta_hh_one128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, true, true)
+DH_PAIR(rocm_delta_hh_dec128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, true, false)
+DH_PAIR(rocm_delta_hh_dec128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, true, false)
+DH_PAIR(rocm_delta_hh_128_v2, ROCM_CDH_BOUNDS, 128u, 16u, 2u, false, false)
+DH_PAIR(rocm_delta_hh_128_v4, ROCM_CDH_BOUNDS, 128u, 16u, 4u, false, false)
+DH_PAIR(rocm_delta_hh_64, ROCM_CDH_BOUNDS, 64u, 8u, 2u, false, false)
+
+#endif
+
+#endif  // defined(TESSERA_CUDA) || defined(TESSERA_HIP)

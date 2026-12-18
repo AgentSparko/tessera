@@ -228,13 +228,14 @@ fn delta_commit(k: &CudaDelta) -> Option<KernelRef> {
     k.keeping.twin(|keeping| CudaDelta { keeping, ..*k })
 }
 
-fn check_site(
+pub(crate) fn check_site(
     tree: &Tree,
     at: T,
     site: sites::Delta,
     allow_bf16: bool,
+    hh_ok: bool,
 ) -> Option<(sites::Delta, Vec<Read>, u8)> {
-    if site.householder != 1
+    if !hh_ok
         || site.vector_decay
         || site.width == 0
         || !site.width.is_multiple_of(8)
@@ -278,7 +279,8 @@ fn propose_scan(tree: &Tree, at: T, port: &'static base::Port, erase: bool) -> O
     } else {
         ssm_to_delta(tree.site(at)?)
     };
-    let (site, reads, io_flags) = check_site(tree, at, site, !erase)?;
+    let hh_ok = site.householder == 1;
+    let (site, reads, io_flags) = check_site(tree, at, site, !erase, hh_ok)?;
     let plan = plan_target(tree, site.rows.most());
     let (dec_max, one_row, wide_max) = if erase {
         let t = Tune::at(&tree.knobs, plan);
@@ -320,7 +322,9 @@ fn propose_wy(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tree.compute_at(at) != Compute::Bf16 {
         return None;
     }
-    let (site, reads, io_flags) = check_site(tree, at, tree.site(at)?, false)?;
+    let site: sites::Delta = tree.site(at)?;
+    let hh_ok = site.householder == 1;
+    let (site, reads, io_flags) = check_site(tree, at, site, false, hh_ok)?;
     let plan = plan_target(tree, site.rows.most());
     let wy_min = Tune::at(&tree.knobs, plan).wy_min_rows();
     if site.key_width != 128 || !site.width.is_multiple_of(128) || site.rows.most() < wy_min {
