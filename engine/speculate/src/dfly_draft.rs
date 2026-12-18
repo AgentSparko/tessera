@@ -1,10 +1,7 @@
 //! Hy4-flash DFly2 speculative decoding over a tapped target.
 
 use crate::SpecStats;
-use crate::solo::{
-    Prefilled, SoloDraft, SpecReq, check_solo_pair, run_solo, solo_local_bad, solo_max_ctx,
-    solo_target_unmanaged,
-};
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use std::time::Instant;
@@ -12,6 +9,9 @@ use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_graph::Role;
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
+use tessera_speculate_core::follow::{
+    check_solo_pair, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
+};
 use tessera_speculate_draft::{DflyDrafter, SoloPool};
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.

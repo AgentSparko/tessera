@@ -1,12 +1,9 @@
 //! Regression tests for solo speculative dynamic KV pool growth.
 
-mod common;
-
-use common::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_drafter, open_engine,
-    open_mtp, req, spec_events, target_spec, two_place,
-};
 use tessera_engine::comm::Transport;
+use tessera_engine::testing::{
+    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_engine, req, two_place,
+};
 use tessera_engine::{
     Allowed, Edit, Engine, Error, Event, Guide, Reason, Recipe, Row, Settings, Tensor,
 };
@@ -22,10 +19,9 @@ use tessera_models::keys::{Keys, Offered};
 use tessera_models::shared::Swiglu;
 use tessera_models::{mla, mtp};
 use tessera_run::{Error as RunErr, GpuError, Profile, Run};
-use tessera_speculate::{
-    DflyDrafter, DflySpeculate, Drafter, DualSpeculate, MtpDrafter, MtpSpeculate, SpecStats,
-    Speculate,
-};
+use tessera_speculate::{DflySpeculate, DualSpeculate, MtpSpeculate, SpecStats, Speculate};
+use tessera_speculate_cases::testing::{open_drafter, open_mtp, spec_events, target_spec};
+use tessera_speculate_draft::{DflyDrafter, Drafter, MtpDrafter};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 

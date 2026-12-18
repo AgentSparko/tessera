@@ -1,11 +1,11 @@
 //! DFlash speculative decoding over a target and drafter.
 
 use crate::batch_spec::tuned::draft_temp_cap_of;
-use crate::solo::{SoloKept, check_solo_pair, solo_local_bad};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::{run_dflash_req, spec_entry};
 use crate::suffix::{MtpPolicy, SuffixCfg};
 use tessera_engine_hooks::{Error, Hooks};
+use tessera_speculate_core::follow::{SoloKept, check_solo_pair, solo_local_bad};
 use tessera_speculate_draft::Drafter;
 use tessera_speculate_tree::TreeConfig;
 

@@ -14,6 +14,7 @@ mod overlap;
 #[cfg(test)]
 mod overlap_test;
 mod peak;
+pub mod solo;
 pub mod solo_pool;
 #[cfg(test)]
 mod solo_pool_test;
@@ -30,7 +31,7 @@ pub use mtp_headless::{
     BatchDrafts, draft_batch_headless, flush_mtp, run_first_batch, split_tail_prefill,
     warm_batch_ple, warm_solo_ple,
 };
-pub use solo_pool::{SoloPool, map_solo_lanes};
+pub use solo_pool::SoloPool;
 pub use speculate::{Drafter, TapJob};
 pub use tessera_engine_forward::probe::DraftProbe;
 use tessera_speculate_core::spec_len;

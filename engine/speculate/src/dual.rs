@@ -1,14 +1,14 @@
 //! Online dual-drafter selection combining DFlash and native MTP.
 
-use crate::solo::{
-    Prefilled, SoloDraft, SpecReq, run_solo, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
-};
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen, SpecStats};
 use crate::spec_loop::spec_entry;
 pub(crate) use tessera_engine_hooks::split_taps;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf, TapsIn};
 pub use tessera_speculate_core::dual_selector::DualSelector;
-use tessera_speculate_core::follow::sync_adopt;
+use tessera_speculate_core::follow::{
+    check_solo_pair, solo_local_bad, solo_max_ctx, solo_target_unmanaged, sync_adopt,
+};
 pub(crate) use tessera_speculate_draft::dual_state::{DualState, DualStep};
 use tessera_speculate_draft::{Drafter, MtpDrafter, SoloPool};
 
@@ -33,7 +33,7 @@ impl<'a> DualSpeculate<'a> {
         if target.rank().is_none() {
             let w = dflash.tap_width() + mtp.hidden();
             let need = depth.max(dflash.draft_k());
-            crate::solo::check_solo_pair(target, w, Some(depth), Some(need), true)?;
+            check_solo_pair(target, w, Some(depth), Some(need), true)?;
             if solo_local_bad(target, dflash.paged_unmanaged() || mtp.solo_unmanaged()) {
                 return Err(Error::Rows);
             }
@@ -82,7 +82,7 @@ fn run_dual_req(
     let mapped = dflash.agree_solo_cfg(target, lim, bad_t)?;
     let m_max_ctx = mtp.map_solo_cap(target, mapped, bad_t, depth)?;
     let need = depth.max(dflash.draft_k());
-    crate::solo::check_solo_pair(target, d_width + m_width, Some(depth), Some(need), true)?;
+    check_solo_pair(target, d_width + m_width, Some(depth), Some(need), true)?;
     let mut solo = DualSolo {
         block: dflash.block(),
         d_width,

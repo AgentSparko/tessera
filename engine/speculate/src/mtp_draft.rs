@@ -2,16 +2,16 @@
 
 use crate::SpecStats;
 use crate::draft_vocab::DraftVocabState;
-use crate::solo::{
-    Prefilled, SoloDraft, SpecReq, check_solo_pair, run_solo, solo_local_bad, solo_max_ctx,
-    solo_target_unmanaged,
-};
+use crate::solo::{Prefilled, SoloDraft, SpecReq, run_solo};
 use crate::spec_len::{CostModel, SpecLen};
 use crate::spec_loop::spec_entry;
 use crate::suffix::{MtpPolicy, SuffixCfg, SuffixState};
 use std::time::Instant;
 use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
+use tessera_speculate_core::follow::{
+    check_solo_pair, solo_local_bad, solo_max_ctx, solo_target_unmanaged,
+};
 use tessera_speculate_draft::{MtpDrafter, SoloPool, draft_mtp, split_tail_prefill, warm_solo_ple};
 
 /// Native MTP speculative decoding over a target and MTP pair.

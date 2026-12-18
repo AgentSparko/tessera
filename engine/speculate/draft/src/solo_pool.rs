@@ -14,7 +14,7 @@ fn map_lanes(lanes: &mut Lanes, slots: usize) {
 }
 
 /// Maps or resets slot zero on `target` for solo execution.
-pub fn map_solo_lanes(target: &mut dyn Hooks) {
+pub(crate) fn map_solo_lanes(target: &mut dyn Hooks) {
     let slots = target.slots();
     if let Some(lanes) = target.lanes_mut() {
         map_lanes(lanes, slots);

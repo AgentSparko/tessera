@@ -6,7 +6,6 @@ mod batch_spec;
 mod dfly_draft;
 mod dual;
 mod mtp_draft;
-mod solo;
 mod spec_loop;
 mod speculate;
 
@@ -21,6 +20,7 @@ pub use spec_len::{CostModel, SpecLen, SpecStats};
 pub use speculate::Speculate;
 pub use tessera_speculate_core::adaptive::ModeTokens;
 use tessera_speculate_core::{draft_vocab, guided_wire, spec_len, suffix};
+use tessera_speculate_draft::solo;
 pub use tessera_speculate_draft::{DflyDrafter, DraftProbe, Drafter, MtpDrafter};
 
 #[doc(hidden)]

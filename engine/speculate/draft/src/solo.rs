@@ -1,11 +1,8 @@
 //! Solo SPMD speculative loop and its request wire.
 
-use crate::guided_wire::{
-    PrefillOut, VerifyOutRow, pick_guided_anchor, solo_plan, sync_admit_raw, sync_one,
-    sync_outcomes, sync_prefill,
-};
+use crate::SoloPool;
+use crate::solo_pool::map_solo_lanes;
 use crate::spec_len::SpecStats;
-use crate::spec_loop::verify_tree_round;
 use std::time::Instant;
 use tessera_engine_comm::{Reader, Writer};
 use tessera_engine_hooks::lanes::Lanes;
@@ -17,32 +14,37 @@ use tessera_engine_hooks::{
     split_len,
 };
 use tessera_speculate_core::guided::{GuidedSeq, MAX_FF_BLOCK};
-use tessera_speculate_draft::{SoloPool, map_solo_lanes};
+use tessera_speculate_core::guided_wire::{
+    PrefillOut, VerifyOutRow, pick_guided_anchor, solo_plan, sync_admit_raw, sync_one,
+    sync_outcomes, sync_prefill,
+};
 use tessera_speculate_tree::{MAX_TREE_NODES, SpecTree, TreeConfig};
+use tree::verify_tree_round;
 use wire::{decode_req, encode_req};
 
+mod tree;
 mod wire;
 
 /// Rounds between cross-rank FNV-1a determinism and stop checks.
 const SYNC_EVERY: usize = 64;
 
-pub(crate) use tessera_speculate_core::follow::{
+use tessera_speculate_core::follow::{
     FNV_SEED, LoopState, SoloKept, agree_solo_proposal, agree_solo_verify, agree_sums_u32s,
-    agree_target_prep, bad_markers, check_solo_pair, clamp_ranked_req, decode_told, fnv_u32,
-    solo_local_bad, solo_max_ctx, solo_target_unmanaged, span, take_one,
+    agree_target_prep, bad_markers, clamp_ranked_req, decode_told, fnv_u32, solo_local_bad,
+    solo_max_ctx, solo_target_unmanaged, span, take_one,
 };
 /// Speculative request with chunk limit, coupling, cap, and tree config.
-pub(crate) struct SpecReq {
-    pub(crate) request: Request,
-    pub(crate) chunk: Option<usize>,
-    pub(crate) gumbel: bool,
-    pub(crate) draft_temp_cap: Option<f32>,
-    pub(crate) tree: Option<TreeConfig>,
-    pub(crate) guided: bool,
+pub struct SpecReq {
+    pub request: Request,
+    pub chunk: Option<usize>,
+    pub gumbel: bool,
+    pub draft_temp_cap: Option<f32>,
+    pub tree: Option<TreeConfig>,
+    pub guided: bool,
 }
 
 /// Validates a request and broadcasts its header once to followers.
-pub(crate) fn start_req(
+pub fn start_req(
     target: &mut dyn Hooks,
     spec_req: &mut SpecReq,
     emit: &mut dyn FnMut(Event) -> bool,
@@ -107,7 +109,7 @@ pub(crate) fn start_req(
 }
 
 /// Shared follower outer loop receiving SPMD speculative requests.
-pub(crate) fn follow_loop<T>(
+pub fn follow_loop<T>(
     target: &mut dyn Hooks,
     mut decode: impl FnMut(&mut Reader) -> Option<T>,
     mut run: impl FnMut(&mut dyn Hooks, SpecReq, T) -> Result<(), Error>,
@@ -141,23 +143,23 @@ type DraftMeta = (usize, u32, usize);
 type AdvMeta = (usize, (usize, usize), usize, f64);
 
 /// Prompt tail and first anchor after prefill.
-pub(crate) struct Prefilled<'p> {
+pub struct Prefilled<'p> {
     /// Start row of the last prefill step.
-    pub(crate) pos: usize,
-    pub(crate) prompt: &'p [u32],
-    pub(crate) anchor: u32,
-    pub(crate) taps: TapsBuf,
+    pub pos: usize,
+    pub prompt: &'p [u32],
+    pub anchor: u32,
+    pub taps: TapsBuf,
 }
 
 /// Solo drafter proposal: none, linear chain, or speculative tree.
-pub(crate) enum DraftProposal {
+pub enum DraftProposal {
     None,
     Linear(Vec<u32>),
     Tree(SpecTree),
 }
 
 /// Drafter driven by the solo speculative loop.
-pub(crate) trait SoloDraft {
+pub trait SoloDraft {
     /// Draft state for one request.
     type State;
 
@@ -252,7 +254,7 @@ pub(crate) trait SoloDraft {
 }
 
 /// Shared SPMD speculative decode loop for one sequence.
-pub(crate) fn run_solo<D: SoloDraft>(
+pub fn run_solo<D: SoloDraft>(
     target: &mut dyn Hooks,
     drafter: &mut D,
     spec_req: SpecReq,
@@ -271,7 +273,7 @@ fn run_solo_inner<D: SoloDraft>(
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
     let ranked = target.rank().is_some();
-    let lead = crate::is_lead(target);
+    let lead = tessera_speculate_core::is_lead(target);
     let mut request = spec_req.request;
     let mut st = LoopState {
         stats: SpecStats::default(),
