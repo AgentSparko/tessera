@@ -6,7 +6,6 @@ use crate::api::{
 };
 use crate::audio::AudioTower;
 use crate::guided::Guides;
-use crate::loopguard::{Action, Ask, LoopGuard, Spec};
 use crate::scopes;
 use crate::vision::tower::VisionTower;
 use crate::{Error, Spool, Stops};
@@ -18,6 +17,7 @@ use tessera_engine::{
     Event, PhaseState, Read, Reason, Request, SpecStats, Stacked, ThinkLimit, ThinkPhase, TokenSeq,
     VisualPrompt,
 };
+use tessera_loopguard::{Action, Ask, LoopGuard, Spec};
 use tessera_tokenize::hf::Hf;
 
 mod live;
@@ -442,7 +442,8 @@ impl Queued {
             .or((params.tool_choice != ToolChoice::Auto).then_some("tool_choice"))
             .or(params.format.as_ref().map(|_| "response_format"));
         let server = self.generate.loop_guard.as_ref();
-        let Some(spec) = params.loop_guard.resolve(server, aside)? else {
+        let resolved = params.loop_guard.resolve(server, aside);
+        let Some(spec) = resolved.map_err(|(why, field)| Refused(why, field))? else {
             return Ok(None);
         };
         let generate = &self.generate;

@@ -1,9 +1,8 @@
 //! Loop guard: breaks verbatim loops inside the think block.
 
 #[cfg(test)]
-mod loopguard_test;
+mod lib_test;
 
-use crate::api::Refused;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -283,7 +282,7 @@ impl Ask {
         &self,
         server: Option<&Spec>,
         aside: Option<&'static str>,
-    ) -> Result<Option<Spec>, Refused> {
+    ) -> Result<Option<Spec>, (String, &'static str)> {
         let (spec, asked) = match self {
             Ask::Server => (server.cloned(), false),
             Ask::Off => (None, false),
@@ -293,7 +292,7 @@ impl Ask {
         match aside {
             Some(field) if asked => {
                 let why = format!("loop_guard cannot be combined with {field}");
-                Err(Refused(why, "loop_guard"))
+                Err((why, "loop_guard"))
             }
             Some(_) => Ok(None),
             None => Ok(spec),
@@ -397,12 +396,8 @@ impl Detector {
     }
 
     /// Thinking tokens seen so far.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.toks.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.toks.is_empty()
     }
 
     /// Whether the prompt's windows were hashed.

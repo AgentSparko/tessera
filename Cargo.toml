@@ -84,6 +84,7 @@ tessera-bundle-draft = { path = "frontend/bundle/draft" }
 tessera-bundle-moe = { path = "frontend/bundle/moe" }
 tessera-grammar = { path = "frontend/grammar" }
 tessera-http = { path = "frontend/http" }
+tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-guest = { path = "engine/rules/guest" }
 tessera-interp = { path = "engine/ir/interp" }

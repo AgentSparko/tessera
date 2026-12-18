@@ -279,7 +279,7 @@ pub(super) fn front(
         sampling: true,
         vision,
         audio,
-        loop_guard: tessera_tasks::loopguard::Spec::parse_all(&o.loop_guards)?,
+        loop_guard: tessera_loopguard::Spec::parse_all(&o.loop_guards)?,
     };
     if !o.ranks.follows() {
         g.mark_data(target.config.as_deref())

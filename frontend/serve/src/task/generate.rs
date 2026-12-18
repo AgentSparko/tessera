@@ -864,7 +864,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         sampling: true,
         vision,
         audio,
-        loop_guard: tessera_tasks::loopguard::Spec::parse_all(&o.loop_guards)?,
+        loop_guard: tessera_loopguard::Spec::parse_all(&o.loop_guards)?,
     };
     let config = loaded.config.as_deref();
     generate.mark_data(config).map_err(|e| e.to_string())?;

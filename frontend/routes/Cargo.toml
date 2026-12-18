@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 # Questions answer in the order a request gives them.
 serde_json = { version = "1", features = ["preserve_order"] }
 tessera-http = { workspace = true }
+tessera-loopguard = { workspace = true }
 tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }

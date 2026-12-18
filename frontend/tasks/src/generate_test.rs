@@ -261,7 +261,7 @@ fn guarded(server: Option<&str>) -> (Queued, mpsc::Receiver<crate::generate::Job
     let mut queued = make_queued(vocab.as_bytes(), Steer::Guided(None), jobs);
     let g = Arc::get_mut(&mut queued.generate).unwrap();
     g.response = ResponseParser::from_config(cfg).unwrap();
-    g.loop_guard = server.map(|s| crate::loopguard::Spec::parse(s).unwrap().unwrap());
+    g.loop_guard = server.map(|s| tessera_loopguard::Spec::parse(s).unwrap().unwrap());
     (queued, queue)
 }
 
@@ -357,7 +357,7 @@ fn guard_steps_aside() {
     let loops = [0, 1, 2, 3].repeat(6);
     assert!(loops.into_iter().all(|t| engine(Event::Token(t))));
     let asked = Params {
-        loop_guard: crate::loopguard::Ask::On,
+        loop_guard: tessera_loopguard::Ask::On,
         ..logprobs
     };
     assert_eq!(refused(&queued, asked.clone()), "loop_guard");

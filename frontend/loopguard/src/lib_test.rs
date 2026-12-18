@@ -1,4 +1,4 @@
-use crate::loopguard::{Action, Ask, DEFAULT_TEXT, Detector, Hit, LoopGuard, Mode, Spec};
+use crate::{Action, Ask, DEFAULT_TEXT, Detector, Hit, LoopGuard, Mode, Spec};
 use serde_json::json;
 
 fn spec(s: &str) -> Spec {
@@ -161,7 +161,7 @@ fn requests_override() {
 
 #[test]
 fn yaml_files_compose() {
-    let at = |name: &str| format!("@{}/src/loopguard/{name}", env!("CARGO_MANIFEST_DIR"));
+    let at = |name: &str| format!("@{}/src/{name}", env!("CARGO_MANIFEST_DIR"));
     let file = at("loop_guard.yaml");
     let s = Spec::parse_all(&[file.clone(), "copies=5".into()]);
     let s = s.unwrap().unwrap();

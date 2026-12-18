@@ -102,7 +102,7 @@ pub struct Params {
     /// Penalties for copies of earlier runs. Default is none.
     pub sequence: Sequence,
     /// Loop guard. Off with logprobs, forced tools, or formats.
-    pub loop_guard: crate::loopguard::Ask,
+    pub loop_guard: tessera_loopguard::Ask,
     /// Whether the prompt leaves a think block open.
     pub starts_thinking: bool,
     /// Whether the prompt leaves a framed content block open.

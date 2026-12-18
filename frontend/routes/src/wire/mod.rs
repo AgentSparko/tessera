@@ -267,7 +267,7 @@ pub(crate) struct Common {
     pub(crate) thinking_frequency_penalty: Option<f32>,
     pub(crate) think_end_boost: Option<Switch>,
     pub(crate) sequence_penalty: Option<Switch>,
-    pub(crate) loop_guard: Option<tessera_tasks::loopguard::Ask>,
+    pub(crate) loop_guard: Option<tessera_loopguard::Ask>,
 }
 
 /// A spec string, or `false` for off.

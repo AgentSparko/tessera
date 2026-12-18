@@ -17,9 +17,9 @@ use tessera_engine::turns::{Rules, Turns};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Memory, Recipe};
 use tessera_frontend_comm::mentat::ClusterSession;
+use tessera_loopguard::Spec as LoopGuard;
 use tessera_routes::{Fault, Models, Slot};
 use tessera_tasks::api::{Info, SamplingSource};
-use tessera_tasks::loopguard::Spec as LoopGuard;
 
 pub(crate) const SERVER_FLAGS: &[&str] = &[
     "[--host <addr>]",
