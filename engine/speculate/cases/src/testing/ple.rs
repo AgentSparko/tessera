@@ -1,16 +1,17 @@
 //! Host `Role::Ple` DFlash/DSpark GPU, TP, and DualSpeculate parity tests.
 
+use super::ranks;
 use crate::testing::{dspark_cfg, open_mtp, spec_events, stored};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tessera_engine::comm::{Error as CommError, Transport};
+use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
-    open_target, req, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, open_ranked_target, open_target, req,
+    two_place,
 };
-use tessera_engine::{Event, Recipe};
+use tessera_engine::{Engine, Event, Recipe};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
@@ -21,6 +22,15 @@ use tessera_run_device::testing::runs;
 use tessera_speculate::{Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
+
+/// DFlash weights with non-BF16-exact F32 embeddings.
+fn odd_embed(gd: &Graph) -> Vec<Tensor> {
+    let mut dw = weights(gd, &mut Noise(73));
+    let emb = dw[0].floats().unwrap().iter().enumerate();
+    let emb = emb.map(|(i, &v)| v + (257.0 - 322.0 * (i & 1) as f32) / 256.0);
+    dw[0] = Tensor::f32(dw[0].shape.clone(), emb.collect());
+    dw
+}
 
 pub fn host_embed_tp_dual() {
     use tessera_engine_hooks::{PleConfig, PleRowFormat, PleStore};
@@ -48,16 +58,8 @@ pub fn host_embed_tp_dual() {
     let (block, mask) = (d_cfg.block_size as usize, d_cfg.mask_token);
     let gd = dflash::stepper::<Norm>(&d_cfg);
     let gh = dflash::stepper_host_embed::<Norm>(&d_cfg);
-    let mut dw = weights(&gd, &mut Noise(73));
-    // Non-BF16-exact F32 values verify BF16 activation rounding.
-    let emb: Vec<f32> = dw[0]
-        .floats()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| v + (257.0 - 322.0 * (i & 1) as f32) / 256.0)
-        .collect();
-    dw[0] = Tensor::f32(dw[0].shape.clone(), emb.clone());
+    let dw = odd_embed(&gd);
+    let emb = dw[0].floats().unwrap();
     let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_le_bytes()).collect();
     let dir = tessera_testkit::Scratch::new("dflash-ple-tp");
     let emb_path = dir.join("embed.f32");
@@ -147,98 +149,48 @@ pub fn host_embed_tp_dual() {
                 self.0.exchange(mine)
             }
         }
-        let [[s0, s1], [c0, c1]] = loopback_links();
         let bad_path = dir.join("embed-short.f32");
-        if bad_rank1 {
-            std::fs::write(&bad_path, &emb_bytes).unwrap();
-        }
         let p1_cfg = if bad_rank1 {
-            PleConfig::direct(
-                bad_path.clone(),
-                0,
-                PleRowFormat::F32,
-                spec.vocab as usize,
-                spec.hidden as usize,
-                32,
-            )
+            std::fs::write(&bad_path, &emb_bytes).unwrap();
+            let (v, h) = (spec.vocab as usize, spec.hidden as usize);
+            PleConfig::direct(bad_path.clone(), 0, PleRowFormat::F32, v, h, 32)
         } else {
             ple_cfg.clone()
         };
-        let (tg1, gd1, gh1, r1, hs1) = (
-            t_graph.clone(),
-            gd.clone(),
-            gh.clone(),
-            recipe.clone(),
-            host_settings(),
-        );
-        let h1 = std::thread::spawn(move || {
-            let [ts, ds] = Drafter::share_transport(Box::new(s1));
-            let tw_w = float_weights(&tg1, 71);
-            let mut te = open_ranked_target(tg1, 32, &hs1, two_place(false), (ts, c1), &tw_w);
-            let mut dr = Drafter::open_ranked(
-                if host_mode { gh1 } else { gd1.clone() },
-                32,
-                block,
-                mask,
-                (&r1, &hs1),
-                two_place(false),
-                ds,
-                None,
-            )
-            .unwrap();
-            dr.set_causal(true);
-            let mut d_w = weights(&gd1, &mut Noise(73));
-            let emb1: Vec<f32> = d_w[0]
-                .floats()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| v + (257.0 - 322.0 * (i & 1) as f32) / 256.0)
-                .collect();
-            d_w[0] = Tensor::f32(d_w[0].shape.clone(), emb1);
-            if host_mode {
-                dr.set_ple(PleStore::open(p1_cfg).unwrap()).unwrap();
-                if bad_rank1 {
-                    std::fs::write(&bad_path, []).unwrap();
-                }
-                dr.load(&stored(&d_w[1..])).unwrap();
-            } else {
-                dr.load(&stored(&d_w)).unwrap();
-            }
-            Speculate::new(&mut te, &mut dr).unwrap().follow()
-        });
-        let [ts0, ds0] = Drafter::share_transport(Box::new(s0));
         let ds_ex = Arc::new(AtomicUsize::new(0));
-        let tw_w = stored(&t_weights);
-        let mut te0 =
-            open_ranked_target(t_graph.clone(), 32, &hs, two_place(false), (ts0, c0), &tw_w);
-        let mut dr0 = Drafter::open_ranked(
-            if host_mode { gh.clone() } else { gd.clone() },
-            32,
-            block,
-            mask,
-            (&recipe, &hs),
-            two_place(false),
-            CountTr(ds0, ds_ex.clone()),
-            None,
-        )
-        .unwrap();
-        dr0.set_causal(true);
-        if host_mode {
-            dr0.set_ple(PleStore::open(ple_cfg.clone()).unwrap())
-                .unwrap();
-            // Reject replacing an already-attached PLE store on TP ranks.
-            assert!(
-                dr0.set_ple(PleStore::open(ple_cfg.clone()).unwrap())
-                    .is_err()
-            );
-            dr0.load(&dw_load[1..]).unwrap();
-        } else {
-            dr0.load(&dw_load).unwrap();
-        }
-        let mut out = Vec::new();
-        let res0 =
-            Speculate::new(&mut te0, &mut dr0)
+        let open = |rank: u32, s, c| {
+            let [ts, ds] = Drafter::share_transport(Box::new(s));
+            let (tw, dw) = (float_weights(&t_graph, 71), odd_embed(&gd));
+            let te = open_ranked_target(t_graph.clone(), 32, &hs, two_place(false), (ts, c), &tw);
+            let ds: Box<dyn Transport> = match rank {
+                0 => Box::new(CountTr(ds, ds_ex.clone())),
+                _ => ds,
+            };
+            let g = if host_mode { gh.clone() } else { gd.clone() };
+            let (r, p) = ((&recipe, &hs), two_place(false));
+            let mut dr = Drafter::open_ranked(g, 32, block, mask, r, p, ds, None).unwrap();
+            dr.set_causal(true);
+            if !host_mode {
+                dr.load(&stored(&dw)).unwrap();
+                return (te, dr);
+            }
+            let cfg = if rank == 0 { &ple_cfg } else { &p1_cfg };
+            dr.set_ple(PleStore::open(cfg.clone()).unwrap()).unwrap();
+            if rank == 0 {
+                // Reject replacing an already-attached PLE store on TP ranks.
+                assert!(
+                    dr.set_ple(PleStore::open(ple_cfg.clone()).unwrap())
+                        .is_err()
+                );
+            } else if bad_rank1 {
+                std::fs::write(&bad_path, []).unwrap();
+            }
+            dr.load(&stored(&dw[1..])).unwrap();
+            (te, dr)
+        };
+        let lead = |(te0, dr0): &mut (Engine, Drafter)| {
+            let mut out = Vec::new();
+            let res0 = Speculate::new(te0, dr0)
                 .unwrap()
                 .generate(req(&prompt, 8), &mut |ev| {
                     if let Event::Token(id) = ev {
@@ -246,22 +198,23 @@ pub fn host_embed_tp_dual() {
                     }
                     true
                 });
-        // Repeat request to confirm zero PLE votes on warm hits.
-        let warm_ex = if res0.is_ok() {
-            ds_ex.store(0, Ordering::Relaxed);
-            Speculate::new(&mut te0, &mut dr0)
-                .unwrap()
-                .generate(req(&prompt, 8), &mut |_| true)
-                .unwrap();
-            let n = ds_ex.load(Ordering::Relaxed);
-            te0.dismiss().unwrap();
-            n
-        } else {
-            0
+            // Repeat request to confirm zero PLE votes on warm hits.
+            let warm_ex = if res0.is_ok() {
+                ds_ex.store(0, Ordering::Relaxed);
+                Speculate::new(te0, dr0)
+                    .unwrap()
+                    .generate(req(&prompt, 8), &mut |_| true)
+                    .unwrap();
+                let n = ds_ex.load(Ordering::Relaxed);
+                te0.dismiss().unwrap();
+                n
+            } else {
+                0
+            };
+            (res0, out, warm_ex)
         };
-        // Join follower before dropping transports so disconnect cannot mask sync.
-        let res1 = h1.join().unwrap();
-        drop((te0, dr0));
+        let follow = |(te, dr): &mut (Engine, Drafter)| Speculate::new(te, dr).unwrap().follow();
+        let ((res0, out, warm_ex), res1) = ranks(open, lead, follow);
         (res0, res1, out, warm_ex)
     };
     let (rd0, rd1, dev_tp_ids, dev_warm_ex) = run_tp(false, false);
@@ -294,45 +247,20 @@ pub fn host_embed_tp_dual() {
     );
 
     // Startup mode mismatch (host vs device) fails immediately in open_ranked.
-    let [[ms0, ms1], _] = loopback_links();
-    let (gd_m, r_m, hs_m) = (gd.clone(), recipe.clone(), host_settings());
-    let mh1 = std::thread::spawn(move || {
-        Drafter::open_ranked(
-            gd_m,
-            32,
-            block,
-            mask,
-            (&r_m, &hs_m),
-            two_place(false),
-            ms1,
-            None,
-        )
-        .err()
-    });
-    let me0 = Drafter::open_ranked(
-        gh.clone(),
-        32,
-        block,
-        mask,
-        (&recipe, &hs),
-        two_place(false),
-        ms0,
-        None,
-    )
-    .err();
-    let me1 = mh1.join().unwrap();
-    assert!(matches!(
-        me0,
-        Some(tessera_engine_hooks::Error::Run(
-            tessera_run::Error::OutputsDisagree
-        ))
-    ));
-    assert!(matches!(
-        me1,
-        Some(tessera_engine_hooks::Error::Run(
-            tessera_run::Error::OutputsDisagree
-        ))
-    ));
+    let open = |rank, s: Sockets, _| {
+        let g = if rank == 0 { gh.clone() } else { gd.clone() };
+        let (r, p) = ((&recipe, &hs), two_place(false));
+        Drafter::open_ranked(g, 32, block, mask, r, p, s, None).err()
+    };
+    let (me0, me1) = ranks(open, Option::take, Option::take);
+    for me in [me0, me1] {
+        assert!(matches!(
+            me,
+            Some(tessera_engine_hooks::Error::Run(
+                tessera_run::Error::OutputsDisagree
+            ))
+        ));
+    }
 }
 
 pub fn host_embed_gpu_variants() {

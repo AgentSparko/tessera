@@ -1,10 +1,11 @@
 //! End-to-end online TTT drafter head verification harness.
 
 use super::helpers::{open_dflash_on as open_dr, open_tp_dflash_on};
+use super::ranks;
+use super::tp_kv_grow::open_rejects;
 use crate::testing::{asks, ids_of, open_mtp, run_all, spec_events, target_spec};
-use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_target, req, two_place,
-};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
 use tessera_engine::{Engine, Recipe, Sampling};
 use tessera_graph::PathSeg;
 use tessera_models::decoder::{Config, stepper};
@@ -162,95 +163,59 @@ fn check_batch_tp2() {
         .collect();
     let r_on = ttt_recipe(1000, 2);
 
-    for batched in [false, true] {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, rf, sf) = (
-            t_graph.clone(),
-            d_graph.clone(),
-            r_on.clone(),
-            settings.clone(),
-        );
-        let h = std::thread::spawn(move || {
-            let links = (Box::new(s1) as _, c1);
-            let (mut te, mut dr) =
-                open_tp_dflash_on((&tg_f, 211), (&dg_f, 213), 48, false, (&rf, &sf), links);
-            if batched {
-                BatchDFlash::new(&mut te, &mut dr)
-                    .unwrap()
-                    .follow()
-                    .unwrap();
-            } else {
-                Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-            }
-        });
-        let (mut te, mut dr) = open_tp_dflash_on(
+    let open = |_, s: Sockets, c| {
+        let links = (Box::new(s) as _, c);
+        open_tp_dflash_on(
             (&t_graph, 211),
             (&d_graph, 213),
             48,
             false,
             (&r_on, &settings),
-            (Box::new(s0), c0),
-        );
-        assert!(dr.ttt_enabled());
-        let head_i = d_graph
-            .weights
-            .iter()
-            .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == "head"))
-            .unwrap() as u32;
-        let w2_i = d_graph
-            .weights
-            .iter()
-            .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == "markov_w2"))
-            .unwrap() as u32;
-        assert!(dr.share(head_i).is_some(), "head must stay vocab-sharded");
-        assert!(
-            dr.share(w2_i).is_some(),
-            "markov_w2 must stay vocab-sharded"
-        );
-        if batched {
-            let mut batch = BatchDFlash::new(&mut te, &mut dr).unwrap();
-            assert_eq!(ids_of(&run_all(&mut batch, asks(&prompts))), wants);
-        } else {
-            let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
-            for ((p, m), want) in prompts.iter().zip(&wants) {
-                let (got, _) = spec_events(|e| spec.generate(req(p, *m), e));
-                assert_eq!(&collect_ids(&got), want);
+            links,
+        )
+    };
+    for batched in [false, true] {
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            assert!(dr.ttt_enabled());
+            let field = |name: &str| {
+                let at = d_graph
+                    .weights
+                    .iter()
+                    .position(|wt| matches!(wt.path.last(), Some(PathSeg::Field(f)) if f == name));
+                at.unwrap() as u32
+            };
+            assert!(
+                dr.share(field("head")).is_some(),
+                "head must stay vocab-sharded"
+            );
+            assert!(
+                dr.share(field("markov_w2")).is_some(),
+                "markov_w2 must stay vocab-sharded"
+            );
+            if batched {
+                let mut batch = BatchDFlash::new(te, dr).unwrap();
+                assert_eq!(ids_of(&run_all(&mut batch, asks(&prompts))), wants);
+            } else {
+                let mut spec = Speculate::new(te, dr).unwrap();
+                for ((p, m), want) in prompts.iter().zip(&wants) {
+                    let (got, _) = spec_events(|e| spec.generate(req(p, *m), e));
+                    assert_eq!(&collect_ids(&got), want);
+                }
             }
-        }
-        te.dismiss().unwrap();
-        h.join().unwrap();
+            te.dismiss().unwrap();
+        };
+        let follow = |(te, dr): &mut (Engine, Drafter)| {
+            if batched {
+                BatchDFlash::new(te, dr).unwrap().follow().unwrap();
+            } else {
+                Speculate::new(te, dr).unwrap().follow().unwrap();
+            }
+        };
+        ranks(open, lead, follow);
     }
 
     // Mismatched `ttt_every` across TP ranks fails cleanly on open.
-    let [[s0, s1], _] = loopback_links();
-    let (dg_f, r_bad, sf) = (d_graph.clone(), ttt_recipe(1000, 4), settings.clone());
-    let h = std::thread::spawn(move || {
-        Drafter::open_ranked(
-            dg_f,
-            48,
-            4,
-            0,
-            (&r_bad, &sf),
-            two_place(false),
-            Box::new(s1),
-            None,
-        )
-        .is_err()
-    });
-    assert!(
-        Drafter::open_ranked(
-            d_graph.clone(),
-            48,
-            4,
-            0,
-            (&r_on, &settings),
-            two_place(false),
-            Box::new(s0),
-            None,
-        )
-        .is_err()
-    );
-    assert!(h.join().unwrap());
+    open_rejects(&d_graph, [&r_on, &ttt_recipe(1000, 4)], &settings);
 
     // Mixed Gumbel and greedy batch trains and resets cleanly.
     let mut te_m = open_target(&t_graph, &t_w, 48, &settings);

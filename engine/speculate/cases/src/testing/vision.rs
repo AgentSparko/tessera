@@ -1,13 +1,12 @@
 //! Multimodal visual prompt tests for speculative decoders.
 
+use super::drive::Many;
 use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_dual, open_tp_mtp};
-use super::{kept_count, spec_events};
-use std::sync::{Arc, Mutex};
+use super::ranks;
+use super::{kept_count, run_all, spec_events};
 use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_target, req,
-};
-use tessera_engine::{Engine, Event, Request, Sink, VisualPrompt, VisualSpan};
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req};
+use tessera_engine::{Engine, Event, Request, VisualPrompt, VisualSpan};
 use tessera_graph::{Bf16, Graph};
 use tessera_interp::Tensor;
 use tessera_models::dflash::{self, TargetSpec};
@@ -18,64 +17,8 @@ use tessera_speculate::{
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
-trait BatchDriver {
-    fn submit_one(&mut self, request: Request, sink: Sink);
-    fn busy_now(&self) -> bool;
-    fn step_one(&mut self);
-    fn enable_reuse(&mut self);
-    fn follow_all(&mut self);
-}
-
-impl BatchDriver for BatchDFlash<'_> {
-    fn submit_one(&mut self, request: Request, sink: Sink) {
-        self.submit(request, sink);
-    }
-    fn busy_now(&self) -> bool {
-        self.busy()
-    }
-    fn step_one(&mut self) {
-        self.step().unwrap();
-    }
-    fn enable_reuse(&mut self) {
-        self.reuse();
-    }
-    fn follow_all(&mut self) {
-        self.follow().unwrap();
-    }
-}
-
-impl BatchDriver for BatchMtp<'_> {
-    fn submit_one(&mut self, request: Request, sink: Sink) {
-        self.submit(request, sink);
-    }
-    fn busy_now(&self) -> bool {
-        self.busy()
-    }
-    fn step_one(&mut self) {
-        self.step().unwrap();
-    }
-    fn enable_reuse(&mut self) {
-        self.reuse();
-    }
-    fn follow_all(&mut self) {
-        self.follow().unwrap();
-    }
-}
-
-fn run_batch_one(batch: &mut (impl BatchDriver + ?Sized), request: Request) -> Vec<Event> {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let sink_events = Arc::clone(&events);
-    batch.submit_one(
-        request,
-        Box::new(move |e| {
-            sink_events.lock().unwrap().push(e);
-            true
-        }),
-    );
-    while batch.busy_now() {
-        batch.step_one();
-    }
-    Arc::try_unwrap(events).unwrap().into_inner().unwrap()
+fn run_batch_one(batch: &mut dyn Many, request: Request) -> Vec<Event> {
+    run_all(batch, vec![request]).remove(0)
 }
 
 fn check_solo_seq(
@@ -89,12 +32,7 @@ fn check_solo_seq(
     }
 }
 
-fn check_batch_isolation(
-    batch: &mut (impl BatchDriver + ?Sized),
-    prompt: &[u32],
-    text: &[u32],
-    r: &Refs,
-) {
+fn check_batch_isolation(batch: &mut dyn Many, prompt: &[u32], text: &[u32], r: &Refs) {
     let ev_a = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_a.clone())));
     assert_eq!(collect_ids(&ev_a), r.want_a);
     let ev_b = run_batch_one(batch, vis_req(prompt, 5, Some(r.vis_b.clone())));
@@ -158,18 +96,6 @@ fn vis_prompt(hidden: usize, pos: u32, len: u32, scale: f32) -> VisualPrompt {
     }
 }
 
-fn run_tp<F, L>(follow: F, lead: L)
-where
-    F: FnOnce(Box<dyn Transport>, Sockets) + Send + 'static,
-    L: FnOnce(Box<dyn Transport>, Sockets) -> Engine,
-{
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let follower = std::thread::spawn(move || follow(Box::new(s1), c1));
-    let mut target = lead(Box::new(s0), c0);
-    target.dismiss().unwrap();
-    follower.join().unwrap();
-}
-
 type OpenPair<D> = fn(
     (&Graph, u64),
     (&Graph, u64),
@@ -179,30 +105,20 @@ type OpenPair<D> = fn(
     (Box<dyn Transport>, Sockets),
 ) -> (Engine, D);
 
-fn run_tp_pair<D: 'static, F, L>(
+fn run_tp_pair<D>(
     open: OpenPair<D>,
-    t: (&Graph, u64),
-    d: (&Graph, u64),
-    ctx: usize,
-    settings: &tessera_lower::Settings,
-    follow: F,
-    lead: L,
-) where
-    F: FnOnce(&mut Engine, &mut D) + Send + 'static,
-    L: FnOnce(&mut Engine, &mut D),
-{
-    let (tg_f, dg_f, s_f) = (t.0.clone(), d.0.clone(), settings.clone());
-    let (ts, ds) = (t.1, d.1);
-    run_tp(
-        move |s1, c1| {
-            let (mut te, mut dr) = open((&tg_f, ts), (&dg_f, ds), ctx, false, &s_f, (s1, c1));
-            follow(&mut te, &mut dr);
+    (t, d): ((&Graph, u64), (&Graph, u64)),
+    (ctx, settings): (usize, &tessera_lower::Settings),
+    follow: impl FnOnce(&mut Engine, &mut D) + Send,
+    lead: impl FnOnce(&mut Engine, &mut D),
+) {
+    ranks(
+        |_, s, c| open(t, d, ctx, false, settings, (Box::new(s), c)),
+        |(te, dr)| {
+            lead(te, dr);
+            te.dismiss().unwrap();
         },
-        |s0, c0| {
-            let (mut te, mut dr) = open(t, d, ctx, false, settings, (s0, c0));
-            lead(&mut te, &mut dr);
-            te
-        },
+        |(te, dr)| follow(te, dr),
     );
 }
 
@@ -219,7 +135,7 @@ trait PairSpec: Sized + 'static {
     ) -> (Engine, Self);
     fn follow_solo(te: &mut Engine, dr: &mut Self);
     fn run_solo(te: &mut Engine, dr: &mut Self, p: &[u32], cases: &[SoloCase<'_>]);
-    fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn BatchDriver));
+    fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn Many));
 }
 
 macro_rules! impl_pair_spec {
@@ -242,7 +158,7 @@ macro_rules! impl_pair_spec {
                 let mut tp = $spec::new(te, dr $(, $depth)?).unwrap().with_prefill_chunk(3);
                 check_solo_seq(|q| spec_events(|e| tp.generate(q, e)).0, p, cases);
             }
-            fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn BatchDriver)) {
+            fn with_batch(te: &mut Engine, dr: &mut Self, f: &mut dyn FnMut(&mut dyn Many)) {
                 f(&mut $batch::new(te, dr $(, $depth)?).unwrap().with_prefill_chunk(3));
             }
         }
@@ -269,36 +185,22 @@ fn run_tp_checks<D: PairSpec>(
     (prompt, prompt_text, r): (&[u32], &[u32], &Refs),
 ) {
     let cases = r.tp_cases();
-    run_tp_pair(
-        D::open_tp,
-        t,
-        d,
-        ctx,
-        settings,
-        D::follow_solo,
-        move |te, dr| {
-            D::run_solo(te, dr, prompt, &cases);
-        },
-    );
-    run_tp_pair(
-        D::open_tp,
-        t,
-        d,
-        ctx,
-        settings,
-        |te, dr| {
-            D::with_batch(te, dr, &mut |b| {
-                b.enable_reuse();
-                b.follow_all();
-            });
-        },
-        move |te, dr| {
-            D::with_batch(te, dr, &mut |b| {
-                b.enable_reuse();
-                check_batch_isolation(b, prompt, prompt_text, r);
-            });
-        },
-    );
+    let at = ((t, d), (ctx, settings));
+    run_tp_pair(D::open_tp, at.0, at.1, D::follow_solo, |te, dr| {
+        D::run_solo(te, dr, prompt, &cases);
+    });
+    let follow = |te: &mut Engine, dr: &mut D| {
+        D::with_batch(te, dr, &mut |b| {
+            b.keep();
+            b.trail();
+        });
+    };
+    run_tp_pair(D::open_tp, at.0, at.1, follow, |te, dr| {
+        D::with_batch(te, dr, &mut |b| {
+            b.keep();
+            check_batch_isolation(b, prompt, prompt_text, r);
+        });
+    });
 }
 
 fn vis_req(prompt: &[u32], max_tokens: usize, visual: Option<VisualPrompt>) -> Request {
@@ -475,35 +377,12 @@ pub fn dual_multimodal_tp() {
     assert!(kept_count(&ev_a2) > 2, "same image reuses past span");
     assert_eq!(collect_ids(&ev_a2), r.want_a);
 
-    let (tg_f, dg_f, mg_f, s_f) = (
-        t_graph.clone(),
-        d_graph.clone(),
-        m_graph.clone(),
-        settings.clone(),
-    );
-    run_tp(
-        move |s1, c1| {
-            let (mut te, mut dr, mut mt) = open_tp_dual(
-                (&tg_f, &dg_f, &mg_f),
-                (t_seed, d_seed, m_seed),
-                ctx,
-                &s_f,
-                (s1, c1),
-            );
-            DualSpeculate::new(&mut te, &mut dr, &mut mt, 2)
-                .unwrap()
-                .follow()
-                .unwrap();
-        },
-        |s0, c0| {
-            let (mut te, mut dr, mut mt) = open_tp_dual(
-                (&t_graph, &d_graph, &m_graph),
-                (t_seed, d_seed, m_seed),
-                ctx,
-                &settings,
-                (s0, c0),
-            );
-            let mut tp = DualSpeculate::new(&mut te, &mut dr, &mut mt, 2)
+    let graphs = (&t_graph, &d_graph, &m_graph);
+    let seeds = (t_seed, d_seed, m_seed);
+    ranks(
+        |_, s, c| open_tp_dual(graphs, seeds, ctx, &settings, (Box::new(s), c)),
+        |(te, dr, mt)| {
+            let mut tp = DualSpeculate::new(te, dr, mt, 2)
                 .unwrap()
                 .with_prefill_chunk(3);
             check_solo_seq(
@@ -512,7 +391,8 @@ pub fn dual_multimodal_tp() {
                 &[(Some(r.vis_a), &r.want_a), (None, &r.want_text)],
             );
             drop(tp);
-            te
+            te.dismiss().unwrap();
         },
+        |(te, dr, mt)| DualSpeculate::new(te, dr, mt, 2).unwrap().follow().unwrap(),
     );
 }

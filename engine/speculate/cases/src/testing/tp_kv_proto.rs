@@ -1,15 +1,17 @@
 //! Collective KV resize protocol edge-case tests.
+use super::ranks;
 use super::target_spec;
 use super::tp_kv_grow::{
-    CollectiveKvHooks, ResizeGate, dflash_pair, dfly_graphs, load_dfly, open_target, paged_recipe,
-    req,
+    CollectiveKvHooks, DflyTp, ResizeGate, dflash_pair, dflash_rank, dfly_graphs, done_sink,
+    greedy, mtp_rank, paged_recipe, ramp, ranked_dflash, run_dfly_tp,
 };
+use crate::testing::{ids_of, run_all};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tessera_engine::kv::{Aged, Error as KvError, PageCopy};
-use tessera_engine::testing::{float_weights, gen_ids, host_settings, loopback_links, two_place};
-use tessera_engine::{Engine, Event, Graph, Recipe, VisualPrompt, VisualSpan};
+use tessera_engine::testing::{host_settings, req, two_place};
+use tessera_engine::{Engine, Graph, Recipe, VisualPrompt, VisualSpan};
 use tessera_engine_hooks::{
     Allowed, Edit, Error, Head, Hooks, Kept, Lanes, Pick, Row, TapsBuf, VerifyOut, sample::Sampler,
 };
@@ -17,9 +19,9 @@ use tessera_lower::Slot;
 use tessera_models::{dflash, mla, mtp};
 use tessera_run::{Error as RunError, Profile, Run};
 use tessera_speculate::{
-    BatchCore, BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, Drafter, DualSelector,
-    KeptPeer, ModeTokens, MtpDrafter, SpecLen, check_ranked_pool, dual_grow_kv_pool,
-    dual_shrink_pool, finish_admit_grow, grow_admit_pool,
+    BatchCore, BatchDFlash, BatchMtp, CostModel, Drafter, DualSelector, KeptPeer, ModeTokens,
+    MtpDrafter, SpecLen, check_ranked_pool, dual_grow_kv_pool, dual_shrink_pool, finish_admit_grow,
+    grow_admit_pool,
 };
 type ResizeFn = Box<dyn FnMut(usize) -> Result<usize, Error> + Send>;
 struct Link(Sender<usize>, Receiver<usize>);
@@ -343,108 +345,65 @@ enum Midrun {
     Tokens(ModeTokens),
     MaxK(usize),
 }
-struct TpEnv {
-    tg: Graph,
-    dg: Graph,
-    recipe: Recipe,
-    settings: tessera_engine::Settings,
-    gate: Arc<ResizeGate>,
-}
-fn tp_env(tg: &Graph, dg: &Graph) -> (TpEnv, TpEnv) {
-    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
-    let f = TpEnv {
-        tg: tg.clone(),
-        dg: dg.clone(),
-        recipe: recipe.clone(),
-        settings: settings.clone(),
-        gate: Arc::clone(&gate),
-    };
-    let l = TpEnv {
-        tg: tg.clone(),
-        dg: dg.clone(),
-        recipe,
-        settings,
-        gate,
-    };
-    (l, f)
-}
 fn run_dflash_spec_case(
-    tg: &Graph,
-    dg: &Graph,
-    prompt: &[u32],
-    want: &[u32],
+    (tg, dg): (&Graph, &Graph),
+    (prompt, want): (&[u32], &[u32]),
     (lead_sl, fol_sl): (SpecLen, SpecLen),
     (lead_toks, fol_toks): (ModeTokens, ModeTokens),
     midrun: Midrun,
 ) -> SpecLen {
-    let ((le, fe), [[s0, s1], [c0, c1]]) = (tp_env(tg, dg), loopback_links());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&fe.tg, 197, (&fe.recipe, &fe.settings), ts, Box::new(c1));
-        let o = (&Recipe::default(), &fe.settings);
-        let mut dr =
-            Drafter::open_ranked(fe.dg.clone(), 64, 4, 0, o, two_place(false), ds, None).unwrap();
-        dr.load(&float_weights(&fe.dg, 199)).unwrap();
-        let mut h = CollectiveKvHooks::new(&mut te, 1, Some(fe.gate));
-        let mut b = BatchDFlash::new(&mut h, &mut dr)
-            .unwrap()
-            .with_spec_len(fol_sl)
-            .with_mode_tokens(fol_toks);
-        let res = b.follow();
-        let snap = (
-            b.cfg.adaptive.tokens().clone(),
-            *b.cfg.spec_len.timing(),
-            b.cfg.spec_len.clone(),
-            b.cfg.adaptive.cost_observations(),
-            b.cfg.adaptive.step_cost(4).to_bits(),
-        );
-        (res, h.resizes, snap)
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&le.tg, 197, (&le.recipe, &le.settings), ts, Box::new(c0));
-    let o = (&Recipe::default(), &le.settings);
-    let mut dr =
-        Drafter::open_ranked(le.dg.clone(), 64, 4, 0, o, two_place(false), ds, None).unwrap();
-    dr.load(&float_weights(&le.dg, 199)).unwrap();
-    let mut h = CollectiveKvHooks::new(&mut te, 1, Some(le.gate));
-    let (got, l_snap) = {
-        let mut b = BatchDFlash::new(&mut h, &mut dr)
-            .unwrap()
-            .with_spec_len(lead_sl)
-            .with_mode_tokens(lead_toks);
-        if !matches!(midrun, Midrun::None) {
-            b.submit(req(prompt, 4), Box::new(|_| true));
-            while b.step().unwrap() {}
-            b = match midrun {
-                Midrun::None => b,
-                Midrun::Tokens(t) => b.with_mode_tokens(t),
-                Midrun::MaxK(k) => b.with_knobs(|c, n| (c == "spec" && n == "max_k").then_some(k)),
-            };
-        }
-        let toks = Arc::new(Mutex::new(Vec::<u32>::new()));
-        let sink = Arc::clone(&toks);
-        b.submit(
-            req(prompt, 6),
-            Box::new(move |ev| {
-                if let Event::Token(t) = ev {
-                    sink.lock().unwrap().push(t);
-                }
-                true
-            }),
-        );
-        while b.step().unwrap() {}
-        let snap = (
-            b.cfg.adaptive.tokens().clone(),
-            *b.cfg.spec_len.timing(),
-            b.cfg.spec_len.clone(),
-            b.cfg.adaptive.cost_observations(),
-            b.cfg.adaptive.step_cost(4).to_bits(),
-        );
-        (toks.lock().unwrap().clone(), snap)
+    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let opts = (&recipe, &Recipe::default(), &settings);
+    let snap = |b: &BatchDFlash<'_>| {
+        let a = &b.cfg.adaptive;
+        let l = &b.cfg.spec_len;
+        let cost = a.step_cost(4).to_bits();
+        (
+            a.tokens().clone(),
+            *l.timing(),
+            l.clone(),
+            a.cost_observations(),
+            cost,
+        )
     };
-    let l_rs = h.resizes;
-    let _ = te.dismiss();
-    let (f_res, f_rs, f_snap) = f.join().unwrap();
+    let ((got, l_rs, l_snap), (f_res, f_rs, f_snap)) = ranks(
+        |_, s, c| dflash_rank((tg, dg), (197, Some(199)), opts, (s, c)),
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+            let (got, l_snap) = {
+                let mut b = BatchDFlash::new(&mut h, dr)
+                    .unwrap()
+                    .with_spec_len(lead_sl)
+                    .with_mode_tokens(lead_toks);
+                if !matches!(midrun, Midrun::None) {
+                    b.submit(req(prompt, 4), Box::new(|_| true));
+                    while b.step().unwrap() {}
+                    b = match midrun {
+                        Midrun::None => b,
+                        Midrun::Tokens(t) => b.with_mode_tokens(t),
+                        Midrun::MaxK(k) => {
+                            b.with_knobs(move |c, n| (c == "spec" && n == "max_k").then_some(k))
+                        }
+                    };
+                }
+                let got = ids_of(&run_all(&mut b, vec![req(prompt, 6)])).remove(0);
+                (got, snap(&b))
+            };
+            let l_rs = h.resizes;
+            let _ = te.dismiss();
+            (got, l_rs, l_snap)
+        },
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+            let mut b = BatchDFlash::new(&mut h, dr)
+                .unwrap()
+                .with_spec_len(fol_sl)
+                .with_mode_tokens(fol_toks);
+            let res = b.follow();
+            let f_snap = snap(&b);
+            (res, h.resizes, f_snap)
+        },
+    );
     assert!(f_res.is_ok(), "{f_res:?}");
     assert_eq!(got, want);
     assert_eq!(l_rs, f_rs);
@@ -463,19 +422,17 @@ fn run_dflash_spec_case(
 }
 /// First Step syncs SpecLen, timing, and ModeTokens across ranks.
 pub fn tp_dflash_spec_boundary() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let settings = host_settings();
     let prompt: Vec<u32> = (0..14).map(|i| ((i * 5) % 11) + 1).collect();
-    let mut base = Engine::open(tg.clone(), 64, &Recipe::default(), &settings).unwrap();
-    base.load(&float_weights(&tg, 197)).unwrap();
-    let want = gen_ids(&mut base, req(&prompt, 6));
+    let want = greedy(&tg, 197, &settings, [req(&prompt, 6)]).remove(0);
+    let at = ((&tg, &dg), (&prompt[..], &want[..]));
+    let plain = || (ModeTokens::default(), ModeTokens::default());
     run_dflash_spec_case(
-        &tg,
-        &dg,
-        &prompt,
-        &want,
+        at.0,
+        at.1,
         (SpecLen::fixed(1), SpecLen::fixed(3)),
-        (ModeTokens::default(), ModeTokens::default()),
+        plain(),
         Midrun::None,
     );
     let mut warm = SpecLen::adaptive(3, CostModel::dflash());
@@ -490,102 +447,63 @@ pub fn tp_dflash_spec_boundary() {
         ..Default::default()
     };
     toks.backticks.insert(5, "```".to_owned());
-    run_dflash_spec_case(
-        &tg,
-        &dg,
-        &prompt,
-        &want,
-        (warm, cold.clone()),
-        (toks.clone(), ModeTokens::default()),
-        Midrun::None,
-    );
+    let lead_toks = (toks.clone(), ModeTokens::default());
+    run_dflash_spec_case(at.0, at.1, (warm, cold.clone()), lead_toks, Midrun::None);
     // Single count-1 observation stays synced after wire round-trip.
     let mut single = SpecLen::adaptive(3, CostModel::dflash());
     single.observe_verify(2, 10.0);
-    run_dflash_spec_case(
-        &tg,
-        &dg,
-        &prompt,
-        &want,
-        (single, cold.clone()),
-        (ModeTokens::default(), ModeTokens::default()),
-        Midrun::None,
-    );
+    run_dflash_spec_case(at.0, at.1, (single, cold.clone()), plain(), Midrun::None);
     // Mid-run mode tokens reset adaptive state on both ranks.
     run_dflash_spec_case(
-        &tg,
-        &dg,
-        &prompt,
-        &want,
+        at.0,
+        at.1,
         (cold.clone(), cold),
-        (ModeTokens::default(), ModeTokens::default()),
+        plain(),
         Midrun::Tokens(toks),
     );
     // Mid-run with_knobs resyncs fixed max_k from 3 to 1.
-    let tuned = run_dflash_spec_case(
-        &tg,
-        &dg,
-        &prompt,
-        &want,
-        (SpecLen::fixed(3), SpecLen::fixed(3)),
-        (ModeTokens::default(), ModeTokens::default()),
-        Midrun::MaxK(1),
-    );
+    let fixed = (SpecLen::fixed(3), SpecLen::fixed(3));
+    let tuned = run_dflash_spec_case(at.0, at.1, fixed, plain(), Midrun::MaxK(1));
     assert_eq!(tuned.max_k(), 1);
     // Open rejects mismatched stage_cap, causal, and d2t on both ranks.
-    let ((le, fe), [[s0, s1], [c0, c1]]) = (tp_env(&tg, &dg), loopback_links());
+    let (recipe, gate) = (paged_recipe(), ResizeGate::new());
+    let opts = (&recipe, &Recipe::default(), &settings);
     let (d2t_a, d2t_b): (Vec<u32>, Vec<u32>) = ((0..32).collect(), (0..32).rev().collect());
-    let da = d2t_a.clone();
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&fe.tg, 197, (&fe.recipe, &fe.settings), ts, Box::new(c1));
-        let o = (&Recipe::default(), &fe.settings);
-        let mut dr =
-            Drafter::open_ranked(fe.dg.clone(), 64, 4, 0, o, two_place(false), ds, None).unwrap();
-        let mut h = CollectiveKvHooks::new(&mut te, 1, Some(fe.gate));
-        dr.set_stage_cap(32);
-        let e1 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-        dr.set_causal(false);
-        let e2 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-        dr.set_d2t(d2t_b).unwrap();
-        let e3 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-        dr.set_d2t(da).unwrap();
-        [e1, e2, e3, BatchDFlash::new(&mut h, &mut dr).is_ok()]
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&le.tg, 197, (&le.recipe, &le.settings), ts, Box::new(c0));
-    let o = (&Recipe::default(), &le.settings);
-    let mut dr =
-        Drafter::open_ranked(le.dg.clone(), 64, 4, 0, o, two_place(false), ds, None).unwrap();
-    assert!(matches!(dr.set_d2t(vec![0, 1, 2, 3]), Err(Error::Rows)));
-    let mut h = CollectiveKvHooks::new(&mut te, 1, Some(le.gate));
-    dr.set_stage_cap(0);
-    let e1 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-    dr.set_stage_cap(32);
-    dr.set_causal(true);
-    let e2 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-    dr.set_causal(false);
-    dr.set_d2t(d2t_a).unwrap();
-    let e3 = matches!(BatchDFlash::new(&mut h, &mut dr), Err(Error::Rows));
-    let mut b = BatchDFlash::new(&mut h, &mut dr).unwrap();
-    let got = Arc::new(Mutex::new(None));
-    let g = Arc::clone(&got);
-    let mut r = req(&[1, 2], 4);
-    r.min_tokens = 1;
-    b.submit(
-        r,
-        Box::new(move |ev| {
-            if let Event::Done(why) = ev {
-                *g.lock().unwrap() = Some(why);
-            }
-            true
-        }),
+    let rows = |res: Result<BatchDFlash<'_>, Error>| matches!(res, Err(Error::Rows));
+    let (lead, fol) = ranks(
+        |_, s, c| dflash_rank((&tg, &dg), (197, None), opts, (s, c)),
+        |(te, dr)| {
+            assert!(matches!(dr.set_d2t(vec![0, 1, 2, 3]), Err(Error::Rows)));
+            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+            dr.set_stage_cap(0);
+            let e1 = rows(BatchDFlash::new(&mut h, dr));
+            dr.set_stage_cap(32);
+            dr.set_causal(true);
+            let e2 = rows(BatchDFlash::new(&mut h, dr));
+            dr.set_causal(false);
+            dr.set_d2t(d2t_a.clone()).unwrap();
+            let e3 = rows(BatchDFlash::new(&mut h, dr));
+            let mut b = BatchDFlash::new(&mut h, dr).unwrap();
+            let (got, cb) = done_sink();
+            let mut r = req(&[1, 2], 4);
+            r.min_tokens = 1;
+            b.submit(r, cb);
+            assert_eq!((got.lock().unwrap().1, b.busy()), (false, true));
+            [e1, e2, e3, true]
+        },
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, 1, Some(Arc::clone(&gate)));
+            dr.set_stage_cap(32);
+            let e1 = rows(BatchDFlash::new(&mut h, dr));
+            dr.set_causal(false);
+            let e2 = rows(BatchDFlash::new(&mut h, dr));
+            dr.set_d2t(d2t_b.clone()).unwrap();
+            let e3 = rows(BatchDFlash::new(&mut h, dr));
+            dr.set_d2t(d2t_a.clone()).unwrap();
+            [e1, e2, e3, BatchDFlash::new(&mut h, dr).is_ok()]
+        },
     );
-    assert_eq!((*got.lock().unwrap(), b.busy()), (None, true));
-    assert_eq!(
-        ([e1, e2, e3, true], f.join().unwrap()),
-        ([true; 4], [true; 4])
-    );
+    assert_eq!((lead, fol), ([true; 4], [true; 4]));
 }
 /// MTP paused re-admission uses rank 0's broadcast headroom policy.
 pub fn tp_mtp_paused_headroom() {
@@ -594,101 +512,59 @@ pub fn tp_mtp_paused_headroom() {
     mc.stack.taps = vec![mtp::tap_layer(&mc)];
     let tg = mla::stepper::<mla::Moe>(&mc);
     let dg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
-    let tw = float_weights(&tg, 211);
-    let (p_a, p_b, p_c): (Vec<u32>, Vec<u32>, Vec<u32>) = (
-        (0..14).map(|i| (i % 7) + 1).collect(),
-        (0..14).map(|i| ((i * 2) % 7) + 1).collect(),
-        (0..28).map(|i| ((i * 3) % 7) + 1).collect(),
-    );
-    let settings = host_settings();
-    let mut base = Engine::open(tg.clone(), 64, &Recipe::default(), &settings).unwrap();
-    base.load(&tw).unwrap();
-    let want = [
-        gen_ids(&mut base, req(&p_a, 24)),
-        gen_ids(&mut base, req(&p_b, 4)),
-        gen_ids(&mut base, req(&p_c, 6)),
-    ];
-    let ((le, fe), [[s0, s1], [c0, c1]]) = (tp_env(&tg, &dg), loopback_links());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&fe.tg, 211, (&fe.recipe, &fe.settings), ts, Box::new(c1));
-        let mut dr = MtpDrafter::open_ranked(
-            fe.dg.clone(),
-            64,
-            (&fe.recipe, &fe.settings),
-            two_place(false),
-            ds,
-        )
-        .unwrap();
-        dr.load(&float_weights(&fe.dg, 223)).unwrap();
+    let (p_a, p_b, p_c) = (ramp(14, 1), ramp(14, 2), ramp(28, 3));
+    let asks = || [req(&p_a, 24), req(&p_b, 4), req(&p_c, 6)];
+    let (recipe, settings, gate) = (paged_recipe(), host_settings(), ResizeGate::new());
+    let want = greedy(&tg, 211, &settings, asks());
+    let open = |_, s, c| {
+        let (te, mut dr) = mtp_rank((&tg, &dg), (211, 223), (&recipe, &settings), (s, c));
         dr.lanes_mut().unwrap().set_pool(4);
-        let mut h = CollectiveKvHooks::new(&mut te, 4, Some(fe.gate));
-        h.max_pages = 4;
-        let mut b = BatchMtp::new(&mut h, &mut dr, 2).unwrap();
-        let res = b.follow();
-        (res, b.digest())
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&le.tg, 211, (&le.recipe, &le.settings), ts, Box::new(c0));
-    let mut dr = MtpDrafter::open_ranked(
-        le.dg.clone(),
-        64,
-        (&le.recipe, &le.settings),
-        two_place(false),
-        ds,
-    )
-    .unwrap();
-    dr.load(&float_weights(&le.dg, 223)).unwrap();
-    dr.lanes_mut().unwrap().set_pool(4);
-    let mut h = CollectiveKvHooks::new(&mut te, 4, Some(le.gate));
-    h.max_pages = 4;
-    let (got, l_dig, paused_and_resumed) = {
-        let mut b = BatchMtp::new(&mut h, &mut dr, 2)
-            .unwrap()
-            .with_admit_headroom(0);
-        type Track = Arc<Mutex<(Vec<u32>, bool)>>;
-        let outs: [Track; 3] = Default::default();
-        for (ask, out) in [req(&p_a, 24), req(&p_b, 4), req(&p_c, 6)]
-            .into_iter()
-            .zip(outs.iter())
-        {
-            let sink = Arc::clone(out);
-            b.submit(
-                ask,
-                Box::new(move |ev| {
-                    let mut st = sink.lock().unwrap();
-                    if let Event::Token(t) = ev {
-                        st.0.push(t);
-                    } else if matches!(ev, Event::Done(_)) {
-                        st.1 = true;
-                    }
-                    true
-                }),
-            );
-        }
-        let (mut saw_pause, mut resumed_busy) = (false, false);
-        while b.step().unwrap() {
-            let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
-            let kept = b.core.kept.as_ref().unwrap();
-            let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
-            if b.core.waiting.is_empty() && seated < live {
-                saw_pause = true;
-            }
-            if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
-                resumed_busy = true;
-            }
-        }
-        (
-            outs.map(|o| o.lock().unwrap().0.clone()),
-            b.digest(),
-            saw_pause && resumed_busy,
-        )
+        (te, dr)
     };
-    let _ = te.dismiss();
-    let (f_res, f_dig) = f.join().unwrap();
+    let ((got, l_dig, paused_and_resumed), (f_res, f_dig)) = ranks(
+        open,
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+            h.max_pages = 4;
+            let out = {
+                let mut b = BatchMtp::new(&mut h, dr, 2).unwrap().with_admit_headroom(0);
+                let outs = asks().map(|ask| {
+                    let (out, cb) = done_sink();
+                    b.submit(ask, cb);
+                    out
+                });
+                let (mut saw_pause, mut resumed_busy) = (false, false);
+                while b.step().unwrap() {
+                    let live = outs.iter().filter(|o| !o.lock().unwrap().1).count();
+                    let kept = b.core.kept.as_ref().unwrap();
+                    let seated = (0..3).filter(|&s| kept.pages(s).is_some()).count();
+                    if b.core.waiting.is_empty() && seated < live {
+                        saw_pause = true;
+                    }
+                    if saw_pause && !outs[0].lock().unwrap().1 && seated == live && live >= 2 {
+                        resumed_busy = true;
+                    }
+                }
+                (
+                    outs.map(|o| o.lock().unwrap().0.clone()),
+                    b.digest(),
+                    saw_pause && resumed_busy,
+                )
+            };
+            let _ = te.dismiss();
+            out
+        },
+        |(te, dr)| {
+            let mut h = CollectiveKvHooks::new(te, 4, Some(Arc::clone(&gate)));
+            h.max_pages = 4;
+            let mut b = BatchMtp::new(&mut h, dr, 2).unwrap();
+            let res = b.follow();
+            (res, b.digest())
+        },
+    );
     assert!(f_res.is_ok(), "{f_res:?}");
     assert!(paused_and_resumed, "expected busy paused re-admission");
-    assert_eq!(got, want);
+    assert_eq!(want, got);
     assert_eq!(l_dig, f_dig);
 }
 pub(super) fn dual_graphs(seqs: u64, df_slots: u64) -> (Graph, Graph, Graph) {
@@ -707,137 +583,67 @@ pub(super) fn dual_graphs(seqs: u64, df_slots: u64) -> (Graph, Graph, Graph) {
         mtp::stepper::<mla::Moe>(&mtp::config(&tc, false)),
     )
 }
+type Dual = (Engine, Drafter, MtpDrafter);
 fn check_dual_open_tp(
-    seqs: u64,
-    df_slots: u64,
+    (seqs, df_slots): (u64, u64),
     sel0: DualSelector,
     sel1: DualSelector,
     want_ok: bool,
 ) {
     let (recipe, settings) = (paged_recipe(), host_settings());
     let (tg, dg, mg) = dual_graphs(seqs, df_slots);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, mg_f, r_f, s_f) = (
-        tg.clone(),
-        dg.clone(),
-        mg.clone(),
-        recipe.clone(),
-        settings.clone(),
-    );
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
+    let rs = (&recipe, &settings);
+    let open = |_, s, c| {
+        let [ts, ds] = Drafter::share_transport(Box::new(s));
         let [ts, ms] = Drafter::share_transport(ts);
-        let mut t = Engine::open_ranked(tg_f, 64, (&r_f, &s_f), two_place(false), ts, Box::new(c1))
-            .unwrap();
-        let o = (&Recipe::default(), &s_f);
-        let mut d = Drafter::open_ranked(dg_f, 64, 4, 0, o, two_place(false), ds, None).unwrap();
-        let mut m = MtpDrafter::open_ranked(mg_f, 64, (&r_f, &s_f), two_place(false), ms).unwrap();
-        let res = BatchMtp::new_dual(&mut t, &mut d, &mut m, 2, sel1);
+        let t = Engine::open_ranked(tg.clone(), 64, rs, two_place(false), ts, Box::new(c)).unwrap();
+        let d = ranked_dflash(&dg, None, (&Recipe::default(), &settings), ds);
+        let m = MtpDrafter::open_ranked(mg.clone(), 64, rs, two_place(false), ms).unwrap();
+        (t, d, m)
+    };
+    let check = |(t, d, m): &mut Dual, sel| {
+        let res = BatchMtp::new_dual(t, d, m, 2, sel);
         if want_ok {
             res.is_ok()
         } else {
             matches!(res, Err(Error::Rows))
         }
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let [ts, ms] = Drafter::share_transport(ts);
-    let mut t0 = Engine::open_ranked(
-        tg,
-        64,
-        (&recipe, &settings),
-        two_place(false),
-        ts,
-        Box::new(c0),
-    )
-    .unwrap();
-    let o = (&Recipe::default(), &settings);
-    let mut d0 = Drafter::open_ranked(dg, 64, 4, 0, o, two_place(false), ds, None).unwrap();
-    let mut m0 =
-        MtpDrafter::open_ranked(mg, 64, (&recipe, &settings), two_place(false), ms).unwrap();
-    let res0 = BatchMtp::new_dual(&mut t0, &mut d0, &mut m0, 2, sel0);
-    let ok0 = if want_ok {
-        res0.is_ok()
-    } else {
-        matches!(res0, Err(Error::Rows))
     };
-    assert_eq!((ok0, f.join().unwrap()), (true, true));
+    let res = ranks(open, |x| check(x, sel0), |x| check(x, sel1));
+    assert_eq!(res, (true, true));
 }
 /// Dual open checks DualSelector parity and partial DFlash slots.
 pub fn tp_dual_selector_slots() {
     let s1 = DualSelector::new(SpecLen::fixed(1), SpecLen::fixed(2));
     let s3 = DualSelector::new(SpecLen::fixed(3), SpecLen::fixed(2));
-    check_dual_open_tp(2, 2, s1.clone(), s3, false);
-    check_dual_open_tp(2, 2, s1.clone(), s1, true);
+    check_dual_open_tp((2, 2), s1.clone(), s3, false);
+    check_dual_open_tp((2, 2), s1.clone(), s1, true);
     let s2 = DualSelector::new(SpecLen::fixed(2), SpecLen::fixed(2));
-    check_dual_open_tp(4, 2, s2.clone(), s2.clone(), false);
-    check_dual_open_tp(4, 1, s2.clone(), s2, true);
+    check_dual_open_tp((4, 2), s2.clone(), s2.clone(), false);
+    check_dual_open_tp((4, 1), s2.clone(), s2, true);
     let d_lo = DualSelector::new(SpecLen::fixed(1), SpecLen::fixed(2)).with_dwell(2);
     let d_hi = d_lo.clone().with_dwell((1usize << 32) + 2);
-    check_dual_open_tp(2, 2, d_lo, d_hi, false);
+    check_dual_open_tp((2, 2), d_lo, d_hi, false);
 }
-fn open_ranked_dfly(
-    env: &TpEnv,
-    mask: u32,
-    ds: Box<dyn tessera_engine::comm::Transport>,
-) -> DflyDrafter {
-    let mut dr = DflyDrafter::open_ranked(
-        env.dg.clone(),
-        64,
-        mask,
-        (&env.recipe, &env.settings),
-        two_place(false),
-        ds,
-    )
-    .unwrap();
-    load_dfly(&mut dr, &float_weights(&env.dg, 19));
-    dr
-}
-fn run_dfly_tp_pair<T>(
-    tg: &Graph,
-    dg: &Graph,
-    mask: u32,
-    (lead_reuse, fol_reuse, drift_hash): (bool, bool, bool),
-    drive: impl FnOnce(&mut BatchDfly<'_>) -> T,
-) -> (T, Vec<usize>, Result<(), Error>, Vec<usize>) {
-    let ((le, fe), [[s0, s1], [c0, c1]]) = (tp_env(tg, dg), loopback_links());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&fe.tg, 7, (&fe.recipe, &fe.settings), ts, Box::new(c1));
-        let mut dr = open_ranked_dfly(&fe, mask, ds);
-        let mut h = CollectiveKvHooks::new(&mut te, 1, Some(fe.gate));
-        let mut b = BatchDfly::new(&mut h, &mut dr).unwrap();
-        assert!(!fol_reuse || b.reuse());
-        b.core.hash ^= u32::from(drift_hash);
-        (b.follow(), h.resizes)
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&le.tg, 7, (&le.recipe, &le.settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dfly(&le, mask, ds);
-    let mut h = CollectiveKvHooks::new(&mut te, 1, Some(le.gate));
-    let out = {
-        let mut b = BatchDfly::new(&mut h, &mut dr).unwrap();
-        assert!(!lead_reuse || b.reuse());
-        drive(&mut b)
-    };
-    let l_rs = h.resizes;
-    let _ = te.dismiss();
-    let (f_res, f_rs) = f.join().unwrap();
-    (out, l_rs, f_res, f_rs)
-}
-fn check_dfly_step_err(lead_reuse: bool, fol_reuse: bool, drift_hash: bool) {
+fn check_dfly_step_err(lead_reuse: bool, fol_reuse: bool, drift: bool) {
     let (_, tg, dg, dcfg) = dfly_graphs();
-    let flags = (lead_reuse, fol_reuse, drift_hash);
-    let (r0, _, r1, _) = run_dfly_tp_pair(&tg, &dg, dcfg.mask_token, flags, |b| {
-        b.submit(req(&[1, 2, 3, 4], 2), Box::new(|_| true));
-        b.step()
-    });
-    let ok = |e: Option<&Error>| {
-        matches!(
-            (drift_hash, e),
-            (true, Some(Error::Run(RunError::OutputsDisagree))) | (false, Some(Error::Rows))
-        )
+    let tp = DflyTp {
+        reuse: [lead_reuse, fol_reuse],
+        drift,
+        ..DflyTp::default()
     };
-    assert!(ok(r0.as_ref().err()) && ok(r1.as_ref().err()));
+    let (r0, _, _, r1, _, _) = run_dfly_tp((&tg, &dg, dcfg.mask_token), tp, |b| {
+        b.submit(req(&[1, 2, 3, 4], 2), Box::new(|_| true));
+        b.step().map(drop)
+    });
+    for e in [r0, r1] {
+        let want = if drift {
+            matches!(e, Err(Error::Run(RunError::OutputsDisagree)))
+        } else {
+            matches!(e, Err(Error::Rows))
+        };
+        assert!(want, "{e:?}");
+    }
 }
 /// Ranked DFly rejects asymmetric reuse and hash drift lockstep.
 pub fn tp_dfly_reuse_mismatch() {
@@ -848,8 +654,7 @@ pub fn tp_dfly_reuse_mismatch() {
 /// Ranked DFly replays visual prompts without stale text-prefix reuse.
 pub fn tp_dfly_visual_replay() {
     let (_, tg, dg, dcfg) = dfly_graphs();
-    let settings = host_settings();
-    let prompt: Vec<u32> = (0..12).map(|i| (i % 7) + 1).collect();
+    let prompt = ramp(12, 1);
     let hidden = dcfg.hidden as usize;
     let vis = VisualPrompt {
         embeddings: vec![0.25; 4 * hidden],
@@ -863,31 +668,19 @@ pub fn tp_dfly_visual_replay() {
             row_stride: 2,
         }],
     };
-    let mut base = Engine::open(tg.clone(), 64, &Recipe::default(), &settings).unwrap();
-    base.load(&float_weights(&tg, 7)).unwrap();
     let mut vreq = req(&prompt, 4);
     vreq.visual = Some(vis.clone());
-    let want = gen_ids(&mut base, vreq);
-    let (got, l_rs, f_res, f_rs) =
-        run_dfly_tp_pair(&tg, &dg, dcfg.mask_token, (true, true, false), |b| {
-            b.submit(req(&prompt, 4), Box::new(|_| true));
-            while b.step().unwrap() {}
-            let mut vr = req(&prompt, 4);
-            vr.visual = Some(vis);
-            let out = Arc::new(Mutex::new(Vec::<u32>::new()));
-            let sink = Arc::clone(&out);
-            b.submit(
-                vr,
-                Box::new(move |ev| {
-                    if let Event::Token(t) = ev {
-                        sink.lock().unwrap().push(t);
-                    }
-                    true
-                }),
-            );
-            while b.step().unwrap() {}
-            out.lock().unwrap().clone()
-        });
+    let want = greedy(&tg, 7, &host_settings(), [vreq]);
+    let tp = DflyTp {
+        reuse: [true; 2],
+        ..DflyTp::default()
+    };
+    let (got, l_rs, _, f_res, f_rs, _) = run_dfly_tp((&tg, &dg, dcfg.mask_token), tp, |b| {
+        run_all(b, vec![req(&prompt, 4)]);
+        let mut vr = req(&prompt, 4);
+        vr.visual = Some(vis.clone());
+        ids_of(&run_all(b, vec![vr]))
+    });
     assert!(f_res.is_ok(), "{f_res:?}");
     assert_eq!(got, want);
     assert_eq!(l_rs, f_rs);

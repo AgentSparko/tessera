@@ -1,5 +1,6 @@
 //! TP host-tier KV move replay regression tests.
 
+use super::ranks;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,11 +14,15 @@ use tessera_engine::testing::{
     KV_MOVES_TAG, copies_empty, decode_kv_moves, encode_kv_moves, grow_kept, host_settings,
     loopback_links, req, row, toy_decoder, two_place, wrap_runner,
 };
-use tessera_engine::{Batch, Engine, Error, Event, Fair, Recipe, Weight};
+use tessera_engine::{Batch, Engine, Error, Event, Fair, Graph, Recipe, Row, Weight};
 use tessera_engine_hooks::{Hooks, Kept};
 use tessera_gpukit::Platform;
 use tessera_lower::{Launching, Plan, kept as layout};
+use tessera_models::decoder;
+use tessera_models::shared::Swiglu;
 use tessera_run::{Base, Error as RunError, Run, SavedKv, TapStageOp, TapStageOut};
+use tessera_testkit::{Noise, weights};
+use tessera_trace::Norm;
 
 const TIER_HOST_BIT: u32 = 1 << 30;
 
@@ -297,30 +302,107 @@ impl Run for SpyRun {
     }
 }
 
-fn open_tiered(
-    links: [Sockets; 2],
-    rank: u32,
-    fault: Fault,
-    wait_pass: bool,
-    shared: Arc<SharedState>,
-) -> Engine {
+type Model = (Graph, Vec<Weight>);
+
+fn toy_model() -> Model {
     let (g, raw) = toy_decoder(2, 128, 37);
-    let ws: Vec<_> = raw.into_iter().map(Weight::Floats).collect();
+    (g, raw.into_iter().map(Weight::Floats).collect())
+}
+
+fn kv_model(kv_heads: u64) -> Model {
+    let mut cfg = decoder::Config::toy(2, 128);
+    cfg.kv_heads = kv_heads;
+    let g = decoder::stepper::<Norm, Swiglu>(&cfg);
+    let ws = weights(&g, &mut Noise(37));
+    (g, ws.into_iter().map(Weight::Floats).collect())
+}
+
+/// Opens a paged ranked engine on `[sum, ctl]` links.
+fn open_toy((g, ws): &Model, [sm, ct]: [Sockets; 2]) -> Engine {
     let r = Recipe {
         kept: &layout::PAGED16,
         kept_rows: Some(64),
         ..Recipe::default()
     };
     let s = host_settings();
-    let [sm, ct] = links;
-    let mut e = Engine::open_ranked(g, 128, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
-    e.load(&ws).unwrap();
+    let mut e =
+        Engine::open_ranked(g.clone(), 128, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
+    e.load(ws).unwrap();
+    e
+}
+
+/// Opens a host-tiered engine with a spy runner.
+fn open_spy(
+    m: &Model,
+    links: [Sockets; 2],
+    rank: u32,
+    spy: (Fault, bool),
+    sh: Arc<SharedState>,
+) -> Engine {
+    let mut e = open_toy(m, links);
     let vram = Hooks::lanes(&e).unwrap().kv_pages() as u32;
-    SpyRun::wrap(&mut e, rank, vram, fault, wait_pass, shared);
+    SpyRun::wrap(&mut e, rank, vram, spy.0, spy.1, sh);
     let cfg = KvConfig::parse("ram:,size=16M").unwrap();
     e.set_kv_store(&cfg).unwrap();
     assert!(Hooks::lanes(&e).is_some_and(|l| l.tiered()));
     e
+}
+
+/// Runs both ranks on spied tiered engines, with the trace.
+fn spy_ranks<A, B: Send>(
+    m: impl Fn() -> Model + Sync,
+    faults: [Fault; 2],
+    lead: impl FnOnce(&mut Engine) -> A,
+    follow: impl FnOnce(&mut Engine) -> B + Send,
+) -> (A, B, Vec<Trace>) {
+    let shared = SharedState::new();
+    let open = |rank: u32, s, c| {
+        let spy = (faults[rank as usize], false);
+        open_spy(&m(), [s, c], rank, spy, shared.clone())
+    };
+    let (a, b) = ranks(open, lead, follow);
+    let trace = shared.trace.lock().unwrap().clone();
+    (a, b, trace)
+}
+
+/// Moves of `rank` in trace order.
+fn moves(trace: &[Trace], rank: u32) -> Vec<(Move, Vec<(u32, u32)>)> {
+    let mut out = Vec::new();
+    for t in trace {
+        if let Trace::Move(r, k, p) = t
+            && *r == rank
+        {
+            out.push((*k, p.clone()));
+        }
+    }
+    out
+}
+
+/// Pairs of each `kind` move of `rank`.
+fn pairs(trace: &[Trace], rank: u32, kind: Move) -> Vec<Vec<(u32, u32)>> {
+    let mut out = Vec::new();
+    for (k, p) in moves(trace, rank) {
+        if k == kind {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Empty paged slots of `e` and its VRAM page count.
+fn kept_of(e: &Engine) -> (Kept, usize) {
+    let lanes = Hooks::lanes(e).unwrap();
+    (Kept::paged(2, 128, lanes.pages(), 16), lanes.kv_pages())
+}
+
+/// Admits `n` copies of `tok`. Gives the slot and rows.
+fn admit(kept: &mut Kept, tok: u32, n: usize) -> (u32, Vec<Row>) {
+    let (s, _) = kept.admit(&vec![tok; n], 0).unwrap();
+    (s, (0..n).map(|p| row(s, tok, p as u32)).collect())
+}
+
+fn tier_full<T>(res: &Result<T, Error>) -> bool {
+    matches!(res, Err(Error::Kept(KvError::TierFull)))
 }
 
 fn drain(batch: &mut Batch<'_>) {
@@ -347,64 +429,40 @@ pub fn run_all() {
 }
 
 fn tp_host_kv_replays() {
-    let shared = SharedState::new();
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let sf = shared.clone();
-    let follower = std::thread::spawn(move || {
-        let mut e = open_tiered([s1, c1], 1, Fault::None, false, sf);
-        e.follow()
-    });
-    let mut lead = open_tiered([s0, c0], 0, Fault::None, false, shared.clone());
-    let mut batch = Batch::new(&mut lead, Box::new(Fair));
-    batch.reuse();
-    batch.budget(16);
-
-    // Request 0 leaves a partial tail page.
-    let p0: Vec<u32> = (0..20).map(|i| (i % 15) + 1).collect();
-    let got0 = Arc::new(Mutex::new(Vec::new()));
-    let out0 = got0.clone();
-    batch.submit(
-        req(&p0, 1),
-        Box::new(move |ev| {
-            if let Event::Token(t) = ev {
-                out0.lock().unwrap().push(t);
-            }
-            true
-        }),
-    );
-    drain(&mut batch);
-    assert_eq!(got0.lock().unwrap().len(), 1);
-
-    // Request 1 exceeds VRAM, triggering Demote, Depart, and Settle.
-    let p1: Vec<u32> = (0..80).map(|i| ((i + 7) % 15) + 1).collect();
-    batch.submit(req(&p1, 2), Box::new(|_| true));
-    drain(&mut batch);
-
-    // Request 2 adopts p0's demoted tail, triggering Promote and COW.
-    let mut p2 = p0.clone();
-    p2.push(9);
-    batch.submit(req(&p2, 2), Box::new(|_| true));
-    drain(&mut batch);
-
-    drop(batch);
-    lead.dismiss().unwrap();
-    follower.join().unwrap().unwrap();
-
-    let trace = shared.trace.lock().unwrap().clone();
-    let r0_moves: Vec<_> = trace
-        .iter()
-        .filter_map(|t| match t {
-            Trace::Move(0, k, p) => Some((*k, p.clone())),
-            _ => None,
-        })
-        .collect();
-    let r1_moves: Vec<_> = trace
-        .iter()
-        .filter_map(|t| match t {
-            Trace::Move(1, k, p) => Some((*k, p.clone())),
-            _ => None,
-        })
-        .collect();
+    let lead = |lead: &mut Engine| {
+        let mut batch = Batch::new(lead, Box::new(Fair));
+        batch.reuse();
+        batch.budget(16);
+        // Request 0 leaves a partial tail page.
+        let p0: Vec<u32> = (0..20).map(|i| (i % 15) + 1).collect();
+        let got0 = Arc::new(Mutex::new(Vec::new()));
+        let out0 = got0.clone();
+        batch.submit(
+            req(&p0, 1),
+            Box::new(move |ev| {
+                if let Event::Token(t) = ev {
+                    out0.lock().unwrap().push(t);
+                }
+                true
+            }),
+        );
+        drain(&mut batch);
+        assert_eq!(got0.lock().unwrap().len(), 1);
+        // Request 1 exceeds VRAM, triggering Demote, Depart, and Settle.
+        let p1: Vec<u32> = (0..80).map(|i| ((i + 7) % 15) + 1).collect();
+        batch.submit(req(&p1, 2), Box::new(|_| true));
+        drain(&mut batch);
+        // Request 2 adopts p0's demoted tail, triggering Promote and COW.
+        let mut p2 = p0.clone();
+        p2.push(9);
+        batch.submit(req(&p2, 2), Box::new(|_| true));
+        drain(&mut batch);
+        drop(batch);
+        lead.dismiss().unwrap();
+    };
+    let ((), res, trace) = spy_ranks(toy_model, [Fault::None; 2], lead, |e| e.follow());
+    res.unwrap();
+    let (r0_moves, r1_moves) = (moves(&trace, 0), moves(&trace, 1));
     assert_eq!(r1_moves, r0_moves, "follower moves must match rank 0");
     for want in [Move::Demote, Move::Depart, Move::Settle, Move::Promote] {
         assert!(
@@ -412,7 +470,6 @@ fn tp_host_kv_replays() {
             "expected {want:?} in trace: {r0_moves:?}"
         );
     }
-
     // Every rank 0 Move precedes rank 1's matching Move.
     let mut r0_idx = Vec::new();
     let mut r1_idx = Vec::new();
@@ -427,7 +484,6 @@ fn tp_host_kv_replays() {
     for (&a, &b) in r0_idx.iter().zip(&r1_idx) {
         assert!(a < b, "rank 0 move {a} must precede follower move {b}");
     }
-
     // Follower Promote precedes follower COW copy.
     let f_promote = trace
         .iter()
@@ -448,49 +504,37 @@ fn tp_host_kv_fails() {
         (Fault::Deny(Move::Settle), Fault::None, false),
     ];
     for (lead_fault, fol_fault, expect_sizing) in cases {
-        let shared = SharedState::new();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let sf = shared.clone();
-        let follower = std::thread::spawn(move || {
-            let mut e = open_tiered([s1, c1], 1, fol_fault, false, sf);
-            e.follow()
-        });
-        let mut lead = open_tiered([s0, c0], 0, lead_fault, false, shared.clone());
-        let lanes = Hooks::lanes(&lead).unwrap();
-        let (pages, vram) = (lanes.pages(), lanes.kv_pages());
-        let need = vram * 16;
-        let mut kept = Kept::paged(2, 128, pages, 16);
-        let (slot, _) = kept.admit(&vec![1; need + 32], 0).unwrap();
-        let rows: Vec<_> = (0..need + 32).map(|p| row(slot, 1, p as u32)).collect();
-        grow_kept(&mut lead, &mut kept, &rows[..need]).unwrap();
-
-        let err = if matches!(lead_fault, Fault::Deny(Move::Settle))
-            || matches!(fol_fault, Fault::Deny(Move::Settle))
-        {
-            // Trigger Demote and Depart, then Settle next.
-            grow_kept(&mut lead, &mut kept, &rows[need..need + 16]).unwrap();
-            let more = [row(slot, 1, (need + 16) as u32)];
-            grow_kept(&mut lead, &mut kept, &more).unwrap_err()
-        } else {
-            grow_kept(&mut lead, &mut kept, &rows[need..need + 16]).unwrap_err()
-        };
-        assert!(
-            matches!(err, Error::Kept(tessera_engine::kv::Error::TierFull)),
-            "unexpected lead error: {err:?}"
-        );
-        if matches!(lead_fault, Fault::Deny(Move::Settle)) {
-            lead.dismiss().unwrap();
-            follower.join().unwrap().unwrap();
-        } else {
-            let ferr = follower.join().unwrap().unwrap_err();
-            if expect_sizing {
-                assert!(matches!(ferr, Error::Run(RunError::Sizing)), "{ferr:?}");
+        let lead_settle = matches!(lead_fault, Fault::Deny(Move::Settle));
+        let settle = lead_settle || matches!(fol_fault, Fault::Deny(Move::Settle));
+        let lead = |lead: &mut Engine| {
+            let (mut kept, vram) = kept_of(lead);
+            let need = vram * 16;
+            let (slot, rows) = admit(&mut kept, 1, need + 32);
+            grow_kept(lead, &mut kept, &rows[..need]).unwrap();
+            let err = if settle {
+                // Trigger Demote and Depart, then Settle next.
+                grow_kept(lead, &mut kept, &rows[need..need + 16]).unwrap();
+                let more = [row(slot, 1, (need + 16) as u32)];
+                grow_kept(lead, &mut kept, &more)
             } else {
-                assert!(
-                    matches!(ferr, Error::Kept(tessera_engine::kv::Error::TierFull)),
-                    "{ferr:?}"
-                );
+                grow_kept(lead, &mut kept, &rows[need..need + 16])
+            };
+            if lead_settle {
+                lead.dismiss().unwrap();
             }
+            err
+        };
+        let (err, f_res, _) = spy_ranks(toy_model, [lead_fault, fol_fault], lead, |e| e.follow());
+        assert!(tier_full(&err), "unexpected lead error: {err:?}");
+        if lead_settle {
+            f_res.unwrap();
+        } else if expect_sizing {
+            assert!(
+                matches!(f_res, Err(Error::Run(RunError::Sizing))),
+                "{f_res:?}"
+            );
+        } else {
+            assert!(tier_full(&f_res), "{f_res:?}");
         }
     }
 }
@@ -535,17 +579,7 @@ fn tp_host_kv_wire() {
     let [[_, s1], [mut c0, c1]] = loopback_links();
     let n = bads.len();
     let follower = std::thread::spawn(move || {
-        let (g, raw) = toy_decoder(2, 128, 37);
-        let ws: Vec<_> = raw.into_iter().map(Weight::Floats).collect();
-        let r = Recipe {
-            kept: &layout::PAGED16,
-            kept_rows: Some(64),
-            ..Recipe::default()
-        };
-        let s = host_settings();
-        let mut e =
-            Engine::open_ranked(g, 128, (&r, &s), two_place(false), s1, Box::new(c1)).unwrap();
-        e.load(&ws).unwrap();
+        let mut e = open_toy(&toy_model(), [s1, c1]);
         for _ in 0..n {
             assert!(matches!(e.heed(), Err(Error::Wire)));
         }
@@ -559,47 +593,38 @@ fn tp_host_kv_wire() {
 fn tp_hooks_grow_kept() {
     let shared = SharedState::new();
     let [[s0, s1], [c0, c1]] = loopback_links();
-    let sf = shared.clone();
-    let run_side = |mut e: Engine| {
-        let lanes = Hooks::lanes(&e).unwrap();
-        let (pages, vram) = (lanes.pages(), lanes.kv_pages());
+    let run_side = |e: &mut Engine| {
+        let (mut kept, vram) = kept_of(e);
         let need = vram * 16;
-        let mut kept = Kept::paged(2, 128, pages, 16);
-        let (slot, _) = kept.admit(&vec![1; need + 32], 0).unwrap();
-        let rows: Vec<_> = (0..need + 32).map(|p| row(slot, 1, p as u32)).collect();
-        Hooks::grow_kept(&mut e, &mut kept, &rows[..need]).unwrap();
-        Hooks::grow_kept(&mut e, &mut kept, &rows[need..need + 16]).unwrap();
-        Hooks::grow_kept(&mut e, &mut kept, &[rows[need + 16]]).unwrap();
-        let (s1_id, skip) = {
-            kept.finish(slot, (0..need as u32 + 17).collect());
-            let mut prompt: Vec<u32> = (0..20).collect();
-            prompt.push(99);
-            kept.admit(&prompt, 20).unwrap()
-        };
+        let (slot, rows) = admit(&mut kept, 1, need + 32);
+        Hooks::grow_kept(e, &mut kept, &rows[..need]).unwrap();
+        Hooks::grow_kept(e, &mut kept, &rows[need..need + 16]).unwrap();
+        Hooks::grow_kept(e, &mut kept, &[rows[need + 16]]).unwrap();
+        kept.finish(slot, (0..need as u32 + 17).collect());
+        let mut prompt: Vec<u32> = (0..20).collect();
+        prompt.push(99);
+        let (s1_id, skip) = kept.admit(&prompt, 20).unwrap();
         assert_eq!(skip, 20);
-        Hooks::grow_kept(&mut e, &mut kept, &[row(s1_id, 99, 20)]).unwrap();
-        assert!(copies_empty(&e));
-        e
+        Hooks::grow_kept(e, &mut kept, &[row(s1_id, 99, 20)]).unwrap();
+        assert!(copies_empty(e));
     };
+    let sf = shared.clone();
     let follower = std::thread::spawn(move || {
-        let e = open_tiered([s1, c1], 1, Fault::None, true, sf);
-        let _ = run_side(e);
+        run_side(&mut open_spy(
+            &toy_model(),
+            [s1, c1],
+            1,
+            (Fault::None, true),
+            sf,
+        ));
     });
-    let mut lead = open_tiered([s0, c0], 0, Fault::None, true, shared.clone());
-    lead = run_side(lead);
+    let spy = (Fault::None, true);
+    let mut lead = open_spy(&toy_model(), [s0, c0], 0, spy, shared.clone());
+    run_side(&mut lead);
     follower.join().unwrap();
 
-    let trace = shared.trace.lock().unwrap();
-    let moves_of = |r: u32| -> Vec<_> {
-        trace
-            .iter()
-            .filter_map(|t| match t {
-                Trace::Move(rank, k, p) if *rank == r => Some((*k, p.clone())),
-                _ => None,
-            })
-            .collect()
-    };
-    let (m0, m1) = (moves_of(0), moves_of(1));
+    let trace = shared.trace.lock().unwrap().clone();
+    let (m0, m1) = (moves(&trace, 0), moves(&trace, 1));
     assert_eq!(m0, m1);
     for want in [Move::Demote, Move::Depart, Move::Settle] {
         assert!(
@@ -609,8 +634,7 @@ fn tp_hooks_grow_kept() {
     }
 
     // Unsynced state ops reject Hooks::grow_kept with Wire.
-    let pages = Hooks::lanes(&lead).unwrap().pages();
-    let mut kept = Kept::paged(2, 128, pages, 16);
+    let (mut kept, _) = kept_of(&lead);
     lead.clear_state_snaps(0, &[]);
     assert!(matches!(
         Hooks::grow_kept(&mut lead, &mut kept, &[row(0, 1, 0)]),
@@ -618,38 +642,21 @@ fn tp_hooks_grow_kept() {
     ));
 }
 
+/// Fails `fault` once on the follower, then checks retries.
 fn run_retry_case(fault: Move, body: impl FnOnce(&mut Engine, &mut Kept, usize)) -> Vec<Trace> {
-    let shared = SharedState::new();
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let sf = shared.clone();
-    let follower = std::thread::spawn(move || {
-        let mut e = open_tiered([s1, c1], 1, Fault::DenyOnce(fault), false, sf);
-        let first = e.follow();
-        assert!(matches!(
-            first,
-            Err(Error::Kept(tessera_engine::kv::Error::TierFull))
-        ));
-        e.follow()
-    });
-    let mut lead = open_tiered([s0, c0], 0, Fault::None, false, shared.clone());
-    let lanes = Hooks::lanes(&lead).unwrap();
-    let (pages, vram) = (lanes.pages(), lanes.kv_pages());
-    let mut kept = Kept::paged(2, 128, pages, 16);
-    body(&mut lead, &mut kept, vram);
-    lead.dismiss().unwrap();
-    follower.join().unwrap().unwrap();
-
-    let trace = shared.trace.lock().unwrap().clone();
-    let pick = |r: u32| -> Vec<Vec<(u32, u32)>> {
-        trace
-            .iter()
-            .filter_map(|t| match t {
-                Trace::Move(rank, k, p) if *rank == r && *k == fault => Some(p.clone()),
-                _ => None,
-            })
-            .collect()
+    let lead = |lead: &mut Engine| {
+        let (mut kept, vram) = kept_of(lead);
+        body(lead, &mut kept, vram);
+        lead.dismiss().unwrap();
     };
-    let (r0, r1) = (pick(0), pick(1));
+    let follow = |e: &mut Engine| {
+        assert!(tier_full(&e.follow()));
+        e.follow()
+    };
+    let faults = [Fault::None, Fault::DenyOnce(fault)];
+    let ((), res, trace) = spy_ranks(toy_model, faults, lead, follow);
+    res.unwrap();
+    let (r0, r1) = (pairs(&trace, 0, fault), pairs(&trace, 1, fault));
     assert_eq!(r0.len(), 2, "expected failed + retried {fault:?}: {r0:?}");
     assert_eq!(r1.len(), 1, "expected 1 follower {fault:?}: {r1:?}");
     assert_eq!(r0[0], r0[1], "retry must reuse unwound {fault:?} pairs");
@@ -660,31 +667,18 @@ fn run_retry_case(fault: Move, body: impl FnOnce(&mut Engine, &mut Kept, usize))
 fn tp_host_kv_retry(fault: Move, many: bool) {
     let trace = run_retry_case(fault, |lead, kept, vram| {
         let need = vram * 16 - 1;
-        let (s0, _) = kept.admit(&vec![1; need], 0).unwrap();
-        let rows0: Vec<_> = (0..need).map(|p| row(s0, 1, p as u32)).collect();
+        let (_, rows0) = admit(kept, 1, need);
         grow_kept(lead, kept, &rows0).unwrap();
-
         let len = if many { need - 16 } else { 16 };
-        let (slot, _) = kept.admit(&vec![2; len], 0).unwrap();
-        let ask: Vec<_> = (0..len).map(|p| row(slot, 2, p as u32)).collect();
-        let first = grow_kept(lead, kept, &ask);
-        assert!(matches!(
-            first,
-            Err(Error::Kept(tessera_engine::kv::Error::TierFull))
-        ));
+        let (_, ask) = admit(kept, 2, len);
+        assert!(tier_full(&grow_kept(lead, kept, &ask)));
         grow_kept(lead, kept, &ask).unwrap();
     });
     if fault == Move::Demote && !many {
-        let departs = |r: u32| -> Vec<Vec<(u32, u32)>> {
-            trace
-                .iter()
-                .filter_map(|t| match t {
-                    Trace::Move(rank, Move::Depart, p) if *rank == r => Some(p.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let (d0, d1) = (departs(0), departs(1));
+        let (d0, d1) = (
+            pairs(&trace, 0, Move::Depart),
+            pairs(&trace, 1, Move::Depart),
+        );
         assert_eq!(d0.len(), 1);
         assert_eq!(d1, d0);
     }
@@ -692,100 +686,67 @@ fn tp_host_kv_retry(fault: Move, many: bool) {
 
 fn tp_promote_retry() {
     run_retry_case(Move::Promote, |lead, kept, vram| {
-        let (s0, _) = kept.admit(&[1; 32], 0).unwrap();
-        let rows0: Vec<_> = (0..32).map(|p| row(s0, 1, p as u32)).collect();
+        let (s0, rows0) = admit(kept, 1, 32);
         grow_kept(lead, kept, &rows0).unwrap();
-
         // Fill remaining VRAM so slot 0 page 0 demotes.
-        let fill = (vram - 1) * 16;
-        let (s1, _) = kept.admit(&vec![2; fill], 0).unwrap();
-        let rows1: Vec<_> = (0..fill).map(|p| row(s1, 2, p as u32)).collect();
+        let (_, rows1) = admit(kept, 2, (vram - 1) * 16);
         grow_kept(lead, kept, &rows1).unwrap();
-
         // Writing slot 0 page 0 triggers Promote on retry.
         let ask = [row(s0, 1, 0)];
-        let first = grow_kept(lead, kept, &ask);
-        assert!(matches!(
-            first,
-            Err(Error::Kept(tessera_engine::kv::Error::TierFull))
-        ));
+        assert!(tier_full(&grow_kept(lead, kept, &ask)));
         grow_kept(lead, kept, &ask).unwrap();
     });
 }
 
 fn tp_cow_retry() {
     let run_cow = |deny: bool| -> Vec<PageCopy> {
-        let shared = SharedState::new();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let sf = shared.clone();
-        let fault = match deny {
-            true => Fault::DenyOnce(Move::Promote),
-            false => Fault::None,
-        };
-        let follower = std::thread::spawn(move || {
-            let mut e = open_tiered([s1, c1], 1, fault, false, sf);
+        let lead = |lead: &mut Engine| {
+            let (mut kept, vram) = kept_of(lead);
+            for (tok, n) in [(1, 20), (2, (vram - 1) * 16)] {
+                let (s, rows) = admit(&mut kept, tok, n);
+                grow_kept(lead, &mut kept, &rows).unwrap();
+                kept.finish(s, vec![tok; n]);
+            }
+            let mut prompt = vec![1; 20];
+            prompt.push(3);
+            let (slot, skip) = kept.admit(&prompt, 20).unwrap();
+            assert_eq!(skip, 20);
+            let ask = [row(slot, 3, 20)];
             if deny {
-                let first = e.follow();
-                assert!(matches!(
-                    first,
-                    Err(Error::Kept(tessera_engine::kv::Error::TierFull))
-                ));
+                assert!(tier_full(&grow_kept(lead, &mut kept, &ask)));
+                assert!(copies_empty(lead), "failed grow must not queue copies");
+            }
+            grow_kept(lead, &mut kept, &ask).unwrap();
+            assert!(!copies_empty(lead), "retry must queue follower COW copy");
+            lead.dismiss().unwrap();
+        };
+        let follow = |e: &mut Engine| {
+            if deny {
+                assert!(tier_full(&e.follow()));
             }
             e.follow()
-        });
-        let mut lead = open_tiered([s0, c0], 0, Fault::None, false, shared.clone());
-        let lanes = Hooks::lanes(&lead).unwrap();
-        let (pages, vram) = (lanes.pages(), lanes.kv_pages());
-        let mut kept = Kept::paged(2, 128, pages, 16);
-        for (tok, n) in [(1, 20), (2, (vram - 1) * 16)] {
-            let (s, _) = kept.admit(&vec![tok; n], 0).unwrap();
-            let rows: Vec<_> = (0..n).map(|p| row(s, tok, p as u32)).collect();
-            grow_kept(&mut lead, &mut kept, &rows).unwrap();
-            kept.finish(s, vec![tok; n]);
-        }
-        let mut prompt = vec![1; 20];
-        prompt.push(3);
-        let (slot, skip) = kept.admit(&prompt, 20).unwrap();
-        assert_eq!(skip, 20);
-        let ask = [row(slot, 3, 20)];
-        if deny {
-            let first = grow_kept(&mut lead, &mut kept, &ask);
-            assert!(matches!(
-                first,
-                Err(Error::Kept(tessera_engine::kv::Error::TierFull))
-            ));
-            assert!(copies_empty(&lead), "failed grow must not queue copies");
-        }
-        grow_kept(&mut lead, &mut kept, &ask).unwrap();
-        assert!(!copies_empty(&lead), "retry must queue follower COW copy");
-        lead.dismiss().unwrap();
-        follower.join().unwrap().unwrap();
-
-        let trace = shared.trace.lock().unwrap();
-        let p0: Vec<_> = trace
-            .iter()
-            .filter_map(|t| match t {
-                Trace::Move(0, Move::Promote, p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
-        let p1: Vec<_> = trace
-            .iter()
-            .filter_map(|t| match t {
-                Trace::Move(1, Move::Promote, p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
+        };
+        let fault = if deny {
+            Fault::DenyOnce(Move::Promote)
+        } else {
+            Fault::None
+        };
+        let ((), res, trace) = spy_ranks(toy_model, [Fault::None, fault], lead, follow);
+        res.unwrap();
+        let (p0, p1) = (
+            pairs(&trace, 0, Move::Promote),
+            pairs(&trace, 1, Move::Promote),
+        );
         assert_eq!(p0.len(), if deny { 2 } else { 1 });
         assert_eq!(p1.len(), 1);
         assert_eq!(p1[0], *p0.last().unwrap());
-        trace
-            .iter()
-            .filter_map(|t| match t {
-                Trace::Copy(0, c) => Some(*c),
-                _ => None,
-            })
-            .collect()
+        let mut copies = Vec::new();
+        for t in &trace {
+            if let Trace::Copy(0, c) = t {
+                copies.push(*c);
+            }
+        }
+        copies
     };
     let control = run_cow(false);
     let retried = run_cow(true);
@@ -793,7 +754,6 @@ fn tp_cow_retry() {
     assert_eq!(control[0].rows, 4);
     assert_eq!(retried, control, "retry must emit identical COW copy");
 }
-
 fn lanes_tier_unwind() {
     let mut lanes = Lanes::new_split(16, 32, 2, 4, 16);
     let mut policy = Box::new(Aged::default());
@@ -902,38 +862,6 @@ fn lanes_tier_unwind() {
     assert_eq!(d_retry, vec![(d_first[0].0, promo_host)]);
 }
 
-fn open_kv_model(
-    kv_heads: u64,
-    links: [Sockets; 2],
-    rank: u32,
-    shared: Arc<SharedState>,
-) -> Engine {
-    let mut cfg = tessera_models::decoder::Config::toy(2, 128);
-    cfg.kv_heads = kv_heads;
-    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
-        &cfg,
-    );
-    let ws: Vec<_> = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(37))
-        .into_iter()
-        .map(Weight::Floats)
-        .collect();
-    let r = Recipe {
-        kept: &layout::PAGED16,
-        kept_rows: Some(64),
-        ..Recipe::default()
-    };
-    let s = host_settings();
-    let [sm, ct] = links;
-    let mut e = Engine::open_ranked(g, 128, (&r, &s), two_place(false), sm, Box::new(ct)).unwrap();
-    e.load(&ws).unwrap();
-    let vram = Hooks::lanes(&e).unwrap().kv_pages() as u32;
-    SpyRun::wrap(&mut e, rank, vram, Fault::None, false, shared);
-    let kv = KvConfig::parse("ram:,size=16M").unwrap();
-    e.set_kv_store(&kv).unwrap();
-    assert!(Hooks::lanes(&e).is_some_and(|l| l.tiered()));
-    e
-}
-
 fn tp_host_pool_share() {
     let cases = [
         (2, false, "own", "own"),
@@ -941,15 +869,10 @@ fn tp_host_pool_share() {
     ];
     for (kv_heads, want_repl, want0, want1) in cases {
         let shared = SharedState::new();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let sf = shared.clone();
-        let follower = std::thread::spawn(move || {
-            let mut e = open_kv_model(kv_heads, [s1, c1], 1, sf);
-            e.follow()
-        });
-        let mut lead = open_kv_model(kv_heads, [s0, c0], 0, shared.clone());
-        lead.dismiss().unwrap();
-        follower.join().unwrap().unwrap();
+        let spy = (Fault::None, false);
+        let open = |rank, s, c| open_spy(&kv_model(kv_heads), [s, c], rank, spy, shared.clone());
+        let ((), res) = ranks(open, |e| e.dismiss().unwrap(), |e| e.follow());
+        res.unwrap();
         let mut got = shared.opened.lock().unwrap().clone();
         got.sort_by_key(|(rank, _, _)| *rank);
         assert_eq!(

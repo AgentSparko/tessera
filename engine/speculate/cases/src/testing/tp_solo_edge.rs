@@ -1,223 +1,109 @@
 //! 2-rank solo speculative preflight and wire-parity tests.
+use super::drive::{Lockstep, Solo};
+use super::ranks;
 use super::tp_kv_grow::{
-    dflash_pair, dfly_graphs, load_dfly, open_target, paged_recipe, req, vocab_of,
+    CollectiveKvHooks, SHORT, dflash_pair, dflash_rank, dfly_graphs, greedy, load_dfly, lockstep,
+    open_target, paged_recipe, ramp, ranked_dflash, rejects, tier, vocab_of,
 };
 use super::tp_kv_proto::dual_graphs;
-use tessera_engine::kv::Aged;
-use tessera_engine::testing::{float_weights, gen_ids, host_settings, loopback_links, two_place};
-use tessera_engine::{Engine, Event, Reason, Recipe, ThinkLimit, TokenSeq};
-use tessera_engine_hooks::{Error, Hooks};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::{float_weights, gen_ids, host_settings, req, two_place};
+use tessera_engine::{
+    Engine, Event, Graph, Reason, Recipe, Request, Settings, ThinkLimit, TokenSeq,
+};
+use tessera_engine_hooks::{Error, Hooks, Pick};
+use tessera_graph::Role;
 use tessera_models::{decoder, dflash, mla, mtp, shared::Swiglu};
+use tessera_run::Error as RunError;
 use tessera_speculate::{
-    CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector, DualSpeculate, MtpDrafter,
-    MtpSpeculate, SpecLen, Speculate,
+    BatchDFlash, BatchDfly, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
+    DualSpeculate, MtpDrafter, MtpSpeculate, SpecLen, Speculate,
 };
 use tessera_speculate_core::adaptive::ModeTokens;
 use tessera_trace::Norm;
-fn spawn_dflash_follow(
-    tg: tessera_graph::Graph,
-    dg: tessera_graph::Graph,
-    recipe: Recipe,
-    settings: tessera_engine::Settings,
-    s1: impl tessera_engine::comm::Transport + Send + 'static,
-    c1: impl tessera_engine::comm::Transport + Send + 'static,
-) -> std::thread::JoinHandle<Result<(), Error>> {
-    std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c1));
-        let mut dr = open_ranked_dflash(&dg, 211, (&recipe, &settings), ds);
-        Speculate::new(&mut te, &mut dr).unwrap().follow()
-    })
-}
-fn open_local_dflash(
-    dg: &tessera_graph::Graph,
-    ctx: usize,
-    seed: u64,
-    (r, s): (&Recipe, &tessera_engine::Settings),
-) -> Drafter {
+type Pair = (Engine, Drafter);
+fn open_local_dflash(dg: &Graph, ctx: usize, seed: u64, (r, s): (&Recipe, &Settings)) -> Drafter {
     let mut dr = Drafter::open(dg.clone(), ctx, 4, 0, r, s).unwrap();
     dr.load(&float_weights(dg, seed)).unwrap();
     dr
 }
-fn spawn_local_rows(
-    tg: tessera_graph::Graph,
-    dg: tessera_graph::Graph,
-    (t_seed, d_seed, d_ctx): (u64, u64, usize),
-    (t_rec, d_rec, settings): (Recipe, Recipe, tessera_engine::Settings),
-    (s1, c1): (
-        impl tessera_engine::comm::Transport + Send + 'static,
-        impl tessera_engine::comm::Transport + Send + 'static,
-    ),
-) -> std::thread::JoinHandle<bool> {
-    std::thread::spawn(move || {
-        let mut te = open_target(&tg, t_seed, (&t_rec, &settings), Box::new(s1), Box::new(c1));
-        let mut dr = open_local_dflash(&dg, d_ctx, d_seed, (&d_rec, &settings));
-        matches!(
-            Speculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Rows)
-        )
-    })
+/// Opens a ranked target and a local 64-row DFlash drafter.
+fn local_rank(
+    (tg, dg): (&Graph, &Graph),
+    (t_seed, d_seed): (u64, u64),
+    (t_r, d_r, st): (&Recipe, &Recipe, &Settings),
+    (s, c): (Sockets, Sockets),
+) -> Pair {
+    let te = open_target(tg, t_seed, (t_r, st), Box::new(s), Box::new(c));
+    (te, open_local_dflash(dg, 64, d_seed, (d_r, st)))
+}
+fn solo(p: &mut Pair, r: Option<Request>) -> Result<(), Error> {
+    Speculate::new(&mut p.0, &mut p.1).unwrap().lockstep(r)
+}
+fn batch(p: &mut Pair, r: Option<Request>) -> Result<(), Error> {
+    BatchDFlash::new(&mut p.0, &mut p.1).unwrap().lockstep(r)
 }
 /// Ranked target paired with mismatched unranked local drafters rejects cleanly.
 pub fn tp_local_drafter_mismatch() {
     let (_, tg, dg, dcfg) = dfly_graphs();
     let (recipe, settings) = (Recipe::default(), host_settings());
-    let prompt: Vec<u32> = (0..33).map(|i| (i % 7) + 1).collect();
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let mask = dcfg.mask_token;
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 7, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        let mut dr = DflyDrafter::open(dg_f.clone(), 32, mask, &r_f, &s_f).unwrap();
-        load_dfly(&mut dr, &float_weights(&dg_f, 19));
-        matches!(
-            DflySpeculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Rows)
-        )
+    let open = |rank, s, c| {
+        let te = open_target(&tg, 7, (&recipe, &settings), Box::new(s), Box::new(c));
+        let ctx = if rank == 0 { 64 } else { 32 };
+        let mut dr =
+            DflyDrafter::open(dg.clone(), ctx, dcfg.mask_token, &recipe, &settings).unwrap();
+        load_dfly(&mut dr, &float_weights(&dg, 19));
+        (te, dr)
+    };
+    let res = lockstep(open, req(&ramp(33, 1), 3), |(te, dr), r| {
+        DflySpeculate::new(te, dr).unwrap().lockstep(r)
     });
-    let mut te = open_target(&tg, 7, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = DflyDrafter::open(dg.clone(), 64, mask, &recipe, &settings).unwrap();
-    load_dfly(&mut dr, &float_weights(&dg, 19));
-    let lead_err = matches!(
-        DflySpeculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&prompt, 3), &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
-    drop((te, dr));
+    rejects!(res, Error::Rows);
     // Local DFlash drafters with permuted D2T reject cleanly.
     assert_d2t_perm_rejected(false);
 }
-fn open_dflash_pair_rank(
-    tg: &tessera_graph::Graph,
-    dg: &tessera_graph::Graph,
-    rs: (&Recipe, &tessera_engine::Settings),
-    ranked: bool,
-    s: Box<dyn tessera_engine::comm::Transport>,
-    c: Box<dyn tessera_engine::comm::Transport>,
-) -> (Engine, Drafter) {
-    if ranked {
-        let [ts, ds] = Drafter::share_transport(s);
-        (
-            open_target(tg, 197, rs, ts, c),
-            open_ranked_dflash(dg, 211, rs, ds),
-        )
-    } else {
-        (
-            open_target(tg, 197, rs, s, c),
-            open_local_dflash(dg, 64, 211, rs),
-        )
-    }
-}
 /// Checks that equal-length permuted D2T tables reject in solo preflight.
 pub(super) fn assert_d2t_perm_rejected(ranked: bool) {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (Recipe::default(), host_settings());
-    let d2t0: Vec<u32> = (0..vocab_of(&dg)).collect();
-    let mut d2t1 = d2t0.clone();
-    d2t1.swap(0, 1);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let (mut te, mut dr) = open_dflash_pair_rank(
-            &tg_f,
-            &dg_f,
-            (&r_f, &s_f),
-            ranked,
-            Box::new(s1),
-            Box::new(c1),
-        );
-        dr.set_d2t(d2t1).unwrap();
-        matches!(
-            Speculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Rows)
-        )
-    });
-    let (mut te, mut dr) = open_dflash_pair_rank(
-        &tg,
-        &dg,
-        (&recipe, &settings),
-        ranked,
-        Box::new(s0),
-        Box::new(c0),
-    );
-    dr.set_d2t(d2t0).unwrap();
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3, 4], 3), &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
-    drop((te, dr));
-}
-fn enable_tier_on(te: &mut Engine) {
-    let p = te.lanes().unwrap().pages();
-    te.lanes_mut()
-        .unwrap()
-        .enable_tier(p, Box::new(Aged::default()));
-}
-fn run_asym_tiered(tier_lead: bool) {
-    let (tg, dg, _) = dflash_pair();
-    let (recipe, dense, settings) = (paged_recipe(), Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, d_f, s_f) = (
-        tg.clone(),
-        dg.clone(),
-        recipe.clone(),
-        dense.clone(),
-        settings.clone(),
-    );
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        if !tier_lead {
-            enable_tier_on(&mut te);
+    let opts = (&recipe, &recipe, &settings);
+    let open = |rank, s, c| {
+        let (te, mut dr) = if ranked {
+            dflash_rank((&tg, &dg), (197, Some(211)), opts, (s, c))
+        } else {
+            local_rank((&tg, &dg), (197, 211), opts, (s, c))
+        };
+        let mut d2t: Vec<u32> = (0..vocab_of(&dg)).collect();
+        if rank == 1 {
+            d2t.swap(0, 1);
         }
-        let mut dr = open_local_dflash(&dg_f, 64, 211, (&d_f, &s_f));
-        matches!(
-            Speculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Rows)
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    if tier_lead {
-        enable_tier_on(&mut te);
-    }
-    let mut dr = open_local_dflash(&dg, 64, 211, (&dense, &settings));
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3], 2), &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
-    drop((te, dr));
+        dr.set_d2t(d2t).unwrap();
+        (te, dr)
+    };
+    rejects!(lockstep(open, req(&[1, 2, 3, 4], 3), solo), Error::Rows);
 }
 /// Asymmetric tiered TP targets reject symmetrically without hanging.
 pub fn tp_solo_asym_tiered() {
-    run_asym_tiered(false);
-    run_asym_tiered(true);
-}
-fn open_ranked_dflash(
-    dg: &tessera_engine::Graph,
-    seed: u64,
-    rs: (&Recipe, &tessera_engine::Settings),
-    ds: Box<dyn tessera_engine::comm::Transport>,
-) -> Drafter {
-    let mut dr =
-        Drafter::open_ranked(dg.clone(), 64, 4, 0, rs, two_place(false), ds, None).unwrap();
-    dr.load(&float_weights(dg, seed)).unwrap();
-    dr
+    let (tg, dg) = dflash_pair();
+    let (recipe, dense, settings) = (paged_recipe(), Recipe::default(), host_settings());
+    for tier_lead in [false, true] {
+        let open = |rank, s, c| {
+            let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s), Box::new(c));
+            if (rank == 0) == tier_lead {
+                let p = te.lanes().unwrap().pages();
+                tier(te.lanes_mut().unwrap(), p);
+            }
+            (te, open_local_dflash(&dg, 64, 211, (&dense, &settings)))
+        };
+        rejects!(lockstep(open, req(&[1, 2, 3], 2), solo), Error::Rows);
+    }
 }
 /// Dual solo broadcasts ModeTokens so follower matches probe gating.
 pub fn tp_dual_mode_tokens() {
     let (tg, dg, mg) = dual_graphs(1, 1);
     let (recipe, settings) = (Recipe::default(), host_settings());
     let prompt = [1u32, 2, 3];
-    let mut base = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
-    base.load(&float_weights(&tg, 37)).unwrap();
-    let want = gen_ids(&mut base, req(&prompt, 6));
+    let want = greedy(&tg, 37, &settings, [req(&prompt, 6)]).remove(0);
     let vocab = vocab_of(&tg);
     let mtoks = ModeTokens {
         tool_open: (0..vocab).collect(),
@@ -235,47 +121,27 @@ pub fn tp_dual_mode_tokens() {
     )
     .with_probe(1)
     .with_mode_tokens(mtoks);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, mg_f, r_f, s_f) = (
-        tg.clone(),
-        dg.clone(),
-        mg.clone(),
-        recipe.clone(),
-        settings.clone(),
-    );
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
+    let rs = (&recipe, &settings);
+    let open = |_, s, c| {
+        let [ts, ds] = Drafter::share_transport(Box::new(s));
         let [ds, ms] = Drafter::share_transport(Box::new(ds));
-        let mut te = open_target(&tg_f, 37, (&r_f, &s_f), ts, Box::new(c1));
-        let mut dr = open_ranked_dflash(&dg_f, 41, (&r_f, &s_f), ds);
-        let mut mt =
-            MtpDrafter::open_ranked(mg_f.clone(), 64, (&r_f, &s_f), two_place(false), ms).unwrap();
-        mt.load(&float_weights(&mg_f, 43)).unwrap();
-        DualSpeculate::new(&mut te, &mut dr, &mut mt, 2)
-            .unwrap()
-            .follow()
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let [ds, ms] = Drafter::share_transport(Box::new(ds));
-    let mut te = open_target(&tg, 37, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 41, (&recipe, &settings), ds);
-    let mut mt =
-        MtpDrafter::open_ranked(mg.clone(), 64, (&recipe, &settings), two_place(false), ms)
-            .unwrap();
-    mt.load(&float_weights(&mg, 43)).unwrap();
-    let mut got = Vec::new();
-    DualSpeculate::new(&mut te, &mut dr, &mut mt, 2)
-        .unwrap()
-        .with_selector(sel_lead)
-        .generate(req(&prompt, 6), &mut |e| {
-            if let Event::Token(id) = e {
-                got.push(id);
-            }
-            true
-        })
-        .unwrap();
-    te.dismiss().unwrap();
-    f.join().unwrap().unwrap();
+        let te = open_target(&tg, 37, rs, ts, Box::new(c));
+        let dr = ranked_dflash(&dg, Some(41), rs, ds);
+        let mut mt = MtpDrafter::open_ranked(mg.clone(), 64, rs, two_place(false), ms).unwrap();
+        mt.load(&float_weights(&mg, 43)).unwrap();
+        (te, dr, mt)
+    };
+    let (got, f) = ranks(
+        open,
+        |(te, dr, mt)| {
+            let dual = DualSpeculate::new(te, dr, mt, 2).unwrap();
+            let got = dual.with_selector(sel_lead).ids(req(&prompt, 6));
+            te.dismiss().unwrap();
+            got
+        },
+        |(te, dr, mt)| DualSpeculate::new(te, dr, mt, 2).unwrap().follow(),
+    );
+    f.unwrap();
     assert_eq!(got, want);
 }
 fn run_solo_dflash_ok(
@@ -283,34 +149,20 @@ fn run_solo_dflash_ok(
     max_tokens: usize,
     cfg_spec: impl FnOnce(Speculate<'_>) -> Speculate<'_>,
 ) {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (Recipe::default(), host_settings());
-    let mut base = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
-    base.load(&float_weights(&tg, 197)).unwrap();
-    let want = gen_ids(&mut base, req(prompt, max_tokens));
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f = spawn_dflash_follow(
-        tg.clone(),
-        dg.clone(),
-        recipe.clone(),
-        settings.clone(),
-        s1,
-        c1,
+    let want = greedy(&tg, 197, &settings, [req(prompt, max_tokens)]).remove(0);
+    let opts = (&recipe, &recipe, &settings);
+    let (got, f) = ranks(
+        |_, s, c| dflash_rank((&tg, &dg), (197, Some(211)), opts, (s, c)),
+        |(te, dr)| {
+            let got = cfg_spec(Speculate::new(te, dr).unwrap()).ids(req(prompt, max_tokens));
+            te.dismiss().unwrap();
+            got
+        },
+        |(te, dr)| Speculate::new(te, dr).unwrap().follow(),
     );
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 211, (&recipe, &settings), ds);
-    let mut got = Vec::new();
-    cfg_spec(Speculate::new(&mut te, &mut dr).unwrap())
-        .generate(req(prompt, max_tokens), &mut |e| {
-            if let Event::Token(id) = e {
-                got.push(id);
-            }
-            true
-        })
-        .unwrap();
-    te.dismiss().unwrap();
-    f.join().unwrap().unwrap();
+    f.unwrap();
     assert_eq!(got, want);
 }
 /// Solo prefill chunks above u32::MAX canonicalize identically on all ranks.
@@ -323,11 +175,10 @@ fn ttt_recipe(every: usize) -> Recipe {
     r.shape.parse(&format!("spec:ttt_every={every}")).unwrap();
     r
 }
-/// Local DFlash drafters with different `ttt_every` reject symmetrically.
-pub fn tp_local_ttt_mismatch() {
+/// One-slot toy target and Markov DFlash drafter for TTT runs.
+pub(super) fn ttt_pair() -> (Graph, Graph) {
     let mut t_cfg = decoder::Config::toy(1, 48);
     (t_cfg.tied, t_cfg.stack.taps) = (false, vec![1, 2]);
-    let tg = decoder::stepper::<Norm, Swiglu>(&t_cfg);
     let s = &t_cfg.stack;
     let spec = crate::testing::target_spec(s.vocab, s.hidden, s.layers, false);
     let mut d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 48);
@@ -336,30 +187,21 @@ pub fn tp_local_ttt_mismatch() {
         rank: 8,
         confidence: Some(true),
     });
-    let dg = dflash::stepper::<Norm>(&d_cfg);
-    let (base_r, r0, r1, settings) = (
-        Recipe::default(),
-        ttt_recipe(1),
-        ttt_recipe(2),
-        host_settings(),
-    );
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f = spawn_local_rows(
-        tg.clone(),
-        dg.clone(),
-        (201, 203, 48),
-        (base_r.clone(), r1, settings.clone()),
-        (s1, c1),
-    );
-    let mut te = open_target(&tg, 201, (&base_r, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 48, 203, (&r0, &settings));
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3, 4], 3), &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    (
+        decoder::stepper::<Norm, Swiglu>(&t_cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    )
+}
+/// Local DFlash drafters with different `ttt_every` reject symmetrically.
+pub fn tp_local_ttt_mismatch() {
+    let (tg, dg) = ttt_pair();
+    let (base_r, settings) = (Recipe::default(), host_settings());
+    let open = |rank, s, c| {
+        let te = open_target(&tg, 201, (&base_r, &settings), Box::new(s), Box::new(c));
+        let d_r = ttt_recipe(rank as usize + 1);
+        (te, open_local_dflash(&dg, 48, 203, (&d_r, &settings)))
+    };
+    rejects!(lockstep(open, req(&[1, 2, 3, 4], 3), solo), Error::Rows);
 }
 /// Local MTP headed vs headless or slot mismatches reject symmetrically.
 pub fn tp_local_mtp_mismatch() {
@@ -373,191 +215,119 @@ pub fn tp_local_mtp_mismatch() {
     cfg1.stack.max_seqs = 1;
     let one_slot = mtp::stepper::<mla::Moe>(&cfg1);
     let (recipe, settings) = (Recipe::default(), host_settings());
-    for (g0, g1) in [(headed.clone(), headless), (headed, one_slot)] {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, r_f, s_f) = (tg.clone(), recipe.clone(), settings.clone());
-        let f = std::thread::spawn(move || {
-            let mut te = open_target(&tg_f, 53, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-            let mut dr = MtpDrafter::open(g1.clone(), 32, &r_f, &s_f).unwrap();
-            dr.load(&float_weights(&g1, 59)).unwrap();
-            matches!(
-                MtpSpeculate::new(&mut te, &mut dr, 1).unwrap().follow(),
-                Err(Error::Rows)
-            )
+    for gs in [[&headed, &headless], [&headed, &one_slot]] {
+        let open = |rank: u32, s, c| {
+            let te = open_target(&tg, 53, (&recipe, &settings), Box::new(s), Box::new(c));
+            let g = gs[rank as usize];
+            let mut dr = MtpDrafter::open(g.clone(), 32, &recipe, &settings).unwrap();
+            dr.load(&float_weights(g, 59)).unwrap();
+            (te, dr)
+        };
+        let res = lockstep(open, req(&[1, 2, 3, 4], 3), |(te, dr), r| {
+            MtpSpeculate::new(te, dr, 1).unwrap().lockstep(r)
         });
-        let mut te = open_target(&tg, 53, (&recipe, &settings), Box::new(s0), Box::new(c0));
-        let mut dr = MtpDrafter::open(g0.clone(), 32, &recipe, &settings).unwrap();
-        dr.load(&float_weights(&g0, 59)).unwrap();
-        let lead_err = matches!(
-            MtpSpeculate::new(&mut te, &mut dr, 1)
-                .unwrap()
-                .generate(req(&[1, 2, 3, 4], 3), &mut |_| true),
-            Err(Error::Rows)
-        );
-        assert!(f.join().unwrap() && lead_err);
+        rejects!(res, Error::Rows);
     }
+}
+/// Local DFlash pairs on per-rank targets, default recipes.
+fn local_pairs(
+    tgs: [&Graph; 2],
+    dg: &Graph,
+    d_seeds: [u64; 2],
+    r: Request,
+) -> [Result<(), Error>; 2] {
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let opts = (&recipe, &recipe, &settings);
+    let open = |rank: u32, s, c| {
+        let at = rank as usize;
+        local_rank((tgs[at], dg), (197, d_seeds[at]), opts, (s, c))
+    };
+    lockstep(open, r, solo)
 }
 /// Asymmetric ranked pairing failures defer past `::new` and reject together.
 pub fn tp_solo_bad_taps() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let mut untap = decoder::Config::toy(1, 64);
     untap.tied = false;
     let tg_bad = decoder::stepper::<Norm, Swiglu>(&untap);
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f = spawn_local_rows(
-        tg_bad,
-        dg.clone(),
-        (197, 211, 64),
-        (recipe.clone(), recipe.clone(), settings.clone()),
-        (s1, c1),
-    );
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 64, 211, (&recipe, &settings));
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3], 3), &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let res = local_pairs([&tg, &tg_bad], &dg, [211; 2], req(&[1, 2, 3], 3));
+    rejects!(res, Error::Rows);
 }
 /// Bad think markers reject locally without hanging followers or panicking.
 pub fn tp_solo_bad_markers() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (Recipe::default(), host_settings());
     let prompt = [1u32, 2, 3];
-    let mut base = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
-    base.load(&float_weights(&tg, 197)).unwrap();
     let mk_req = || {
         let mut r = req(&prompt, 4);
         r.sampling.top_k = usize::MAX;
         r
     };
-    let want = gen_ids(&mut base, mk_req());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f = spawn_dflash_follow(
-        tg.clone(),
-        dg.clone(),
-        recipe.clone(),
-        settings.clone(),
-        s1,
-        c1,
+    let want = greedy(&tg, 197, &settings, [mk_req()]).remove(0);
+    let opts = (&recipe, &recipe, &settings);
+    let (got, f) = ranks(
+        |_, s, c| dflash_rank((&tg, &dg), (197, Some(211)), opts, (s, c)),
+        |(te, dr)| {
+            let mut spec = Speculate::new(te, dr).unwrap();
+            for bad_len in [0u8, 5u8] {
+                let mut bad = req(&prompt, 4);
+                bad.think = Some(ThinkLimit {
+                    open: TokenSeq {
+                        ids: [1, 2, 3, 4],
+                        len: bad_len,
+                    },
+                    close: TokenSeq::from_slice(&[2]).unwrap(),
+                    budget: 4,
+                    inside: false,
+                });
+                assert_eq!(spec.answer(bad).0, vec![Event::Done(Reason::Guide)]);
+            }
+            let got = spec.ids(mk_req());
+            drop(spec);
+            te.dismiss().unwrap();
+            got
+        },
+        |(te, dr)| Speculate::new(te, dr).unwrap().follow(),
     );
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 211, (&recipe, &settings), ds);
-    let mut spec = Speculate::new(&mut te, &mut dr).unwrap();
-    for bad_len in [0u8, 5u8] {
-        let mut bad = req(&prompt, 4);
-        bad.think = Some(ThinkLimit {
-            open: TokenSeq {
-                ids: [1, 2, 3, 4],
-                len: bad_len,
-            },
-            close: TokenSeq::from_slice(&[2]).unwrap(),
-            budget: 4,
-            inside: false,
-        });
-        let mut evs = Vec::new();
-        spec.generate(bad, &mut |e| {
-            evs.push(e);
-            true
-        })
-        .unwrap();
-        assert_eq!(evs, vec![Event::Done(Reason::Guide)]);
-    }
-    let mut got = Vec::new();
-    spec.generate(mk_req(), &mut |e| {
-        if let Event::Token(id) = e {
-            got.push(id);
-        }
-        true
-    })
-    .unwrap();
-    drop(spec);
-    te.dismiss().unwrap();
-    f.join().unwrap().unwrap();
+    f.unwrap();
     assert_eq!(got, want);
 }
 /// One-sided local DFlash `OverBudget` votes on target sums before verify.
 pub fn tp_local_dflash_overbudget() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        let mut dr = open_local_dflash(&dg_f, 64, 211, (&r_f, &s_f));
-        dr.runner_mut().base_mut().budget = Some(1);
-        matches!(
-            Speculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 64, 211, (&recipe, &settings));
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3, 4], 4), &mut |_| true),
-        Err(Error::Run(tessera_run::Error::OverBudget { .. }))
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let opts = (&recipe, &recipe, &settings);
+    let open = |rank, s, c| {
+        let (te, mut dr) = local_rank((&tg, &dg), (197, 211), opts, (s, c));
+        if rank == 1 {
+            dr.runner_mut().base_mut().budget = Some(1);
+        }
+        (te, dr)
+    };
+    let res = lockstep(open, req(&[1, 2, 3, 4], 4), solo);
+    rejects!(res, Error::Run(RunError::OverBudget { .. }));
+}
+/// `tg` with no `Role::Logits` outputs.
+fn no_logits(tg: &Graph) -> Graph {
+    let mut g = tg.clone();
+    for entry in &mut g.entries {
+        entry.outputs.retain(|o| o.role != Role::Logits);
+    }
+    g
 }
 /// Target missing `Role::Logits` on one rank rejects preflight together.
 pub fn tp_solo_vocab_mismatch() {
-    let (tg, dg, _) = dflash_pair();
-    let mut tg_no_log = tg.clone();
-    for entry in &mut tg_no_log.entries {
-        entry
-            .outputs
-            .retain(|o| o.role != tessera_graph::Role::Logits);
-    }
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let f = spawn_local_rows(
-        tg_no_log,
-        dg.clone(),
-        (197, 211, 64),
-        (recipe.clone(), recipe.clone(), settings.clone()),
-        (s1, c1),
-    );
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 64, 211, (&recipe, &settings));
+    let (tg, dg) = dflash_pair();
     let mut r = req(&[1], 3);
     r.logprobs = Some(2);
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(r, &mut |_| true),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let res = local_pairs([&tg, &no_logits(&tg)], &dg, [211; 2], r);
+    rejects!(res, Error::Rows);
 }
 /// Local drafters producing different proposals fail together before verify.
 pub fn tp_local_proposal_diverge() {
-    let (tg, dg, _) = dflash_pair();
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        let mut dr = open_local_dflash(&dg_f, 64, 213, (&r_f, &s_f));
-        matches!(
-            Speculate::new(&mut te, &mut dr).unwrap().follow(),
-            Err(Error::Run(tessera_run::Error::OutputsDisagree))
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 64, 211, (&recipe, &settings));
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(req(&[1, 2, 3], 3), &mut |_| true),
-        Err(Error::Run(tessera_run::Error::OutputsDisagree))
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let (tg, dg) = dflash_pair();
+    let res = local_pairs([&tg; 2], &dg, [211, 213], req(&[1, 2, 3], 3));
+    rejects!(res, Error::Run(RunError::OutputsDisagree));
 }
 /// Out-of-range `SpecLen` knobs clamp cleanly for follower decode.
 pub fn tp_solo_oob_knobs() {
@@ -573,64 +343,33 @@ pub fn tp_solo_oob_knobs() {
 }
 /// Divergent prefill anchors reject together before stop vs drafter init.
 pub fn tp_solo_anchor_diverge() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (Recipe::default(), host_settings());
     let prompt = [1u32, 2, 3];
-    let mut b0 = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
-    b0.load(&float_weights(&tg, 197)).unwrap();
-    let a0 = gen_ids(&mut b0, req(&prompt, 1))[0];
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, st_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &st_f), Box::new(s1), Box::new(c1));
-        let mut h = super::tp_kv_grow::CollectiveKvHooks::with_xor(&mut te, 1);
-        let mut dr = open_local_dflash(&dg_f, 64, 211, (&r_f, &st_f));
-        matches!(
-            Speculate::new(&mut h, &mut dr).unwrap().follow(),
-            Err(Error::Run(tessera_run::Error::OutputsDisagree))
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let mut dr = open_local_dflash(&dg, 64, 211, (&recipe, &settings));
+    let a0 = greedy(&tg, 197, &settings, [req(&prompt, 1)])[0][0];
+    let opts = (&recipe, &recipe, &settings);
     let mut r = req(&prompt, 4);
     r.stop = vec![a0];
-    let lead_err = matches!(
-        Speculate::new(&mut te, &mut dr)
-            .unwrap()
-            .generate(r, &mut |_| true),
-        Err(Error::Run(tessera_run::Error::OutputsDisagree))
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let open = |_, s, c| local_rank((&tg, &dg), (197, 211), opts, (s, c));
+    let res = lockstep(open, r, |(te, dr), r| match r {
+        Some(_) => Speculate::new(te, dr).unwrap().lockstep(r),
+        None => {
+            let mut h = CollectiveKvHooks::with_xor(te, 1);
+            Speculate::new(&mut h, dr).unwrap().lockstep(None)
+        }
+    });
+    rejects!(res, Error::Run(RunError::OutputsDisagree));
 }
 /// Batch preflight rejects targets with mismatched full-entry logits width.
 pub fn tp_batch_vocab_mismatch() {
-    let (tg, dg, _) = dflash_pair();
-    let mut tg_no_log = tg.clone();
-    for entry in &mut tg_no_log.entries {
-        entry
-            .outputs
-            .retain(|o| o.role != tessera_graph::Role::Logits);
-    }
+    let (tg, dg) = dflash_pair();
+    let tgs = [&tg, &no_logits(&tg)];
     let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (dg_f, r_f, s_f) = (dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&tg_no_log, 197, (&r_f, &s_f), ts, Box::new(c1));
-        let mut dr = open_ranked_dflash(&dg_f, 211, (&r_f, &s_f), ds);
-        matches!(
-            tessera_speculate::BatchDFlash::new(&mut te, &mut dr),
-            Err(Error::Rows)
-        )
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 211, (&recipe, &settings), ds);
-    let lead_err = matches!(
-        tessera_speculate::BatchDFlash::new(&mut te, &mut dr),
-        Err(Error::Rows)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let opts = (&recipe, &recipe, &settings);
+    let open =
+        |rank: u32, s, c| dflash_rank((tgs[rank as usize], &dg), (197, Some(211)), opts, (s, c));
+    let rows = |(te, dr): &mut Pair| matches!(BatchDFlash::new(te, dr), Err(Error::Rows));
+    assert_eq!(ranks(open, rows, rows), (true, true));
 }
 fn tree_cfg() -> mla::Config {
     let mut cfg = mla::Config::glm53_small();
@@ -643,38 +382,49 @@ const ONE_ROW: [tessera_engine_hooks::Row; 1] = [tessera_engine_hooks::Row {
     token: 1,
     position: 0,
 }];
+/// One-row tree verify on `[rank 0, rank 1]` ranked targets.
+fn tree_verify(
+    gs: [&Graph; 2],
+    pick: Pick,
+    taps: bool,
+    clear_lead: bool,
+) -> (Result<(), Error>, Result<(), Error>) {
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let open = |rank: u32, s, c| {
+        open_target(
+            gs[rank as usize],
+            197,
+            (&recipe, &settings),
+            Box::new(s),
+            Box::new(c),
+        )
+    };
+    let run = |te: &mut Engine| {
+        te.step_tree_verify(&ONE_ROW, &[0], &[0, 1, 0], &[pick], taps)
+            .map(drop)
+    };
+    let lead = |te: &mut Engine| {
+        if clear_lead {
+            te.clear_state_snaps(0, &[]);
+        }
+        run(te)
+    };
+    ranks(open, lead, run)
+}
+fn tree_target() -> Graph {
+    mla::stepper::<mla::RotatedMoe>(&tree_cfg())
+}
 /// Tree verify missing a requested role fails cleanly across ranks.
 pub fn tp_tree_missing_role() {
-    let tg = mla::stepper::<mla::RotatedMoe>(&tree_cfg());
+    let tg = tree_target();
     let mut tg_bad = tg.clone();
     for entry in &mut tg_bad.entries {
-        if entry
-            .inputs
-            .iter()
-            .any(|p| p.role == tessera_graph::Role::TreeMeta)
-        {
-            entry
-                .outputs
-                .retain(|o| o.role != tessera_graph::Role::Taps);
+        if entry.inputs.iter().any(|p| p.role == Role::TreeMeta) {
+            entry.outputs.retain(|o| o.role != Role::Taps);
         }
     }
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (r_f, s_f) = (recipe.clone(), settings.clone());
-    let (rope, meta, picks) = ([0u32], [0u32, 1, 0], [tessera_engine_hooks::Pick::Top]);
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_bad, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        matches!(
-            te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, true),
-            Err(Error::Taps)
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let lead_err = matches!(
-        te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, true),
-        Err(Error::Taps)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let res = tree_verify([&tg, &tg_bad], Pick::Top, true, false);
+    rejects!([res.0, res.1], Error::Taps);
 }
 /// DFly rejects dense target with shared paged drafter.
 pub fn dfly_dense_target_peer() {
@@ -689,31 +439,29 @@ pub fn dfly_dense_target_peer() {
         DflyDrafter::open(dg.clone(), 64, dcfg.mask_token, &shared, &settings).unwrap();
     assert!(d_shared.lanes().unwrap().shared());
     assert!(matches!(
-        tessera_speculate::BatchDfly::new(&mut t_dense, &mut d_shared),
+        BatchDfly::new(&mut t_dense, &mut d_shared),
         Err(Error::Rows)
     ));
     let mut d_full = DflyDrafter::open(dg.clone(), 64, dcfg.mask_token, &full, &settings).unwrap();
     assert!(!d_full.lanes().unwrap().shared());
-    assert!(tessera_speculate::BatchDfly::new(&mut t_dense, &mut d_full).is_ok());
+    assert!(BatchDfly::new(&mut t_dense, &mut d_full).is_ok());
     let mut t_paged = Engine::open(tg, 64, &full, &settings).unwrap();
     let mut d_dense = DflyDrafter::open(dg, 64, dcfg.mask_token, &dense, &settings).unwrap();
-    assert!(tessera_speculate::BatchDfly::new(&mut t_paged, &mut d_dense).is_ok());
+    assert!(BatchDfly::new(&mut t_paged, &mut d_dense).is_ok());
 }
 /// Unranked mid-admission growth defers across fatal resizes.
 pub fn unranked_defer_mid_grow() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (paged_recipe(), host_settings());
     let mut te = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
     te.load(&float_weights(&tg, 197)).unwrap();
     let mut dr = Drafter::open(dg.clone(), 64, 4, 0, &Recipe::default(), &settings).unwrap();
     dr.load(&float_weights(&dg, 199)).unwrap();
-    let mut h = super::tp_kv_grow::CollectiveKvHooks::new(&mut te, 1, None);
+    let mut h = CollectiveKvHooks::new(&mut te, 1, None);
     h.fail_wire = true;
-    let mut b = tessera_speculate::BatchDFlash::new(&mut h, &mut dr).unwrap();
-    let p_short: Vec<u32> = vec![1, 2, 3, 4, 5, 6];
-    let p_long: Vec<u32> = (0..22).map(|i| ((i * 3) % 7) + 1).collect();
-    b.submit(req(&p_short, 4), Box::new(|_| true));
-    b.submit(req(&p_long, 4), Box::new(|_| true));
+    let mut b = BatchDFlash::new(&mut h, &mut dr).unwrap();
+    b.submit(req(&SHORT, 4), Box::new(|_| true));
+    b.submit(req(&ramp(22, 3), 4), Box::new(|_| true));
     assert!(b.step().unwrap());
     assert_eq!(b.active.len() + b.prefilling.len(), 1);
     assert_eq!(b.core.waiting.len(), 1);
@@ -721,25 +469,9 @@ pub fn unranked_defer_mid_grow() {
 }
 /// Lead-only pending state op rejects `step_tree_verify` on both ranks.
 pub fn tp_tree_unsynced_lead() {
-    let tg = mla::stepper::<mla::RotatedMoe>(&tree_cfg());
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, r_f, s_f) = (tg.clone(), recipe.clone(), settings.clone());
-    let (rope, meta, picks) = ([0u32], [0u32, 1, 0], [tessera_engine_hooks::Pick::Host]);
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        matches!(
-            te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, true),
-            Err(Error::Wire)
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    te.clear_state_snaps(0, &[]);
-    let lead_err = matches!(
-        te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, true),
-        Err(Error::Wire)
-    );
-    assert!(f.join().unwrap() && lead_err);
+    let tg = tree_target();
+    let res = tree_verify([&tg, &tg], Pick::Host, true, true);
+    rejects!([res.0, res.1], Error::Wire);
 }
 /// Tree verify with mismatched logits or taps widths rejects symmetrically.
 pub fn tp_tree_width_mismatch() {
@@ -751,151 +483,87 @@ pub fn tp_tree_width_mismatch() {
     let mut cfg_t = cfg;
     cfg_t.stack.taps = vec![1, 2];
     let tg_t = mla::stepper::<mla::RotatedMoe>(&cfg_t);
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let (rope, meta) = ([0u32], [0u32, 1, 0]);
-    for (bad, picks, taps) in [
-        (tg_v, [tessera_engine_hooks::Pick::Host], false),
-        (tg_t, [tessera_engine_hooks::Pick::Top], true),
-    ] {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (r_f, s_f) = (recipe.clone(), settings.clone());
-        let f = std::thread::spawn(move || {
-            let mut te = open_target(&bad, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-            matches!(
-                te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, taps),
-                Err(Error::Rows)
-            )
-        });
-        let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-        let lead_err = matches!(
-            te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, taps),
-            Err(Error::Rows)
-        );
-        assert!(f.join().unwrap() && lead_err);
+    for (bad, pick, taps) in [(tg_v, Pick::Host, false), (tg_t, Pick::Top, true)] {
+        let res = tree_verify([&tg, &bad], pick, taps, false);
+        rejects!([res.0, res.1], Error::Rows);
     }
 }
 /// Unguided sampled DFlash prefill rejects divergent anchors across ranks.
 pub fn tp_dflash_anchor_diverge() {
-    let (tg, dg, _) = dflash_pair();
+    let (tg, dg) = dflash_pair();
     let (recipe, settings) = (paged_recipe(), host_settings());
     let prompt = [1u32, 2, 3];
     let mut b0 = Engine::open(tg.clone(), 64, &recipe, &settings).unwrap();
     b0.load(&float_weights(&tg, 197)).unwrap();
     let a0 = gen_ids(&mut b0, req(&prompt, 1))[0];
     let alt = if a0 == 1 { 2 } else { 1 };
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, r_f, st_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&tg_f, 197, (&r_f, &st_f), ts, Box::new(c1));
-        let mut h = super::tp_kv_grow::CollectiveKvHooks::with_xor(&mut te, alt);
-        let mut dr = open_ranked_dflash(&dg_f, 211, (&Recipe::default(), &st_f), ds);
-        let mut b = tessera_speculate::BatchDFlash::new(&mut h, &mut dr).unwrap();
-        matches!(
-            b.follow(),
-            Err(Error::Run(tessera_run::Error::OutputsDisagree))
-        )
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 211, (&Recipe::default(), &settings), ds);
-    let mut b = tessera_speculate::BatchDFlash::new(&mut te, &mut dr).unwrap();
     let mut r = req(&prompt, 4);
     r.logprobs = Some(1);
     r.stop = vec![a0];
-    b.submit(r, Box::new(|_| true));
-    let mut res = Ok(true);
-    while matches!(res, Ok(true)) {
-        res = b.step();
-    }
-    let lead_err = matches!(res, Err(Error::Run(tessera_run::Error::OutputsDisagree)));
-    assert!(f.join().unwrap() && lead_err);
-}
-/// Tree verify rejects asymmetric missing PLE store across ranks.
-pub fn tp_tree_ple_port() {
-    let tg = mla::stepper::<mla::RotatedMoe>(&tree_cfg());
-    let mut tg_ple = tg.clone();
-    for entry in &mut tg_ple.entries {
-        if entry
-            .inputs
-            .iter()
-            .any(|p| p.role == tessera_graph::Role::TreeMeta)
-            && let Some(first) = entry.inputs.first().cloned()
-        {
-            entry.inputs.push(tessera_graph::Port {
-                role: tessera_graph::Role::Ple,
-                ..first
-            });
+    let opts = (&recipe, &Recipe::default(), &settings);
+    let open = |_, s, c| dflash_rank((&tg, &dg), (197, Some(211)), opts, (s, c));
+    let res = lockstep(open, r, |(te, dr), r| match r {
+        Some(_) => BatchDFlash::new(te, dr).unwrap().lockstep(r),
+        None => {
+            let mut h = CollectiveKvHooks::with_xor(te, alt);
+            BatchDFlash::new(&mut h, dr).unwrap().lockstep(None)
         }
-    }
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (r_f, s_f) = (recipe.clone(), settings.clone());
-    let (rope, meta, picks) = ([0u32], [0u32, 1, 0], [tessera_engine_hooks::Pick::Top]);
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_ple, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        matches!(
-            te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, false),
-            Err(Error::Port { .. })
-        )
     });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let lead_err = matches!(
-        te.step_tree_verify(&ONE_ROW, &rope, &meta, &picks, false),
-        Err(Error::Run(tessera_run::Error::RankOrder))
-    );
-    assert!(f.join().unwrap() && lead_err);
+    rejects!(res, Error::Run(RunError::OutputsDisagree));
 }
-/// Identical draft IDs with different model/suffix splits disagree across ranks.
-pub fn tp_slot_split_diverge() {
-    let (tg, _, _) = dflash_pair();
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, r_f, s_f) = (tg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let mut te = open_target(&tg_f, 197, (&r_f, &s_f), Box::new(s1), Box::new(c1));
-        matches!(
-            tessera_speculate_core::follow::agree_slot_drafts(&mut te, [(&[1u32, 2][..], (2, 0))]),
-            Err(Error::Run(tessera_run::Error::OutputsDisagree))
-        )
-    });
-    let mut te = open_target(&tg, 197, (&recipe, &settings), Box::new(s0), Box::new(c0));
-    let lead_err = matches!(
-        tessera_speculate_core::follow::agree_slot_drafts(&mut te, [(&[1u32, 2][..], (1, 1))]),
-        Err(Error::Run(tessera_run::Error::OutputsDisagree))
-    );
-    assert!(f.join().unwrap() && lead_err);
-}
-/// Full-entry `run_sliced` agrees asymmetric missing PLE store across ranks.
-pub fn tp_sliced_ple_port() {
-    let (tg, dg, _) = dflash_pair();
-    let prompt = [1u32, 2, 3];
-    let mut tg_ple = tg.clone();
-    if let Some(first) = tg_ple.entries[0].inputs.first().cloned() {
-        tg_ple.entries[0].inputs.push(tessera_graph::Port {
-            role: tessera_graph::Role::Ple,
+/// Adds a PLE input shaped like the entry's first input.
+fn add_ple(entry: &mut tessera_graph::Entry) {
+    if let Some(first) = entry.inputs.first().cloned() {
+        entry.inputs.push(tessera_graph::Port {
+            role: Role::Ple,
             ..first
         });
     }
-    let (recipe, settings) = (Recipe::default(), host_settings());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (dg_f, r_f, st_f) = (dg.clone(), recipe.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let [ts, ds] = Drafter::share_transport(Box::new(s1));
-        let mut te = open_target(&tg_ple, 197, (&r_f, &st_f), ts, Box::new(c1));
-        let mut dr = open_ranked_dflash(&dg_f, 211, (&Recipe::default(), &st_f), ds);
-        let mut b = tessera_speculate::BatchDFlash::new(&mut te, &mut dr).unwrap();
-        matches!(b.follow(), Err(Error::Port { .. }))
-    });
-    let [ts, ds] = Drafter::share_transport(Box::new(s0));
-    let mut te = open_target(&tg, 197, (&recipe, &settings), ts, Box::new(c0));
-    let mut dr = open_ranked_dflash(&dg, 211, (&Recipe::default(), &settings), ds);
-    let mut b = tessera_speculate::BatchDFlash::new(&mut te, &mut dr).unwrap();
-    b.submit(req(&prompt, 4), Box::new(|_| true));
-    let mut res = Ok(true);
-    while matches!(res, Ok(true)) {
-        res = b.step();
+}
+/// Tree verify rejects asymmetric missing PLE store across ranks.
+pub fn tp_tree_ple_port() {
+    let tg = tree_target();
+    let mut tg_ple = tg.clone();
+    for entry in &mut tg_ple.entries {
+        if entry.inputs.iter().any(|p| p.role == Role::TreeMeta) {
+            add_ple(entry);
+        }
     }
-    let lead_err = matches!(res, Err(Error::Run(tessera_run::Error::RankOrder)));
-    assert!(f.join().unwrap() && lead_err);
+    let (lead, fol) = tree_verify([&tg, &tg_ple], Pick::Top, false, false);
+    assert!(
+        matches!(lead, Err(Error::Run(RunError::RankOrder))),
+        "{lead:?}"
+    );
+    assert!(matches!(fol, Err(Error::Port { .. })), "{fol:?}");
+}
+/// Identical draft IDs with different model/suffix splits disagree across ranks.
+pub fn tp_slot_split_diverge() {
+    let (tg, _) = dflash_pair();
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let open = |rank: u32, s, c| {
+        let te = open_target(&tg, 197, (&recipe, &settings), Box::new(s), Box::new(c));
+        (te, if rank == 0 { (1, 1) } else { (2, 0) })
+    };
+    let agree = |(te, split): &mut (Engine, (usize, usize))| {
+        let res = tessera_speculate_core::follow::agree_slot_drafts(te, [(&[1u32, 2][..], *split)]);
+        matches!(res, Err(Error::Run(RunError::OutputsDisagree)))
+    };
+    assert_eq!(ranks(open, agree, agree), (true, true));
+}
+/// Full-entry `run_sliced` agrees asymmetric missing PLE store across ranks.
+pub fn tp_sliced_ple_port() {
+    let (tg, dg) = dflash_pair();
+    let mut tg_ple = tg.clone();
+    add_ple(&mut tg_ple.entries[0]);
+    let tgs = [&tg, &tg_ple];
+    let (recipe, settings) = (Recipe::default(), host_settings());
+    let opts = (&recipe, &recipe, &settings);
+    let open =
+        |rank: u32, s, c| dflash_rank((tgs[rank as usize], &dg), (197, Some(211)), opts, (s, c));
+    let [lead, fol] = lockstep(open, req(&[1, 2, 3], 4), batch);
+    assert!(
+        matches!(lead, Err(Error::Run(RunError::RankOrder))),
+        "{lead:?}"
+    );
+    assert!(matches!(fol, Err(Error::Port { .. })), "{fol:?}");
 }

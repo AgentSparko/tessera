@@ -386,218 +386,100 @@ fn dflash_grows_kv_pool() {
     );
 }
 
+/// 2-rank batch on `DynamicKvHooks`, follower capped at `$cap` pages.
+macro_rules! resize_run {
+    ($open:expr, |$h:ident, $dr:ident| $new:expr, $cap:expr, |$b:ident| $lead:expr) => {
+        ranks(
+            $open,
+            |(te, dr)| {
+                let knob = te.knob_reader();
+                let mut hooks = DynamicKvHooks::new(te, 1);
+                let out = {
+                    let ($h, $dr) = (&mut hooks, dr);
+                    let $b = &mut $new.with_knobs(knob);
+                    $lead
+                };
+                let l_rs = hooks.resizes;
+                let _ = te.dismiss();
+                (out, l_rs)
+            },
+            |(te, dr)| {
+                let mut hooks = DynamicKvHooks::new(te, 1);
+                if let Some(cap) = $cap {
+                    hooks.max_pages = cap;
+                }
+                let ($h, $dr) = (&mut hooks, dr);
+                let res = $new.follow();
+                (res, hooks.resizes)
+            },
+        )
+    };
+}
+
+/// Checks grow, idle shrink, and 1-page cap rejection.
+macro_rules! resize_case {
+    ($open:expr, |$h:ident, $dr:ident| $new:expr, $asks:expr, $want:expr, $prompts:expr) => {{
+        let ((got, l_rs), (f_res, f_rs)) = resize_run!($open, |$h, $dr| $new, None::<usize>, |b| {
+            ids_of(&run_each(b, $asks))
+        });
+        assert!(f_res.is_ok() && got == $want);
+        grew(&l_rs, 2);
+        grew(&f_rs, 2);
+        for p in $prompts {
+            let ((err_l, l_rs), (err_f, f_rs)) = resize_run!($open, |$h, $dr| $new, Some(1), |b| {
+                b.lockstep(Some(req(p, 8)))
+            });
+            assert!(no_room(&err_l) && no_room(&err_f));
+            assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
+        }
+    }};
+}
+
+fn no_room(e: &Result<(), tessera_engine_hooks::Error>) -> bool {
+    use tessera_engine_hooks::Error;
+    matches!(e, Err(Error::Kept(tessera_engine::kv::Error::NoRoom(_))))
+}
+
 /// 2-rank paged `BatchDFlash` and `BatchMtp` sync grow and shrink.
 #[test]
 fn tp_spec_kv_resize() {
-    use tessera_engine::testing::{float_weights, open_engine, two_place};
-    use tessera_engine::{Engine, Recipe, Settings};
-    use tessera_models::{mla, mtp};
-    use tessera_speculate::{BatchMtp, Drafter, MtpDrafter};
-    use tessera_speculate_cases::testing::run_each;
-
-    let mut recipe = Recipe {
-        kept: &tessera_lower::kept::PAGED16,
-        ..Recipe::default()
+    use tessera_engine::{Recipe, Settings};
+    use tessera_speculate::BatchMtp;
+    use tessera_speculate_cases::testing::tp_kv_grow::{
+        dflash_pair, dflash_rank, greedy, grew, mtp_pair, mtp_rank, paged_recipe, ramp,
     };
-    recipe.shape.parse("kv:keep_percent=100").unwrap();
-    let p_edge: Vec<u32> = (0..14).map(|i| (i % 7) + 1).collect();
-    let p_long: Vec<u32> = (0..22).map(|i| ((i * 3) % 7) + 1).collect();
-    let settings = host_settings();
+    use tessera_speculate_cases::testing::{Lockstep, ranks, run_each};
 
+    let (recipe, dense, settings) = (paged_recipe(), Recipe::default(), host_settings());
+    let (p_edge, p_long) = (ramp(14, 1), ramp(22, 3));
+    let prompts = [&p_long[..], &p_edge[..]];
     // Ranked paged BatchDFlash: grow, idle shrink, and cap rejection.
-    let mut cfg = Config::toy(2, 64);
-    (cfg.tied, cfg.stack.taps) = (false, vec![1, 2]);
-    let spec = target_spec(cfg.stack.vocab, cfg.stack.hidden, cfg.stack.layers, false);
-    let tg = stepper::<Norm, Swiglu>(&cfg);
-    let dg = dflash::stepper::<Norm>(&dflash::Config::toy(&spec, 4, 0, 2, 64));
-    let tw = weights(&tg, &mut Noise(197));
-    let mut base = open_engine(&tg, &tw, 64, &Recipe::default(), &Settings::default());
-    let want_df = vec![
-        gen_ids(&mut base, req(&p_edge, 8)),
-        gen_ids(&mut base, req(&p_long, 6)),
-    ];
-    let run_df = |f_cap: Option<(usize, &[u32])>| {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, r_f, s_f) = (tg.clone(), dg.clone(), recipe.clone(), settings.clone());
-        let cap_f = f_cap.map(|(c, _)| c);
-        let f = std::thread::spawn(move || {
-            let (tw_f, dw_f) = (float_weights(&tg_f, 197), float_weights(&dg_f, 199));
-            let [ts, ds] = Drafter::share_transport(Box::new(s1));
-            let mut te =
-                Engine::open_ranked(tg_f, 64, (&r_f, &s_f), two_place(false), ts, Box::new(c1))
-                    .unwrap();
-            te.load(&tw_f).unwrap();
-            let mut dr = Drafter::open_ranked(
-                dg_f,
-                64,
-                4,
-                0,
-                (&Recipe::default(), &s_f),
-                two_place(false),
-                ds,
-                None,
-            )
-            .unwrap();
-            dr.load(&dw_f).unwrap();
-            let mut h = DynamicKvHooks::new(&mut te, 1);
-            if let Some(cap) = cap_f {
-                h.max_pages = cap;
-            }
-            let res = BatchDFlash::new(&mut h, &mut dr).unwrap().follow();
-            (res, h.resizes)
-        });
-        let [ts, ds] = Drafter::share_transport(Box::new(s0));
-        let mut te = Engine::open_ranked(
-            tg.clone(),
-            64,
-            (&recipe, &settings),
-            two_place(false),
-            ts,
-            Box::new(c0),
-        )
-        .unwrap();
-        te.load(&float_weights(&tg, 197)).unwrap();
-        let mut dr = Drafter::open_ranked(
-            dg.clone(),
-            64,
-            4,
-            0,
-            (&Recipe::default(), &settings),
-            two_place(false),
-            ds,
-            None,
-        )
-        .unwrap();
-        dr.load(&float_weights(&dg, 199)).unwrap();
-        let knob = te.knob_reader();
-        let mut h = DynamicKvHooks::new(&mut te, 1);
-        let lead_out = {
-            let mut b = BatchDFlash::new(&mut h, &mut dr).unwrap().with_knobs(knob);
-            if let Some((_, p)) = f_cap {
-                b.submit(req(p, 8), Box::new(|_| true));
-                let mut res = Ok(Vec::new());
-                while let Ok(true) = b.step().map_err(|e| res = Err(e)) {}
-                res
-            } else {
-                Ok(ids_of(&run_each(
-                    &mut b,
-                    vec![req(&p_edge, 8), req(&p_long, 6)],
-                )))
-            }
-        };
-        let l_rs = h.resizes;
-        let _ = te.dismiss();
-        let (f_res, f_rs) = f.join().unwrap();
-        (lead_out, l_rs, f_res, f_rs)
-    };
-    let (got, l_rs, f_res, f_rs) = run_df(None);
-    assert!(f_res.is_ok() && got.unwrap() == want_df);
-    assert!(
-        l_rs.iter().any(|&p| p >= 2) && l_rs.last() == Some(&1),
-        "{l_rs:?}"
+    let (tg, dg) = dflash_pair();
+    let asks = || vec![req(&p_edge, 8), req(&p_long, 6)];
+    let want = greedy(&tg, 197, &Settings::default(), asks());
+    let opts = (&recipe, &dense, &settings);
+    let open = |_, s, c| dflash_rank((&tg, &dg), (197, Some(199)), opts, (s, c));
+    resize_case!(
+        open,
+        |h, dr| BatchDFlash::new(h, dr).unwrap(),
+        asks(),
+        want,
+        prompts
     );
-    assert!(
-        f_rs.iter().any(|&p| p >= 2) && f_rs.last() == Some(&1),
-        "{f_rs:?}"
-    );
-    let is_no_room = |e: Option<&tessera_engine_hooks::Error>| {
-        matches!(
-            e,
-            Some(tessera_engine_hooks::Error::Kept(
-                tessera_engine::kv::Error::NoRoom(_)
-            ))
-        )
-    };
-    for p in [&p_long[..], &p_edge[..]] {
-        let (err_l, l_rs, err_f, f_rs) = run_df(Some((1, p)));
-        assert!(is_no_room(err_l.as_ref().err()) && is_no_room(err_f.as_ref().err()));
-        assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
-    }
-
     // Ranked paged BatchMtp: grow, idle shrink, and cap rejection.
-    let mut mc = mla::Config::glm53_small();
-    (mc.stack.max_seqs, mc.stack.max_context) = (2, 64);
-    mc.stack.taps = vec![mtp::tap_layer(&mc)];
-    let mtg = mla::stepper::<mla::Moe>(&mc);
-    let mdg = mtp::stepper::<mla::Moe>(&mtp::config(&mc, false));
-    let mtw = weights(&mtg, &mut Noise(211));
-    let mut mbase = open_engine(&mtg, &mtw, 64, &Recipe::default(), &Settings::default());
-    let want_mtp = vec![
-        gen_ids(&mut mbase, req(&p_long, 6)),
-        gen_ids(&mut mbase, req(&p_edge, 6)),
-    ];
-    let run_mtp = |f_cap: Option<(usize, &[u32])>| {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, r_f, s_f) = (mtg.clone(), mdg.clone(), recipe.clone(), settings.clone());
-        let cap_f = f_cap.map(|(c, _)| c);
-        let f = std::thread::spawn(move || {
-            let (tw_f, dw_f) = (float_weights(&tg_f, 211), float_weights(&dg_f, 223));
-            let [ts, ds] = Drafter::share_transport(Box::new(s1));
-            let mut te =
-                Engine::open_ranked(tg_f, 64, (&r_f, &s_f), two_place(false), ts, Box::new(c1))
-                    .unwrap();
-            te.load(&tw_f).unwrap();
-            let mut dr =
-                MtpDrafter::open_ranked(dg_f, 64, (&r_f, &s_f), two_place(false), ds).unwrap();
-            dr.load(&dw_f).unwrap();
-            dr.lanes_mut().unwrap().set_pool(1);
-            let mut h = DynamicKvHooks::new(&mut te, 1);
-            if let Some(cap) = cap_f {
-                h.max_pages = cap;
-            }
-            let res = BatchMtp::new(&mut h, &mut dr, 2).unwrap().follow();
-            (res, h.resizes)
-        });
-        let [ts, ds] = Drafter::share_transport(Box::new(s0));
-        let mut te = Engine::open_ranked(
-            mtg.clone(),
-            64,
-            (&recipe, &settings),
-            two_place(false),
-            ts,
-            Box::new(c0),
-        )
-        .unwrap();
-        te.load(&float_weights(&mtg, 211)).unwrap();
-        let mut dr =
-            MtpDrafter::open_ranked(mdg.clone(), 64, (&recipe, &settings), two_place(false), ds)
-                .unwrap();
-        dr.load(&float_weights(&mdg, 223)).unwrap();
+    let (tg, dg) = mtp_pair();
+    let asks = || vec![req(&p_long, 6), req(&p_edge, 6)];
+    let want = greedy(&tg, 211, &Settings::default(), asks());
+    let open = |_, s, c| {
+        let (te, mut dr) = mtp_rank((&tg, &dg), (211, 223), (&recipe, &settings), (s, c));
         dr.lanes_mut().unwrap().set_pool(1);
-        let knob = te.knob_reader();
-        let mut h = DynamicKvHooks::new(&mut te, 1);
-        let lead_out = {
-            let mut b = BatchMtp::new(&mut h, &mut dr, 2).unwrap().with_knobs(knob);
-            if let Some((_, p)) = f_cap {
-                b.submit(req(p, 8), Box::new(|_| true));
-                let mut res = Ok(Vec::new());
-                while let Ok(true) = b.step().map_err(|e| res = Err(e)) {}
-                res
-            } else {
-                Ok(ids_of(&run_each(
-                    &mut b,
-                    vec![req(&p_long, 6), req(&p_edge, 6)],
-                )))
-            }
-        };
-        let l_rs = h.resizes;
-        let _ = te.dismiss();
-        let (f_res, f_rs) = f.join().unwrap();
-        (lead_out, l_rs, f_res, f_rs)
+        (te, dr)
     };
-    let (got, l_rs, f_res, f_rs) = run_mtp(None);
-    assert!(f_res.is_ok() && got.unwrap() == want_mtp);
-    assert!(
-        l_rs.iter().any(|&p| p >= 2) && l_rs.last() == Some(&1),
-        "{l_rs:?}"
+    resize_case!(
+        open,
+        |h, dr| BatchMtp::new(h, dr, 2).unwrap(),
+        asks(),
+        want,
+        prompts
     );
-    assert!(
-        f_rs.iter().any(|&p| p >= 2) && f_rs.last() == Some(&1),
-        "{f_rs:?}"
-    );
-    for p in [&p_long[..], &p_edge[..]] {
-        let (err_l, l_rs, err_f, f_rs) = run_mtp(Some((1, p)));
-        assert!(is_no_room(err_l.as_ref().err()) && is_no_room(err_f.as_ref().err()));
-        assert!(l_rs.last().is_none_or(|&n| n == 1) && f_rs.last().is_none_or(|&n| n == 1));
-    }
 }

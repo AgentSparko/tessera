@@ -6,19 +6,29 @@ use super::spec_events;
 use std::sync::mpsc::{Receiver, channel};
 use tessera_engine::testing::{collect_ids, req};
 use tessera_engine::{Engine, Event, Request};
-use tessera_engine_hooks::Sink;
+use tessera_engine_hooks::{Error, Sink};
 use tessera_speculate::{
-    BatchDFlash, BatchMtp, CostModel, DualSelector, DualSpeculate, MtpSpeculate, SpecLen,
-    SpecStats, Speculate,
+    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflySpeculate, DualSelector, DualSpeculate,
+    MtpSpeculate, SpecLen, SpecStats, Speculate,
 };
 
 /// One answer's events, with stats from a single speculator.
 pub type Got = (Vec<Event>, Option<SpecStats>);
 
 /// A speculator that runs one request at a time.
-trait Solo {
+pub trait Solo {
     fn answer(&mut self, r: Request) -> (Vec<Event>, SpecStats);
     fn trail(&mut self);
+
+    /// The token ids of one answer.
+    fn ids(&mut self, r: Request) -> Vec<u32> {
+        collect_ids(&self.answer(r).0)
+    }
+}
+
+/// Leads `lead` to the end, or follows on `None`.
+pub trait Lockstep {
+    fn lockstep(&mut self, lead: Option<Request>) -> Result<(), Error>;
 }
 
 /// A speculator that runs many requests in rounds.
@@ -37,6 +47,14 @@ macro_rules! solo {
             }
             fn trail(&mut self) {
                 self.follow().unwrap();
+            }
+        }
+        impl Lockstep for $ty<'_> {
+            fn lockstep(&mut self, lead: Option<Request>) -> Result<(), Error> {
+                match lead {
+                    Some(r) => self.generate(r, &mut |_| true).map(drop),
+                    None => self.follow(),
+                }
             }
         }
     )*};
@@ -58,11 +76,21 @@ macro_rules! many {
                 self.follow().unwrap();
             }
         }
+        impl Lockstep for $ty<'_> {
+            fn lockstep(&mut self, lead: Option<Request>) -> Result<(), Error> {
+                let Some(r) = lead else {
+                    return self.follow();
+                };
+                self.submit(r, Box::new(|_| true));
+                while self.step()? {}
+                Ok(())
+            }
+        }
     )*};
 }
 
-solo!(MtpSpeculate, Speculate, DualSpeculate);
-many!(BatchMtp, BatchDFlash);
+solo!(MtpSpeculate, Speculate, DualSpeculate, DflySpeculate);
+many!(BatchMtp, BatchDFlash, BatchDfly);
 
 fn knob_fn(knobs: &[(String, String, usize)]) -> impl Fn(&str, &str) -> Option<usize> + use<> {
     let knobs = knobs.to_vec();

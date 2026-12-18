@@ -2,9 +2,11 @@
 
 use super::build::stored;
 use std::path::Path;
-use tessera_engine::comm::Transport;
+use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::kv::KvConfig;
-use tessera_engine::testing::{float_weights, gen_ids, open_ranked_target, req, two_place};
+use tessera_engine::testing::{
+    float_weights, gen_ids, loopback_links, open_ranked_target, req, two_place,
+};
 use tessera_engine::{Engine, PleConfig, PleRowFormat, Recipe};
 use tessera_engine_hooks::sample::Weights;
 use tessera_graph::Graph;
@@ -278,4 +280,20 @@ pub(crate) fn assert_chi2(label: &str, counts: &[usize], n: usize, p: &Weights) 
         }
     }
     assert!(chi2 < 24.32, "{label}: chi2={chi2:.2}");
+}
+
+/// Runs rank 1 on a thread while rank 0 leads.
+pub fn ranks<R, A, B: Send>(
+    open: impl Fn(u32, Sockets, Sockets) -> R + Sync,
+    lead: impl FnOnce(&mut R) -> A,
+    follow: impl FnOnce(&mut R) -> B + Send,
+) -> (A, B) {
+    let [[s0, s1], [c0, c1]] = loopback_links();
+    let open = &open;
+    std::thread::scope(|sc| {
+        let f = sc.spawn(move || follow(&mut open(1, s1, c1)));
+        let mut r = open(0, s0, c0);
+        let a = lead(&mut r);
+        (a, f.join().unwrap())
+    })
 }

@@ -1,9 +1,9 @@
 //! End-to-end MLA+DSA and KFly lattice tree-verify speculative parity tests.
 
+use super::ranks;
 use crate::testing::{open_drafter, open_tp_dflash, spec_events, target_spec};
-use tessera_engine::testing::{
-    argmax_rows, collect_ids, host_settings, loopback_links, open_engine, req, row,
-};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::{argmax_rows, collect_ids, host_settings, open_engine, req, row};
 use tessera_engine::{Engine, Event, Recipe, Request, Row, Sampling};
 use tessera_engine_hooks::{Hooks, Pick, TapsBuf, VerifyOut};
 use tessera_graph::Graph;
@@ -11,7 +11,7 @@ use tessera_interp::Tensor;
 use tessera_lower::{Pins, Settings, form::F32_FORM, kept};
 use tessera_models::{dflash, glm53f, mla};
 use tessera_run_device::testing::runs;
-use tessera_speculate::Speculate;
+use tessera_speculate::{Drafter, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -138,24 +138,24 @@ pub fn run_tree_checks() {
         [1., 2., 5., 6.]
     );
     assert!(pick(&[3]).is_err());
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg1, dg1, sc) = (tg.clone(), dg.clone(), s.clone());
-    let fol = std::thread::spawn(move || {
-        let lk = (Box::new(s1) as _, c1);
-        let (mut te, mut dr) = open_tp_dflash((&tg1, 31), (&dg1, 37), ctx, false, &sc, lk);
+    let open = |_, sum: Sockets, ctl| {
+        let lk = (Box::new(sum) as _, ctl);
+        let (te, mut dr) = open_tp_dflash((&tg, 31), (&dg, 37), ctx, false, &s, lk);
         dr.set_causal(true);
-        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-    });
-    let lk = (Box::new(s0) as _, c0);
-    let (mut te0, mut dr0) = open_tp_dflash((&tg, 31), (&dg, 37), ctx, false, &s, lk);
-    dr0.set_causal(true);
-    let mut sp = Speculate::new(&mut te0, &mut dr0)
-        .unwrap()
-        .with_knobs(knob(12, true, 500));
-    let (evs, st) = spec_events(|e| sp.generate(sreq(8), e));
-    drop(sp);
-    te0.dismiss().unwrap();
-    fol.join().unwrap();
+        (te, dr)
+    };
+    let lead = |(te, dr): &mut (Engine, Drafter)| {
+        let mut sp = Speculate::new(te, dr)
+            .unwrap()
+            .with_knobs(knob(12, true, 500));
+        let out = spec_events(|e| sp.generate(sreq(8), e));
+        drop(sp);
+        te.dismiss().unwrap();
+        out
+    };
+    let follow =
+        |(te, dr): &mut (Engine, Drafter)| Speculate::new(te, dr).unwrap().follow().unwrap();
+    let ((evs, st), ()) = ranks(open, lead, follow);
     assert!(
         st.drafted > 0
             && collect_ids(&evs) == run_sp(p, (ctx, kept::DENSE, &s), (0, true, 500), sreq(8)).0

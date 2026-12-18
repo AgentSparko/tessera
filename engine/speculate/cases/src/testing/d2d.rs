@@ -1,7 +1,9 @@
 //! Parity checks for device-side D2D tap staging across skip cooldowns.
 
+use super::ranks;
 use super::{open_dflash as open_dr, open_tp_pair, spec_events, target_spec};
-use tessera_engine::testing::{collect_ids, gen_ids, loopback_links, open_target, req};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::{collect_ids, gen_ids, open_target, req};
 use tessera_engine_hooks::{Hooks, Row, TapsIn};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
@@ -160,31 +162,29 @@ pub fn dflash_staged_d2d_parity() {
             assert!(bs_ovf.0 > 0 && bs_ovf.1 > 0, "batch ovf={bs_ovf:?}");
         }
         if is_gpu {
-            let [[s0, s1], [c0, c1]] = loopback_links();
-            let (tg_f, dg_f, s_f) = (t_graph.clone(), d_graph.clone(), settings.clone());
-            let h = std::thread::spawn(move || {
-                let (mut te, mut dr) =
-                    open_tp_pair((&tg_f, 127), (&dg_f, 131), &s_f, (Box::new(s1), c1));
-                BatchDFlash::new(&mut te, &mut dr)
-                    .unwrap()
-                    .with_spec_len(fast_skip_policy(3, true))
-                    .follow()
-                    .unwrap();
-                dr.stage_stats()
-            });
-            let (mut te, mut dr) = open_tp_pair(
-                (&t_graph, 127),
-                (&d_graph, 131),
-                &settings,
-                (Box::new(s0), c0),
+            let open = |_, s: Sockets, c| {
+                open_tp_pair(
+                    (&t_graph, 127),
+                    (&d_graph, 131),
+                    &settings,
+                    (Box::new(s), c),
+                )
+            };
+            let skip = || fast_skip_policy(3, true);
+            let (l_stats, f_stats) = ranks(
+                open,
+                |(te, dr)| {
+                    let mut batch = BatchDFlash::new(te, dr).unwrap().with_spec_len(skip());
+                    assert_eq!(drain_batch(&mut batch, &prompts), wants);
+                    te.dismiss().unwrap();
+                    dr.stage_stats()
+                },
+                |(te, dr)| {
+                    let b = BatchDFlash::new(te, dr).unwrap();
+                    b.with_spec_len(skip()).follow().unwrap();
+                    dr.stage_stats()
+                },
             );
-            let mut batch = BatchDFlash::new(&mut te, &mut dr)
-                .unwrap()
-                .with_spec_len(fast_skip_policy(3, true));
-            assert_eq!(drain_batch(&mut batch, &prompts), wants);
-            te.dismiss().unwrap();
-            let f_stats = h.join().unwrap();
-            let l_stats = dr.stage_stats();
             assert!(l_stats.0 > 0 && l_stats.1 == 0, "tp0={l_stats:?}");
             assert!(f_stats.0 > 0 && f_stats.1 == 0, "tp1={f_stats:?}");
         }

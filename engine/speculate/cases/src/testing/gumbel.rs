@@ -2,11 +2,12 @@
 
 mod decouple;
 
+use super::ranks;
 use crate::testing::{
     ids_of, open_dflash, open_tp_pair, run_all, spec_events, target_spec, thirds_guide,
 };
-use tessera_engine::testing::{collect_ids, host_settings, loopback_links, open_target, req};
-use tessera_engine::{Request, Sampling};
+use tessera_engine::testing::{collect_ids, host_settings, open_target, req};
+use tessera_engine::{Engine, Request, Sampling};
 use tessera_engine_hooks::gumbel;
 use tessera_engine_hooks::sample::{Sampler, argmax};
 use tessera_graph::Graph;
@@ -14,7 +15,7 @@ use tessera_interp::Tensor;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, SpecLen, SpecStats, Speculate};
+use tessera_speculate::{BatchDFlash, Drafter, SpecLen, SpecStats, Speculate};
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -126,40 +127,36 @@ pub fn run_gumbel_checks() {
             .generate(req(&greedy_p, 12), e)
     });
     let want_pair = [seq_k3.clone(), collect_ids(&want_g)];
+    let open = |_, s, c| {
+        open_tp_pair(
+            (&t_graph, 211),
+            (&d_graph, 223),
+            &settings,
+            (Box::new(s), c),
+        )
+    };
     for cap in [0usize, 500] {
         let knob_tp = move |_: &str, k: &str| match k {
             "gumbel_coupled" => Some(1),
             "draft_temp_cap" if cap > 0 => Some(cap),
             _ => None,
         };
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, sf) = (t_graph.clone(), d_graph.clone(), settings.clone());
-        let h = std::thread::spawn(move || {
-            let (mut te, mut dr) =
-                open_tp_pair((&tg_f, 211), (&dg_f, 223), &sf, (Box::new(s1), c1));
-            BatchDFlash::new(&mut te, &mut dr)
-                .unwrap()
-                .with_knobs(knob_tp)
-                .follow()
-                .unwrap();
-        });
-        let (mut te, mut dr) = open_tp_pair(
-            (&t_graph, 211),
-            (&d_graph, 223),
-            &settings,
-            (Box::new(s0), c0),
-        );
-        let mut batch = BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_knobs(knob_tp);
-        let sampled_r = Request {
-            sampling: sampled,
-            ..req(&prompt, 16)
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            let mut batch = BatchDFlash::new(te, dr).unwrap().with_knobs(knob_tp);
+            let sampled_r = Request {
+                sampling: sampled,
+                ..req(&prompt, 16)
+            };
+            let got = ids_of(&run_all(&mut batch, vec![sampled_r, req(&greedy_p, 12)]));
+            drop(batch);
+            te.dismiss().unwrap();
+            got
         };
-        let got = ids_of(&run_all(&mut batch, vec![sampled_r, req(&greedy_p, 12)]));
-        assert_eq!(got, want_pair);
-        te.dismiss().unwrap();
-        h.join().unwrap();
+        let follow = |(te, dr): &mut (Engine, Drafter)| {
+            let b = BatchDFlash::new(te, dr).unwrap();
+            b.with_knobs(knob_tp).follow().unwrap();
+        };
+        assert_eq!(ranks(open, lead, follow).0, want_pair);
     }
 
     // 2-rank TP `Speculate` tests `SPEC_REQ_CAP_TAG` with exact parity.
@@ -168,32 +165,22 @@ pub fn run_gumbel_checks() {
         "draft_temp_cap" => Some(500),
         _ => None,
     };
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg_f, dg_f, sf) = (t_graph.clone(), d_graph.clone(), settings.clone());
-    let h = std::thread::spawn(move || {
-        let (mut te, mut dr) = open_tp_pair((&tg_f, 211), (&dg_f, 223), &sf, (Box::new(s1), c1));
-        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-    });
-    let (mut te, mut dr) = open_tp_pair(
-        (&t_graph, 211),
-        (&d_graph, 223),
-        &settings,
-        (Box::new(s0), c0),
-    );
-    let r = Request {
-        sampling: sampled,
-        ..req(&prompt, 16)
-    };
-    let (evs, _) = spec_events(|e| {
-        Speculate::new(&mut te, &mut dr)
+    let lead = |(te, dr): &mut (Engine, Drafter)| {
+        let r = Request {
+            sampling: sampled,
+            ..req(&prompt, 16)
+        };
+        let sp = Speculate::new(te, dr)
             .unwrap()
-            .with_spec_len(SpecLen::fixed(3))
-            .with_knobs(knob_cap)
-            .generate(r, e)
-    });
-    assert_eq!(collect_ids(&evs), seq_k3);
-    te.dismiss().unwrap();
-    h.join().unwrap();
+            .with_spec_len(SpecLen::fixed(3));
+        let (evs, _) = spec_events(|e| sp.with_knobs(knob_cap).generate(r, e));
+        te.dismiss().unwrap();
+        evs
+    };
+    let follow = |(te, dr): &mut (Engine, Drafter)| {
+        Speculate::new(te, dr).unwrap().follow().unwrap();
+    };
+    assert_eq!(collect_ids(&ranks(open, lead, follow).0), seq_k3);
     decouple::run_decouple_checks();
 }
 

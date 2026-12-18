@@ -2,8 +2,8 @@
 
 use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, loopback_links, open_ranked_target,
-    open_target, req, two_place,
+    collect_ids, float_weights, gen_ids, host_settings, open_ranked_target, open_target, req,
+    two_place,
 };
 use tessera_engine::{Engine, Event, PleConfig, PleStore, Reason, Recipe};
 use tessera_graph::Graph;
@@ -11,7 +11,7 @@ use tessera_interp::Tensor;
 use tessera_models::{mla, mtp};
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter, MtpSpeculate};
 use tessera_speculate_cases::testing::{
-    asks, greedy_answers, mla_cfg, open_mtp, ple_file, run_all, spec_events, stored,
+    asks, greedy_answers, mla_cfg, open_mtp, ple_file, ranks, run_all, spec_events, stored,
 };
 use tessera_testkit::{Noise, Scratch, weights};
 
@@ -52,25 +52,22 @@ fn headless_ple_tp_matches() {
     let mut baseline = open_target(&graphs[0], &base_t, 24, &host_settings());
     let prompts: &[(&[u32], usize)] = &[(&[2, 6, 1, 9], 7), (&[4, 1, 5, 3], 7), (&[8, 3, 7], 6)];
     let expected = greedy_answers(&mut baseline, prompts);
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (graphs_f, ple_f) = (graphs.clone(), ple.clone());
-    let follower = std::thread::spawn(move || {
-        let (mut te, mut dr) = ranked_pair(&graphs_f, &ple_f, [s1, c1]);
-        BatchMtp::new(&mut te, &mut dr, 2)
+    let lead = |(target, drafter): &mut (Engine, MtpDrafter)| {
+        assert!(!target.stateful(), "direct host embed must stay stateless");
+        let mut batch = BatchMtp::new(target, drafter, 2)
             .unwrap()
-            .with_prefill_chunk(3)
-            .follow()
-            .unwrap();
-    });
-    let (mut target, mut drafter) = ranked_pair(&graphs, &ple, [s0, c0]);
-    assert!(!target.stateful(), "direct host embed must stay stateless");
-    let mut batch = BatchMtp::new(&mut target, &mut drafter, 2)
-        .unwrap()
-        .with_prefill_chunk(3);
-    let got = run_all(&mut batch, asks(prompts));
-    drop(batch);
-    target.dismiss().unwrap();
-    follower.join().unwrap();
+            .with_prefill_chunk(3);
+        let got = run_all(&mut batch, asks(prompts));
+        drop(batch);
+        target.dismiss().unwrap();
+        got
+    };
+    let follow = |(te, dr): &mut (Engine, MtpDrafter)| {
+        let b = BatchMtp::new(te, dr, 2).unwrap();
+        b.with_prefill_chunk(3).follow().unwrap();
+    };
+    let open = |_, s, c| ranked_pair(&graphs, &ple, [s, c]);
+    let (got, ()) = ranks(open, lead, follow);
     for (evs, want) in got.iter().zip(&expected) {
         assert_eq!(&collect_ids(evs), want);
         assert_eq!(evs.last(), Some(&Event::Done(Reason::Length)));

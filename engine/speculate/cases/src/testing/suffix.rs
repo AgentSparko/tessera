@@ -2,11 +2,11 @@
 
 mod dirac;
 
+use super::ranks;
 use crate::testing::{open_dflash, spec_events, target_spec};
-use tessera_engine::comm::Transport;
+use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_ranked_target, open_target, req,
-    two_place, zero_last,
+    collect_ids, gen_ids, host_settings, open_ranked_target, open_target, req, two_place, zero_last,
 };
 use tessera_engine::{Engine, Event, Recipe, Settings, Weight};
 use tessera_graph::Graph;
@@ -139,65 +139,62 @@ pub fn run_suffix_checks() {
     // TP=2 BatchDFlash lockstep with mixed bypass + non-bypass slots.
     let short_prompt = [3u32, 5, 7, 9];
     let want_short = gen_ids(&mut ref_t, req(&short_prompt, 12));
-    let run_tp = |batched: bool| {
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let (tg_f, dg_f, sf) = (t_graph.clone(), d_graph.clone(), settings.clone());
-        let h = std::thread::spawn(move || {
-            let (mut te, mut dr) =
-                open_tp_zero((&tg_f, 307), (&dg_f, 311), &sf, (Box::new(s1), c1));
-            if batched {
-                BatchDFlash::new(&mut te, &mut dr)
-                    .unwrap()
-                    .with_spec_len(flat_policy(3))
-                    .follow()
-                    .unwrap();
-            } else {
-                Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-            }
-        });
-        let (mut te, mut dr) = open_tp_zero(
+    let open = |_, s: Sockets, c| {
+        open_tp_zero(
             (&t_graph, 307),
             (&d_graph, 311),
             &settings,
-            (Box::new(s0), c0),
-        );
-        if batched {
-            let mut batch = BatchDFlash::new(&mut te, &mut dr)
-                .unwrap()
-                .with_spec_len(flat_policy(3));
-            let (tx0, rx0) = std::sync::mpsc::channel();
-            let (tx1, rx1) = std::sync::mpsc::channel();
-            batch.submit(req(&rep_prompt, 24), Box::new(move |e| tx0.send(e).is_ok()));
-            batch.submit(
-                req(&short_prompt, 12),
-                Box::new(move |e| tx1.send(e).is_ok()),
-            );
-            while batch.step().unwrap() {}
-            let ev0: Vec<_> = rx0.try_iter().collect();
-            let ev1: Vec<_> = rx1.try_iter().collect();
-            assert_eq!(collect_ids(&ev0), want);
-            assert_eq!(collect_ids(&ev1), want_short);
-            let peak0 = ev0
-                .iter()
-                .filter_map(|e| match *e {
-                    Event::Spec { drafted, .. } => Some(drafted),
-                    _ => None,
-                })
-                .max()
-                .unwrap_or(0);
-            assert!(peak0 > 3, "TP BatchDFlash suffix peak={peak0}");
-        } else {
-            let (evs, _) = spec_events(|e| {
-                Speculate::new(&mut te, &mut dr)
+            (Box::new(s) as _, c),
+        )
+    };
+    let run_tp = |batched: bool| {
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            if batched {
+                let mut batch = BatchDFlash::new(te, dr)
                     .unwrap()
-                    .with_spec_len(flat_policy(3))
-                    .generate(req(&rep_prompt, 24), e)
-            });
-            assert_eq!(collect_ids(&evs), want);
-            assert_eq!(dr.launches(), 0);
-        }
-        te.dismiss().unwrap();
-        h.join().unwrap();
+                    .with_spec_len(flat_policy(3));
+                let (tx0, rx0) = std::sync::mpsc::channel();
+                let (tx1, rx1) = std::sync::mpsc::channel();
+                batch.submit(req(&rep_prompt, 24), Box::new(move |e| tx0.send(e).is_ok()));
+                batch.submit(
+                    req(&short_prompt, 12),
+                    Box::new(move |e| tx1.send(e).is_ok()),
+                );
+                while batch.step().unwrap() {}
+                let ev0: Vec<_> = rx0.try_iter().collect();
+                let ev1: Vec<_> = rx1.try_iter().collect();
+                assert_eq!(collect_ids(&ev0), want);
+                assert_eq!(collect_ids(&ev1), want_short);
+                let peak0 = ev0
+                    .iter()
+                    .filter_map(|e| match *e {
+                        Event::Spec { drafted, .. } => Some(drafted),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                assert!(peak0 > 3, "TP BatchDFlash suffix peak={peak0}");
+            } else {
+                let (evs, _) = spec_events(|e| {
+                    Speculate::new(te, dr)
+                        .unwrap()
+                        .with_spec_len(flat_policy(3))
+                        .generate(req(&rep_prompt, 24), e)
+                });
+                assert_eq!(collect_ids(&evs), want);
+                assert_eq!(dr.launches(), 0);
+            }
+            te.dismiss().unwrap();
+        };
+        let follow = |(te, dr): &mut (Engine, Drafter)| {
+            if batched {
+                let b = BatchDFlash::new(te, dr).unwrap();
+                b.with_spec_len(flat_policy(3)).follow().unwrap();
+            } else {
+                Speculate::new(te, dr).unwrap().follow().unwrap();
+            }
+        };
+        ranks(open, lead, follow);
     };
     let (bd0, bs0, bb0) = (
         metric_val("tessera:spec_drafter_steps_total"),

@@ -2,10 +2,11 @@
 
 use super::drive::{asks, ids_of, run_all};
 use super::helpers::{open_dflash_on, open_tp_dflash_on};
+use super::ranks;
+use super::tp_kv_grow::open_rejects;
 use crate::testing::{spec_events, stored, target_spec};
-use tessera_engine::testing::{
-    collect_ids, gen_ids, host_settings, loopback_links, open_engine, open_target, req, two_place,
-};
+use tessera_engine::comm::Sockets;
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_engine, open_target, req};
 use tessera_engine::{Event, Knobs, Recipe, Sampling, Settings};
 use tessera_graph::Graph;
 use tessera_interp::Tensor;
@@ -243,66 +244,35 @@ pub fn run_beam_checks() {
 
     // TP=2 sharded two-pass beam-tree decode and mismatch rejection.
     let r_seq = beam_recipe(2, 2, 99, false);
-    let [[sum0, sum1], [ctl0, ctl1]] = loopback_links();
-    let (tg1, dg1, r1, s1) = (
-        t_graph.clone(),
-        d1_graph.clone(),
-        r_seq.clone(),
-        settings.clone(),
+    let open = |_, s: Sockets, c| {
+        let links = (Box::new(s) as _, c);
+        open_tp_dflash_on(
+            (&t_graph, 301),
+            (&d1_graph, 303),
+            48,
+            true,
+            (&r_seq, &settings),
+            links,
+        )
+    };
+    let (got_tp, ()) = ranks(
+        open,
+        |(te, dr)| {
+            let (got, _) = spec_events(|e| {
+                Speculate::new(te, dr)
+                    .unwrap()
+                    .generate(req(&prompt, 20), e)
+            });
+            te.dismiss().unwrap();
+            assert!(dr.beam_stats().0 > 0);
+            got
+        },
+        |(te, dr)| Speculate::new(te, dr).unwrap().follow().unwrap(),
     );
-    let worker = std::thread::spawn(move || {
-        let links = (Box::new(sum1) as _, ctl1);
-        let (mut te, mut dr) =
-            open_tp_dflash_on((&tg1, 301), (&dg1, 303), 48, true, (&r1, &s1), links);
-        Speculate::new(&mut te, &mut dr).unwrap().follow().unwrap();
-    });
-    let (mut te0, mut dr0) = open_tp_dflash_on(
-        (&t_graph, 301),
-        (&d1_graph, 303),
-        48,
-        true,
-        (&r_seq, &settings),
-        (Box::new(sum0), ctl0),
-    );
-    let (got_tp, _) = spec_events(|e| {
-        Speculate::new(&mut te0, &mut dr0)
-            .unwrap()
-            .generate(req(&prompt, 20), e)
-    });
-    te0.dismiss().unwrap();
-    worker.join().unwrap();
     assert_eq!(collect_ids(&got_tp), want_greedy[..20]);
-    assert!(dr0.beam_stats().0 > 0);
 
     // TP=2 ranks with mismatched `beam_passes` fail fast on open.
-    let [[m0, m1], [_, _]] = loopback_links();
-    let (dg_m, s_m) = (d1_graph.clone(), settings.clone());
-    let h_m = std::thread::spawn(move || {
-        let p = two_place(false);
-        Drafter::open_ranked(
-            dg_m,
-            48,
-            4,
-            0,
-            (&Recipe::default(), &s_m),
-            p,
-            Box::new(m1),
-            None,
-        )
-        .is_err()
-    });
-    let r0_err = Drafter::open_ranked(
-        d1_graph,
-        48,
-        4,
-        0,
-        (&r_seq, &settings),
-        two_place(false),
-        Box::new(m0),
-        None,
-    )
-    .is_err();
-    assert!(r0_err && h_m.join().unwrap());
+    open_rejects(&d1_graph, [&r_seq, &Recipe::default()], &settings);
     run_batch_chain(&settings);
 }
 
@@ -364,41 +334,28 @@ fn run_batch_chain(settings: &Settings) {
     k_on.parse("spec:chain_conf=0").unwrap();
     k_on.parse("spec:chain_refill=1").unwrap();
     let k_off = Knobs::default();
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let (tg1, dg1, s_f) = (tg.clone(), dg.clone(), settings.clone());
-    let f = std::thread::spawn(move || {
-        let links = (Box::new(s1) as _, c1);
-        let (mut te, mut dr) = open_tp_dflash_on(
-            (&tg1, 331),
-            (&dg1, 337),
-            64,
-            false,
-            (&Recipe::default(), &s_f),
-            links,
-        );
-        BatchDFlash::new(&mut te, &mut dr)
-            .unwrap()
-            .with_spec_len(SpecLen::fixed(12))
-            .follow()
-            .unwrap();
-    });
-    let (mut te, mut dr) = open_tp_dflash_on(
-        (&tg, 331),
-        (&dg, 337),
-        64,
-        false,
-        (&Recipe::default(), settings),
-        (Box::new(s0), c0),
+    let dense = Recipe::default();
+    let open = |_, s: Sockets, c| {
+        let links = (Box::new(s) as _, c);
+        open_tp_dflash_on((&tg, 331), (&dg, 337), 64, false, (&dense, settings), links)
+    };
+    let fixed = || SpecLen::fixed(12);
+    let got = ranks(
+        open,
+        |(te, dr)| {
+            let mut b = BatchDFlash::new(te, dr).unwrap().with_spec_len(fixed());
+            b.apply_knobs(&k_on, None);
+            let ev_on = run_all(&mut b, asks(prompts));
+            b.apply_knobs(&k_off, None);
+            let ev_off = run_all(&mut b, asks(prompts));
+            drop(b);
+            te.dismiss().unwrap();
+            (ids_of(&ev_on), ids_of(&ev_off))
+        },
+        |(te, dr)| {
+            let b = BatchDFlash::new(te, dr).unwrap();
+            b.with_spec_len(fixed()).follow().unwrap();
+        },
     );
-    let mut b = BatchDFlash::new(&mut te, &mut dr)
-        .unwrap()
-        .with_spec_len(SpecLen::fixed(12));
-    b.apply_knobs(&k_on, None);
-    let ev_on = run_all(&mut b, asks(prompts));
-    b.apply_knobs(&k_off, None);
-    let ev_off = run_all(&mut b, asks(prompts));
-    drop(b);
-    te.dismiss().unwrap();
-    f.join().unwrap();
-    assert_eq!((ids_of(&ev_on), ids_of(&ev_off)), (want.clone(), want));
+    assert_eq!(got, ((want.clone(), want), ()));
 }

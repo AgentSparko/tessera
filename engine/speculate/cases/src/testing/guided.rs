@@ -1,13 +1,15 @@
 //! Guided decoding and penalties parity tests for `BatchDFlash`.
 
 use super::helpers::{open_drafter, open_mtp, open_tp_dflash, open_tp_mtp};
+use super::ranks;
 use super::{mla_cfg, target_spec};
 use tessera_engine::qwen4_exp::{self, Moe};
 use tessera_engine::testing::{
-    collect_ids, gen_events, gen_ids, host_settings, loopback_links, open_engine, open_target, req,
+    collect_ids, gen_events, gen_ids, host_settings, open_engine, open_target, req,
 };
 use tessera_engine::{
-    Allowed, Engine, Event, Fault, Guide, Penalties, Prefix, Recipe, Request, Sampling, Steps,
+    Allowed, Engine, Event, Fault, Graph, Guide, Penalties, Prefix, Recipe, Request, Sampling,
+    Steps,
 };
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
@@ -157,61 +159,13 @@ pub fn batch_dflash_guided() {
     batch.reuse();
 
     // Mixed batch: prefix span, sampled penalties, and unguided slot.
-    let (mut sp, mut pen) = (Sampling::default(), Penalties::default());
-    (sp.temperature, sp.top_p, sp.top_k, sp.seed, pen.presence) = (0.7, 0.95, 8, Some(7), 3.0);
-    let p0 = [2u32, 5, 1, 4, 3];
-    let p1 = [4u32, 1, 6, 2, 7];
-    let plain1 = gen_ids(&mut baseline, req(&p1, 8));
-    let stop1 = [plain1[0]];
-    check_guided_batch(
-        &mut batch,
-        &mut baseline,
-        || {
-            let mut r0 = req(&p0, 14);
-            r0.guide = Some(Box::new(Prefix(vec![1, 2, 3, 4, 5, 6, 7, 8])));
-            let mut r1 = req(&p1, 10);
-            r1.guide = pen.guide(&p1);
-            (r1.sampling, r1.logprobs, r1.stop, r1.min_tokens) = (sp, Some(2), stop1.to_vec(), 4);
-            vec![r0, r1, req(&p0, 8)]
-        },
-        "mixed",
-    );
-
+    let (p0, p1) = ([2u32, 5, 1, 4, 3], [4u32, 1, 6, 2, 7]);
+    let stop1 = gen_ids(&mut baseline, req(&p1, 8))[0];
+    let reqs = || ranked_guided_reqs(stop1, &p0, &p1);
+    check_guided_batch(&mut batch, &mut baseline, || reqs().0, "mixed");
     // Device-greedy guided batch: long forced queue, early done, unforkable.
-    let long_guide = SpanGuide {
-        stage: 0,
-        span: vec![2, 4, 6, 2, 4, 6, 2, 4],
-        picks: vec![
-            Allowed::Few(vec![1, 3, 5, 7]),
-            Allowed::Few(vec![0, 2, 4, 6]),
-            Allowed::Few(vec![1, 2, 3, 4]),
-        ],
-        forkable: true,
-    };
-    let unfork_guide = SpanGuide {
-        stage: 0,
-        span: Vec::new(),
-        picks: vec![
-            Allowed::Few(vec![1, 2, 3, 4]),
-            Allowed::Few(vec![2, 3, 4, 5]),
-            Allowed::Few(vec![0, 1, 2, 3]),
-        ],
-        forkable: false,
-    };
-    check_guided_batch(
-        &mut batch,
-        &mut baseline,
-        || {
-            let mut r0 = req(&p0, 16);
-            r0.guide = Some(Box::new(long_guide.clone()));
-            let mut r1 = req(&p1, 8);
-            r1.guide = Some(Box::new(ImmediateGuide(vec![3, 5], false)));
-            let mut r2 = req(&p0, 10);
-            r2.guide = Some(Box::new(unfork_guide.clone()));
-            vec![r0, r1, r2]
-        },
-        "scripts",
-    );
+    check_guided_batch(&mut batch, &mut baseline, || reqs().1, "scripts");
+    let sp = reqs().0[1].sampling;
 
     // Multi-span guide verifies GaaD cursor alignment across forced spans.
     #[derive(Clone)]
@@ -591,21 +545,18 @@ type TpLinks = (
 );
 
 fn run_tp<D>(
-    open: impl Fn(TpLinks) -> (Engine, D) + Send + Sync,
+    open: impl Fn(TpLinks) -> (Engine, D) + Sync,
     follow: impl FnOnce(&mut Engine, &mut D) + Send,
     lead: impl FnOnce(&mut Engine, &mut D),
 ) {
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    std::thread::scope(|s| {
-        let f = s.spawn(|| {
-            let (mut te, mut dr) = open((Box::new(s1), c1));
-            follow(&mut te, &mut dr);
-        });
-        let (mut te, mut dr) = open((Box::new(s0), c0));
-        lead(&mut te, &mut dr);
-        te.dismiss().unwrap();
-        f.join().unwrap();
-    });
+    ranks(
+        |_, s, c| open((Box::new(s), c)),
+        |(te, dr)| {
+            lead(te, dr);
+            te.dismiss().unwrap();
+        },
+        |(te, dr)| follow(te, dr),
+    );
 }
 
 /// 2-rank TP `BatchDFlash` and solo `Speculate` match guided baseline.
@@ -789,29 +740,25 @@ pub fn ranked_guided_mtp() {
     );
 }
 
+/// Tiny Qwen4 target and DFlash drafter with `seqs` slots.
+fn bounded_pair(seqs: u64) -> (Graph, Graph) {
+    let mut cfg = qwen4_exp::Config::tiny();
+    cfg.ple = None;
+    (cfg.stack.max_seqs, cfg.stack.max_context) = (seqs, 512);
+    let s = &cfg.stack;
+    let spec = target_spec(s.vocab, s.hidden, s.layers, cfg.tied);
+    let d_cfg = dflash::Config::toy(&spec, 4, 0, seqs, 512);
+    cfg.stack.taps = d_cfg.tap_layers();
+    (
+        qwen4_exp::stepper::<Moe>(&cfg),
+        dflash::stepper::<Norm>(&d_cfg),
+    )
+}
+
 /// Solo bounded-KV DFlash matches plain bounded decoding across compactions.
 pub fn bounded_dflash_parity() {
     use tessera_engine::{BoundedKvConfig, BoundedKvMode};
-    let mut cfg = qwen4_exp::Config::tiny();
-    cfg.ple = None;
-    (cfg.stack.max_seqs, cfg.stack.max_context) = (1, 512);
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
-    let d_cfg = dflash::Config::toy(&spec, 4, 0, 1, 512);
-    cfg.stack.taps = d_cfg.tap_layers();
-    let (t_graph, d_graph) = (
-        qwen4_exp::stepper::<Moe>(&cfg),
-        dflash::stepper::<Norm>(&d_cfg),
-    );
-    let (tw, dw, settings) = (
-        weights(&t_graph, &mut Noise(311)),
-        weights(&d_graph, &mut Noise(317)),
-        host_settings(),
-    );
+    let settings = host_settings();
     let bcfg = BoundedKvConfig {
         mode: BoundedKvMode::Merge,
         sinks: 64,
@@ -820,18 +767,20 @@ pub fn bounded_dflash_parity() {
         slack: 64,
         ..BoundedKvConfig::default()
     };
+    let open = |g: &Graph, seed, recipe: &Recipe| {
+        let w = weights(g, &mut Noise(seed));
+        let stored: Vec<_> = w.into_iter().map(tessera_engine::Weight::Floats).collect();
+        let mut e = Engine::open_bounded(g.clone(), 512, recipe, &settings, bcfg).unwrap();
+        e.load(&stored).unwrap();
+        e
+    };
+    let drafter =
+        |g: &Graph, seed| open_drafter(g, &weights(g, &mut Noise(seed)), 512, 4, 0, &settings);
+    let (t_graph, d_graph) = bounded_pair(1);
     let recipe = Recipe::default();
-    let stored: Vec<_> = tw
-        .iter()
-        .cloned()
-        .map(tessera_engine::Weight::Floats)
-        .collect();
-    let mut baseline =
-        Engine::open_bounded(t_graph.clone(), 512, &recipe, &settings, bcfg).unwrap();
-    baseline.load(&stored).unwrap();
-    let mut te = Engine::open_bounded(t_graph, 512, &recipe, &settings, bcfg).unwrap();
-    te.load(&stored).unwrap();
-    let mut dr = open_drafter(&d_graph, &dw, 512, 4, 0, &settings);
+    let mut baseline = open(&t_graph, 311, &recipe);
+    let mut te = open(&t_graph, 311, &recipe);
+    let mut dr = drafter(&d_graph, 317);
 
     let p1: Vec<u32> = (0..280u32).map(|i| (i % 13) + 1).collect();
     let want1 = gen_ids(&mut baseline, req(&p1, 90));
@@ -853,39 +802,14 @@ pub fn bounded_dflash_parity() {
     assert!(st.compactions >= 1, "expected compaction, got {st:?}");
 
     // Multi-slot paged `BatchDFlash` over bounded KV matches plain bounded decoding.
-    let mut b_cfg = qwen4_exp::Config::tiny();
-    b_cfg.ple = None;
-    (b_cfg.stack.max_seqs, b_cfg.stack.max_context) = (2, 512);
-    let b_spec = target_spec(
-        b_cfg.stack.vocab,
-        b_cfg.stack.hidden,
-        b_cfg.stack.layers,
-        b_cfg.tied,
-    );
-    let bd_cfg = dflash::Config::toy(&b_spec, 4, 0, 2, 512);
-    b_cfg.stack.taps = bd_cfg.tap_layers();
-    let (bt_g, bd_g) = (
-        qwen4_exp::stepper::<Moe>(&b_cfg),
-        dflash::stepper::<Norm>(&bd_cfg),
-    );
-    let (btw, bdw) = (
-        weights(&bt_g, &mut Noise(331)),
-        weights(&bd_g, &mut Noise(337)),
-    );
-    let b_stored: Vec<_> = btw
-        .iter()
-        .cloned()
-        .map(tessera_engine::Weight::Floats)
-        .collect();
+    let (bt_g, bd_g) = bounded_pair(2);
     let paged = Recipe {
         kept: &tessera_lower::kept::PAGED16,
         ..Recipe::default()
     };
-    let mut b_base = Engine::open_bounded(bt_g.clone(), 512, &paged, &settings, bcfg).unwrap();
-    b_base.load(&b_stored).unwrap();
-    let mut b_te = Engine::open_bounded(bt_g, 512, &paged, &settings, bcfg).unwrap();
-    b_te.load(&b_stored).unwrap();
-    let mut b_dr = open_drafter(&bd_g, &bdw, 512, 4, 0, &settings);
+    let mut b_base = open(&bt_g, 331, &paged);
+    let mut b_te = open(&bt_g, 331, &paged);
+    let mut b_dr = drafter(&bd_g, 337);
     let mut batch = BatchDFlash::new(&mut b_te, &mut b_dr)
         .unwrap()
         .with_prefill_chunk(64);

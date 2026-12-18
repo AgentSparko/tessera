@@ -2,11 +2,11 @@
 
 use std::sync::mpsc::{Receiver, channel};
 
+use super::ranks;
 use tessera_engine::comm::Sockets;
 use tessera_engine::qwen4_exp::{Config, Moe, mtp_config, mtp_stepper, mtp_tap_layer, stepper};
 use tessera_engine::testing::{
-    collect_ids, float_weights, gen_ids, host_settings, kept_k, loopback_links, ple_table, req,
-    two_place,
+    collect_ids, float_weights, gen_ids, host_settings, kept_k, ple_table, req, two_place,
 };
 use tessera_engine::{Engine, Event, PleStore, Recipe, qwen35};
 use tessera_speculate::{BatchMtp, Drafter, MtpDrafter};
@@ -132,17 +132,16 @@ pub fn ple_mtp_reuses() {
         assert_eq!(both(&recipe, &asks, &want), full, "paged={paged}");
     }
     // Followers adopt the same rows. Rank hashes cover drafts.
-    let [[s0, s1], [c0, c1]] = loopback_links();
-    let follower = std::thread::spawn(move || {
-        let (mut te, mut dr) = mtp_pair(&Recipe::default(), Some([s1, c1]));
-        batch(&mut te, &mut dr, true).follow().unwrap();
-    });
-    let (mut target, mut drafter) = mtp_pair(&Recipe::default(), Some([s0, c0]));
-    let mut b = batch(&mut target, &mut drafter, true);
-    assert_eq!(run(&mut b, &asks, &want), full);
-    drop(b);
-    target.dismiss().unwrap();
-    follower.join().unwrap();
+    let lead = |(t, d): &mut (Engine, MtpDrafter)| {
+        let mut b = batch(t, d, true);
+        let got = run(&mut b, &asks, &want);
+        drop(b);
+        t.dismiss().unwrap();
+        got
+    };
+    let follow = |(t, d): &mut (Engine, MtpDrafter)| batch(t, d, true).follow().unwrap();
+    let open = |_, s, c| mtp_pair(&Recipe::default(), Some([s, c]));
+    assert_eq!(ranks(open, lead, follow).0, full);
 }
 
 /// Short answers keep prompts. Shared pools keep tails past drafts.

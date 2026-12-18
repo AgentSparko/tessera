@@ -1,7 +1,8 @@
 //! End-to-end ranked and lowering checks for sharded guided heads.
 
+use super::ranks;
 use tessera_engine::comm::{Sockets, Transport};
-use tessera_engine::testing::{float_weights, host_settings, loopback_links, row, two_place};
+use tessera_engine::testing::{float_weights, host_settings, row, two_place};
 use tessera_engine::{Allowed, Engine, Recipe, Steps, split_batch};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::*;
@@ -43,43 +44,43 @@ pub fn guided_head_ranks() {
     }
     for vocab in [64usize, 70] {
         let settings = host_settings();
-        let [[s0, s1], [c0, c1]] = loopback_links();
-        let sf = settings.clone();
-        let peer = std::thread::spawn(move || {
-            let mut e = open_one(vocab as u64, Some([s1, c1]), &sf);
-            e.follow().unwrap();
-        });
-        let mut lead = open_one(vocab as u64, Some([s0, c0]), &settings);
-        let mut alone = open_one(vocab as u64, None, &settings);
-        let words = vocab.div_ceil(32);
-        let one = |tok: usize| {
-            let mut b = vec![0u32; words];
-            b[tok / 32] = 1 << (tok % 32);
-            Allowed::Bits(b)
+        let v = vocab as u64;
+        let lead = |lead: &mut Engine| {
+            let mut alone = open_one(v, None, &settings);
+            let words = vocab.div_ceil(32);
+            let one = |tok: usize| {
+                let mut b = vec![0u32; words];
+                b[tok / 32] = 1 << (tok % 32);
+                Allowed::Bits(b)
+            };
+            let last = vocab - 1;
+            let mut both = vec![0u32; words];
+            both[0] |= 1 << 1;
+            both[(last - 2) / 32] |= 1 << ((last - 2) % 32);
+            let m0 = [Allowed::Any, one(3)];
+            let m1 = [one(last), Allowed::Bits(both)];
+            let r0 = [row(0, 1, 0), row(1, 2, 0)];
+            let r1 = [row(0, 3, 1), row(1, 4, 1)];
+            let r2 = [row(0, 5, 2), row(1, 6, 2)];
+            assert_eq!(
+                lead.last_guided(&r0, &m0).unwrap(),
+                alone.last_guided(&r0, &m0).unwrap()
+            );
+            assert_eq!(
+                lead.last_guided(&r1, &m1).unwrap(),
+                alone.last_guided(&r1, &m1).unwrap()
+            );
+            let (ll, lv) = lead.last_logits(&r2).unwrap();
+            let (al, av) = alone.last_logits(&r2).unwrap();
+            assert_eq!(lv, av);
+            assert!(tessera_testkit::max_abs_diff(&ll, &al) < 1e-3, "v={vocab}");
+            lead.dismiss().unwrap();
         };
-        let last = vocab - 1;
-        let mut both = vec![0u32; words];
-        both[0] |= 1 << 1;
-        both[(last - 2) / 32] |= 1 << ((last - 2) % 32);
-        let m0 = [Allowed::Any, one(3)];
-        let m1 = [one(last), Allowed::Bits(both)];
-        let r0 = [row(0, 1, 0), row(1, 2, 0)];
-        let r1 = [row(0, 3, 1), row(1, 4, 1)];
-        let r2 = [row(0, 5, 2), row(1, 6, 2)];
-        assert_eq!(
-            lead.last_guided(&r0, &m0).unwrap(),
-            alone.last_guided(&r0, &m0).unwrap()
+        ranks(
+            |_, s, c| open_one(v, Some([s, c]), &settings),
+            lead,
+            |e| e.follow().unwrap(),
         );
-        assert_eq!(
-            lead.last_guided(&r1, &m1).unwrap(),
-            alone.last_guided(&r1, &m1).unwrap()
-        );
-        let (ll, lv) = lead.last_logits(&r2).unwrap();
-        let (al, av) = alone.last_logits(&r2).unwrap();
-        assert_eq!(lv, av);
-        assert!(tessera_testkit::max_abs_diff(&ll, &al) < 1e-3, "v={vocab}");
-        lead.dismiss().unwrap();
-        peer.join().unwrap();
     }
 }
 

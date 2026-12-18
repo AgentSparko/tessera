@@ -28,11 +28,11 @@ pub mod vision;
 
 pub use beam::run_beam_checks;
 pub use build::stored;
-pub use drive::{asks, ids_of, run_all, run_each, sink};
+pub use drive::{Lockstep, asks, ids_of, run_all, run_each, sink};
 pub use gumbel::run_gumbel_checks;
 pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
-    open_tp_dflash, open_tp_pair, ple_file, ssd_stores, tight_paged,
+    open_tp_dflash, open_tp_pair, ple_file, ranks, ssd_stores, tight_paged,
 };
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
