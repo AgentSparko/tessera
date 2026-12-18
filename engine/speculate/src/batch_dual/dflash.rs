@@ -102,9 +102,6 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.cfg.spec_sync = true;
         }
     }
-    fn exact_reuse(&self) -> bool {
-        self.reuse && self.core.target.exact_tail_reusable()
-    }
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
         let res = self
             .draft

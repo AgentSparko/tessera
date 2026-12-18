@@ -71,12 +71,8 @@ impl Dfly<'_> {
         Ok(out)
     }
 
-    fn exact(r: &BatchDfly<'_>) -> bool {
-        r.reuse && r.core.target.exact_tail_reusable()
-    }
-
     fn save_snap(r: &mut BatchDfly<'_>, slot: u32, (end, n): (usize, usize)) -> Res<()> {
-        let on = Self::exact(r);
+        let on = r.exact_reuse();
         let res = r.draft.snaps.save(on, r.core.target, slot, (end, n));
         sync_adopt(r.core.target, res)
     }
@@ -110,7 +106,7 @@ impl Dfly<'_> {
         assert!(fed <= len, "drafter fed {fed} rows past history {len}");
         let written = r.draft.peak[slot as usize].max(len);
         // Exact state is at the tail end. Lag keeps none.
-        let keep = match Self::exact(r) {
+        let keep = match r.exact_reuse() {
             true if fed == len => len,
             true => 0,
             false => fed,
@@ -118,7 +114,7 @@ impl Dfly<'_> {
         history.truncate(keep);
         let mut snaps = r.draft.snaps.take(slot);
         snaps.retain(|&(p, _)| p <= keep);
-        let exact = Self::exact(r).then_some((snaps, 0, written));
+        let exact = r.exact_reuse().then_some((snaps, 0, written));
         let history = if r.reuse { history } else { Vec::new() };
         r.core.retire(slot, history, exact);
     }
@@ -270,7 +266,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     }
 
     fn tail_split(r: &BatchDfly<'a>) -> usize {
-        usize::from(Self::exact(r)) * EXACT_TAIL_SPLIT
+        usize::from(r.exact_reuse()) * EXACT_TAIL_SPLIT
     }
 
     fn grow(r: &mut BatchDfly<'a>, rows: &[Row]) -> Res<()> {
@@ -439,7 +435,7 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
     ) -> Res<Option<Prefill<i32>>> {
         let tokens = &item.request.tokens;
         let adopt = std::mem::take(&mut item.adopt);
-        let exact = Self::exact(r);
+        let exact = r.exact_reuse();
         let ok = r.reuse
             && !r.core.target.has_slot_visual(item.slot)
             && item.request.prompt_logprobs.is_none();

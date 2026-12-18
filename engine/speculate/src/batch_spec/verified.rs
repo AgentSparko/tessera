@@ -13,26 +13,24 @@ pub struct KeepRule {
     pub ranked: bool,
     /// History tokens past kept rows: 1 for MTP, else 0.
     pub offset: usize,
-    /// Count sent tokens, not taken ones: exact MTP reuse.
+    /// Count sent tokens, not taken ones: exact reuse.
     pub sent: bool,
 }
 
 impl KeepRule {
-    /// MTP history holds the anchor. Exact reuse keeps sent tokens.
+    /// MTP history holds the anchor.
     pub fn mtp(ranked: bool, exact: bool) -> Self {
-        let sent = exact && !ranked;
         Self {
-            ranked,
             offset: 1,
-            sent,
+            ..Self::block(ranked, exact)
         }
     }
-    /// DFlash and DFly: no anchor in history, keep taken tokens.
-    pub fn taken(ranked: bool) -> Self {
+    /// DFlash and DFly. Exact reuse keeps sent tokens.
+    pub fn block(ranked: bool, exact: bool) -> Self {
         Self {
             ranked,
             offset: 0,
-            sent: false,
+            sent: exact && !ranked,
         }
     }
 }

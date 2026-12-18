@@ -248,6 +248,11 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
     }
 
+    /// Whether finished slots keep exact recurrent tails.
+    pub(crate) fn exact_reuse(&self) -> bool {
+        self.reuse && self.core.target.exact_tail_reusable()
+    }
+
     /// Configures adaptive or fixed draft length selection.
     pub fn with_spec_len(mut self, spec_len: SpecLen) -> Self {
         let spec_len = self.draft.spec_len(spec_len);
@@ -592,6 +597,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
         agree_taps(self.core.target, &mut raw_taps, self.cfg.tap_width)?;
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
+        let rule = KeepRule::block(ranked, self.exact_reuse());
         let (mut finished, mut keep) = (vec![false; s_count], vec![false; rows.len()]);
         let mut checked = Vec::with_capacity(s_count);
         let (mut jobs, mut host) = (Vec::with_capacity(s_count), None);
@@ -600,9 +606,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             let df_k = item.seq.suffix.draft_k(k);
             let (observe, lp) = D::observe(&item.d, &item.spec);
             let ctx = (self.core.max_ctx, &mut self.core.hash);
-            let v = item
-                .seq
-                .verified((off, k), &mut out, ctx, KeepRule::taken(ranked));
+            let v = item.seq.verified((off, k), &mut out, ctx, rule);
             v.mark(&mut keep);
             let trackers = (&mut item.seq, &mut item.rates, &mut item.spec);
             let adaptive = &mut self.cfg.adaptive;

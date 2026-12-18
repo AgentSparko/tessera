@@ -653,7 +653,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         agree_taps(self.core.target, &mut run.raw_taps, self.cfg.tap_width)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());
-        let rule = KeepRule::taken(ranked);
+        let rule = KeepRule::block(ranked, self.exact_reuse());
         let settled = settle_batch(
             self.core.target,
             &batch,
