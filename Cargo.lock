@@ -3415,6 +3415,25 @@ name = "tessera-metal-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
+ "tessera-graph",
+ "tessera-interp",
+ "tessera-kernel-registry",
+ "tessera-kernels",
+ "tessera-linear",
+ "tessera-lower",
+ "tessera-metal-trellis",
+ "tessera-rule-cases",
+ "tessera-run",
+ "tessera-run-device",
+ "tessera-testkit",
+ "tessera-trace",
+]
+
+[[package]]
+name = "tessera-metal-trellis"
+version = "0.1.0"
+dependencies = [
+ "tessera-codegen",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -3425,7 +3444,6 @@ dependencies = [
  "tessera-mem",
  "tessera-metal-trellis-a8",
  "tessera-rule-cases",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -3859,6 +3877,7 @@ dependencies = [
  "tessera-metal-delta",
  "tessera-metal-kernels",
  "tessera-metal-linear",
+ "tessera-metal-trellis",
  "tessera-rocm-kernels",
  "tessera-rocm-linear",
  "tessera-rule-cases",

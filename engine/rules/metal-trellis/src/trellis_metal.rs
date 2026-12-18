@@ -689,7 +689,7 @@ fn pick_group_launches(g: &MetalPickGroup, step: &Step) -> Vec<Launch> {
 }
 
 /// Grouping draft over the routed ids at `ids`.
-pub(crate) fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
+pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
     let group = MetalPickGroup {
         rows,
         count,

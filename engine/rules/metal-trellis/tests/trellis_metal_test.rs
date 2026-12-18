@@ -6,7 +6,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Device, Pins, Plan, Settings, Weight, lower};
-use tessera_metal_linear as _;
+use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::trellis::entries;
 use tessera_rule_cases::testing::{
     any_gpu, assert_cos, codes, logits, m4_pro, m5_max, mock_platform, run_on, tuned,
@@ -412,14 +412,8 @@ fn knobs_tuned_parity() {
     check(m3, 1, 1, 640, &["splits=3"], &[sw, "tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &[sw, "tm_pmcgx_k3_d1", red]);
     check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
-    check(
-        p3,
-        8,
-        40,
-        INP,
-        &k64,
-        &["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"],
-    );
+    let geglu = ["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"];
+    check(p3, 8, 40, INP, &k64, &geglu);
     // Native bf16 inputs and outputs across decode and prefill.
     let f4 = "trellis_k4_mul1";
     for (mode, rows) in [(1, 1), (1, 12), (1, 64), (5, 64), (8, 64)] {
@@ -448,10 +442,8 @@ fn knobs_tuned_parity() {
             .hadamard(128)
             .mul_vector(&cw.s)
     };
-    let (cg, p4) = (
-        mc.finish([(Role::Logits, &r(r(cx).act(Act::GeluTanh).mul(&cup)))]),
-        named("trellis_k4_pmul1x_f16").unwrap(),
-    );
+    let cg = mc.finish([(Role::Logits, &r(r(cx).act(Act::GeluTanh).mul(&cup)))]);
+    let p4 = named("trellis_k4_pmul1x_f16").unwrap();
     let (gw, cs) = (pack_codes(OUT, 8, &mut draws), draws.tensor(vec![OUT]));
     let ins = [draws.tensor(vec![64, OUT]), draws.tensor(vec![64, OUT])];
     let cdev = Device::guess(&settings)
@@ -465,10 +457,6 @@ fn knobs_tuned_parity() {
     let wg = [Weight::Packed(p4, gw), Weight::Floats(cs)];
     let want = run(&cg, &wc, 0, &ins).unwrap().remove(0);
     let got = run_on(cplan, &settings, &wg, &ins);
-    assert_cos(
-        got.floats().unwrap(),
-        want.floats().unwrap(),
-        0.999,
-        "geglu chain pf64",
-    );
+    let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
+    assert_cos(got, want, 0.999, "geglu chain pf64");
 }

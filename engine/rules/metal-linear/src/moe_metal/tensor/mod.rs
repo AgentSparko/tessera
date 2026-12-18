@@ -1,9 +1,9 @@
 //! Grouped Metal 4 `matmul2d` prefill for BF16 MoE experts.
 
-use crate::trellis_metal::group_draft;
 use tessera_graph::Order;
 use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
+use tessera_metal_trellis::group_draft;
 
 const SOURCE: &str = include_str!("moe_tensor.metal");
 const BM: usize = 64;

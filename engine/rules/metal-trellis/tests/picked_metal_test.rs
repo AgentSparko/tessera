@@ -8,7 +8,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Backend, Device, Pins, Plan, Settings, Shape, Weight, lower};
-use tessera_metal_linear as _;
+use tessera_metal_trellis as _;
 use tessera_rule_cases::testing::{
     any_gpu, asked, assert_cos, codes, gpu_runs, logits, m5_max, run_on,
 };
