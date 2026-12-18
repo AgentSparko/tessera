@@ -103,6 +103,23 @@ pub struct Step {
 }
 
 impl Step {
+    /// A lane-0, zone-0 step with no extra outputs.
+    pub fn new(kernel: KernelRef, rule: &'static str, reads: Vec<Slot>, write: Slot) -> Self {
+        Self {
+            kernel,
+            rule,
+            site: None,
+            reads,
+            write,
+            also: Vec::new(),
+            covers: Vec::new(),
+            zone: 0,
+            lane: 0,
+            table: None,
+            index_table: None,
+        }
+    }
+
     pub fn launches(&self) -> Vec<Launch> {
         self.kernel.launches(self)
     }

@@ -56,6 +56,10 @@ struct LaneState {
 struct LaneMock(Arc<LaneState>);
 
 impl LaneMock {
+    fn note(&self, what: &'static str) {
+        self.0.log.lock().unwrap().push((what, self.active_lane()));
+    }
+
     fn reset(&self, fail_on: usize, fail_finish: bool) {
         self.0.lane.store(0, Ordering::SeqCst);
         self.0.launches.store(0, Ordering::SeqCst);
@@ -122,11 +126,7 @@ impl Device for LaneMock {
         Ok(())
     }
     fn queue_upload(&self, _: u64, pinned: &[u8]) -> Result<(), GpuError> {
-        self.0
-            .log
-            .lock()
-            .unwrap()
-            .push(("q_up", self.active_lane()));
+        self.note("q_up");
         self.0
             .in_flight
             .lock()
@@ -135,11 +135,7 @@ impl Device for LaneMock {
         Ok(())
     }
     fn queue_download(&self, ptr: u64, pinned: &mut [u8]) -> Result<(), GpuError> {
-        self.0
-            .log
-            .lock()
-            .unwrap()
-            .push(("q_down", self.active_lane()));
+        self.note("q_down");
         let tag = (ptr & 0xff) as u8;
         pinned.fill(tag);
         Ok(())
@@ -183,11 +179,7 @@ impl Device for LaneMock {
     fn finish(&self) -> Result<Option<f64>, GpuError> {
         let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
         self.0.finishes.fetch_add(1, Ordering::SeqCst);
-        self.0
-            .log
-            .lock()
-            .unwrap()
-            .push(("finish", self.active_lane()));
+        self.note("finish");
         if self.0.fail_finish.load(Ordering::SeqCst) {
             return Err(GpuError::Gpu("finish failed"));
         }
@@ -236,11 +228,7 @@ impl GpuLaunch for LaneMock {
         args: &mut KernelArgs,
     ) -> Result<(), GpuError> {
         let n = self.0.launches.fetch_add(1, Ordering::SeqCst) + 1;
-        self.0
-            .log
-            .lock()
-            .unwrap()
-            .push(("launch", self.active_lane()));
+        self.note("launch");
         if n == self.0.fail_on.load(Ordering::SeqCst) {
             return Err(GpuError::Gpu("injected launch failure"));
         }
@@ -287,17 +275,15 @@ impl Kernel for OneLaunch {
 
 fn mk_step(lane: u8, reads: Vec<Slot>, write: Slot, table: Option<Slot>) -> Step {
     Step {
-        kernel: KernelRef::new(OneLaunch("step")),
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane,
         table,
-        index_table: None,
+        ..step_k(lane, KernelRef::new(OneLaunch("step")), reads, write)
+    }
+}
+
+fn step_k(lane: u8, kernel: KernelRef, reads: Vec<Slot>, write: Slot) -> Step {
+    Step {
+        lane,
+        ..Step::new(kernel, "test", reads, write)
     }
 }
 
@@ -681,19 +667,6 @@ fn split_phase_overlap() {
             wire: DType::Bf16,
             bf16: true,
         })
-    };
-    let step_k = |lane, k, reads, write| Step {
-        kernel: k,
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane,
-        table: None,
-        index_table: None,
     };
     // MoE diamond: routed, AR, shared, norm, up+add, final AR.
     let plan = Plan {

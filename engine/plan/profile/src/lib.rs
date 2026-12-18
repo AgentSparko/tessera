@@ -1,5 +1,8 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
+pub mod marks;
+#[cfg(test)]
+mod marks_test;
 #[cfg(test)]
 mod profile_test;
 

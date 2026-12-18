@@ -3,19 +3,7 @@ use tessera_lower::kernels::{Batches, Map, Ring, place};
 use tessera_lower::{KernelRef, Plan, Slot, Step};
 
 fn reader(reads: Vec<Slot>, write: Slot) -> Step {
-    Step {
-        kernel: KernelRef::new(Map::plain(Vec::new())),
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    }
+    Step::new(KernelRef::new(Map::plain(Vec::new())), "test", reads, write)
 }
 
 /// Three weights read in turn. Their slots overlap.

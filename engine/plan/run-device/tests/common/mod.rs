@@ -8,7 +8,7 @@ use tessera_gpukit::device::{Caches, Device, KernelStats, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Slot, Step};
-use tessera_run_device::marks;
+use tessera_profile::marks;
 use tessera_run_device::testing::host;
 
 #[derive(Clone, Copy)]
@@ -257,11 +257,9 @@ impl MockState {
         for &op in &graph.hands {
             run_hand(&mut self.mem, op);
         }
-        let mut clock = self.stamp_clock;
         for &op in &graph.stamps {
-            run_stamp(&mut self.mem, &mut clock, op);
+            run_stamp(&mut self.mem, &mut self.stamp_clock, op);
         }
-        self.stamp_clock = clock;
         self.replays += 1;
         self.last_replayed = graph.ptrs.clone();
     }
@@ -285,7 +283,7 @@ impl TinyDevice {
         };
     }
 
-    pub fn stats_snapshot(&self) -> (usize, usize, usize, usize, usize) {
+    pub fn counts(&self) -> (usize, usize, usize, usize, usize) {
         let s = self.state();
         (s.allocs, s.frees, s.compiles, s.captures, s.replays)
     }
@@ -334,18 +332,13 @@ impl Launch for TinyDevice {
             });
         if let Some((rec_ptrs, rec_hands, rec_stamps)) = &mut s.recording {
             rec_ptrs.extend_from_slice(&ptrs);
-            if let Some(op) = hand {
-                rec_hands.push(op);
-            }
-            if let Some(op) = stamp {
-                rec_stamps.push(op);
-            }
+            rec_hands.extend(hand);
+            rec_stamps.extend(stamp);
         } else if let Some(op) = hand {
             run_hand(&mut s.mem, op);
         } else if let Some(op) = stamp {
-            let mut clock = s.stamp_clock;
-            run_stamp(&mut s.mem, &mut clock, op);
-            s.stamp_clock = clock;
+            let st = &mut *s;
+            run_stamp(&mut st.mem, &mut st.stamp_clock, op);
         } else if let Some(sym) = kernel.0.sym {
             s.clock_us += 25.0;
             s.write_marks(sym);
@@ -577,17 +570,8 @@ impl Transport for CountTransport {
 
 pub fn step_of(kernel: KernelRef, rule: &'static str, read: Slot, write: Slot, lane: u8) -> Step {
     Step {
-        kernel,
-        rule,
-        site: None,
-        reads: vec![read],
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
         lane,
-        table: None,
-        index_table: None,
+        ..Step::new(kernel, rule, vec![read], write)
     }
 }
 

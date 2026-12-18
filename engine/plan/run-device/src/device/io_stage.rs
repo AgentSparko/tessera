@@ -1,6 +1,7 @@
 //! Pinned host staging for discrete GPU uploads and readbacks.
 
 use super::{Runner, device_buf};
+use crate::kv::Pinned;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Slot;
@@ -18,8 +19,7 @@ const ALIGN: usize = 256;
 /// Reusable pinned host staging buffer for discrete GPU async DMA.
 pub(crate) struct IoStage<D: Device> {
     ctx: &'static D,
-    host: u64,
-    cap: usize,
+    pin: Option<Pinned<D>>,
     used: usize,
     failed: bool,
 }
@@ -28,11 +28,14 @@ impl<D: Device> IoStage<D> {
     pub(crate) fn new(ctx: &'static D) -> Self {
         Self {
             ctx,
-            host: 0,
-            cap: 0,
+            pin: None,
             used: 0,
             failed: false,
         }
+    }
+
+    fn cap(&self) -> usize {
+        self.pin.as_ref().map_or(0, |p| p.cap)
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -61,7 +64,7 @@ impl<D: Device> IoStage<D> {
             .clamp(MIN_STAGE_BYTES, MAX_STAGE_BYTES)
             .next_power_of_two()
             .min(MAX_STAGE_BYTES);
-        if self.host != 0 && self.cap >= need {
+        if self.cap() >= need {
             return true;
         }
         if self.used > 0 {
@@ -70,34 +73,18 @@ impl<D: Device> IoStage<D> {
             }
             self.used = 0;
         }
-        if self.host != 0 {
-            self.ctx.unpin(self.host);
-            self.host = 0;
-            self.cap = 0;
-        }
-        match self.ctx.pin(need) {
-            Ok((host, _)) => {
-                self.host = host;
-                self.cap = need;
-                true
-            }
-            Err(_) => {
-                self.failed = true;
-                false
-            }
-        }
+        self.pin = None;
+        self.pin = Pinned::open(self.ctx, need);
+        self.failed = self.pin.is_none();
+        !self.failed
     }
 
     fn slice(&self, off: usize, len: usize) -> &[u8] {
-        debug_assert!(self.host != 0 && off + len <= self.cap);
-        // SAFETY: `self.host` is a live `self.cap`-byte pinned allocation.
-        unsafe { std::slice::from_raw_parts((self.host as *const u8).add(off), len) }
+        &self.pin.as_ref().expect("pinned stage").bytes()[off..off + len]
     }
 
     fn slice_mut(&mut self, off: usize, len: usize) -> &mut [u8] {
-        debug_assert!(self.host != 0 && off + len <= self.cap);
-        // SAFETY: `self.host` is live and exclusively borrowed for `self.cap` bytes.
-        unsafe { std::slice::from_raw_parts_mut((self.host as *mut u8).add(off), len) }
+        &mut self.pin.as_mut().expect("pinned stage").bytes_mut()[off..off + len]
     }
 
     /// Stages `src` in pinned memory and queues async H2D DMA.
@@ -110,8 +97,8 @@ impl<D: Device> IoStage<D> {
         }
         let mut off = 0usize;
         while off < src.len() {
-            let len = (src.len() - off).min(self.cap);
-            if self.used + len > self.cap {
+            let len = (src.len() - off).min(self.cap());
+            if self.used + len > self.cap() {
                 self.drain()?;
             }
             let at = self.used;
@@ -198,7 +185,7 @@ impl<D: Device> IoStage<D> {
             let dst_all = t.bytes_mut();
             let mut off = 0usize;
             while off < bytes {
-                let len = (bytes - off).min(self.cap);
+                let len = (bytes - off).min(self.cap());
                 let pinned = self.slice_mut(0, len);
                 ctx.queue_download(ptr + off as u64, pinned)?;
                 ctx.finish()?;
@@ -213,12 +200,9 @@ impl<D: Device> IoStage<D> {
 
 impl<D: Device> Drop for IoStage<D> {
     fn drop(&mut self) {
-        if self.host != 0 {
-            if self.used > 0 {
-                let _ = self.ctx.finish();
-                self.used = 0;
-            }
-            self.ctx.unpin(self.host);
+        // Queued copies read the pinned stage until they finish.
+        if self.pin.is_some() && self.used > 0 {
+            let _ = self.ctx.finish();
         }
     }
 }

@@ -231,17 +231,13 @@ fn made_kernel(name: &'static str, entry: &'static str) -> FixedKernel {
 }
 
 fn made_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
-    make_plan(
-        vec![bytes],
-        vec![make_step(made_kernel(name, entry), 0, 16)],
-    )
+    let step = make_step(made_kernel(name, entry), 0, 16);
+    make_plan(vec![bytes], vec![step])
 }
 
 fn one_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
-    make_plan(
-        vec![bytes],
-        vec![make_step(plain_kernel(name, entry, None), 0, 16)],
-    )
+    let step = make_step(plain_kernel(name, entry, None), 0, 16);
+    make_plan(vec![bytes], vec![step])
 }
 
 fn open_runner_with(plan: Plan, graphs: bool, kernels: Option<PathBuf>) -> Box<dyn Run> {
@@ -278,18 +274,10 @@ fn open_rank(
 
 fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
     let s0 = make_step(k, 0, 16);
-    let ar = KernelRef::new(AllReduce {
-        len: 16,
-        wire: DType::F32,
-        bf16: false,
-    });
-    let s1 = step_of(
-        ar,
-        "all_reduce",
-        Slot::floats(0, 16),
-        Slot::floats(1, 16),
-        1,
-    );
+    let (len, wire, bf16) = (16, DType::F32, false);
+    let ar = KernelRef::new(AllReduce { len, wire, bf16 });
+    let (read, write) = (Slot::floats(0, 16), Slot::floats(1, 16));
+    let s1 = step_of(ar, "all_reduce", read, write, 1);
     let mut plan = make_plan(buffers, vec![s0, s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan
@@ -353,17 +341,17 @@ fn commit_keeps_graph() {
         runner.bind(COMMIT, c);
         runner.submit(0..1).unwrap();
     }
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 8));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 8));
     for c in [32, 16] {
         runner.bind(Context, c);
         runner.submit(0..1).unwrap();
     }
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (2, 10));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (2, 10));
     for c in [1, 2, 1] {
         runner.bind(COMMIT, c);
         runner.submit(1..2).unwrap();
     }
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (4, 13));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (4, 13));
 }
 
 #[test]
@@ -395,14 +383,14 @@ fn prebuild_skips_compile() {
     for plan in &plans {
         runner.gather(plan, &mut jobs);
     }
-    let before = ctx.stats_snapshot().2;
+    let before = ctx.counts().2;
     runner.build(jobs).unwrap();
     // A kernel two plans share builds once.
-    assert_eq!(ctx.stats_snapshot().2, before + 2);
+    assert_eq!(ctx.counts().2, before + 2);
     for plan in &plans {
         runner.replan(plan).unwrap();
     }
-    assert_eq!(ctx.stats_snapshot().2, before + 2);
+    assert_eq!(ctx.counts().2, before + 2);
 }
 
 fn pos(events: &[String], needle: &str) -> usize {
@@ -473,9 +461,9 @@ fn override_pause_retry() {
     let (mut rank, log, fails) =
         open_rank(ctx, ranked_plan(vec![64, 64], "pr_k"), Some(dir.clone()));
     rank.submit(0..2).unwrap();
-    let (_, _, c0, cap0, _) = ctx.stats_snapshot();
+    let (_, _, c0, cap0, _) = ctx.counts();
     let cc = || {
-        let s = ctx.stats_snapshot();
+        let s = ctx.counts();
         (s.2, s.3)
     };
     // Edit file, fail pause once, retry without touching disk.
@@ -660,7 +648,7 @@ fn profile_collects_step_marks() {
 
     // Profiling off captures a graph without marked compiles.
     runner.submit(0..3).unwrap();
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 1));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
     assert_eq!(ctx.state().marked_launches, 0);
 
     // Profiling on collects marks and drops zero/collect stamp gaps.
@@ -690,48 +678,18 @@ fn profile_collects_step_marks() {
     // Turning profiling off resumes cached graph replay.
     runner.profiling(false);
     runner.submit(0..3).unwrap();
-    assert_eq!((ctx.stats_snapshot().3, ctx.stats_snapshot().4), (1, 2));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 2));
     assert_eq!(ctx.state().marked_launches, 2);
 }
 
-#[test]
-fn host_kv_opens() {
-    let (_guard, _ctx) = lock_ctx();
-    let (k, v) = (Slot::floats(0, 128), Slot::floats(1, 128));
-    let pat: Vec<u8> = (0..256).map(|i| (i % 251) as u8).collect();
-    let zero = vec![0u8; 256];
-    let info = |sparse| KeptInfo {
-        slots: 1,
-        context: 32,
-        width: 4,
-        page_rows: 16,
-        interleaved: false,
-        sparse,
-        replicated: false,
-    };
-    for (flags, want_v) in [([false, false], &pat[..]), ([true, false], &zero[..])] {
-        let mut plan = make_plan(vec![512, 512], Vec::new());
-        (plan.kept, plan.kept_info) = (vec![(0, k), (1, v)], flags.map(info).to_vec());
-        let mut r = device::<TinyDevice>(plan, &settings(None)).unwrap();
-        let pool = r.open_host_kv(2, 16, Backed::Own).unwrap();
-        assert_ne!(pool, HostPool::None);
-        for s in [k, v] {
-            r.held_mut().upload_at(s, 0, &pat).unwrap();
-        }
-        assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
-        assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
-        let (mut kg, mut vg) = (vec![0u8; 256], vec![0u8; 256]);
-        r.held().download(k, 256, &mut kg).unwrap();
-        r.held().download(v, 256, &mut vg).unwrap();
-        assert_eq!((&kg[..], &vg[..]), (&pat[..], want_v));
-    }
+/// The K and V slots of `kv_runner`.
+fn kv_slots() -> [Slot; 2] {
+    [0, 1].map(|b| Slot::floats(b, 128))
 }
 
-#[test]
-fn host_kv_share_policy() {
-    let (_guard, _ctx) = lock_ctx();
-    let (k, v) = (Slot::floats(0, 128), Slot::floats(1, 128));
-    let info = |sparse, replicated| KeptInfo {
+/// A runner keeping K and V with `(sparse, replicated)` flags.
+fn kv_runner(flags: [(bool, bool); 2]) -> Box<dyn Run> {
+    let info = |(sparse, replicated)| KeptInfo {
         slots: 1,
         context: 32,
         width: 4,
@@ -740,12 +698,48 @@ fn host_kv_share_policy() {
         sparse,
         replicated,
     };
-    let mk = |flags: [(bool, bool); 2]| {
-        let mut plan = make_plan(vec![512, 512], Vec::new());
-        plan.kept = vec![(0, k), (1, v)];
-        plan.kept_info = flags.map(|(sp, rep)| info(sp, rep)).to_vec();
-        device::<TinyDevice>(plan, &settings(None)).unwrap()
-    };
+    let mut plan = make_plan(vec![512, 512], Vec::new());
+    let [k, v] = kv_slots();
+    (plan.kept, plan.kept_info) = (vec![(0, k), (1, v)], flags.map(info).to_vec());
+    device::<TinyDevice>(plan, &settings(None)).unwrap()
+}
+
+/// Moves page 0 to host page 1 and back.
+fn kv_round_trip(r: &mut dyn Run) {
+    assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
+    assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+}
+
+fn kv_bytes(r: &dyn Run, slot: Slot) -> Vec<u8> {
+    let mut got = vec![0u8; 256];
+    r.held().download(slot, 256, &mut got).unwrap();
+    got
+}
+
+#[test]
+fn host_kv_opens() {
+    let (_guard, _ctx) = lock_ctx();
+    let [k, v] = kv_slots();
+    let pat: Vec<u8> = (0..256).map(|i| (i % 251) as u8).collect();
+    let zero = vec![0u8; 256];
+    for (sparse, want_v) in [(false, &pat), (true, &zero)] {
+        let mut r = kv_runner([(sparse, false), (false, false)]);
+        let pool = r.open_host_kv(2, 16, Backed::Own).unwrap();
+        assert_ne!(pool, HostPool::None);
+        for s in [k, v] {
+            r.held_mut().upload_at(s, 0, &pat).unwrap();
+        }
+        kv_round_trip(&mut *r);
+        assert_eq!(kv_bytes(&*r, k), pat);
+        assert_eq!(&kv_bytes(&*r, v), want_v);
+    }
+}
+
+#[test]
+fn host_kv_share_policy() {
+    let (_guard, _ctx) = lock_ctx();
+    let k = kv_slots()[0];
+    let mk = kv_runner;
     let (pat0, pat1) = (vec![0x11u8; 256], vec![0x22u8; 256]);
     // Sharded and mixed plans keep per-rank host KV bytes.
     for flags in [
@@ -760,13 +754,9 @@ fn host_kv_share_policy() {
         );
         for (r, pat) in [(&mut r0, &pat0), (&mut r1, &pat1)] {
             r.held_mut().upload_at(k, 0, pat).unwrap();
-            assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
-            assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
+            kv_round_trip(&mut **r);
         }
-        let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
-        r0.held().download(k, 256, &mut g0).unwrap();
-        r1.held().download(k, 256, &mut g1).unwrap();
-        assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat1[..]));
+        assert_eq!([&kv_bytes(&*r0, k), &kv_bytes(&*r1, k)], [&pat0, &pat1]);
     }
     #[cfg(target_os = "linux")]
     {
@@ -789,10 +779,7 @@ fn host_kv_share_policy() {
             assert!(r1.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
             assert!(r0.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
             assert!(r1.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
-            let (mut g0, mut g1) = (vec![0u8; 256], vec![0u8; 256]);
-            r0.held().download(k, 256, &mut g0).unwrap();
-            r1.held().download(k, 256, &mut g1).unwrap();
-            assert_eq!((&g0[..], &g1[..]), (&pat0[..], &pat0[..]));
+            assert_eq!([&kv_bytes(&*r0, k), &kv_bytes(&*r1, k)], [&pat0; 2]);
         }
         // Stashed shared pool is never reused for a sharded plan.
         let mut rep = mk([(false, true), (false, true)]);

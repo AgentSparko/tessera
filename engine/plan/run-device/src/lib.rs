@@ -11,9 +11,6 @@ mod kv_test;
 mod lanes;
 #[cfg(test)]
 mod lanes_test;
-pub mod marks;
-#[cfg(test)]
-mod marks_test;
 mod paged;
 #[cfg(test)]
 mod paged_test;

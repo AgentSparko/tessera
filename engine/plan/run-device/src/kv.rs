@@ -29,15 +29,15 @@ pub(crate) fn alloc_buf<D: Device>(
 /// Default pinned host staging buffer size per rank (64 MiB).
 const STAGE_BYTES: usize = 64 << 20;
 
-/// Reusable pinned host buffer for batched KV DMA transfers.
-pub(crate) struct KvStage<D: Device> {
+/// Reusable pinned host buffer for batched DMA transfers.
+pub(crate) struct Pinned<D: Device> {
     ctx: &'static D,
     host: u64,
-    cap: usize,
+    pub(crate) cap: usize,
 }
 
-impl<D: Device> KvStage<D> {
-    fn open(ctx: &'static D, bytes: usize) -> Option<Self> {
+impl<D: Device> Pinned<D> {
+    pub(crate) fn open(ctx: &'static D, bytes: usize) -> Option<Self> {
         let (host, _) = ctx.pin(bytes).ok()?;
         Some(Self {
             ctx,
@@ -46,18 +46,18 @@ impl<D: Device> KvStage<D> {
         })
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: `host` is a live `cap`-byte pinned allocation.
         unsafe { std::slice::from_raw_parts_mut(self.host as *mut u8, self.cap) }
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `host` is a live `cap`-byte pinned allocation.
         unsafe { std::slice::from_raw_parts(self.host as *const u8, self.cap) }
     }
 }
 
-impl<D: Device> Drop for KvStage<D> {
+impl<D: Device> Drop for Pinned<D> {
     fn drop(&mut self) {
         self.ctx.unpin(self.host);
     }
@@ -82,13 +82,7 @@ fn kept_tensors<D: Device>(held: &Held, plan: &Plan, page: usize) -> (Vec<KeptTe
         let elems = page * info.width as usize;
         let len = slot.form.bytes(elems);
         let linear = slot.form.offset(0) == 0 && slot.form.offset(elems) == len;
-        let ptr = held
-            .get(slot)
-            .backing()
-            .as_any()
-            .downcast_ref::<DeviceBuffer<D>>()
-            .expect("device runner holds device buffers")
-            .device_ptr();
+        let ptr = crate::device::device_buf::<D>(held.get(slot)).device_ptr();
         out.push(KeptTensor {
             dev_base: ptr + slot.start() as u64,
             span: held.span(slot),
@@ -126,24 +120,30 @@ fn page_runs(phys: &[u32]) -> Vec<(usize, u32, usize)> {
 
 fn ensure_stage<'a, D: Device>(
     ctx: &'static D,
-    stage: &'a mut Option<KvStage<D>>,
+    stage: &'a mut Option<Pinned<D>>,
     page_bytes: usize,
-) -> Option<&'a mut KvStage<D>> {
+) -> Option<&'a mut Pinned<D>> {
     if ctx.unified() {
         return None;
     }
     if stage.as_ref().is_none_or(|s| s.cap < page_bytes) {
         let want = STAGE_BYTES.max(page_bytes);
-        *stage = KvStage::open(ctx, want).or_else(|| KvStage::open(ctx, page_bytes));
+        *stage = Pinned::open(ctx, want).or_else(|| Pinned::open(ctx, page_bytes));
     }
     stage.as_mut()
+}
+
+/// Page runs of `chunk`: merged when linear, else one each.
+fn chunk_runs(chunk: &[u32]) -> [Vec<(usize, u32, usize)>; 2] {
+    let one = chunk.iter().enumerate().map(|(i, &p)| (i, p, 1)).collect();
+    [one, page_runs(chunk)]
 }
 
 /// Uploads `phys` pages packed in `src` over pinned async DMA.
 pub(crate) fn upload_pages<D: Device>(
     held: &mut Held,
     ctx: &'static D,
-    stage: &mut Option<KvStage<D>>,
+    stage: &mut Option<Pinned<D>>,
     plan: &Plan,
     phys: &[u32],
     page: usize,
@@ -168,15 +168,10 @@ pub(crate) fn upload_pages<D: Device>(
     for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
         let base = ci * chunk * page_bytes;
         let src_chunk = &src[base..base + p_chunk.len() * page_bytes];
-        let merged = page_runs(p_chunk);
-        let one: Vec<_> = p_chunk
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (i, p, 1))
-            .collect();
+        let runs = chunk_runs(p_chunk);
         let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
         for t in &tensors {
-            for &(i0, p0, rlen) in if t.linear { &merged } else { &one } {
+            for &(i0, p0, rlen) in &runs[t.linear as usize] {
                 let bytes = rlen.checked_mul(t.len).expect("kv upload size overflow");
                 let (dst, tail) = rem.split_at_mut(bytes);
                 rem = tail;
@@ -201,7 +196,7 @@ pub(crate) fn upload_pages<D: Device>(
 pub(crate) fn download_pages<D: Device>(
     held: &Held,
     ctx: &'static D,
-    stage: &mut Option<KvStage<D>>,
+    stage: &mut Option<Pinned<D>>,
     plan: &Plan,
     phys: &[u32],
     page: usize,
@@ -227,16 +222,11 @@ pub(crate) fn download_pages<D: Device>(
     for (ci, p_chunk) in phys.chunks(chunk).enumerate() {
         let base = ci * chunk * page_bytes;
         let dst_chunk = &mut dst[base..base + p_chunk.len() * page_bytes];
-        let merged = page_runs(p_chunk);
-        let one: Vec<_> = p_chunk
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| (i, p, 1))
-            .collect();
+        let runs = chunk_runs(p_chunk);
         {
             let (mut spans, mut rem) = (Vec::new(), buf.bytes_mut());
             for t in &tensors {
-                for &(_, p0, rlen) in if t.linear { &merged } else { &one } {
+                for &(_, p0, rlen) in &runs[t.linear as usize] {
                     let (slot, tail) = rem.split_at_mut(rlen * t.len);
                     rem = tail;
                     let dev = t.dev_base + t.form.offset(p0 as usize * t.elems) as u64;
@@ -247,7 +237,7 @@ pub(crate) fn download_pages<D: Device>(
         }
         let (raw, mut cursor) = (buf.bytes(), 0usize);
         for t in &tensors {
-            for &(i0, _, rlen) in if t.linear { &merged } else { &one } {
+            for &(i0, _, rlen) in &runs[t.linear as usize] {
                 let bytes = rlen * t.len;
                 let src = &raw[cursor..cursor + bytes];
                 cursor += bytes;
@@ -323,46 +313,18 @@ impl<D: Device> Default for StateSnaps<D> {
     }
 }
 
-fn download_host_snap<D: Device>(
-    ctx: &D,
+/// Calls `io` per slice with its address and snap range.
+fn host_snap_io(
     slices: &[(tessera_lower::Slot, usize, usize)],
-    buf: &mut [u8],
+    buf_len: usize,
     buf_of: impl Fn(tessera_lower::Slot) -> u64,
+    mut io: impl FnMut(u64, std::ops::Range<usize>) -> Result<(), tessera_gpukit::Error>,
 ) -> Result<(), Error> {
     let mut at = 0usize;
     for &(s, off, len) in slices {
         bound("host snap slot", off, len, s.bytes());
-        bound("host snap buf", at, len, buf.len());
-        let live = buf_of(s) + (s.at(0) + off) as u64;
-        ctx.download(live, &mut buf[at..at + len])?;
-        at += len;
-    }
-    Ok(())
-}
-
-pub(crate) fn save_host_snap<D: Device>(
-    ctx: &D,
-    slices: &[(tessera_lower::Slot, usize, usize)],
-    total: usize,
-    buf_of: impl Fn(tessera_lower::Slot) -> u64,
-) -> Result<Vec<u8>, Error> {
-    let mut buf = vec![0u8; total];
-    download_host_snap(ctx, slices, &mut buf, buf_of)?;
-    Ok(buf)
-}
-
-pub(crate) fn load_host_snap<D: Device>(
-    ctx: &D,
-    slices: &[(tessera_lower::Slot, usize, usize)],
-    buf: &[u8],
-    buf_of: impl Fn(tessera_lower::Slot) -> u64,
-) -> Result<(), Error> {
-    let mut at = 0usize;
-    for &(s, off, len) in slices {
-        bound("host snap slot", off, len, s.bytes());
-        bound("host snap buf", at, len, buf.len());
-        let live = buf_of(s) + (s.at(0) + off) as u64;
-        ctx.upload(live, &buf[at..at + len])?;
+        bound("host snap buf", at, len, buf_len);
+        io(buf_of(s) + (s.at(0) + off) as u64, at..at + len)?;
         at += len;
     }
     Ok(())
@@ -448,7 +410,9 @@ pub(crate) fn save_dev_state<D: Device>(
                     copy_dev_snap(ctx, &slices, stage.device_ptr(), true, buf_of)?;
                     stage.read_bytes(bytes)?;
                 }
-                None => download_host_snap(ctx, &slices, bytes, buf_of)?,
+                None => host_snap_io(&slices, bytes.len(), buf_of, |live, r| {
+                    ctx.download(live, &mut bytes[r])
+                })?,
             }
             return Ok(true);
         }
@@ -460,7 +424,13 @@ pub(crate) fn save_dev_state<D: Device>(
                 stage.read_bytes(&mut bytes)?;
                 bytes
             }
-            None => save_host_snap(ctx, &slices, total, buf_of)?,
+            None => {
+                let mut bytes = vec![0u8; total];
+                host_snap_io(&slices, total, buf_of, |live, r| {
+                    ctx.download(live, &mut bytes[r])
+                })?;
+                bytes
+            }
         };
         if let Some(HostSnap::Unified(old)) =
             snaps.host.insert((slot, snap), HostSnap::Bytes(bytes))
@@ -521,7 +491,9 @@ pub(crate) fn restore_dev_state<D: Device>(
                     stage.write_bytes(buf)?;
                     copy_dev_snap(ctx, &slices, stage.device_ptr(), false, buf_of)?;
                 }
-                None => load_host_snap(ctx, &slices, buf, buf_of)?,
+                None => host_snap_io(&slices, buf.len(), buf_of, |live, r| {
+                    ctx.upload(live, &buf[r])
+                })?,
             }
         }
     }

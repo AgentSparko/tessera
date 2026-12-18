@@ -42,30 +42,12 @@ fn kr(k: &'static str, w: Slot) -> KernelRef {
     }
 }
 
-fn base(kr: KernelRef, write: Slot) -> Step {
-    let (rule, site) = ("t", None);
-    let (reads, also, covers) = (vec![], vec![], vec![]);
-    let (zone, lane, table, index_table) = (0, 0, None, None);
-    Step {
-        kernel: kr,
-        rule,
-        site,
-        reads,
-        write,
-        also,
-        covers,
-        zone,
-        lane,
-        table,
-        index_table,
-    }
-}
-
 fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
-    let mut s = base(kr(k, w), w);
-    s.reads = r.into();
-    s.also = a.into();
-    s
+    let also = a.into();
+    Step {
+        also,
+        ..Step::new(kr(k, w), "t", r.into(), w)
+    }
 }
 
 fn out(slot: Slot) -> Output {
@@ -198,39 +180,12 @@ fn fuse_ar_checks() {
 }
 
 #[test]
-fn hc_post_needs_vec4() {
-    let hc = 4usize;
-    let ptr = |s: Slot| s.buffer as u64 + 10;
-    let plan = |hidden: usize| {
-        let (src, ar) = (Slot::floats(0, hidden), Slot::floats(1, hidden));
-        let (hyper, inj) = (Slot::floats(2, hc * hidden), Slot::floats(3, hc));
-        let out = Slot::floats(4, hc * hidden);
-        let p = two(
-            st(&[src], ar, &[], ""),
-            st(&[hyper, ar, inj], out, &[], "intel_hc_post"),
-        );
-        (p, [1u32, hc as u32, hidden as u32])
-    };
-    // A whole number of vec4 columns fuses.
-    let (p, vals) = plan(6144);
-    let gate = check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr);
-    assert_eq!(gate.map(|g| g.hidden), Some(6144));
-    // `hidden % 4 != 0` declines the fused fold.
-
-    // The planner and the launch gate must agree.
-    let (p, vals) = plan(6143);
-    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
-    let (p, vals) = plan(1);
-    assert!(check_hc_post(&p, &p.steps[0], 1, &p.steps[1], &vals, ptr).is_none());
-}
-
-#[test]
 fn hc_post_gates() {
     let (hidden, hc) = (6144usize, 4usize);
     let vals = [1u32, hc as u32, hidden as u32];
     let at = |s: Slot| s.buffer as u64 + 10;
     let post = |p: &Plan, step: &Step, v: &[u32]| check_hc_post(p, &p.steps[0], 1, step, v, at);
-    let case = |hyper_b, y_b, inj_b, out_b| {
+    let case_at = |hidden: usize, hyper_b, y_b, inj_b, out_b| {
         let (src, ar) = (slot(0, hidden, y_b), slot(1, hidden, y_b));
         let hyper = slot(2, hc * hidden, hyper_b);
         let inj = slot(3, hc, inj_b);
@@ -241,6 +196,12 @@ fn hc_post_gates() {
         );
         (p, (src, hyper, inj, out))
     };
+    let case = |a, b, c, d| case_at(hidden, a, b, c, d);
+    // Only whole vec4 columns fuse.
+    for odd in [6143usize, 1] {
+        let (p, _) = case_at(odd, false, false, false, false);
+        assert!(post(&p, &p.steps[1], &[1, hc as u32, odd as u32]).is_none());
+    }
     // Uniform f32 leaves flags at zero.
     let (p, _) = case(false, false, false, false);
     let g = post(&p, &p.steps[1], &vals).unwrap();
@@ -306,31 +267,19 @@ fn rs_map_norm_checks() {
     );
     let (w, out) = (slot(5, width, true), slot(6, len, true));
     let mk_rs = |bf16, dst| {
-        let mut s = base(
-            KernelRef::new(ReduceScatter {
-                start: 0,
-                total,
-                wire: DType::Fp8,
-                bf16,
-            }),
-            dst,
-        );
-        s.reads = vec![slot(0, total, bf16)];
-        s
+        let (start, wire) = (0, DType::Fp8);
+        let k = KernelRef::new(ReduceScatter {
+            start,
+            total,
+            wire,
+            bf16,
+        });
+        Step::new(k, "t", vec![slot(0, total, bf16)], dst)
     };
     let mk_map = |stage| {
-        let mut s = base(
-            KernelRef::new(Map(
-                vec![stage],
-                vec![None],
-                vec![F32_FORM, BF16_FORM],
-                F32_FORM,
-                true,
-            )),
-            sum,
-        );
-        s.reads = vec![resid, nar_b];
-        s
+        let forms = vec![F32_FORM, BF16_FORM];
+        let k = KernelRef::new(Map(vec![stage], vec![None], forms, F32_FORM, true));
+        Step::new(k, "t", vec![resid, nar_b], sum)
     };
     let (rs, add) = (mk_rs(false, rs_f32), mk_map(MapStage::Add));
     let (norm, nar) = (

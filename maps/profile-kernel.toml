@@ -1,7 +1,7 @@
 # Measure kernel times and dump kernel sources for one model.
 [task.profile-kernel]
 steps = [
-  { do = "define", with = "tessera_run_device::marks::ON", like = "engine/plan/run-device/src/marks.rs" },
+  { do = "define", with = "tessera_profile::marks::ON", like = "engine/plan/profile/src/marks.rs" },
   { do = "define", with = "tessera_profile::Profile", like = "engine/plan/profile/src/lib.rs" },
   { do = "define", with = "tessera_run::set_flattener", like = "engine/plan/run/src/overrides.rs" },
   { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "<n>", TESSERA_KERNELS = "<dir>", TESSERA_DUMP_SITES = "<dir>", TESSERA_KERNEL_CACHE = "off", TESSERA_NVRTC = "<flag>" }, args = ["--model", "<dir>", "serve", "--explain-lowering", "--layers", "<n>", "--shape", "<rule>:<knob>=<n>", "--kernel-cache", "<dir>"] },

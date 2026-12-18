@@ -8,18 +8,10 @@ use tessera_lower::{
 };
 
 fn dummy(lane: u8, reads: Vec<Slot>, write: Slot) -> Step {
+    let kernel = KernelRef::new(Map::plain(Vec::new()));
     Step {
-        kernel: KernelRef::new(Map::plain(Vec::new())),
-        rule: "test",
-        site: None,
-        reads,
-        write,
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
         lane,
-        table: None,
-        index_table: None,
+        ..Step::new(kernel, "test", reads, write)
     }
 }
 
@@ -61,13 +53,13 @@ fn leading_comm_forks() {
 
 #[test]
 fn collectives_serialize() {
-    let ar = |lane, r, w| Step {
-        kernel: KernelRef::new(AllReduce {
-            len: 4,
-            wire: DType::F32,
-            bf16: false,
-        }),
-        ..dummy(lane, vec![r], w)
+    let ar = |lane, r, w| {
+        let (len, wire, bf16) = (4, DType::F32, false);
+        let kernel = KernelRef::new(AllReduce { len, wire, bf16 });
+        Step {
+            lane,
+            ..Step::new(kernel, "test", vec![r], w)
+        }
     };
     let steps = vec![
         ar(1, Slot::floats(0, 4), Slot::floats(1, 4)),

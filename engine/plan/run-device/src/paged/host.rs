@@ -3,7 +3,7 @@
 use crate::paged::bound;
 use std::collections::HashMap;
 use tessera_engine_comm::SharedPool;
-use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
+use tessera_gpukit::device::{COPY_LANE, Device};
 use tessera_kv::Move;
 use tessera_lower::{Plan, Slot};
 use tessera_run::Error;
@@ -169,12 +169,8 @@ impl<D: Device> HostKv<D> {
             };
             let elems = self.page_rows * info.width as usize;
             let linear = slot.form.offset(0) == 0 && slot.form.offset(elems) == pbytes;
-            let dev = held
-                .get(slot)
-                .backing()
-                .as_any()
-                .downcast_ref::<DeviceBuffer<D>>();
-            let dev_base = dev.expect("device buffer").device_ptr() + slot.start() as u64;
+            let dev = crate::device::device_buf::<D>(held.get(slot));
+            let dev_base = dev.device_ptr() + slot.start() as u64;
             let span = held.span(slot);
             let items: Vec<(u32, u32, usize)> = if linear {
                 runs.clone()
@@ -257,7 +253,7 @@ impl<D: Device> HostKv<D> {
 
 /// Pinned KV transfer state owned by one device runner.
 pub(crate) struct KvMem<D: Device> {
-    pub(crate) stage: Option<crate::kv::KvStage<D>>,
+    pub(crate) stage: Option<crate::kv::Pinned<D>>,
     pub(crate) host: Option<HostKv<D>>,
     /// Stashed host KV pool from a prior runner.
     pub(crate) saved: Option<HostKv<D>>,

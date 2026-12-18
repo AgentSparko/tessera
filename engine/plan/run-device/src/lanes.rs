@@ -56,6 +56,10 @@ impl LaneSync {
         let mut records: Vec<Option<usize>> = vec![None; n];
         // Slots 0..2 are reserved for cross-runner overlap events.
         let mut next_event = 2usize;
+        let mut new_event = || {
+            next_event += 1;
+            next_event - 1
+        };
         let mut forks = Vec::new();
         let mut forked = [false; MAX_LANES];
         forked[0] = true;
@@ -87,11 +91,7 @@ impl LaneSync {
                 if synced[dst][src].is_some_and(|s| s >= j) {
                     continue;
                 }
-                let ev = *records[j].get_or_insert_with(|| {
-                    let id = next_event;
-                    next_event += 1;
-                    id
-                });
+                let ev = *records[j].get_or_insert_with(&mut new_event);
                 waits[i].push(ev);
                 if src == 0 || forked[src] {
                     forked[dst] = true;
@@ -104,9 +104,7 @@ impl LaneSync {
                 }
             }
             if !forked[dst] {
-                let ev = next_event;
-                next_event += 1;
-                forks.push((dst as u8, ev));
+                forks.push((dst as u8, new_event()));
                 forked[dst] = true;
             }
             synced[dst][dst] = Some(i);
@@ -120,12 +118,7 @@ impl LaneSync {
                 continue;
             };
             if synced[0][lane].is_none_or(|s| s < last) {
-                let ev = *records[last].get_or_insert_with(|| {
-                    let id = next_event;
-                    next_event += 1;
-                    id
-                });
-                joins.push(ev);
+                joins.push(*records[last].get_or_insert_with(&mut new_event));
             }
         }
         Self {
@@ -281,9 +274,7 @@ impl<D: Device> Staging<D> {
             ring,
             part_bytes,
             pool,
-            batches: Batches::default(),
-            deltas: Vec::new(),
-            open: false,
+            ..Self::idle()
         })
     }
 
@@ -351,9 +342,7 @@ impl<D: Device> Staging<D> {
             let words = pinned.mapped_mut().expect("pinned buffer is host-mapped");
             let ring = pool.device_ptr() + (batch.part * self.part_bytes) as u64;
             for (i, &m) in batch.experts.iter().enumerate() {
-                let (staged, unstaged) = s.deltas(m, ring + (i * s.stride) as u64);
-                words[i * 8..][..8].copy_from_slice(&staged.to_le_bytes());
-                words[(count + i) * 8..][..8].copy_from_slice(&unstaged.to_le_bytes());
+                put_deltas(words, count, i, s.deltas(m, ring + (i * s.stride) as u64));
             }
             *held = Some(Deltas {
                 pinned,
@@ -375,13 +364,11 @@ impl<D: Device> Staging<D> {
             };
             let count = batch.experts.len();
             let ring = pool.device_ptr() + (batch.part * self.part_bytes + i * s.stride) as u64;
-            let (staged, unstaged) = s.deltas(expert, ring);
             let words = deltas
                 .pinned
                 .mapped_mut()
                 .expect("pinned buffer is host-mapped");
-            words[i * 8..][..8].copy_from_slice(&staged.to_le_bytes());
-            words[(count + i) * 8..][..8].copy_from_slice(&unstaged.to_le_bytes());
+            put_deltas(words, count, i, s.deltas(expert, ring));
         }
     }
 
@@ -458,6 +445,12 @@ impl<D: Device> Staging<D> {
     }
 }
 
+/// Writes expert `i`'s staged and unstaged deltas of `count`.
+fn put_deltas(words: &mut [u8], count: usize, i: usize, (staged, unstaged): (u64, u64)) {
+    words[i * 8..][..8].copy_from_slice(&staged.to_le_bytes());
+    words[(count + i) * 8..][..8].copy_from_slice(&unstaged.to_le_bytes());
+}
+
 /// Expert slots borrowed from the scratch buffer's idle end.
 #[derive(Default)]
 pub(crate) struct Lending {
@@ -493,17 +486,22 @@ impl Lending {
         source: impl Fn(usize) -> Source<'a>,
     ) -> Result<(), Error> {
         let named = |loan: &Loan| gone.contains(&(loan.weight, loan.expert));
-        for loan in self
-            .lent
-            .loans()
-            .iter()
-            .filter(|loan| loan.ready && named(loan))
-        {
+        Self::point_host(ctx, self.lent.loans().iter().filter(|l| named(l)), source)?;
+        self.lent.forget(named);
+        Ok(())
+    }
+
+    /// Points each ready loan's expert back at host memory.
+    fn point_host<'a, 'l, D: Device>(
+        ctx: &D,
+        loans: impl Iterator<Item = &'l Loan>,
+        source: impl Fn(usize) -> Source<'a>,
+    ) -> Result<(), Error> {
+        for loan in loans.filter(|loan| loan.ready) {
             let s = source(loan.weight);
             let host = s.mapped + (loan.expert * s.stride) as u64;
             Self::point(ctx, loan, s, host)?;
         }
-        self.lent.forget(named);
         Ok(())
     }
 
@@ -537,12 +535,7 @@ impl Lending {
         }
         // Queued copies and steps may still use these slots.
         ctx.finish()?;
-        for loan in out.iter().filter(|loan| loan.ready) {
-            let s = source(loan.weight);
-            let host = s.mapped + (loan.expert * s.stride) as u64;
-            Self::point(ctx, loan, s, host)?;
-        }
-        Ok(())
+        Self::point_host(ctx, out.iter(), source)
     }
 
     /// Lands queued loans, then starts loans for `picks`.

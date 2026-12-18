@@ -22,10 +22,6 @@ use tessera_run::{Error as RunError, Rank, Run, Sum, sizer};
 use tessera_run_device::testing::device;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
-fn counts(ctx: &TinyDevice) -> (usize, usize, usize, usize, usize) {
-    ctx.stats_snapshot()
-}
-
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
     ctx.state().last_replayed.clone()
 }
@@ -85,7 +81,7 @@ fn growth_clears_graphs() {
     assert_ne!(new_ptr, old_ptr);
     runner.submit(0..1).unwrap();
     assert_eq!(replayed(ctx), [new_ptr, new_ptr]);
-    let (allocs, frees, _, captures, replays) = counts(ctx);
+    let (allocs, frees, _, captures, replays) = ctx.counts();
     assert_eq!((allocs, frees, captures, replays), (2, 1, 2, 2));
 
     // Returning to small reuses the larger buffer, capturing once.
@@ -93,8 +89,8 @@ fn growth_clears_graphs() {
     assert_eq!(runner.address(small.steps[0].write).unwrap(), new_ptr);
     runner.submit(0..1).unwrap();
     assert_eq!(replayed(ctx), [new_ptr, new_ptr]);
-    assert_eq!(counts(ctx).0, 2);
-    assert_eq!(counts(ctx).3, 3);
+    assert_eq!(ctx.counts().0, 2);
+    assert_eq!(ctx.counts().3, 3);
 }
 
 /// Capture out of memory frees cached graphs, then retries once.
@@ -109,11 +105,11 @@ fn capture_oom_retries() {
         ctx.state().capture_msg = Some(msg.to_string());
         let err = runner.submit(0..2).unwrap_err().to_string();
         assert!(err.contains(msg), "{err}");
-        assert_eq!((counts(ctx).3, counts(ctx).4), (0, 0));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
 
         // Cached graphs make room, so one retry captures and replays.
         runner.submit(0..2).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (1, 1));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
         ctx.state().fail_capture = true;
         runner.submit(0..1).unwrap();
         let events = ctx.state().events.clone();
@@ -123,7 +119,7 @@ fn capture_oom_retries() {
             events.iter().any(|e| e.starts_with("drop_graph:")),
             "cached graphs survived: {events:?}"
         );
-        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 2));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
     }
 }
 
@@ -387,7 +383,7 @@ fn sums_capture_once() {
     rank.write(plan.steps[0].write, input.view()).unwrap();
     rank.submit(0..plan.steps.len()).unwrap();
     // All 6 steps capture into 1 graph.
-    assert_eq!((counts(ctx).3, counts(ctx).4), (1, 1));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
     assert_eq!(read_u64(ctx, job), 3);
     assert_eq!(
         rank.read(plan.steps[5].write).unwrap().floats().unwrap(),
@@ -398,7 +394,7 @@ fn sums_capture_once() {
     for pass in 2..=3 {
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (1, pass));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (1, pass));
         assert_eq!(read_u64(ctx, job), pass as u64 * 3);
     }
     assert_eq!(sum_counts(&log), (1, 0, 3));
@@ -409,7 +405,7 @@ fn sums_capture_once() {
     assert_eq!(sum_counts(&log), (1, 1, 3));
     rank.write(large.steps[0].write, input.view()).unwrap();
     rank.submit(0..large.steps.len()).unwrap();
-    assert_eq!((counts(ctx).3, counts(ctx).4), (2, 4));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (2, 4));
     assert_eq!(read_u64(ctx, job), 13);
     assert_eq!(sum_counts(&log), (2, 1, 4));
 
@@ -426,7 +422,7 @@ fn sums_capture_once() {
     }
     // Zero extra pauses or restarts across warm A <-> B switches.
     assert_eq!(sum_counts(&log), (3, 2, 11));
-    assert_eq!((counts(ctx).3, counts(ctx).4), (3, 11));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (3, 11));
 
     // Dropping pauses the persistent grid before freeing buffers.
     drop(rank);
@@ -443,12 +439,12 @@ fn sums_split_fallbacks() {
         let (_guard, mut rank, ctx, _, meta) = open_rank(plan.clone(), Some((false, true)));
         let (log, job) = meta.unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (3, 3));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (3, 3));
         assert_eq!(read_u64(ctx, job), 5);
         assert_eq!(sum_counts(&log), (2, 2, 1));
         // Second pass hits all 3 graphs with zero pauses.
         rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (3, 6));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (3, 6));
         assert_eq!(read_u64(ctx, job), 8);
         assert_eq!(sum_counts(&log), (3, 2, 2));
     }
@@ -459,13 +455,13 @@ fn sums_split_fallbacks() {
         let (log, _) = meta.unwrap();
         let range = 0..plan.steps.len();
         rank.submit(range.clone()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (1, 1));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
         assert_eq!(sum_counts(&log), (1, 0, 1));
         rank.profiling(true);
         for _ in 0..3 {
             rank.submit(range.clone()).unwrap();
         }
-        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 4));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 4));
         assert!(log.lock().unwrap().timed);
         assert_eq!(sum_counts(&log), (2, 1, 4));
         let prof = rank.take_profile().unwrap();
@@ -488,7 +484,7 @@ fn sums_split_fallbacks() {
         );
         rank.profiling(false);
         rank.submit(range).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 5));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 5));
         assert_eq!(sum_counts(&log), (2, 1, 5));
     }
 
@@ -498,7 +494,7 @@ fn sums_split_fallbacks() {
         let (log, job) = meta.unwrap();
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 2));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
         assert_eq!(*exchanges.lock().unwrap(), 1);
         assert_eq!(read_u64(ctx, job), 3);
         assert_eq!(
@@ -507,7 +503,7 @@ fn sums_split_fallbacks() {
         );
         // Second pass reuses the cached split with zero pauses.
         rank.submit(0..plan.steps.len()).unwrap();
-        assert_eq!((counts(ctx).3, counts(ctx).4), (2, 4));
+        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 4));
         assert_eq!(sum_counts(&log), (2, 1, 2));
     }
 }
@@ -535,7 +531,7 @@ fn rank_oom_evicts() {
     tight.submit(0..steps).unwrap();
     let tight_ptr = tight.address(plan.steps[0].write).unwrap();
     assert_ne!(peer_ptr, tight_ptr, "ranks share one pool");
-    assert_eq!(counts(ctx).3, 2, "one graph per rank");
+    assert_eq!(ctx.counts().3, 2, "one graph per rank");
 
     // Pool runs dry while the second rank records a shape.
     let paused = sum_counts(&log).1;
@@ -569,11 +565,14 @@ fn rank_oom_evicts() {
     assert!(read_u64(ctx, job) > 0, "sums stopped after recovery");
 
     // Peer replays warm, the evicted rank recaptures its graph.
-    let (captures, replays) = (counts(ctx).3, counts(ctx).4);
+    let (captures, replays) = (ctx.counts().3, ctx.counts().4);
     peer.submit(0..steps).unwrap();
-    assert_eq!((counts(ctx).3, counts(ctx).4), (captures, replays + 1));
+    assert_eq!((ctx.counts().3, ctx.counts().4), (captures, replays + 1));
     tight.submit(0..steps).unwrap();
-    assert_eq!((counts(ctx).3, counts(ctx).4), (captures + 1, replays + 2));
+    assert_eq!(
+        (ctx.counts().3, ctx.counts().4),
+        (captures + 1, replays + 2)
+    );
     drop(peer);
     drop(tight);
 }
@@ -795,20 +794,17 @@ fn ranked_dev_state_snaps() {
         )
         .unwrap();
         rank.held_mut().upload_at(slot, 0, &[0x5Au8; 256]).unwrap();
-        assert!(!rank.has_state_snap(0, 0, 0));
-        assert!(!rank.has_state_snap(0, 0, 4));
-        assert!(rank.copy_state(0, 0, true).unwrap());
-        assert!(rank.copy_state(0, 4, true).unwrap());
-        assert!(rank.copy_state(0, 5, true).unwrap());
-        assert!(rank.has_state_snap(0, 0, 0));
-        assert!(rank.has_state_snap(0, 0, 4));
-        assert!(rank.has_state_snap(0, 0, 5));
-        assert!(!rank.has_state_snap(0, 0, 6));
-        assert!(!rank.has_state_snap(0, 0, u32::MAX));
+        let has = |r: &Rank<CountTransport>, snaps: &[u32]| -> Vec<bool> {
+            snaps.iter().map(|&s| r.has_state_snap(0, 0, s)).collect()
+        };
+        assert_eq!(has(&rank, &[0, 4]), [false; 2]);
+        for snap in [0, 4, 5] {
+            assert!(rank.copy_state(0, snap, true).unwrap());
+        }
+        let after = has(&rank, &[0, 4, 5, 6, u32::MAX]);
+        assert_eq!(after, [true, true, true, false, false]);
         rank.clear_state_snaps(0, &[5]);
-        assert!(rank.has_state_snap(0, 0, 0));
-        assert!(!rank.has_state_snap(0, 0, 4));
-        assert!(rank.has_state_snap(0, 0, 5));
+        assert_eq!(has(&rank, &[0, 4, 5]), [true, false, true]);
         assert!(rank.restore_state(0, 0, 5).unwrap());
         rank.clear_state_snaps(0, &[]);
         assert!(!rank.has_state_snap(0, 0, 5));

@@ -20,6 +20,37 @@ pub(super) fn slot_same(a: Slot, b: Slot) -> bool {
     a.buffer == b.buffer && a.offset == b.offset && a.len == b.len && a.form.name() == b.form.name()
 }
 
+/// Whether `s` holds BF16, or `None` past F32 and BF16.
+fn form_bf16(s: Slot) -> Option<bool> {
+    match s.form.name() {
+        "f32" => Some(false),
+        "bf16" => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether `src` and `out` hold BF16, if their forms match.
+fn io_bf16(src: Slot, out: Slot) -> Option<bool> {
+    form_bf16(src).filter(|&b| form_bf16(out) == Some(b))
+}
+
+/// The `AllReduce` step at `at`, if it reads one slot.
+fn all_reduce_at<'a>(order: &[(usize, Option<usize>, &'a Step)], at: usize) -> Option<&'a Step> {
+    let (_, Some(_), step) = order[at] else {
+        return None;
+    };
+    (step.kernel.name() == AllReduce::NAME && step.reads.len() == 1).then_some(step)
+}
+
+/// Step `i`'s `u32` arguments, if it has one launch.
+fn single_u32s<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
+    runner: &Runner<D>,
+    i: usize,
+) -> Result<Option<Vec<u32>>, Error> {
+    let launches = runner.base.launches(i)?;
+    Ok((launches.len() == 1).then(|| launches[0].args.iter().filter_map(Arg::u32).collect()))
+}
+
 /// Per-position direct-stage output and `AllReduce` source overrides.
 #[derive(Default)]
 pub(super) struct DirectPlan {
@@ -123,7 +154,7 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         }
         return Ok(Some((skip, next_rel)));
     }
-    let addr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    let addr = |s: Slot| runner.slot_ptr(s);
     let from = direct.ar_from(at).unwrap_or_else(|| addr(step.reads[0]));
     if !tessera_run::rank::grid_cross(step, from, addr(step.write), grid)? {
         return Err(tessera_run::rank::Capture::Split(i));
@@ -208,13 +239,9 @@ pub(super) fn plan_direct<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
             at += 1;
             continue;
         }
-        let io_bf16 = match (ar.reads[0].form.name(), ar.write.form.name()) {
-            ("bf16", "bf16") => true,
-            ("f32", "f32") => false,
-            _ => {
-                at += 1;
-                continue;
-            }
+        let Some(io_bf16) = io_bf16(ar.reads[0], ar.write) else {
+            at += 1;
+            continue;
         };
         let Some(ds) = grid.direct_stage(ar.reads[0].bytes(), wire(ar), io_bf16) else {
             at += 1;
@@ -351,24 +378,19 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
     norm_at: usize,
     split_lane0: bool,
 ) -> Result<Option<(usize, AddNorm)>, Error> {
-    let (_, Some(_), step) = order[ar_at] else {
+    let Some(step) = all_reduce_at(order, ar_at) else {
         return Ok(None);
     };
-    if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
-        return Ok(None);
-    }
     let Some(&(next_rel, Some(next_i), next)) = order.get(norm_at) else {
         return Ok(None);
     };
     if !fusable_next(runner, step, next, next_i, split_lane0) {
         return Ok(None);
     }
-    let launches = runner.base.launches(next_i)?;
-    if launches.len() != 1 {
+    let Some(vals) = single_u32s(runner, next_i)? else {
         return Ok(None);
-    }
-    let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
-    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    };
+    let ptr = |s: Slot| runner.slot_ptr(s);
     Ok(check_add_norm(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
 }
 
@@ -401,12 +423,9 @@ pub(super) fn match_narrow_add_norm<D: Device + Launch<Kernel = <D as Device>::K
     order: &[(usize, Option<usize>, &Step)],
     at: usize,
 ) -> Result<Option<(usize, AddNorm)>, Error> {
-    let (_, Some(_), step) = order[at] else {
+    let Some(step) = all_reduce_at(order, at) else {
         return Ok(None);
     };
-    if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
-        return Ok(None);
-    }
     let Some(&(_, Some(nar_i), nar)) = order.get(at + 1) else {
         return Ok(None);
     };
@@ -418,12 +437,10 @@ pub(super) fn match_narrow_add_norm<D: Device + Launch<Kernel = <D as Device>::K
     {
         return Ok(None);
     }
-    let launches = runner.base.launches(next_i)?;
-    if launches.len() != 1 {
+    let Some(vals) = single_u32s(runner, next_i)? else {
         return Ok(None);
-    }
-    let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
-    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    };
+    let ptr = |s: Slot| runner.slot_ptr(s);
     Ok(
         check_narrow_add_norm(&runner.base.plan, step, nar_i, next_i, &vals, ptr)
             .map(|a| (next_rel, a)),
@@ -484,11 +501,8 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         }
         grid.rs_scratch(out_slot.bytes()).map(|tmp| (gr_at, tmp))
     };
-    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
-    let u32s = |idx: usize| -> Result<Option<Vec<u32>>, Error> {
-        let launches = runner.base.launches(idx)?;
-        Ok((launches.len() == 1).then(|| launches[0].args.iter().filter_map(Arg::u32).collect()))
-    };
+    let ptr = |s: Slot| runner.slot_ptr(s);
+    let u32s = |idx: usize| single_u32s(runner, idx);
     let try_map = |skip: usize,
                    ar_val: (Slot, bool),
                    add_i: usize,
@@ -594,16 +608,7 @@ pub(super) fn check_map_norm_with(
         return None;
     }
     let src = step.reads[0];
-    let io_bf16 = match (src.form.name(), step.write.form.name()) {
-        ("f32", "f32") => false,
-        ("bf16", "bf16") => true,
-        _ => return None,
-    };
-    let form_bf16 = |s: Slot| match s.form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    };
+    let io_bf16 = io_bf16(src, step.write)?;
     let resid = if slot_same(add_s.reads[0], ar_out) && !slot_overlaps(add_s.reads[1], ar_out) {
         add_s.reads[1]
     } else if slot_same(add_s.reads[1], ar_out) && !slot_overlaps(add_s.reads[0], ar_out) {
@@ -697,16 +702,7 @@ fn check_add_norm_with(
         return None;
     }
     let src = step.reads[0];
-    let io_bf16 = match (src.form.name(), step.write.form.name()) {
-        ("f32", "f32") => false,
-        ("bf16", "bf16") => true,
-        _ => return None,
-    };
-    let form_bf16 = |s: Slot| match s.form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    };
+    let io_bf16 = io_bf16(src, step.write)?;
     let (resid, resid_bf16, weight) = if need_resid {
         let r = if slot_same(next.reads[0], ar_out) && !slot_overlaps(next.reads[1], ar_out) {
             next.reads[1]
@@ -780,24 +776,19 @@ pub(super) fn match_hc_post<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     order: &[(usize, Option<usize>, &Step)],
     at: usize,
 ) -> Result<Option<(usize, HcPostSum)>, Error> {
-    let (_, Some(_), step) = order[at] else {
+    let Some(step) = all_reduce_at(order, at) else {
         return Ok(None);
     };
-    if step.kernel.name() != AllReduce::NAME || step.reads.len() != 1 {
-        return Ok(None);
-    }
     let Some(&(next_rel, Some(next_i), next)) = order.get(at + 1) else {
         return Ok(None);
     };
     if next.kernel.name() != HC_POST || !fusable_next(runner, step, next, next_i, false) {
         return Ok(None);
     }
-    let launches = runner.base.launches(next_i)?;
-    if launches.len() != 1 {
+    let Some(vals) = single_u32s(runner, next_i)? else {
         return Ok(None);
-    }
-    let vals: Vec<u32> = launches[0].args.iter().filter_map(Arg::u32).collect();
-    let ptr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    };
+    let ptr = |s: Slot| runner.slot_ptr(s);
     Ok(check_hc_post(&runner.base.plan, step, next_i, next, &vals, ptr).map(|a| (next_rel, a)))
 }
 
@@ -813,11 +804,7 @@ pub(super) fn check_hc_post(
         return None;
     }
     let (src, ar_out) = (step.reads[0], step.write);
-    let io_bf16 = match (src.form.name(), ar_out.form.name()) {
-        ("f32", "f32") => false,
-        ("bf16", "bf16") => true,
-        _ => return None,
-    };
+    let io_bf16 = io_bf16(src, ar_out)?;
     let io_name = if io_bf16 { "bf16" } else { "f32" };
     // `intel_hc_post` launches `(hyper, y, inj)`.
 
@@ -828,16 +815,7 @@ pub(super) fn check_hc_post(
         return None;
     }
     let out = next.write;
-    let bf = |name: &str| match name {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    };
-    let (hyper_b, inj_b, out_b) = (
-        bf(hyper.form.name())?,
-        bf(inj.form.name())?,
-        bf(out.form.name())?,
-    );
+    let (hyper_b, inj_b, out_b) = (form_bf16(hyper)?, form_bf16(inj)?, form_bf16(out)?);
     let flags = u8::from(hyper_b)
         | (u8::from(io_bf16) << 1)
         | (u8::from(inj_b) << 2)

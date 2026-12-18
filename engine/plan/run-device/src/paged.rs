@@ -25,6 +25,16 @@ pub(crate) fn bound(what: &str, off: usize, len: usize, alloc: usize) {
     );
 }
 
+/// Sum of `plan`'s buffer sizes.
+fn planned(plan: &Plan) -> u64 {
+    plan.buffers.iter().map(|&b| b as u64).sum()
+}
+
+/// Each spec's expert count and stride.
+fn spec_sizes(layout: &Layout) -> Vec<(usize, usize)> {
+    layout.specs.iter().map(|s| (s.experts, s.stride)).collect()
+}
+
 const PAGED_FLAG: u32 = 0x8000_0000;
 const RESERVE: u64 = 512 << 20;
 
@@ -38,6 +48,18 @@ struct Entry<D: Device> {
     hits_ptr: u64,
     desc_ptr: u64,
     slot_of: Vec<Option<usize>>,
+}
+
+impl<D: Device> Entry<D> {
+    /// Device address of expert `m`'s pinned host copy.
+    fn host_at(&self, m: usize) -> u64 {
+        self.host_buf.device_ptr() + (m * self.spec.stride) as u64
+    }
+
+    /// Device address of VRAM `slot` in a pool at `pool_base`.
+    fn pool_at(&self, pool_base: u64, slot: usize) -> u64 {
+        pool_base + (self.vram_offset + slot * self.spec.stride) as u64
+    }
 }
 
 /// Hot VRAM expert cache backed by pinned host memory.
@@ -71,11 +93,9 @@ impl<D: Device> Pager<D> {
         streams: bool,
         forecast: Box<dyn Forecast>,
     ) -> Result<Option<Self>, Error> {
-        let min_plan = held.split_var_weights(plan, false);
-        let planned_min: u64 = min_plan.buffers.iter().map(|b| *b as u64).sum();
-        let planned_worst: u64 = plan.buffers.iter().map(|b| *b as u64).sum();
-        let planned = if streams { planned_worst } else { planned_min };
-        if planned <= budget {
+        let planned_min = planned(&held.split_var_weights(plan, false));
+        let planned_worst = planned(plan);
+        if (if streams { planned_worst } else { planned_min }) <= budget {
             return Ok(None);
         }
         let Some(layout) = Layout::build(plan) else {
@@ -85,19 +105,9 @@ impl<D: Device> Pager<D> {
             return Ok(None);
         }
         let rewritten = layout.rewrite(plan);
-        let non_paged_worst: u64 = rewritten.buffers.iter().map(|b| *b as u64).sum();
-        let non_paged_est: u64 = held
-            .split_var_weights(&rewritten, true)
-            .buffers
-            .iter()
-            .map(|b| *b as u64)
-            .sum();
-        let non_paged_min: u64 = held
-            .split_var_weights(&rewritten, false)
-            .buffers
-            .iter()
-            .map(|b| *b as u64)
-            .sum();
+        let non_paged_worst = planned(&rewritten);
+        let non_paged_est = planned(&held.split_var_weights(&rewritten, true));
+        let non_paged_min = planned(&held.split_var_weights(&rewritten, false));
         let reserve = RESERVE.min(budget / 8);
         let non_paged = [non_paged_worst, non_paged_est, non_paged_min]
             .into_iter()
@@ -123,7 +133,7 @@ impl<D: Device> Pager<D> {
         // Ring and slot counts depend on each other.
         let widest = layout.specs.iter().map(|s| s.stride).max().unwrap_or(0);
         let (mut ring, mut ring_bytes) = (Ring::default(), 0usize);
-        let sizes: Vec<_> = layout.specs.iter().map(|s| (s.experts, s.stride)).collect();
+        let sizes = spec_sizes(&layout);
         let (mut counts, mut pool_used) = shares(&sizes, avail);
         while forecast.parts() > 0 {
             let cold = |(s, h): (&Spec, &usize)| s.experts - h;
@@ -379,11 +389,10 @@ impl<D: Device> Pager<D> {
         desc[8..12].copy_from_slice(&side.to_le_bytes());
         desc[HEAD..TABLE].copy_from_slice(&entry.hits_ptr.to_le_bytes());
         let pool_base = self.vram_pool.as_ref().map_or(0, DeviceBuffer::device_ptr);
-        let host_base = entry.host_buf.device_ptr();
         for m in 0..entry.spec.experts {
             let eptr = match entry.slot_of[m] {
-                Some(s) => pool_base + (entry.vram_offset + s * entry.spec.stride) as u64,
-                None => host_base + (m * entry.spec.stride) as u64,
+                Some(s) => entry.pool_at(pool_base, s),
+                None => entry.host_at(m),
             };
             let delta = eptr.wrapping_sub(desc_ptr);
             let at = TABLE + m * 8;
@@ -405,11 +414,9 @@ impl<D: Device> Pager<D> {
             if entry.desc_ptr == 0 {
                 continue;
             }
-            let stride = entry.spec.stride;
             let mut deltas = Vec::with_capacity(entry.spec.experts * 8);
             for m in 0..entry.spec.experts {
-                let at = entry.host_buf.device_ptr() + (m * stride) as u64;
-                deltas.extend(at.wrapping_sub(entry.desc_ptr).to_le_bytes());
+                deltas.extend(entry.host_at(m).wrapping_sub(entry.desc_ptr).to_le_bytes());
             }
             ctx.upload(entry.desc_ptr + TABLE as u64, &deltas)?;
         }
@@ -437,13 +444,7 @@ impl<D: Device> Pager<D> {
         let fixed = self.vram_bytes - held as u64;
         let reserve = RESERVE.min(budget / 8);
         let avail = budget.saturating_sub(need + fixed + reserve) as usize;
-        let sizes: Vec<_> = self
-            .layout
-            .specs
-            .iter()
-            .map(|s| (s.experts, s.stride))
-            .collect();
-        let (counts, used) = shares(&sizes, avail);
+        let (counts, used) = shares(&spec_sizes(&self.layout), avail);
         if used >= held {
             return Ok(());
         }
@@ -494,11 +495,11 @@ impl<D: Device> Pager<D> {
                             stride,
                             used,
                         );
-                        let at = base + (entry.vram_offset + slot * stride) as u64;
+                        let at = entry.pool_at(base, *slot);
                         spans.push((at, &host[m * stride..][..stride]));
                         at
                     }
-                    None => entry.host_buf.device_ptr() + (m * stride) as u64,
+                    None => entry.host_at(m),
                 };
                 deltas.extend(at.wrapping_sub(entry.desc_ptr).to_le_bytes());
             }
@@ -542,8 +543,9 @@ impl<D: Device> Pager<D> {
         let mut moved = Vec::with_capacity(landed.len());
         for moving in landed {
             let entry = &mut self.entries[moving.weight];
-            let vram_at = pool_base + (entry.vram_offset + moving.slot * entry.spec.stride) as u64;
-            let hot_delta = vram_at.wrapping_sub(entry.desc_ptr);
+            let hot_delta = entry
+                .pool_at(pool_base, moving.slot)
+                .wrapping_sub(entry.desc_ptr);
             bound(
                 "land delta",
                 TABLE + moving.cold * 8,
@@ -625,15 +627,14 @@ impl<D: Device> Pager<D> {
                 pool_bytes,
             );
             let desc_ptr = entry.desc_ptr;
-            let host_base = entry.host_buf.device_ptr();
             // Point evicted expert back to its pinned host copy.
-            let cold_delta = (host_base + (hot * stride) as u64).wrapping_sub(desc_ptr);
+            let cold_delta = entry.host_at(hot).wrapping_sub(desc_ptr);
             let queued = ctx.upload(
                 desc_ptr + (TABLE + hot * 8) as u64,
                 &cold_delta.to_le_bytes(),
             );
             // Copy promoted expert from pinned host into VRAM slot.
-            let vram_at = pool_base + (entry.vram_offset + slot * stride) as u64;
+            let vram_at = entry.pool_at(pool_base, slot);
             let host_mem = entry
                 .host_buf
                 .mapped()

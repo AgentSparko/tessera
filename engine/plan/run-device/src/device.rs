@@ -2,7 +2,6 @@
 
 use crate::cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph};
 use crate::lanes::LaneSync;
-use crate::marks;
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -19,6 +18,7 @@ use tessera_graph::DimName;
 use tessera_lower::{Arg, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_profile::Marks;
+use tessera_profile::marks;
 use tessera_run::grid::{self, Grid};
 use tessera_run::kernels::{self, Kernels};
 use tessera_run::overrides::{self, Overrides};
@@ -136,7 +136,7 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-fn device_buf<D: Device>(buf: &Buffer) -> &DeviceBuffer<D> {
+pub(crate) fn device_buf<D: Device>(buf: &Buffer) -> &DeviceBuffer<D> {
     buf.backing()
         .as_any()
         .downcast_ref::<DeviceBuffer<D>>()
@@ -228,6 +228,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     fn buffer(&self, slot: Slot) -> &DeviceBuffer<D> {
         device_buf::<D>(self.base.held.get(slot))
+    }
+
+    /// Device address of the first element of `slot`.
+    fn slot_ptr(&self, slot: Slot) -> u64 {
+        self.buffer(slot).device_ptr() + slot.at(0) as u64
     }
 
     fn bound_ptrs(&self) -> Vec<u64> {
@@ -517,10 +522,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let evicted = store_graph(&mut self.graphs, key.clone(), range, &self.ptrs, graph);
             if !evicted.is_empty() {
                 self.evicted.extend(evicted);
-                if let Err(e) = self.finish_evicted() {
-                    self.dirty = true;
-                    return Err(e);
-                }
+                self.finish_evicted_or_dirty()?;
             }
             // Drop launch descriptors after capturing the full plan.
             if steps == (0..self.base.plan.steps.len()) {
@@ -789,7 +791,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn address(&self, slot: Slot) -> Option<u64> {
         Runner::check_ready(self).ok()?;
-        Some(self.buffer(slot).device_ptr() + slot.at(0) as u64)
+        Some(self.slot_ptr(slot))
     }
 
     fn copy_from(

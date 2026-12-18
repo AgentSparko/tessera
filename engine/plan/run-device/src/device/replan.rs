@@ -3,7 +3,6 @@
 use super::Runner;
 use super::tally::Tally;
 use crate::cache::Prepared;
-use crate::marks;
 use crate::paged;
 use crate::tap_stage::is_alloc_oom;
 use std::borrow::Cow;
@@ -15,6 +14,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_sourc
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
+use tessera_profile::marks;
 use tessera_run::Error;
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
@@ -30,7 +30,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     ) -> Result<(), Error> {
         self.check_ready()?;
         self.base.held.mark_weights_loaded();
-        let desc_ptr = self.buffer(slot).device_ptr() + slot.at(0) as u64;
+        let desc_ptr = self.slot_ptr(slot);
         if let Some(pager) = &mut self.pager
             && pager.upload(self.ctx, weight, slot, desc_ptr, bytes, &mut self.base.held)?
         {
@@ -171,11 +171,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.retired.extend(old);
         self.ptrs = self.bound_ptrs();
-        if let Err(e) = self.finish_evicted() {
-            self.dirty = true;
-            return Err(e);
-        }
-        Ok(())
+        self.finish_evicted_or_dirty()
     }
 
     /// Moves the active plan's tables into the plan cache.

@@ -3,12 +3,12 @@
 use super::Runner;
 use super::fuse_ar::{DirectPlan, match_add_norm_pair, slot_overlaps, slot_same};
 use crate::lanes::LaneSync;
-use crate::marks::{self, Stamps};
 use std::collections::HashMap;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Slot, Step};
+use tessera_profile::marks::{self, Stamps};
 use tessera_run::rank::{Capture, Sum, wire};
 use tessera_run::{Error, SplitSum};
 use tessera_steps::hazard::COMM_LANE;
@@ -73,7 +73,7 @@ pub(super) fn plan_split<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
                 continue;
             }
         };
-        let addr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+        let addr = |s: Slot| runner.slot_ptr(s);
         let (from_p, to_p) = (addr(ar.reads[0]), addr(ar.write));
         let bytes = ar.write.bytes() as u64;
         if (from_p < to_p && to_p - from_p < bytes)
@@ -128,7 +128,7 @@ fn split_op<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     let (_, Some(ar_i), ar) = order[send_at] else {
         unreachable!("split send position always names an AllReduce step");
     };
-    let addr = |s: Slot| runner.buffer(s).device_ptr() + s.at(0) as u64;
+    let addr = |s: Slot| runner.slot_ptr(s);
     let from = direct.ar_from(send_at).unwrap_or_else(|| addr(ar.reads[0]));
     let op = SplitSum {
         from,

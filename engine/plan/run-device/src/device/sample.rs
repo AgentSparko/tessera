@@ -74,8 +74,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let tiles = (per_row - base) / 2;
         Ok(Some(ScreenedHead {
-            w_bf16_ptr: self.buffer(w_slot).device_ptr() + w_slot.at(0) as u64,
-            ab_ptr: self.buffer(slot).device_ptr() + slot.at(0) as u64,
+            w_bf16_ptr: self.slot_ptr(w_slot),
+            ab_ptr: self.slot_ptr(slot),
             plan_rows,
             vocab,
             k,
@@ -98,10 +98,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.can_sample_rows() || slot.form.narrow() {
             return Ok(None);
         }
-        Ok(Some((
-            self.buffer(slot).device_ptr() + slot.at(0) as u64,
-            bf16,
-        )))
+        Ok(Some((self.slot_ptr(slot), bf16)))
     }
 
     /// One draw per row, or `None` for the host.
@@ -336,17 +333,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             params.extend([r.draft.to_ne_bytes(), r.row.to_ne_bytes()].concat());
         }
         let raw = self.run(ctx, true, logits, &params, size_of::<Drawn>())?;
-        let at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().expect("8 bytes"));
-        let drawn = raw.chunks(size_of::<Drawn>());
-        Ok(drawn
-            .map(|c| {
-                Drawn::new(
-                    u32::from_le_bytes([c[16], c[17], c[18], c[19]]),
-                    at(c, 0),
-                    at(c, 8),
-                )
-            })
-            .collect())
+        Ok(unpack_drawn(&raw))
     }
 
     /// Draws one token per row from device logits.
@@ -393,15 +380,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let mut params = Vec::with_capacity(rows.len() * PARAM);
-        rows.iter().for_each(|r| Param::of(r).put(&mut params));
-        let raw = self.run(ctx, false, logits, &params, 4)?;
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect())
+        let params = row_params(rows);
+        Ok(words(&self.run(ctx, false, logits, &params, 4)?))
     }
 
     /// Queues `sample_f32` or `sample_bf16` into `dst_ptr` using parameter slot `param_slot`.
@@ -418,8 +398,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         }
         let idx = entry_idx(false, bf16);
         self.ensure_kernel(idx)?;
-        let mut params = Vec::with_capacity(rows.len() * PARAM);
-        rows.iter().for_each(|r| Param::of(r).put(&mut params));
+        let params = row_params(rows);
         let pbytes = params.len();
         let total = total_slots.max(slot_idx + 1);
         let need = total * pbytes;
@@ -435,12 +414,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             pbuf.upload(off, &params)
                 .map_err(|_| GpuError::Gpu("sampler params upload failed"))?;
         }
-        let vocab_u32 = u32::try_from(vocab).expect("vocab fits in u32");
-        let mut args = KernelArgs::new();
-        args.device_ptr(logits_ptr)
-            .device_ptr(pbuf.device_ptr() + off as u64)
-            .device_ptr(dst_ptr)
-            .bytes(&vocab_u32.to_ne_bytes());
+        let mut args = sample_args(logits_ptr, pbuf.device_ptr() + off as u64, dst_ptr, vocab);
         let kernel = self.kernels[idx].as_ref().expect("compiled above");
         launch_grid(ctx, kernel, rows.len(), 1, THREADS, 0, &mut args)
     }
@@ -466,26 +440,69 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         }
         let pbuf = self.params.as_mut().expect("allocated above");
         let obuf = self.out.as_ref().expect("allocated above");
-        if let Some(mapped) = pbuf.mapped_mut() {
-            mapped[..pbytes].copy_from_slice(pslice);
-        } else {
-            pbuf.write_bytes(pslice)?;
-        }
-        let vocab_u32 = u32::try_from(vocab).expect("vocab fits in u32");
-        let mut args = KernelArgs::new();
-        args.device_ptr(logits_ptr)
-            .device_ptr(pbuf.device_ptr())
-            .device_ptr(obuf.device_ptr())
-            .bytes(&vocab_u32.to_ne_bytes());
+        write_io(pbuf, pslice)?;
+        let mut args = sample_args(logits_ptr, pbuf.device_ptr(), obuf.device_ptr(), vocab);
         let kernel = self.kernels[idx].as_ref().expect("compiled above");
         launch_grid(ctx, kernel, rows, 1, THREADS, 0, &mut args)?;
         ctx.finish()?;
-        let mut raw = vec![0u8; obytes];
-        if let Some(mapped) = obuf.mapped() {
-            raw.copy_from_slice(&mapped[..obytes]);
-        } else {
-            obuf.read_bytes(&mut raw)?;
-        }
-        Ok(raw)
+        read_io(obuf, obytes)
     }
+}
+
+fn row_params(rows: &[SampleRow]) -> Vec<u8> {
+    let mut params = Vec::with_capacity(rows.len() * PARAM);
+    rows.iter().for_each(|r| Param::of(r).put(&mut params));
+    params
+}
+
+/// Arguments of the `sample_*` and `verify_*` kernels.
+fn sample_args(logits: u64, params: u64, out: u64, vocab: usize) -> KernelArgs {
+    let vocab_u32 = u32::try_from(vocab).expect("vocab fits in u32");
+    let mut args = KernelArgs::new();
+    args.device_ptr(logits)
+        .device_ptr(params)
+        .device_ptr(out)
+        .bytes(&vocab_u32.to_ne_bytes());
+    args
+}
+
+/// Each little-endian `u32` of `raw`.
+fn words(raw: &[u8]) -> Vec<u32> {
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect()
+}
+
+fn unpack_drawn(raw: &[u8]) -> Vec<Drawn> {
+    let at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().expect("8 bytes"));
+    raw.chunks(size_of::<Drawn>())
+        .map(|c| {
+            Drawn::new(
+                u32::from_le_bytes([c[16], c[17], c[18], c[19]]),
+                at(c, 0),
+                at(c, 8),
+            )
+        })
+        .collect()
+}
+
+fn write_io<D: Device>(buf: &mut DeviceBuffer<D>, bytes: &[u8]) -> Result<(), GpuError> {
+    if let Some(m) = buf.mapped_mut() {
+        m[..bytes.len()].copy_from_slice(bytes);
+    } else {
+        buf.write_bytes(bytes)?;
+    }
+    Ok(())
+}
+
+fn read_io<D: Device>(buf: &DeviceBuffer<D>, len: usize) -> Result<Vec<u8>, GpuError> {
+    let mut raw = vec![0u8; len];
+    if let Some(m) = buf.mapped() {
+        raw.copy_from_slice(&m[..len]);
+    } else {
+        buf.read_bytes(&mut raw)?;
+    }
+    Ok(raw)
 }

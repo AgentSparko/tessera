@@ -1,11 +1,11 @@
 //! Times between `TS_MARK()` lines and graphed step boundaries.
 
+use crate::{Marks, Profile, Region};
 use std::ops::Range;
+use tessera_gpukit::Error;
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_lower::{Plan, Step};
-use tessera_profile::{Marks, Profile, Region};
-use tessera_run::Error;
 
 /// Put before kernel text to record its marks.
 pub const ON: &str = include_str!("marks.cuh");
@@ -20,15 +20,15 @@ const STAMP_KERNEL: &str = concat!(
      tessera_stamp_step(starts, accum, slot, mode); }\n",
 );
 
-pub(crate) const BEGIN: u32 = 0;
-pub(crate) const STEP: u32 = 1;
-pub(crate) const END: u32 = 2;
-pub(crate) const LANE_BEGIN: u32 = 3;
-pub(crate) const LANE_END: u32 = 4;
-pub(crate) const LAST_STEP: u32 = 5;
+pub const BEGIN: u32 = 0;
+pub const STEP: u32 = 1;
+pub const END: u32 = 2;
+pub const LANE_BEGIN: u32 = 3;
+pub const LANE_END: u32 = 4;
+pub const LAST_STEP: u32 = 5;
 
 /// Stamped steps of `range`: accumulator slot, step number, step.
-pub(crate) fn slots(plan: &Plan, range: Range<usize>) -> Vec<(usize, Option<usize>, &Step)> {
+pub fn slots(plan: &Plan, range: Range<usize>) -> Vec<(usize, Option<usize>, &Step)> {
     let (start, len) = (range.start, range.len());
     let mut copies = 0;
     let mut out = Vec::with_capacity(len);
@@ -47,7 +47,7 @@ pub(crate) fn slots(plan: &Plan, range: Range<usize>) -> Vec<(usize, Option<usiz
 }
 
 /// In-graph device clock accumulators for profiled graph replays.
-pub(crate) struct Stamps<D: Device> {
+pub struct Stamps<D: Device> {
     kernel: D::Kernel,
     buf: DeviceBuffer<D>,
     cap: usize,
@@ -56,7 +56,7 @@ pub(crate) struct Stamps<D: Device> {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
-    pub(crate) fn open(ctx: &D, steps: usize) -> Result<Self, Error> {
+    pub fn open(ctx: &D, steps: usize) -> Result<Self, Error> {
         let cap = steps.max(64);
         let kernel = ctx.compile(STAMP_KERNEL, STAMP_ENTRY)?;
         let buf = DeviceBuffer::alloc(ctx, (2 * cap + 2) * 8)?;
@@ -70,12 +70,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
         })
     }
 
-    pub(crate) fn needs_grow(&self, steps: usize) -> bool {
+    pub fn needs_grow(&self, steps: usize) -> bool {
         steps > self.cap
     }
 
     /// Grows the stamp buffer for `steps`. Caller must pause grids.
-    pub(crate) fn grow(&mut self, ctx: &D, steps: usize) -> Result<(), Error> {
+    pub fn grow(&mut self, ctx: &D, steps: usize) -> Result<(), Error> {
         if steps <= self.cap {
             return Ok(());
         }
@@ -90,7 +90,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
     }
 
     /// Enqueues one 1-thread clock stamp node into the active stream.
-    pub(crate) fn emit(&self, ctx: &D, slot: usize, mode: u32) -> Result<(), Error> {
+    pub fn emit(&self, ctx: &D, slot: usize, mode: u32) -> Result<(), Error> {
         let starts = self.buf.device_ptr();
         let accum = starts + ((self.cap + 1) * 8) as u64;
         let mut args = KernelArgs::new();
@@ -99,27 +99,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
             .u32(slot as u32)
             .u32(mode);
         ctx.programmatic(false);
-        Ok(ctx.launch(&self.kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)?)
+        ctx.launch(&self.kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)
     }
 
-    pub(crate) fn differs(&self, plan_id: u64, start: usize, end: usize) -> bool {
+    pub fn differs(&self, plan_id: u64, start: usize, end: usize) -> bool {
         self.active
             .is_some_and(|(id, s, e, _)| (id, s, e) != (plan_id, start, end))
     }
 
-    pub(crate) fn record(&mut self, plan_id: u64, start: usize, end: usize) {
+    pub fn record(&mut self, plan_id: u64, start: usize, end: usize) {
         match &mut self.active {
             Some((id, s, e, n)) if (*id, *s, *e) == (plan_id, start, end) => *n += 1,
             slot => *slot = Some((plan_id, start, end, 1)),
         }
     }
 
-    pub(crate) fn discard(&mut self) {
+    pub fn discard(&mut self) {
         self.active = None;
     }
 
     /// Reads accumulated GPU ticks into `profile` without zeroing device memory.
-    pub(crate) fn flush(
+    pub fn flush(
         &mut self,
         ctx: &D,
         plan: &Plan,
@@ -165,7 +165,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Stamps<D> {
 }
 
 /// Merges mark regions from multiple launches into one summary.
-pub(crate) fn merge(taken: impl IntoIterator<Item = Marks>) -> Marks {
+pub fn merge(taken: impl IntoIterator<Item = Marks>) -> Marks {
     let mut merged = Marks::default();
     for found in taken {
         merged.lost += found.lost;
@@ -184,7 +184,7 @@ pub(crate) fn merge(taken: impl IntoIterator<Item = Marks>) -> Marks {
 }
 
 /// Compiles and binds a marked kernel to `ledger`, when supported.
-pub(crate) fn prepare_marked<D: Device>(
+pub fn prepare_marked<D: Device>(
     ctx: &D,
     marked: &mut std::collections::HashMap<String, Option<D::Kernel>>,
     ledger: &mut Option<DeviceBuffer<D>>,
@@ -224,13 +224,13 @@ pub(crate) fn prepare_marked<D: Device>(
 }
 
 /// Runs `step`'s marked kernel and gathers `TS_MARK()` samples.
-pub(crate) fn step_marks<D: Device>(
+pub fn step_marks<D: Device, E: From<Error>>(
     ctx: &D,
     marked: &mut std::collections::HashMap<String, Option<D::Kernel>>,
     ledger: &mut Option<DeviceBuffer<D>>,
     (entry, text, flags): (&str, &str, &[&str]),
-    mut run: impl FnMut(&D::Kernel) -> Result<(), Error>,
-) -> Result<Option<Marks>, Error> {
+    mut run: impl FnMut(&D::Kernel) -> Result<(), E>,
+) -> Result<Option<Marks>, E> {
     if !text.contains("TS_MARK") {
         return Ok(Some(Marks::default()));
     }
@@ -289,11 +289,7 @@ pub fn read(counts: &[u32], records: &[u64], ticks: f64, marks: &mut Marks) {
 }
 
 /// Downloads counts and records from `ledger` into `found`.
-pub fn collect<D: Device>(
-    ctx: &D,
-    ledger: u64,
-    found: &mut Marks,
-) -> Result<(), tessera_gpukit::Error> {
+pub fn collect<D: Device>(ctx: &D, ledger: u64, found: &mut Marks) -> Result<(), Error> {
     let mut bytes = vec![0u8; COUNTS];
     ctx.download(ledger, &mut bytes)?;
     let counts: Vec<u32> = bytes

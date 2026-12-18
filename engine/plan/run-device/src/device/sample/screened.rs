@@ -1,11 +1,10 @@
 //! Exact screened device sampling and verify over split INT4 bounds.
 
-use super::{DeviceSampler, Param};
+use super::{DeviceSampler, Param, read_io, unpack_drawn, words, write_io};
 use tessera_gpukit::Error;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
-use tessera_mem::Backing;
 use tessera_run::{Drawn, NO_DRAFT, SampleRow, VerifyRow};
 
 const SOURCE: &str = include_str!("screened.cu");
@@ -78,28 +77,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Screened<D> {
         let cbytes = (n_req * cap * 4).max(4);
         let need_cand = self.cand_id.as_ref().is_none_or(|b| b.size() < cbytes)
             || self.cand_val.as_ref().is_none_or(|b| b.size() < cbytes);
-        let new_id = if need_cand {
-            Some(DeviceBuffer::alloc(ctx, cbytes)?)
-        } else {
-            None
-        };
-        let new_val = if need_cand {
-            Some(DeviceBuffer::alloc(ctx, cbytes)?)
-        } else {
-            None
-        };
+        let alloc = |want: bool, bytes| want.then(|| DeviceBuffer::alloc(ctx, bytes)).transpose();
+        let new_id = alloc(need_cand, cbytes)?;
+        let new_val = alloc(need_cand, cbytes)?;
         let tbytes = (n_req * tiles * 8).max(8);
-        let new_tiles = if self.tile_pairs.as_ref().is_none_or(|b| b.size() < tbytes) {
-            Some(DeviceBuffer::alloc(ctx, tbytes)?)
-        } else {
-            None
-        };
+        let small_tiles = self.tile_pairs.as_ref().is_none_or(|b| b.size() < tbytes);
+        let new_tiles = alloc(small_tiles, tbytes)?;
         let fbytes = (vocab * 4).max(4);
-        let new_fb = if with_fb && self.fb_logits.as_ref().is_none_or(|b| b.size() < fbytes) {
-            Some(DeviceBuffer::alloc(ctx, fbytes)?)
-        } else {
-            None
-        };
+        let small_fb = self.fb_logits.as_ref().is_none_or(|b| b.size() < fbytes);
+        let new_fb = alloc(with_fb && small_fb, fbytes)?;
         if let (Some(id), Some(val)) = (new_id, new_val) {
             self.cand_id = Some(id);
             self.cand_val = Some(val);
@@ -131,38 +117,6 @@ fn pack_params(rows: &[VerifyRow]) -> Vec<u8> {
         out.extend(0u32.to_ne_bytes());
     }
     out
-}
-
-fn unpack_drawn(raw: &[u8]) -> Vec<Drawn> {
-    let at = |c: &[u8], i: usize| u64::from_le_bytes(c[i..i + 8].try_into().expect("8 bytes"));
-    raw.chunks(size_of::<Drawn>())
-        .map(|c| {
-            Drawn::new(
-                u32::from_le_bytes([c[16], c[17], c[18], c[19]]),
-                at(c, 0),
-                at(c, 8),
-            )
-        })
-        .collect()
-}
-
-fn write_io<D: Device>(buf: &mut DeviceBuffer<D>, bytes: &[u8]) -> Result<(), Error> {
-    if let Some(m) = buf.mapped_mut() {
-        m[..bytes.len()].copy_from_slice(bytes);
-    } else {
-        buf.write_bytes(bytes)?;
-    }
-    Ok(())
-}
-
-fn read_io<D: Device>(buf: &DeviceBuffer<D>, len: usize) -> Result<Vec<u8>, Error> {
-    let mut raw = vec![0u8; len];
-    if let Some(m) = buf.mapped() {
-        raw.copy_from_slice(&m[..len]);
-    } else {
-        buf.read_bytes(&mut raw)?;
-    }
-    Ok(raw)
 }
 
 fn check_head(head: ScreenedHead, rows: &[VerifyRow]) -> Result<(), Error> {
@@ -208,24 +162,33 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         match slot {
             Some(None) => Err(Error::Gpu("screened slot cannot fall back to host logits")),
             Some(Some(sampler)) => {
-                if let Some(s) = sampler.screened.as_mut() {
-                    s.reserve(ctx, n_req, vocab, tiles, with_fb)?;
-                } else {
-                    let mut s = Screened::open(ctx)?;
-                    s.reserve(ctx, n_req, vocab, tiles, with_fb)?;
-                    sampler.screened = Some(s);
-                }
+                sampler.reserve_screened(ctx, n_req, vocab, tiles, with_fb)?;
                 Ok(sampler)
             }
             None => {
                 let mut sampler = Self::open()?;
-                let mut s = Screened::open(ctx)?;
-                s.reserve(ctx, n_req, vocab, tiles, with_fb)?;
-                sampler.screened = Some(s);
-                *slot = Some(Some(sampler));
-                Ok(slot.as_mut().expect("set").as_mut().expect("set"))
+                sampler.reserve_screened(ctx, n_req, vocab, tiles, with_fb)?;
+                Ok(slot.insert(Some(sampler)).as_mut().expect("set"))
             }
         }
+    }
+
+    /// Opens the screened kernels if needed, then reserves scratch.
+    fn reserve_screened(
+        &mut self,
+        ctx: &D,
+        n_req: usize,
+        vocab: usize,
+        tiles: usize,
+        with_fb: bool,
+    ) -> Result<(), Error> {
+        if let Some(s) = self.screened.as_mut() {
+            return s.reserve(ctx, n_req, vocab, tiles, with_fb);
+        }
+        let mut s = Screened::open(ctx)?;
+        s.reserve(ctx, n_req, vocab, tiles, with_fb)?;
+        self.screened = Some(s);
+        Ok(())
     }
 
     /// Eagerly opens kernels and reserves scratch for `(rows, vocab)`.
@@ -253,21 +216,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
             .enumerate()
             .map(|(i, &s)| VerifyRow::new(s, NO_DRAFT, i as u32))
             .collect();
-        check_head(head, &vrows)?;
-        if rows.iter().any(|r| !r.temp.is_finite()) {
-            return Err(Error::Gpu("screened slot cannot fall back to host logits"));
-        }
-        let sampler = Self::open_screened(slot, ctx, vrows.len(), head.vocab, false)?;
-        let mut out = Vec::with_capacity(vrows.len());
-        for chunk in vrows.chunks(MAX_REQ) {
-            out.extend(
-                sampler
-                    .run_screened(ctx, head, chunk)?
-                    .into_iter()
-                    .map(|d| d.id),
-            );
-        }
-        Ok(Some(out))
+        let drawn = Self::verify_screened_in(slot, ctx, head, &vrows)?;
+        Ok(drawn.map(|d| d.into_iter().map(|d| d.id).collect()))
     }
 
     /// Verifies rows from a screened head, returning exact `Drawn`.
@@ -301,11 +251,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         check_head(head, rows)?;
         let n_req = rows.len();
         let scr_tiles = head.vocab.div_ceil(TILE);
-        if self.screened.is_none() {
-            let mut s = Screened::open(ctx)?;
-            s.reserve(ctx, n_req, head.vocab, scr_tiles, false)?;
-            self.screened = Some(s);
-        }
+        self.reserve_screened(ctx, n_req, head.vocab, scr_tiles, false)?;
         let pslice = pack_params(rows);
         let (plan_rows, vocab, k) = (head.plan_rows as u32, head.vocab as u32, head.k as u32);
         let (tiles_u32, scr_tiles_u32, n_req_u32) =
@@ -313,7 +259,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
 
         let (overflow_raw, out_raw) = {
             let s = self.screened.as_mut().expect("opened above");
-            s.reserve(ctx, n_req, head.vocab, scr_tiles, false)?;
             write_io(&mut s.params, &pslice)?;
             let cand_id = s.cand_id.as_ref().expect("allocated").device_ptr();
             let cand_val = s.cand_val.as_ref().expect("allocated").device_ptr();
@@ -371,12 +316,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> DeviceSampler<D> {
         };
 
         let mut results = unpack_drawn(&out_raw);
-        let ov_flags: Vec<u32> = overflow_raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| u32::from_le_bytes(c))
-            .collect();
+        let ov_flags = words(&overflow_raw);
 
         for (q, &ov) in ov_flags.iter().enumerate() {
             if ov == 0 {

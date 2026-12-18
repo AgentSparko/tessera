@@ -2,7 +2,6 @@
 
 use super::{Runner, device_buf, fire_shape};
 use crate::cache::Lru;
-use crate::marks;
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -13,11 +12,17 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Step;
 use tessera_profile::Marks;
+use tessera_profile::marks;
 use tessera_run::Error;
 use tessera_run::kernels;
 use tessera_run::overrides::{self, Pending, Ready};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
+
+/// Compile flags of a launch override, if any.
+fn launch_flags(over: Option<&overrides::LaunchOverride>) -> Vec<&str> {
+    over.map_or_else(Vec::new, overrides::LaunchOverride::flags)
+}
 
 struct PreparedMarks<K> {
     steps: HashMap<usize, (String, K)>,
@@ -144,9 +149,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 continue;
             }
             let (entry, text, over) = self.step_source(i);
-            let flags = over
-                .as_ref()
-                .map_or_else(Vec::new, overrides::LaunchOverride::flags);
+            let flags = launch_flags(over.as_ref());
             let prepared = marks::prepare_marked(
                 self.ctx,
                 &mut self.marked,
@@ -370,12 +373,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let Some(stamps) = &mut self.stamps else {
             return Ok(());
         };
-        stamps.flush(
-            self.ctx,
-            &self.base.plan,
-            &self.attrs,
-            self.base.profile.as_mut(),
-        )
+        let profile = self.base.profile.as_mut();
+        Ok(stamps.flush(self.ctx, &self.base.plan, &self.attrs, profile)?)
     }
 
     pub(super) fn note_cold(&mut self, phase: &str, since: Instant, detail: impl fmt::Display) {
@@ -470,6 +469,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             tessera_gpukit::heap::trim_heap();
         }
         Ok(())
+    }
+
+    /// Like `finish_evicted`, marking the runner dirty on error.
+    pub(super) fn finish_evicted_or_dirty(&mut self) -> Result<(), Error> {
+        let done = self.finish_evicted();
+        self.dirty |= done.is_err();
+        done
+    }
+
+    /// Moves every cached graph into `evicted`.
+    fn evict_all(&mut self) {
+        for set in self.graphs.drain_if(|_| true) {
+            self.evicted.extend(set.ranges.into_values());
+        }
     }
 
     /// Host headroom above the pressure floor for cache-budget scaling.
@@ -584,9 +597,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             g.pause()?;
         }
         if clear_all {
-            for set in self.graphs.drain_if(|_| true) {
-                self.evicted.extend(set.ranges.into_values());
-            }
+            self.evict_all();
         } else if !self.retired.is_empty() {
             let dead: HashSet<u64> = self
                 .retired
@@ -649,14 +660,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.graphs.is_empty() && self.evicted.is_empty() {
             return Ok(());
         }
-        for set in self.graphs.drain_if(|_| true) {
-            self.evicted.extend(set.ranges.into_values());
-        }
-        if let Err(e) = self.finish_evicted() {
-            self.dirty = true;
-            return Err(e);
-        }
-        Ok(())
+        self.evict_all();
+        self.finish_evicted_or_dirty()
     }
 
     /// Clears graphs from non-fallible setters without unsafe drops.
@@ -712,9 +717,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     text,
                     launch,
                 } => {
-                    let flags = launch
-                        .as_ref()
-                        .map_or_else(Vec::new, overrides::LaunchOverride::flags);
+                    let flags = launch_flags(launch.as_ref());
                     match ctx.compile_with(&format!("{}{text}", marks::OFF), &entry, &flags) {
                         Ok(kernel) => {
                             changed = true;
@@ -797,9 +800,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return self.resident_marks(step);
         }
         let (entry, text, over) = self.step_source(step);
-        let flags = over
-            .as_ref()
-            .map_or_else(Vec::new, overrides::LaunchOverride::flags);
+        let flags = launch_flags(over.as_ref());
         let launches = self.base.launches(step)?;
         let args: Result<Vec<_>, _> = launches.iter().map(|l| self.bound(&l.args)).collect();
         let mut args = args?;
