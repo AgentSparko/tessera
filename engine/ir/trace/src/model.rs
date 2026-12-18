@@ -329,18 +329,11 @@ impl Model {
         &self,
         scale: f32,
         state: &Kept,
-        [q, k, v]: [&Tensor; 3],
-        [decay, rate]: [&Tensor; 2],
-        [slots, positions]: [&Tensor; 2],
+        qkv: [&Tensor; 3],
+        gates: [&Tensor; 2],
+        ids: [&Tensor; 2],
     ) -> Tensor {
-        self.delta_householder_rows(
-            scale,
-            1,
-            state,
-            [q, k, v],
-            [decay, rate],
-            [slots, positions],
-        )
+        self.delta_householder_rows(scale, 1, state, qkv, gates, ids)
     }
 
     /// Ragged multi-Householder gated delta rule updating kept state.

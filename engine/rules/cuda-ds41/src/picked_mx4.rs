@@ -248,6 +248,38 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     )
 }
 
+fn down_flags(k18: bool, aln: bool) -> u8 {
+    (if k18 { F_K18 } else { 0 }) | if aln { F_ALIGN16 } else { 0 }
+}
+
+fn dmix_source(k: &Pmx4DownMix) -> Source {
+    let k18 = (k.k / 32) <= 18 && k.n.is_multiple_of(2);
+    let aln = pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
+    let flags = down_flags(k18, aln);
+    pmx4_source(
+        "ds41_pmx4_dmix",
+        4,
+        k.evict,
+        k.mb,
+        k.x_bf16,
+        k.y_bf16,
+        flags,
+    )
+}
+
+fn dgrp_source(k: &Pmx4DownGrp) -> Source {
+    let (entry, kind) = if k.tc {
+        ("ds41_pmx4_dgrp_tc", 7)
+    } else {
+        ("ds41_pmx4_dgrp", 5)
+    };
+    let k18 = !k.tc && (k.k / 32) <= 18;
+    let aln =
+        (!k.tc || k.n.is_multiple_of(64)) && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
+    let flags = down_flags(k18, aln);
+    pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
+}
+
 fn gu_launches(k: &Pmx4Gu, step: &Step) -> Vec<Launch> {
     let lim = f32::from_bits(k.lim);
     let last = if k.grouped { k.max_tiles } else { k.first };
@@ -325,20 +357,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(Backend::Cuda, DMIX_SMEM, THREADS),
     order = Order::PerConfig,
-    source = pmx4_source(
-        "ds41_pmx4_dmix",
-        4,
-        self.evict,
-        self.mb,
-        self.x_bf16,
-        self.y_bf16,
-        if (self.k / 32) <= 18 && self.n.is_multiple_of(2) { F_K18 } else { 0 }
-            | if pmx4_align16(self.count, self.stride, self.offset, self.n, self.k) {
-                F_ALIGN16
-            } else {
-                0
-            },
-    ),
+    source = dmix_source(self),
     launches = dmix_launches,
     load = dmix_load,
     load_key = load_key((
@@ -419,22 +438,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     emits = form_bf16(form) == Some(self.y_bf16),
     needs = needs(Backend::Cuda, dgrp_smem(self.x_bf16, self.tc), THREADS),
     order = Order::PerConfig,
-    source = pmx4_source(
-        if self.tc { "ds41_pmx4_dgrp_tc" } else { "ds41_pmx4_dgrp" },
-        if self.tc { 7 } else { 5 },
-        self.evict,
-        self.mb,
-        self.x_bf16,
-        self.y_bf16,
-        if !self.tc && (self.k / 32) <= 18 { F_K18 } else { 0 }
-            | if (!self.tc || self.n.is_multiple_of(64))
-                && pmx4_align16(self.count, self.stride, self.offset, self.n, self.k)
-            {
-                F_ALIGN16
-            } else {
-                0
-            },
-    ),
+    source = dgrp_source(self),
     launches = dgrp_launches,
     load = dgrp_load,
     load_key = load_key((
