@@ -9,9 +9,9 @@ use tessera_engine::minimax_h3::plan::{self, Clip, FPS};
 use tessera_engine::minimax_h3::{self as h3, Config, vae};
 use tessera_engine::progress::Progress;
 use tessera_engine::{Graph, Model, Pins, Settings, Tensor, Weight};
+use tessera_images::flow::{self, Lower};
+use tessera_images::klein::noise;
 use tessera_tasks::api::{GenerateVideo, Image, Refused, Tokens, Video, VideoRequest};
-use tessera_tasks::flow::{self, Lower};
-use tessera_tasks::klein::noise;
 use tessera_tasks::{Error, Worker};
 use tessera_tokenize::hf::Hf;
 

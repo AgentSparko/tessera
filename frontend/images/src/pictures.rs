@@ -1,7 +1,5 @@
 //! Transformer latents to pictures, through FLUX.2's VAE.
 
-use crate::Error;
-use crate::api::Image;
 use crate::flow::Lower;
 use std::path::Path;
 use tessera_bundle::Overrides;
@@ -10,6 +8,8 @@ use tessera_engine::form::BF16_FORM;
 use tessera_engine::progress::Progress;
 use tessera_engine::vae::{TAPS, TOKEN};
 use tessera_engine::{Graph, Model, PathSeg, Pins, Settings, Tensor, Weight};
+use tessera_tasks::Error;
+use tessera_tasks::api::Image;
 
 pub(crate) use tessera_engine::vae::neighbours;
 

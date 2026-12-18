@@ -1,11 +1,8 @@
 //! Qwen-Image 2.1: a prompt to a picture.
 
-use crate::Error;
-use crate::api::Image;
 use crate::flow::{Lower, euler, guide, load_with};
-use crate::klein::Paint;
+use crate::klein::{Paint, Painting};
 use crate::pictures::{neighbours, open_bf16_vae};
-use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
 use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
@@ -18,6 +15,9 @@ use tessera_engine::qwen_image::host::{
 use tessera_engine::qwen_image::{LATENT, TIME};
 use tessera_engine::vae::TAPS;
 use tessera_engine::{Model, Settings, Tensor};
+use tessera_tasks::Error;
+use tessera_tasks::api::Image;
+use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 /// Text encoder, tokenizer, dropped system rows, max prompt rows.
@@ -289,7 +289,7 @@ impl QwenImage {
     }
 }
 
-impl Worker<QwenImage> {
+impl Painting<QwenImage> {
     /// Opens the pipeline on a new thread.
     pub fn open(
         dir: PathBuf,
@@ -303,6 +303,7 @@ impl Worker<QwenImage> {
             progress.note("qwen image loaded");
             Ok(qwen)
         })
+        .map(Painting)
     }
 }
 

@@ -31,6 +31,7 @@ serde_json = "1"
 tessera-frontend-comm = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-http = { workspace = true }
+tessera-images = { workspace = true }
 tessera-loopguard = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-realtime = { workspace = true }

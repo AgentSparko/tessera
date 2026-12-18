@@ -1,16 +1,16 @@
 //! FLUX.2 klein: a prompt to a picture.
 
-use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes};
 use crate::features::Features;
 use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
 use crate::pictures::Pictures;
-use crate::worker::{Words, Worker};
 use std::path::{Path, PathBuf};
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::Settings;
 use tessera_engine::progress::{Progress, Unit};
+use tessera_tasks::Error;
+use tessera_tasks::api::{GenerateImage, Image, Sizes, Tokens};
+use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 /// Channels per latent token.
@@ -372,7 +372,7 @@ impl Klein {
     }
 }
 
-impl Worker<Klein> {
+impl Painting<Klein> {
     /// Opens klein on a new thread, with a step script.
     pub fn open(
         dir: PathBuf,
@@ -391,6 +391,20 @@ impl Worker<Klein> {
             progress.note("klein loaded");
             Ok(klein)
         })
+        .map(Painting)
+    }
+}
+
+/// A picture model on its own thread.
+pub struct Painting<T>(pub(crate) Worker<T>);
+
+impl<T: Words> Tokens for Painting<T> {
+    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
+        self.0.encode(text)
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.decode(ids)
     }
 }
 
@@ -427,9 +441,9 @@ impl Paint for Klein {
     }
 }
 
-impl<T: Paint> GenerateImage for Worker<T> {
+impl<T: Paint> GenerateImage for Painting<T> {
     fn sizes(&self) -> Sizes {
-        let [patch, largest, size] = self.run(|p| p.extent()).unwrap_or([1; 3]);
+        let [patch, largest, size] = self.0.run(|p| p.extent()).unwrap_or([1; 3]);
         let largest = largest * patch;
         Sizes {
             step: patch * T::STEP,
@@ -447,7 +461,7 @@ impl<T: Paint> GenerateImage for Worker<T> {
         [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.run(move |p| {
+        self.0.run(move |p| {
             let patch = p.extent()[0];
             let grid = [height / patch, width / patch];
             let rows = grid[0] * grid[1];

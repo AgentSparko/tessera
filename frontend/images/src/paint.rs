@@ -1,14 +1,15 @@
 //! Prompts to 16x16 sprites by masked diffusion.
 
-use crate::Error;
-use crate::api::{GenerateImage, Image, Sizes};
-use crate::worker::{Words, Worker};
+use crate::klein::Painting;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::sprite::{denoiser, text_tower};
 use tessera_engine::wasm::Module;
 use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_tasks::Error;
+use tessera_tasks::api::{GenerateImage, Image, Sizes};
+use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 const GRID: usize = 16;
@@ -215,7 +216,7 @@ impl Painter {
     }
 }
 
-impl Worker<Painter> {
+impl Painting<Painter> {
     /// Opens the painter in `dir` on a new thread.
     pub fn open(
         dir: PathBuf,
@@ -231,10 +232,11 @@ impl Worker<Painter> {
             eprintln!("{}: painter loaded", painter.device());
             Ok(painter)
         })
+        .map(Painting)
     }
 }
 
-impl GenerateImage for Worker<Painter> {
+impl GenerateImage for Painting<Painter> {
     /// Sprites are painted 16 a side, then enlarged.
     fn sizes(&self) -> Sizes {
         Sizes {
@@ -253,7 +255,7 @@ impl GenerateImage for Worker<Painter> {
         [width, _]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.run(move |p| {
+        self.0.run(move |p| {
             let options = Options {
                 seed,
                 ..Options::default()

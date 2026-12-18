@@ -497,9 +497,9 @@ pub(crate) use generate::lowering;
 pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
 
 /// Lowering choices and diagnostics for forward-only tasks.
-pub(super) fn forward_lower(load: &Load) -> tessera_tasks::flow::Lower {
+pub(super) fn forward_lower(load: &Load) -> tessera_images::flow::Lower {
     let o = load.options;
-    tessera_tasks::flow::Lower {
+    tessera_images::flow::Lower {
         recipe: o.lowering(Some(tessera_engine::Pins::default())),
         manifest: o.manifest().map(str::to_string),
         explain: o.explain_lowering,

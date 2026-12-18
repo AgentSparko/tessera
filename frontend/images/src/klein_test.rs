@@ -1,9 +1,9 @@
-use crate::api::Image;
 use crate::flow::Lower;
 use crate::klein::{Klein, Pipeline, shifted, sigmas};
-use crate::png::encode;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
+use tessera_tasks::api::Image;
+use tessera_tasks::png::encode;
 
 /// Diffusers' schedule for 512x512 in 4 steps.
 #[test]
@@ -34,7 +34,7 @@ fn png_round_trip() {
             height,
             rgba: rgba.clone(),
         });
-        let dec = crate::vision::decode_image(&bytes).unwrap();
+        let dec = tessera_engine::codec::decode_image(&bytes).unwrap();
         assert_eq!((dec.width, dec.height), (width, height));
         assert_eq!(
             dec.pixels,

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use tessera_checkpoint::File;
-use tessera_tasks::pictures::Pictures;
+use tessera_images::pictures::Pictures;
 use tessera_tasks::png;
 
 fn main() -> Result<(), tessera_tasks::Error> {

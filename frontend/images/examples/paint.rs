@@ -1,8 +1,8 @@
 //! Writes a prompt's sprites, side by side, to a PNG.
 
 use std::time::Instant;
+use tessera_images::paint::{Options, Painter};
 use tessera_tasks::api::Image;
-use tessera_tasks::paint::{Options, Painter};
 use tessera_tasks::png;
 
 /// Each sprite pixel becomes this many.

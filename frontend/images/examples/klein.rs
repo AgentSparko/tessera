@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tessera_bundle::{LoraSpec, Overrides};
 use tessera_checkpoint::File;
+use tessera_images::flow::{Hold, Hook, Scripted, Step};
+use tessera_images::klein::{Klein, noise};
 use tessera_recipe::Recipe;
 use tessera_recipe::progress::{Log, Progress};
 use tessera_tasks::Error;
-use tessera_tasks::flow::{Hold, Hook, Scripted, Step};
-use tessera_tasks::klein::{Klein, noise};
 use tessera_tasks::png;
 
 /// Times each step and the inner hook inside the step.

@@ -5,9 +5,9 @@ use serde::Serialize;
 use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
+use tessera_engine::Lower;
 use tessera_tasks::Embedder;
 use tessera_tasks::api::{EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Image};
-use tessera_tasks::flow::Lower;
 use tessera_tasks::png;
 
 #[derive(Serialize)]

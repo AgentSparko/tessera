@@ -1,6 +1,5 @@
 //! Prompts as a decoder's residual rows, as FLUX.2 reads text.
 
-use crate::Error;
 use crate::flow::Lower;
 use std::path::Path;
 use tessera_bundle::Overrides;
@@ -8,6 +7,7 @@ use tessera_bundle::taps::tapped;
 use tessera_chat::{Message, Template};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Model, Settings, Tensor};
+use tessera_tasks::Error;
 use tessera_tokenize::hf::Hf;
 
 pub struct Features {

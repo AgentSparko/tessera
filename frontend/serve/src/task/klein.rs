@@ -3,9 +3,8 @@
 use super::{Flag, Load};
 use std::path::PathBuf;
 use tessera_engine::Settings;
-use tessera_tasks::Worker;
-use tessera_tasks::klein::Klein;
-use tessera_tasks::qwen_image::QwenImage;
+use tessera_images::klein::{Klein, Painting};
+use tessera_images::qwen_image::QwenImage;
 
 const FLAGS: &[Flag] = &[
     Flag::count("--image-size", "<px>"),
@@ -30,7 +29,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let script = load.given("--script").map(PathBuf::from);
     let loras = o.overlay_config()?.overlays;
     let lower = super::forward_lower(load);
-    let klein = Worker::<Klein>::open(
+    let klein = Painting::<Klein>::open(
         dir,
         settings,
         largest,
@@ -56,7 +55,7 @@ fn qwen(load: &Load, settings: Settings) -> Result<(), String> {
     let largest = load.count("--image-size", 1024);
     let (dir, config, progress) = (o.model.clone(), o.config.clone(), o.progress.clone());
     let lower = super::forward_lower(load);
-    let qwen = Worker::<QwenImage>::open(dir, settings, largest, (config, lower), progress);
+    let qwen = Painting::<QwenImage>::open(dir, settings, largest, (config, lower), progress);
     load.picture(qwen.map_err(|e| e.to_string())?);
     Ok(())
 }

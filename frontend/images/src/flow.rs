@@ -1,6 +1,5 @@
 //! FLUX.2 and FLUX.3 transformers as velocity fields over latent rows.
 
-use crate::Error;
 use serde_json::Value;
 use std::path::Path;
 use tessera_bundle::family::flux2::transformer;
@@ -11,6 +10,7 @@ use tessera_engine::flux3::rope;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::{Graph, Model, Pins, Settings, Tensor};
 use tessera_script::Array;
+use tessera_tasks::Error;
 
 pub use tessera_engine::Lower;
 

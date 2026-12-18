@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use tessera_bundle::LoraSpec;
-use tessera_tasks::flow::Flow;
+use tessera_images::flow::Flow;
 
 /// Text rows klein pads every prompt to.
 const TEXT: usize = 512;

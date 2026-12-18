@@ -12,5 +12,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tessera-bundle = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-http = { workspace = true }
+tessera-images = { workspace = true }
 tessera-tasks = { workspace = true }
 tessera-tokenize = { workspace = true }

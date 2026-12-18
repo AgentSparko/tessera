@@ -12,25 +12,11 @@ mod detect_test;
 pub mod embed;
 #[cfg(test)]
 mod embed_test;
-pub mod features;
-#[cfg(test)]
-mod features_test;
-pub mod flow;
-#[cfg(test)]
-mod flow_test;
 pub mod generate;
 #[cfg(test)]
 mod generate_test;
 pub mod guided;
-pub mod klein;
-#[cfg(test)]
-mod klein_test;
-pub mod paint;
-pub mod pictures;
-#[cfg(test)]
-mod pictures_test;
 pub mod png;
-pub mod qwen_image;
 pub mod scopes;
 #[cfg(test)]
 mod scopes_test;

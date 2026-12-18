@@ -23,13 +23,9 @@ tessera-engine = { workspace = true }
 tessera-grammar = { workspace = true, optional = true }
 tessera-http = { workspace = true }
 tessera-loopguard = { workspace = true }
-tessera-script = { workspace = true }
 tessera-task-derive = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
-tessera-checkpoint = { workspace = true }
-tessera-frontend-settings = { workspace = true }
-tessera-recipe = { workspace = true }
 tessera-testkit = { workspace = true }

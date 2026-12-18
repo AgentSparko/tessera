@@ -3189,6 +3189,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-images"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tessera-bundle",
+ "tessera-chat",
+ "tessera-checkpoint",
+ "tessera-engine",
+ "tessera-frontend-settings",
+ "tessera-recipe",
+ "tessera-script",
+ "tessera-tasks",
+ "tessera-testkit",
+ "tessera-tokenize",
+]
+
+[[package]]
 name = "tessera-inspect"
 version = "0.1.0"
 dependencies = [
@@ -4011,6 +4028,7 @@ dependencies = [
  "tessera-frontend-registry",
  "tessera-frontend-settings",
  "tessera-http",
+ "tessera-images",
  "tessera-loopguard",
  "tessera-models",
  "tessera-realtime",
@@ -4180,14 +4198,10 @@ dependencies = [
  "symphonia",
  "tessera-bundle",
  "tessera-chat",
- "tessera-checkpoint",
  "tessera-engine",
- "tessera-frontend-settings",
  "tessera-grammar",
  "tessera-http",
  "tessera-loopguard",
- "tessera-recipe",
- "tessera-script",
  "tessera-task-derive",
  "tessera-testkit",
  "tessera-tokenize",
@@ -4290,6 +4304,7 @@ dependencies = [
  "tessera-bundle",
  "tessera-engine",
  "tessera-http",
+ "tessera-images",
  "tessera-tasks",
  "tessera-tokenize",
 ]
