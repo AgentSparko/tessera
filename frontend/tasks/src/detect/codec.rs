@@ -3,6 +3,7 @@
 use crate::api::{BoundingBox, Detection};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tessera_bundle::family::mobileclip2::MobileClip2;
@@ -428,12 +429,60 @@ pub(crate) fn check_classes(n: usize) -> Result<(), String> {
     }
 }
 
-/// Moves `key` to the back (most-recent) position of `lru`.
-pub(crate) fn touch_lru<T: PartialEq + Clone>(lru: &mut VecDeque<T>, key: &T) {
-    if let Some(pos) = lru.iter().position(|k| k == key) {
-        lru.remove(pos);
+/// A map that drops its oldest-used entry at `cap`.
+pub(crate) struct Lru<K, V> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
-    lru.push_back(key.clone());
+
+    fn touch(&mut self, key: &K) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.clone());
+    }
+
+    /// The value for `key`. The key becomes the newest.
+    pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
+        if self.map.contains_key(key) {
+            self.touch(key);
+        }
+        self.map.get_mut(key)
+    }
+
+    /// The value for `key`, with no change to the order.
+    pub(crate) fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    /// Drops the oldest entry when full. Gives its key.
+    pub(crate) fn make_room(&mut self) -> Option<K> {
+        if self.map.len() < self.cap {
+            return None;
+        }
+        let old = self.order.pop_front()?;
+        self.map.remove(&old);
+        Some(old)
+    }
+
+    /// Adds `key` as newest. A new key makes room.
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if !self.map.contains_key(&key) {
+            self.make_room();
+        }
+        self.touch(&key);
+        self.map.insert(key, value);
+    }
 }
 
 /// Splits comma-separated label strings, trims, and deduplicates in order.
@@ -451,19 +500,11 @@ pub(crate) fn clean_labels(raw: &[String]) -> Vec<String> {
 }
 
 /// Bounded LRU cache for encoded prompt embeddings.
-pub(crate) struct EmbedCache {
-    cap: usize,
-    map: HashMap<String, Vec<f32>>,
-    lru: VecDeque<String>,
-}
+pub(crate) struct EmbedCache(Lru<String, Vec<f32>>);
 
 impl EmbedCache {
     pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: HashMap::new(),
-            lru: VecDeque::new(),
-        }
+        Self(Lru::new(cap))
     }
 
     pub(crate) fn get_or_encode(
@@ -473,9 +514,7 @@ impl EmbedCache {
     ) -> Result<Vec<Vec<f32>>, String> {
         let mut missing: Vec<String> = Vec::new();
         for label in labels {
-            if self.map.contains_key(label) {
-                touch_lru(&mut self.lru, label);
-            } else if !missing.contains(label) {
+            if self.0.get(label).is_none() && !missing.contains(label) {
                 missing.push(label.clone());
             }
         }
@@ -490,21 +529,14 @@ impl EmbedCache {
                 ));
             }
             for (label, vec) in missing.into_iter().zip(raw) {
-                if self.map.len() >= self.cap
-                    && !self.map.contains_key(&label)
-                    && let Some(old) = self.lru.pop_front()
-                {
-                    self.map.remove(&old);
-                }
-                touch_lru(&mut self.lru, &label);
-                self.map.insert(label, vec);
+                self.0.insert(label, vec);
             }
         }
         let mut out = Vec::with_capacity(labels.len());
         for label in labels {
             let vec = self
-                .map
-                .get(label)
+                .0
+                .peek(label)
                 .ok_or_else(|| format!("missing cached embedding for {label:?}"))?;
             out.push(vec.clone());
         }
@@ -629,8 +661,7 @@ pub(super) struct PromptBank {
     pub(super) default_labels: Vec<String>,
     default_fused: FusedLevels,
     embeds: EmbedCache,
-    fused: HashMap<Vec<String>, FusedLevels>,
-    fused_lru: VecDeque<Vec<String>>,
+    fused: Lru<Vec<String>, FusedLevels>,
 }
 
 impl PromptBank {
@@ -660,8 +691,7 @@ impl PromptBank {
             default_labels: default_labels.clone(),
             default_fused: Default::default(),
             embeds: EmbedCache::new(EMBED_CACHE_CAP),
-            fused: HashMap::new(),
-            fused_lru: VecDeque::new(),
+            fused: Lru::new(FUSED_CACHE_CAP),
         };
         if !tessera_engine::sizer::counting() {
             let tpes = bank.encode_labels(&default_labels)?;
@@ -695,18 +725,11 @@ impl PromptBank {
 
     fn fuse_cached(&mut self, labels: &[String]) -> Result<FusedLevels, String> {
         let key = labels.to_vec();
-        if let Some(hit) = self.fused.get(&key).cloned() {
-            touch_lru(&mut self.fused_lru, &key);
-            return Ok(hit);
+        if let Some(hit) = self.fused.get(&key) {
+            return Ok(hit.clone());
         }
         let tpes = self.encode_labels(labels)?;
         let fused = self.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
-        if self.fused.len() >= FUSED_CACHE_CAP
-            && let Some(old) = self.fused_lru.pop_front()
-        {
-            self.fused.remove(&old);
-        }
-        self.fused_lru.push_back(key.clone());
         self.fused.insert(key, fused.clone());
         Ok(fused)
     }

@@ -9,11 +9,11 @@ use crate::api::{
 use crate::vision::decode_image;
 use crate::worker::spawn_ready;
 use codec::{
-    FusedLevels, LetterboxMeta, LetterboxScratch, PromptBank, SharedBank, check_classes,
-    clean_labels, decode_full, default_labels, letterbox_rgb_into, resolve_classes, touch_lru,
+    FusedLevels, LetterboxMeta, LetterboxScratch, Lru, PromptBank, SharedBank, check_classes,
+    clean_labels, decode_full, default_labels, letterbox_rgb_into, resolve_classes,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
@@ -612,9 +612,8 @@ impl Detector {
         };
         let open = crate::worker::scoped(open);
         let (info, mode) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
-            let mut runners = HashMap::from([(default_sz, first)]);
-            let mut dynamic_order = VecDeque::new();
-            worker_loop(rx, &mut runners, &mut dynamic_order, &worker_pool, &ctx);
+            let (mut first, mut sized) = (first, Lru::new(MAX_DYNAMIC_RUNNERS));
+            worker_loop(rx, (&mut first, &mut sized), &worker_pool, &ctx);
         })
         .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -658,18 +657,13 @@ fn same_batch_key(a: &Job, b: &Job) -> bool {
     a.sz == b.sz && a.classes == b.classes
 }
 
-fn worker_loop(
-    rx: mpsc::Receiver<Job>,
-    runners: &mut HashMap<u64, YoloRunner>,
-    dynamic_order: &mut VecDeque<u64>,
-    pool: &PixelPool,
-    ctx: &WorkerCtx,
-) {
+fn worker_loop(rx: mpsc::Receiver<Job>, runners: Runners<'_>, pool: &PixelPool, ctx: &WorkerCtx) {
+    let (main, sized) = runners;
     let mut pending: Option<Job> = None;
     while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
         let sz = first.sz;
         let classes = first.classes.clone();
-        let runner = match ensure_runner(runners, dynamic_order, pool, ctx, sz) {
+        let runner = match ensure_runner((&mut *main, &mut *sized), pool, ctx, sz) {
             Ok(r) => r,
             Err(e) => {
                 let _ = first.reply.send(Err(e));
@@ -690,7 +684,6 @@ fn worker_loop(
             }
         }
         let res = runner.infer_batch_jobs(&mut batch, classes.as_deref());
-        let keep_pixels = runners.contains_key(&sz);
         let replies: Vec<InferReply> = match res {
             Ok(outs) => outs.into_iter().map(Ok).collect(),
             Err(e) => {
@@ -701,7 +694,7 @@ fn worker_loop(
             }
         };
         for (job, reply) in batch.into_iter().zip(replies) {
-            if keep_pixels && !job.pixels.is_empty() {
+            if !job.pixels.is_empty() {
                 return_pixels(pool, sz, job.pixels);
             }
             let _ = job.reply.send(reply);
@@ -709,31 +702,26 @@ fn worker_loop(
     }
 }
 
+/// The default-size runner, and the others by size.
+type Runners<'a> = (&'a mut YoloRunner, &'a mut Lru<u64, YoloRunner>);
+
 fn ensure_runner<'a>(
-    runners: &'a mut HashMap<u64, YoloRunner>,
-    dynamic_order: &mut VecDeque<u64>,
+    (first, sized): Runners<'a>,
     pool: &PixelPool,
     ctx: &WorkerCtx,
     sz: u64,
 ) -> Result<&'a mut YoloRunner, Error> {
-    if !runners.contains_key(&sz) {
-        if sz != ctx.default_sz {
-            while dynamic_order.len() >= MAX_DYNAMIC_RUNNERS {
-                if let Some(evict) = dynamic_order.pop_front() {
-                    runners.remove(&evict);
-                    evict_pixels(pool, evict);
-                }
-            }
+    if sz == ctx.default_sz {
+        return Ok(first);
+    }
+    if sized.get(&sz).is_none() {
+        if let Some(old) = sized.make_room() {
+            evict_pixels(pool, old);
         }
         let r = ctx.open(sz, &Progress::default()).map_err(Error::from)?;
-        runners.insert(sz, r);
-        if sz != ctx.default_sz {
-            dynamic_order.push_back(sz);
-        }
-    } else if sz != ctx.default_sz {
-        touch_lru(dynamic_order, &sz);
+        sized.insert(sz, r);
     }
-    Ok(runners.get_mut(&sz).expect("cached runner"))
+    Ok(sized.get(&sz).expect("cached runner"))
 }
 
 impl Detect for Detector {
