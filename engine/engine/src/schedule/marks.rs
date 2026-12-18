@@ -402,25 +402,7 @@ impl Batch<'_> {
 
     /// `rows` at their bounded frame positions, for page growth.
     pub(super) fn frame_rows<'r>(&self, rows: &'r [Row]) -> Cow<'r, [Row]> {
-        let Some(b) = &self.engine.bounded else {
-            return Cow::Borrowed(rows);
-        };
-        let cfg = b.plan.config;
-        let mut next = vec![None; b.slots.len()];
-        Cow::Owned(
-            rows.iter()
-                .map(|r| {
-                    let at = next[r.slot as usize].get_or_insert_with(|| {
-                        let t = b.slots[r.slot as usize].t_frame;
-                        // A full frame compacts to `c_keep` before its next rows.
-                        if t >= cfg.c_max() { cfg.c_keep() } else { t }
-                    });
-                    let position = (*at).min(cfg.c_max() - 1) as u32;
-                    *at += 1;
-                    Row { position, ..*r }
-                })
-                .collect(),
-        )
+        self.engine.bounded_frame_rows(rows)
     }
 
     /// Saves the slot snapshot when `snap`, then any due mark.

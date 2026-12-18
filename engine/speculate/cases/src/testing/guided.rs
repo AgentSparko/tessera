@@ -851,4 +851,63 @@ pub fn bounded_dflash_parity() {
     drop(sp);
     let st = te.bounded_stats(0).expect("bounded stats");
     assert!(st.compactions >= 1, "expected compaction, got {st:?}");
+
+    // Multi-slot paged `BatchDFlash` over bounded KV matches plain bounded decoding.
+    let mut b_cfg = qwen4_exp::Config::tiny();
+    b_cfg.ple = None;
+    (b_cfg.stack.max_seqs, b_cfg.stack.max_context) = (2, 512);
+    let b_spec = target_spec(
+        b_cfg.stack.vocab,
+        b_cfg.stack.hidden,
+        b_cfg.stack.layers,
+        b_cfg.tied,
+    );
+    let bd_cfg = dflash::Config::toy(&b_spec, 4, 0, 2, 512);
+    b_cfg.stack.taps = bd_cfg.tap_layers();
+    let (bt_g, bd_g) = (
+        qwen4_exp::stepper::<Moe>(&b_cfg),
+        dflash::stepper::<Norm>(&bd_cfg),
+    );
+    let (btw, bdw) = (
+        weights(&bt_g, &mut Noise(331)),
+        weights(&bd_g, &mut Noise(337)),
+    );
+    let b_stored: Vec<_> = btw
+        .iter()
+        .cloned()
+        .map(tessera_engine::Weight::Floats)
+        .collect();
+    let paged = Recipe {
+        kept: &tessera_lower::kept::PAGED16,
+        ..Recipe::default()
+    };
+    let mut b_base = Engine::open_bounded(bt_g.clone(), 512, &paged, &settings, bcfg).unwrap();
+    b_base.load(&b_stored).unwrap();
+    let mut b_te = Engine::open_bounded(bt_g, 512, &paged, &settings, bcfg).unwrap();
+    b_te.load(&b_stored).unwrap();
+    let mut b_dr = open_drafter(&bd_g, &bdw, 512, 4, 0, &settings);
+    let mut batch = BatchDFlash::new(&mut b_te, &mut b_dr)
+        .unwrap()
+        .with_prefill_chunk(64);
+    let q0: Vec<u32> = (0..275u32).map(|i| (i % 13) + 1).collect();
+    let q1: Vec<u32> = (0..215u32).map(|i| ((i * 5) % 13) + 1).collect();
+    let q2: Vec<u32> = (0..265u32).map(|i| ((i * 7) % 13) + 1).collect();
+    let reqs = || vec![req(&q0, 80), req(&q1, 90), req(&q2, 70)];
+    let wants: Vec<_> = reqs()
+        .into_iter()
+        .map(|r| gen_ids(&mut b_base, r))
+        .collect();
+    let rxs = submit_rx(reqs(), |r, s| batch.submit(r, s));
+    while batch.step().unwrap() {}
+    for (i, (rx, want)) in rxs.into_iter().zip(wants).enumerate() {
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(collect_ids(&evs), want, "batch bounded dflash req {i}");
+    }
+    drop(batch);
+    let s0 = b_te.bounded_stats(0).expect("slot 0 stats");
+    let s1 = b_te.bounded_stats(1).expect("slot 1 stats");
+    assert!(
+        s0.compactions >= 1 && s1.compactions >= 1,
+        "both slots compact: {s0:?} {s1:?}"
+    );
 }

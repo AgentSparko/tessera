@@ -1,7 +1,7 @@
 //! One batch round over a pluggable slot drafter.
 
 use super::interleave::Work;
-use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill};
+use super::{DualCfg, PackedSlice, hint_prefill_ple, observe_verified, pack_prefill_capped};
 use crate::batch_spec::mode::Lone;
 use crate::batch_spec::{
     ActiveSeq, Admitted, BatchCore, KeepRule, Verified, retire_finished, verify_rows,
@@ -375,9 +375,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         };
         let chunk = self.core.prefill_cap(!self.active.is_empty());
         let split_cfg = (chunk, yoco_pad, tail);
-        let (rows, packed) = pack_prefill(
+        let target = &*self.core.target;
+        let (rows, packed) = pack_prefill_capped(
             &mut self.prefilling,
             chunk,
+            |slot| target.bounded_chunk_cap(slot).unwrap_or(usize::MAX),
             |s| yoco_tail_split(s.request.tokens.len(), s.start_pos, s.pos, split_cfg),
             |s| (s.slot, s.pos, s.request.tokens.len(), D::fast(s)),
             |s| &s.request.tokens,
@@ -455,6 +457,11 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
 
     /// Verifies every active slot, then drafts the next round.
     pub fn verify_round(&mut self) -> Result<(), Error> {
+        for s in &mut self.active {
+            if let Some(bcap) = self.core.target.bounded_chunk_cap(s.seq.slot) {
+                s.seq.drafts.truncate(bcap.saturating_sub(1));
+            }
+        }
         let max_ctx = self.core.max_ctx;
         let cap = self.core.prefill_chunk.min(max_ctx);
         let total_rows: usize = self
@@ -604,8 +611,13 @@ pub(crate) fn run_prompt_lp<'a, D: SlotDraft<'a>, H: PromptLpHost<'a, D>>(
         .knob("batch", "prompt_lp_mib")
         .unwrap_or(DEFAULT_PROMPT_LP_MIB);
     let cap = prompt_lp_chunk(vocab, r.core.prefill_chunk, mib);
+    let bcap = r
+        .core
+        .target
+        .bounded_chunk_cap(seq.slot)
+        .unwrap_or(usize::MAX);
     let tail = prompt_tail_split(n, seq.start_pos, H::tail_split(r));
-    let len = split_len(n, pos0, (n - pos0).min(cap), tail);
+    let len = split_len(n, pos0, (n - pos0).min(cap).min(bcap), tail);
     let mut rows = Vec::with_capacity(len);
     crate::spec_loop::span(
         &mut rows,

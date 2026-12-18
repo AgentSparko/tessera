@@ -238,7 +238,9 @@ pub(crate) fn admit_dual_queue<T: Default>(
     mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
 ) -> Vec<(Admitted, T)> {
     let mut out = Vec::new();
-    while let Some(front_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
+    let c_max = core.target.bounded_c_max();
+    while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
+        let front_len = c_max.map_or(raw_len, |c| raw_len.min(c));
         if let Some(need) = core
             .kept
             .as_ref()
@@ -248,14 +250,17 @@ pub(crate) fn admit_dual_queue<T: Default>(
         }
         let (busy, gated) = (
             already_busy || !out.is_empty(),
-            core.target.lanes().is_some(),
+            core.target.lanes().is_some() && c_max.is_none(),
         );
         let limit_of = |r: &tessera_engine_hooks::Request| {
             let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
             usize::from(ok) * r.tokens.len().saturating_sub(1)
         };
         let extra = match (&mut core.kept, core.waiting.front()) {
-            (Some(k), Some((req, _))) => k.admit_need(&req.tokens, limit_of(req), 0),
+            (Some(k), Some((req, _))) => {
+                let toks = &req.tokens[..front_len];
+                k.admit_need(toks, limit_of(req).min(front_len), 0)
+            }
             _ => front_len,
         };
         let Some((slot, meta)) = core.admit_front((gated, busy, extra), |kept, req| {

@@ -134,6 +134,28 @@ impl Engine {
         self.bounded.as_ref().map(|b| b.plan.config.c_max())
     }
 
+    /// Maps `rows` to their next physical bounded frame positions.
+    pub(crate) fn bounded_frame_rows<'r>(&self, rows: &'r [Row]) -> std::borrow::Cow<'r, [Row]> {
+        let Some(b) = &self.bounded else {
+            return std::borrow::Cow::Borrowed(rows);
+        };
+        let cfg = b.plan.config;
+        let mut next = vec![None; b.slots.len()];
+        std::borrow::Cow::Owned(
+            rows.iter()
+                .map(|r| {
+                    let at = next[r.slot as usize].get_or_insert_with(|| {
+                        let t = b.slots[r.slot as usize].t_frame;
+                        if t >= cfg.c_max() { cfg.c_keep() } else { t }
+                    });
+                    let position = (*at).min(cfg.c_max() - 1) as u32;
+                    *at += 1;
+                    Row { position, ..*r }
+                })
+                .collect(),
+        )
+    }
+
     /// Resets bounded-KV state of `slot` on every rank.
     pub fn reset_slot(&mut self, slot: u32) {
         let Some(b) = &mut self.bounded else {

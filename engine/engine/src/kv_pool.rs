@@ -227,10 +227,11 @@ impl Engine {
             return Ok(());
         }
         self.ensure_kept_plan()?;
+        let framed = self.bounded_frame_rows(rows);
         let Some(mut lanes) = self.lanes.take() else {
             return Ok(());
         };
-        let res = self.grow_kept_with(kept, rows, &mut lanes, queue);
+        let res = self.grow_kept_with(kept, &framed, &mut lanes, queue);
         self.lanes = Some(lanes);
         res
     }

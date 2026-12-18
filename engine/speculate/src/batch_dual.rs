@@ -776,7 +776,19 @@ pub struct PackedSlice<P> {
 /// Packs shortest-remaining prefill sequences into one target batch within `budget`.
 pub(crate) fn pack_prefill<P>(
     prefilling: &mut VecDeque<P>,
+    budget: usize,
+    tail_split: impl Fn(&P) -> usize,
+    info: impl Fn(&P) -> (u32, usize, usize, bool),
+    tokens: impl Fn(&P) -> &[u32],
+) -> (Vec<Row>, Vec<PackedSlice<P>>) {
+    pack_prefill_capped(prefilling, budget, |_| usize::MAX, tail_split, info, tokens)
+}
+
+/// Packs prefill slices into `budget` rows, respecting per-slot caps.
+pub(crate) fn pack_prefill_capped<P>(
+    prefilling: &mut VecDeque<P>,
     mut budget: usize,
+    slot_cap: impl Fn(u32) -> usize,
     tail_split: impl Fn(&P) -> usize,
     info: impl Fn(&P) -> (u32, usize, usize, bool),
     tokens: impl Fn(&P) -> &[u32],
@@ -794,12 +806,8 @@ pub(crate) fn pack_prefill<P>(
             break;
         };
         let (slot, pos0, n, greedy) = info(&seq);
-        let len = split_len(
-            n,
-            pos0,
-            prefill_len(n, pos0, budget, greedy),
-            tail_split(&seq),
-        );
+        let cap = budget.min(slot_cap(slot));
+        let len = split_len(n, pos0, prefill_len(n, pos0, cap, greedy), tail_split(&seq));
         let off = rows.len();
         span(
             &mut rows,

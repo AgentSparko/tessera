@@ -257,15 +257,21 @@ impl<'a> Round<'a, DFlash<'a>> {
     ) -> Result<Option<DFlashJob>, Error> {
         let (n, block, draft_ctx) = (act.start, self.draft.block, self.draft.draft_ctx);
         self.save_prefill_snap(act.slot, n, n)?;
-        let avail = act.room(self.core.max_ctx);
+        let bcap = self
+            .core
+            .target
+            .bounded_chunk_cap(act.slot)
+            .unwrap_or(usize::MAX);
+        let avail = act.room(self.core.max_ctx).min(bcap.saturating_sub(1));
         let mut d_base = seq_d_base.min(tap_start);
         if n - d_base + block > draft_ctx {
             d_base = tap_start;
         }
-        let can_spec = act
-            .guided
-            .as_ref()
-            .is_none_or(|g| g.can_speculate(self.core.target, !act.request.fast_greedy()));
+        let can_spec = bcap > 1
+            && act
+                .guided
+                .as_ref()
+                .is_none_or(|g| g.can_speculate(self.core.target, !act.request.fast_greedy()));
         let active_idx = self.active.len();
         let (slot, anchor, gumbel) = (act.slot, act.anchor, act.sampler.gumbel_key(0));
         let drafter = &mut *self.draft.drafter;
@@ -813,6 +819,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             r.draft.slot_floor[adopt.source_slot as usize]
         };
         let skip = r.core.restore_store(slot, &tokens[..limit], adopt.skip)?;
+        if skip == 0 {
+            r.core.target.reset_bounded(slot);
+        }
         let target = &mut *r.core.target;
         r.draft.snaps.adopt(target, slot, adopt, &tokens[..skip])?;
         notify_kept(&mut sink, skip);

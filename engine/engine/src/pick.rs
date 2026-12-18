@@ -319,7 +319,8 @@ impl Engine {
         picks: &[Pick],
         on_taps: Option<TapCb<'_>>,
     ) -> Result<(VerifyOut, TapsBuf), Error> {
-        let (peek, head) = (self.stateful, (Head::Full(None), self.stateful));
+        let peek = self.stateful || self.bounded.is_some();
+        let head = (Head::Full(None), peek);
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         if picks.iter().all(|p| *p == Pick::Top) {
             let (ids, taps) =

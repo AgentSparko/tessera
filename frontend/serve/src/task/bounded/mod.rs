@@ -231,8 +231,8 @@ pub(super) fn draft_config(
     if load.given("--mtp").is_some() {
         return Err("--bounded-kv does not combine with --mtp".into());
     }
-    if o.slots > 1 || !o.ranks.alone() {
-        return Err("--bounded-kv with --draft requires --slots 1 on one rank".into());
+    if !o.ranks.alone() {
+        return Err("--bounded-kv with --draft requires one rank".into());
     }
     if tree_budget > 1 || load.on("--reuse-prefix") || load.on("--tune") {
         return Err(

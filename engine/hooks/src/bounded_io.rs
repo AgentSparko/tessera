@@ -680,6 +680,17 @@ impl crate::BoundedState {
             st.t_true = st.t_true.max(r.position as usize + 1);
         }
     }
+
+    /// Advances cursors for each row where `keep[i]` is true.
+    pub fn commit_masked(&mut self, chunk: &[crate::Row], keep: &[bool]) {
+        for (i, r) in chunk.iter().enumerate() {
+            if keep.get(i).copied().unwrap_or(false) {
+                let st = &mut self.slots[r.slot as usize];
+                st.t_frame = self.active_frame_pos[i] as usize + 1;
+                st.t_true = st.t_true.max(r.position as usize + 1);
+            }
+        }
+    }
 }
 
 /// Maps global pick positions in `cur..end` to chunk-local indices.

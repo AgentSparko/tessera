@@ -145,12 +145,7 @@ impl Engine {
         if let Some(vrows) = self.bounded_verify.take()
             && let Some(b) = &mut self.bounded
         {
-            let kept: Vec<Row> = vrows
-                .iter()
-                .zip(keep.iter())
-                .filter_map(|(&r, &k)| k.then_some(r))
-                .collect();
-            b.commit_chunk(&kept);
+            b.commit_masked(&vrows, keep);
         }
         let Some(v) = self.verified.take() else {
             return Ok(());
@@ -905,6 +900,10 @@ impl Hooks for Engine {
 
     fn bounded_chunk_cap(&self, slot: u32) -> Option<usize> {
         Engine::bounded_chunk_cap(self, slot)
+    }
+
+    fn bounded_c_max(&self) -> Option<usize> {
+        Engine::bounded_c_max(self)
     }
 
     fn reset_bounded(&mut self, slot: u32) {

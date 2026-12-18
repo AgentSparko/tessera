@@ -786,6 +786,10 @@ pub trait Hooks {
     fn bounded_chunk_cap(&self, _slot: u32) -> Option<usize> {
         None
     }
+    /// Physical bounded frame capacity `c_max`, when active.
+    fn bounded_c_max(&self) -> Option<usize> {
+        None
+    }
     /// Resets `slot`'s bounded-KV state for a fresh sequence.
     fn reset_bounded(&mut self, _slot: u32) {}
     /// As `logits_local`, firing `cb(addr)` once taps finish.

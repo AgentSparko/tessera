@@ -258,7 +258,19 @@ impl<'a> Round<'a, DFlash<'a>> {
         raw_taps: &TapsBuf,
         cached_host: &mut Option<Vec<f32>>,
     ) -> Result<Option<DFlashJob>, Error> {
-        let avail = self.active[idx].seq.room(self.core.max_ctx);
+        let bcap = self
+            .core
+            .target
+            .bounded_chunk_cap(self.active[idx].seq.slot)
+            .unwrap_or(usize::MAX);
+        let avail = self.active[idx]
+            .seq
+            .room(self.core.max_ctx)
+            .min(bcap.saturating_sub(1));
+        if bcap <= 1 {
+            self.stage_skipped_taps(idx, old_start, raw_taps, cached_host, (off, commit))?;
+            return Ok(None);
+        }
         let item = &mut self.active[idx];
         let verified = SkipEvent::Verified(&item.spec, avail, spec_n, spec_acc);
         item.d.skip.state.step(verified);
@@ -333,12 +345,15 @@ impl<'a> Round<'a, DFlash<'a>> {
     }
 
     fn drain_long_queue(&mut self, q_cap: usize) -> Result<bool, Error> {
-        let Some((i, rows, take_n)) = self
-            .active
-            .iter()
-            .enumerate()
-            .find_map(|(i, s)| long_queue_rows(&s.seq, q_cap).map(|(r, n)| (i, r, n)))
-        else {
+        let Some((i, rows, take_n)) = self.active.iter().enumerate().find_map(|(i, s)| {
+            let cap = q_cap.min(
+                self.core
+                    .target
+                    .bounded_chunk_cap(s.seq.slot)
+                    .unwrap_or(usize::MAX),
+            );
+            long_queue_rows(&s.seq, cap).map(|(r, n)| (i, r, n))
+        }) else {
             return Ok(false);
         };
         let s = &self.active[i].seq;
@@ -469,13 +484,19 @@ impl<'a> Round<'a, DFlash<'a>> {
         if self.drain_long_queue(q_cap)? || self.active.is_empty() {
             return Ok(());
         }
+        for s in &mut self.active {
+            if let Some(bcap) = self.core.target.bounded_chunk_cap(s.seq.slot) {
+                s.seq.drafts.truncate(bcap.saturating_sub(1));
+            }
+        }
         let (batch, head) = sync_batch_plan(self.core.target, &self.active, max_ctx, |s| &s.seq)?;
         self.ensure_pages(&batch.rows)?;
         let (s_count, any_spec) = (
             self.active.len(),
             batch.plans.iter().any(|p| p.plan.has_spec()),
         );
-        let peek = self.exact_reuse() || (self.core.target.stateful() && any_spec);
+        let bounded = self.core.target.bounded_c_max().is_some();
+        let peek = self.exact_reuse() || ((self.core.target.stateful() || bounded) && any_spec);
         let t0 = Instant::now();
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         let (ranked, rank) = (self.core.target.rank().is_some(), self.core.target.rank());

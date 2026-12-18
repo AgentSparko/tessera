@@ -85,8 +85,9 @@ impl<'a> BatchCore<'a> {
             lanes.reset();
         }
         let (slack, stride) = (target.exact_tail_slack(), target.state_period());
+        let kept_ctx = target.bounded_c_max().map_or(max_ctx, |c| c.min(max_ctx));
         let mk = |p, g| {
-            Kept::paged(slots, max_ctx, p, g)
+            Kept::paged(slots, kept_ctx, p, g)
                 .with_slack(slack)
                 .with_rewind_stride(stride)
         };
