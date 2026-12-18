@@ -40,6 +40,72 @@ tessera_frontend_registry::registry! {
     pub static SERVE_ENTRIES: ByName<Entry>;
 }
 
+/// Source of default sampling parameters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SamplingSource {
+    #[default]
+    Auto,
+    Model,
+    Greedy,
+}
+
+impl SamplingSource {
+    /// Load default sampling values for a checkpoint.
+    pub fn read(
+        self,
+        model: &std::path::Path,
+        config: &tessera_bundle::Overrides,
+        warn: impl FnOnce(&str),
+    ) -> Result<SamplingDefaults, String> {
+        const FILE: &str = "generation_config.json";
+        if self == Self::Greedy {
+            return Ok(SamplingDefaults::default());
+        }
+        let path = if model.is_file() {
+            model.with_file_name(FILE)
+        } else {
+            model.join(FILE)
+        };
+        let read = || {
+            let Some(file) = config.object(FILE, &path).map_err(|e| e.to_string())? else {
+                return match self {
+                    Self::Model => Err(format!("missing: write it or set [config.\"{FILE}\"]")),
+                    _ => Ok(SamplingDefaults::default()),
+                };
+            };
+            let auto = self == Self::Auto;
+            let sample = match (auto, file.get("do_sample")) {
+                (true, Some(v)) if !v.is_null() => {
+                    Some(v.as_bool().ok_or("do_sample must be a boolean")?)
+                }
+                _ => None,
+            };
+            let mut values: SamplingDefaults =
+                serde_json::from_value(file).map_err(|e| e.to_string())?;
+            values
+                .resolve(None, None, None, None, None, None)
+                .map_err(|(why, _)| why)?;
+            if sample == Some(false) {
+                values.temperature = Some(0.0);
+                values.think_temperature = None;
+            } else if !auto || sample == Some(true) || values != SamplingDefaults::default() {
+                values.temperature.get_or_insert(1.0);
+            }
+            Ok(values)
+        };
+        match read() {
+            Err(e) if self == Self::Auto => {
+                warn(&format!(
+                    "{}: {e}; using greedy sampling defaults",
+                    path.display()
+                ));
+                Ok(SamplingDefaults::default())
+            }
+            result => result.map_err(|e| format!("{}: {e}", path.display())),
+        }
+    }
+}
+
 /// Registers a serve task entry by its task and pick.
 macro_rules! serve_entry {
     ($task:literal { $($body:tt)* }) => {

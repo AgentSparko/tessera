@@ -1,12 +1,14 @@
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
+use crate::task::SamplingSource;
 use crate::task::{Load, ready_line};
 use serde_json::json;
 use std::sync::{Arc, OnceLock, mpsc};
+use tessera_bundle::Overrides;
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_routes::Fault;
 use tessera_routes::mocks::{MockTokens, models_call, served};
-use tessera_tasks::api::{Info, SamplingSource};
+use tessera_tasks::api::{Info, SamplingDefaults};
 #[test]
 fn health_boot_phases() {
     let (open, slot) = (Arc::new(Open::default()), Arc::new(OnceLock::new()));
@@ -168,4 +170,55 @@ fn health_progress_during_prepare() {
     assert_eq!(steps[0]["unit"], "bytes");
     assert_eq!(steps[0]["done"], 420);
     assert_eq!(steps[0]["total"], 1000);
+}
+
+#[test]
+fn sampling_sources() {
+    use SamplingSource::{Auto, Greedy, Model};
+    let dir = tessera_testkit::Scratch::new("sampling-source");
+    let weights = dir.join("weights.gguf");
+    std::fs::write(&weights, []).unwrap();
+    let d = |v| serde_json::from_value::<SamplingDefaults>(v).unwrap();
+    let none = SamplingDefaults::default();
+    let filters = d(json!({"temperature": 1.0, "top_p": 0.8}));
+    let want = d(json!({"temperature": 0.6, "think_temperature": 0.9, "top_p": 0.8, "top_k": -1}));
+    let greedy = d(json!({"temperature": 0.0, "top_p": 0.8, "top_k": -1}));
+    let (plain, mut recipe) = (Overrides::default(), Overrides::default());
+    recipe.set("generation_config.json", "top_p", json!(0.8));
+    let sampled =
+        r#"{"do_sample":true,"temperature":0.6,"top_p":1,"think_temperature":0.9,"top_k":-1}"#;
+    let fixed = r#"{"do_sample":false,"temperature":0.6,"think_temperature":0.9,"top_k":-1}"#;
+    let eos = r#"{"eos_token_id":[1,2],"presence_penalty":1.0}"#;
+    let hot = d(json!({"temperature": 1.0}));
+    for (text, cfg, mode, out) in [
+        (None, &plain, Auto, Some(none)),
+        (None, &plain, Model, None),
+        (None, &recipe, Model, Some(filters)),
+        (Some(sampled), &recipe, Auto, Some(want)),
+        (Some(sampled), &plain, Greedy, Some(none)),
+        (Some(fixed), &recipe, Model, Some(want)),
+        (Some(fixed), &recipe, Auto, Some(greedy)),
+        (Some(eos), &plain, Auto, Some(none)),
+        (Some(r#"{"do_sample":true}"#), &plain, Auto, Some(hot)),
+        (Some(r#"{"top_p":0.8}"#), &plain, Auto, Some(filters)),
+        (Some(r#"{"top_p":0.8}"#), &plain, Model, Some(filters)),
+    ] {
+        match text {
+            Some(text) => std::fs::write(dir.join("generation_config.json"), text).unwrap(),
+            None => drop(std::fs::remove_file(dir.join("generation_config.json"))),
+        }
+        let got = mode.read(&weights, cfg, |msg| panic!("warned: {msg}"));
+        match out {
+            Some(out) => assert_eq!(got, Ok(out)),
+            None => assert!(got.unwrap_err().contains("generation_config.json")),
+        }
+    }
+    let mut bad = Overrides::default();
+    bad.set("generation_config.json", "top_k", json!(20));
+    for text in ["{", "[]", "null", r#"{"top_p":1.5}"#] {
+        std::fs::write(dir.join("generation_config.json"), text).unwrap();
+        let mut warned = false;
+        assert_eq!(Auto.read(&dir, &bad, |_| warned = true), Ok(none));
+        assert!(warned && Model.read(&dir, &bad, |_| unreachable!()).is_err());
+    }
 }

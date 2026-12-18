@@ -1,5 +1,6 @@
 //! Loads each model on a thread and serves HTTP.
 
+use crate::task::SamplingSource;
 use crate::task::{self, Load};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -19,7 +20,7 @@ use tessera_engine::{Memory, Recipe};
 use tessera_frontend_comm::mentat::ClusterSession;
 use tessera_loopguard::Spec as LoopGuard;
 use tessera_routes::{Fault, Models, Slot};
-use tessera_tasks::api::{Info, SamplingSource};
+use tessera_tasks::api::Info;
 
 pub(crate) const SERVER_FLAGS: &[&str] = &[
     "[--host <addr>]",
