@@ -19,6 +19,7 @@ const BN_WIDE: usize = 256;
 const BN_GU96: usize = 96;
 const THREADS_96: usize = 384;
 const SMEM_GU96: usize = 77_568;
+const SMEM_GU96_S3: usize = 97_536;
 const RES_MAX_K: usize = 576;
 
 tessera_lower::knob_table! {
@@ -40,7 +41,7 @@ tessera_lower::knob_table! {
     dmix_gn = 0, knob 0..=16;
     dmix_evict = 0, knob 0..=2;
     dmix_evict = 2, rows 1..=1024, chip "sm_121";
-    gu_bn96 = 0, knob 0..=1;
+    gu_bn96 = 0, knob 0..=2;
     gu_bn96 = 1, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
@@ -77,7 +78,9 @@ fn gemm_source(k: &GroupedMx4) -> Source {
             } else {
                 "ds41_mx4_r2q"
             }
-        } else if k.gu_bn96 {
+        } else if k.gu_bn96 >= 2 {
+            "ds41_mx4_guq_bn96s3"
+        } else if k.gu_bn96 != 0 {
             "ds41_mx4_guq_bn96"
         } else if k.tile_m == BM_LARGE {
             "ds41_mx4_guq_bm256"
@@ -119,7 +122,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
 }
 
 fn gemm_threads(k: &GroupedMx4) -> usize {
-    match (k.gu_bn96, k.dmix_res) {
+    match (k.gu_bn96 != 0, k.dmix_res) {
         (true, _) => THREADS_96,
         (false, 2) => THREADS_RES256,
         _ => THREADS,
@@ -127,7 +130,9 @@ fn gemm_threads(k: &GroupedMx4) -> usize {
 }
 
 fn gemm_needs(k: &GroupedMx4) -> Needs {
-    let (smem, dyn_smem) = if k.gu_bn96 {
+    let (smem, dyn_smem) = if k.gu_bn96 >= 2 {
+        (0, SMEM_GU96_S3)
+    } else if k.gu_bn96 != 0 {
         (0, SMEM_GU96)
     } else if k.dmix_res == 2 {
         (0, SMEM_RES256)
@@ -144,7 +149,7 @@ fn gemm_needs(k: &GroupedMx4) -> Needs {
 fn gemm_n_tile(k: &GroupedMx4) -> usize {
     if k.gu_q && k.tile_m == BM_LARGE {
         32
-    } else if k.gu_bn96 {
+    } else if k.gu_bn96 != 0 {
         BN_GU96
     } else if k.fused {
         64
@@ -181,7 +186,7 @@ struct GroupedMx4 {
     relu2: bool,
     relu2_flags: u8,
     gu_q: bool,
-    gu_bn96: bool,
+    gu_bn96: u8,
     sorted_x: bool,
     tiled_x: bool,
     dmix_bn256: bool,
@@ -541,7 +546,7 @@ fn build_drafts(
         relu2: is_relu2,
         relu2_flags: r2_flags,
         gu_q: false,
-        gu_bn96: false,
+        gu_bn96: 0,
         sorted_x: false,
         tiled_x,
         dmix_bn256: dmix_res == 0 && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
@@ -817,11 +822,17 @@ fn match_routed_ffn(
     };
     let (mut drafts, max_tiles, tiled_x) = prep_drafts(tree, gs, m.x_rows, &tune, tile_m, true);
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
-    let gu_bn96 = is_swiglu
-        && tile_m == TILE
-        && tune.gu_bn96() != 0
-        && gs.n().is_multiple_of(BN_GU96)
-        && gs.k().is_multiple_of(128);
+    let gu_bn96 = if is_swiglu && tile_m == TILE && gs.n().is_multiple_of(BN_GU96) {
+        if tune.gu_bn96() >= 2 && gs.k().is_multiple_of(512) {
+            2
+        } else if tune.gu_bn96() != 0 && gs.k().is_multiple_of(128) {
+            1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let (lim_bits, relu2_flags) = match &up {
         UpStage::Swiglu(_, _, lim) => (lim.to_bits(), 0u8),
         UpStage::Relu2(r) => (r.clamp_bits, r.flags as u8),
@@ -862,7 +873,7 @@ fn match_routed_ffn(
         relu2: false,
         relu2_flags: 0,
         gu_q: false,
-        gu_bn96: false,
+        gu_bn96: 0,
         sorted_x: true,
         tiled_x: false,
         dmix_bn256: dmix_res == 0 && use_dmix_bn256(&tune, ds.n(), tile_m),

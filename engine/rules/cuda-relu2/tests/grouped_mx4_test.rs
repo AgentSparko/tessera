@@ -123,6 +123,24 @@ fn dmix_bn256_parity() {
         .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
         .unwrap();
     assert_eq!(st_bn96.kernel.needs().dynamic_shared, 77_568);
+    dev_bn96 = with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=2"]);
+    let p_s3 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
+    let st_s3 = p_s3
+        .steps
+        .iter()
+        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96s3")
+        .unwrap();
+    assert_eq!(st_s3.kernel.needs().dynamic_shared, 97_536);
+    assert!(has_entry(
+        &lower(
+            &moe_down_graph(256, [16, 6, 640, 576], 10.0),
+            0,
+            &[(Rows, 256)],
+            &dev_bn96
+        )
+        .unwrap(),
+        "ds41_mx4_guq_bn96"
+    ));
     dev_bn96 = with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=0"]);
     assert!(has_entry(
         &lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap(),
@@ -179,16 +197,30 @@ fn dmix_bn256_parity() {
                 &format!("r={rows} h={hid} e={evict}"),
             );
         }
-        let ks = [
-            "cuda_grouped_mx4:dmix_res=0",
-            "cuda_grouped_mx4:bm=128",
-            "cuda_grouped_mx4:gu_bn96=1",
-        ];
-        for (rows, hid, bf16) in [(192usize, 512u64, true), (251, 640, false)] {
+        for (rows, hid, bf16, mode) in [
+            (192usize, 512u64, true, 1),
+            (251, 640, false, 1),
+            (192, 512, true, 2),
+            (251, 1024, false, 2),
+        ] {
             let g = moe_down_graph(256, [16, 6, hid, 576], 10.0);
-            let d = cuda_dev(&cplat, io_pins(mx4, bf16), &ks);
+            let km = format!("cuda_grouped_mx4:gu_bn96={mode}");
+            let d = cuda_dev(
+                &cplat,
+                io_pins(mx4, bf16),
+                &[
+                    "cuda_grouped_mx4:dmix_res=0",
+                    "cuda_grouped_mx4:bm=128",
+                    &km,
+                ],
+            );
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
-            assert!(has_entry(&plan, "ds41_mx4_guq_bn96"));
+            let want = if mode == 2 {
+                "ds41_mx4_guq_bn96s3"
+            } else {
+                "ds41_mx4_guq_bn96"
+            };
+            assert!(has_entry(&plan, want));
             let cfg = MoeParity {
                 dims: [rows, 16, 6, hid as usize, 576],
                 bf16,
@@ -371,6 +403,8 @@ fn share_prep_parity() {
         for (rows, bm, bn96) in [
             (251usize, 128u32, 1u32),
             (256, 128, 1),
+            (251, 128, 2),
+            (256, 128, 2),
             (251, 128, 0),
             (251, 64, 0),
             (320, 256, 0),
@@ -390,10 +424,10 @@ fn share_prep_parity() {
                 (1, 0)
             );
             if bm == 128 {
-                let want_gu = if bn96 == 1 {
-                    "ds41_mx4_guq_bn96"
-                } else {
-                    "ds41_mx4_gu_q"
+                let want_gu = match bn96 {
+                    2 => "ds41_mx4_guq_bn96s3",
+                    1 => "ds41_mx4_guq_bn96",
+                    _ => "ds41_mx4_gu_q",
                 };
                 assert_eq!(count_entry(&plan, want_gu), 1);
             }
