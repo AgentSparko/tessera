@@ -3,7 +3,7 @@
 steps = [
   { do = "define", with = "tessera_profile::marks::ON", like = "engine/plan/profile/src/marks.rs" },
   { do = "define", with = "tessera_profile::Profile", like = "engine/plan/profile/src/lib.rs" },
-  { do = "define", with = "tessera_run::set_flattener", like = "engine/plan/run/src/overrides.rs" },
+  { do = "define", with = "tessera_profile::overrides::set_flattener", like = "engine/plan/profile/src/overrides.rs" },
   { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "<n>", TESSERA_KERNELS = "<dir>", TESSERA_DUMP_SITES = "<dir>", TESSERA_KERNEL_CACHE = "off", TESSERA_NVRTC = "<flag>" }, args = ["--model", "<dir>", "serve", "--explain-lowering", "--layers", "<n>", "--shape", "<rule>:<knob>=<n>", "--kernel-cache", "<dir>"] },
   { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_PROFILE = "dynamic" }, args = ["--model", "<dir>", "serve"] },
   { do = "run", pkg = "tessera-cli", mode = "bin", env = { TESSERA_KERNELS = "<dir>", TESSERA_NVRTC = "<flag>" }, args = ["--model", "<dir>", "check-kernels", "--arch", "<sm_XX>", "--max-spills", "0"] },

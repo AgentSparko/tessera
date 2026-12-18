@@ -9,12 +9,8 @@ pub mod held;
 #[cfg(test)]
 mod held_test;
 mod held_var;
-pub mod kernels;
 mod loopback;
 pub mod open;
-pub mod overrides;
-#[cfg(test)]
-mod overrides_test;
 pub mod rank;
 pub mod run;
 pub mod sample;
@@ -24,7 +20,6 @@ pub mod slice;
 mod slice_test;
 pub mod tap_stage;
 pub mod testing;
-mod watch;
 mod weights;
 
 pub use batch::{PlanSpec, wanting_batch};
@@ -35,6 +30,7 @@ pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{
     AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
 };
+pub use tessera_profile::{kernels, overrides};
 
 /// Epilogue-direct staging slots inside the RDMA send region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +361,12 @@ pub fn open(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
 
 pub use tessera_gpukit::heap::{TrimGuard, configure_heap, trim_heap};
 pub use tessera_gpukit::pressure::{CompactOptions, HostStats, compact_memory};
+
+impl From<overrides::FileError> for Error {
+    fn from(overrides::FileError(path, e): overrides::FileError) -> Self {
+        Self::KernelFile(path, e)
+    }
+}
 
 impl Error {
     /// Wraps a non-recoverable rebind or retire failure.

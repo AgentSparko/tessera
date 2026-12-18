@@ -1,11 +1,10 @@
 //! Kernel files that replace planned kernels, read again on change.
 
-use crate::Error;
 use crate::kernels::{fixed_text, group};
-use crate::run::{Outcome, Reload};
 use crate::watch::Watch;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::Metadata;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +22,37 @@ pub type Flattener =
 static FLATTENER: OnceLock<Flattener> = OnceLock::new();
 
 const RESIDENT_LAUNCH_ERR: &str = "launch.toml overrides are unsupported on resident kernels";
+
+/// The effect of a kernel file's last change.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Its kernel runs in place of the planned one.
+    Loaded,
+    /// The planned kernel runs again.
+    Planned,
+    /// It did not compile. The kernel before it still runs.
+    Failed(String),
+}
+/// A kernel file whose change altered what runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reload {
+    pub path: PathBuf,
+    pub outcome: Outcome,
+}
+impl fmt::Display for Reload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path.display();
+        match &self.outcome {
+            Outcome::Loaded => write!(f, "{path}: loaded"),
+            Outcome::Planned => write!(f, "{path}: planned kernel"),
+            Outcome::Failed(why) => write!(f, "{path}: {why}"),
+        }
+    }
+}
+
+/// A kernel file that could not be read or written.
+#[derive(Debug)]
+pub struct FileError(pub PathBuf, pub std::io::Error);
 
 /// Registers the `<tessera/...>` kernel flattener for overrides.
 pub fn set_flattener(flattener: Flattener) {
@@ -131,7 +161,7 @@ pub fn text(step: &Step, backend: Backend) -> String {
 }
 
 /// Prepared source and launch sidecar for one override entry.
-pub(crate) struct PreparedOverride {
+pub struct PreparedOverride {
     pub source: String,
     pub launch: Option<LaunchOverride>,
 }
@@ -265,7 +295,7 @@ pub struct Overrides<K> {
 }
 
 /// Loads one entry override and optional sidecar for offline checks.
-pub(crate) fn load_entry(
+pub fn load_entry(
     dir: &Path,
     backend: Backend,
     entry: &str,
@@ -285,12 +315,11 @@ pub(crate) fn load_entry(
 }
 
 /// Loads one standalone file with local headers and sidecar.
-pub(crate) fn load_file(
+pub fn load_file(
     path: &Path,
     backend: Backend,
-) -> Result<Result<(String, Option<LaunchOverride>), String>, Error> {
-    let raw =
-        std::fs::read_to_string(path).map_err(|e| Error::KernelFile(path.to_path_buf(), e))?;
+) -> Result<Result<(String, Option<LaunchOverride>), String>, FileError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| FileError(path.to_path_buf(), e))?;
     Ok(prepare_file(path, backend, &raw))
 }
 
@@ -533,7 +562,7 @@ impl<K> Overrides<K> {
         entry: &str,
         resident: bool,
         planned: impl FnOnce() -> String,
-        compile: impl FnOnce(&str, &[&str]) -> Result<K, Error>,
+        compile: impl FnOnce(&str, &[&str]) -> Result<K, String>,
     ) -> Option<Reload> {
         let ready = match self.scan(entry, resident, planned)? {
             Pending::Unchanged { entry, seen } => Ready::unchanged(entry, seen),
@@ -554,7 +583,7 @@ impl<K> Overrides<K> {
                 let flags = launch.as_ref().map_or_else(Vec::new, LaunchOverride::flags);
                 match compile(&text, &flags) {
                     Ok(kernel) => Ready::loaded(entry, path, seen, kernel, text, launch),
-                    Err(e) => Ready::failed(entry, path, seen, e.to_string()),
+                    Err(why) => Ready::failed(entry, path, seen, why),
                 }
             }
         };
@@ -576,12 +605,12 @@ impl<K> Overrides<K> {
     }
 
     /// Writes `text` as `entry`'s file, unless one exists.
-    pub fn write(&self, entry: &str, text: &str) -> Result<Option<PathBuf>, Error> {
+    pub fn write(&self, entry: &str, text: &str) -> Result<Option<PathBuf>, FileError> {
         let path = self.path(entry);
         if path.exists() {
             return Ok(None);
         }
-        let failed = |e: std::io::Error| Error::KernelFile(path.clone(), e);
+        let failed = |e: std::io::Error| FileError(path.clone(), e);
         std::fs::create_dir_all(&self.dir).map_err(failed)?;
         std::fs::write(&path, text).map_err(failed)?;
         Ok(Some(path))

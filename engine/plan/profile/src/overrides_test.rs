@@ -1,14 +1,13 @@
-use crate::Error;
-use crate::overrides::{LaunchOverride, Overrides, apply_launch, set_flattener};
-use crate::run::Outcome;
-use tessera_engine_settings::ByBackend;
+use crate::kernels::Kernels;
+use crate::overrides::{LaunchOverride, Outcome, Overrides, apply_launch, set_flattener};
 use tessera_gpukit::backend::Backend;
+use tessera_lower::ByBackend;
 use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
 use tessera_testkit::Scratch;
 
 fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
     let compile = |text: &str, flags: &[&str]| match text.contains("bad") {
-        true => Err(Error::Zones),
+        true => Err("bad".to_string()),
         false => Ok((
             text.to_string(),
             flags.iter().map(|s| (*s).to_string()).collect(),
@@ -87,7 +86,7 @@ fn headers_expand_watch() {
 }
 
 #[test]
-fn sidecar_and_flattener_work() {
+fn sidecar_flattener_work() {
     let dir = Scratch::new("overrides-cfg");
     let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     let cfg = "threads = 128\ndynamic_shared = 4096\nnvrtc_flags = [\"--maxrregcount=64\"]\n";
@@ -169,13 +168,25 @@ impl Kernel for BodyKernel {
 
 #[test]
 fn cache_key_hash() {
-    let mut cache = crate::kernels::Kernels::<usize>::default();
+    let mut cache = Kernels::<usize>::default();
     let mut count = 0usize;
     let slot = Slot::floats(0, 16);
-    let step = |body| crate::testing::step(KernelRef::new(BodyKernel(body)), vec![slot], slot);
+    let step = |body| Step {
+        kernel: KernelRef::new(BodyKernel(body)),
+        rule: "test",
+        site: None,
+        reads: vec![slot],
+        write: slot,
+        also: Vec::new(),
+        covers: Vec::new(),
+        zone: 0,
+        lane: 0,
+        table: None,
+        index_table: None,
+    };
     let mut compile = |body| {
         cache
-            .get(
+            .get::<()>(
                 &step(body),
                 Backend::Cuda,
                 |_, _, _| {
@@ -188,7 +199,7 @@ fn cache_key_hash() {
             .kernel
     };
     assert_eq!((compile("a"), compile("b"), compile("a")), (1, 2, 1));
-    let mut made = crate::kernels::Kernels::<usize>::default();
+    let mut made = Kernels::<usize>::default();
     let mut mb = 0usize;
     let mut mg = |rows| {
         let k = KernelRef::new(tessera_lower::kernels::Map::plain(vec![]));
@@ -197,7 +208,7 @@ fn cache_key_hash() {
             kernel: k,
             ..step("a")
         };
-        made.get(
+        made.get::<()>(
             &st,
             Backend::Cuda,
             |_, _, _| unreachable!(),

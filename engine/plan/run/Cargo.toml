@@ -26,12 +26,7 @@ tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-profile = { workspace = true }
 tessera-registry = { workspace = true }
-serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-toml = "0.8"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 tessera-lower = { workspace = true, features = ["testing"] }

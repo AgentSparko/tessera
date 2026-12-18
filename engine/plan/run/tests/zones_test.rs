@@ -102,7 +102,7 @@ fn named<'a>(plan: &'a Plan, kernel: &'a str) -> impl Iterator<Item = &'a Step> 
 }
 
 #[test]
-fn cheap_links_place_work() {
+fn links_place_work() {
     let device = Device::guess(&host()).zoned(two(1e-6));
     let plan = step(&device);
     assert!(plan.zoned());

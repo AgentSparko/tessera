@@ -1,11 +1,16 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
 pub mod check;
+pub mod kernels;
 pub mod marks;
 #[cfg(test)]
 mod marks_test;
+pub mod overrides;
+#[cfg(test)]
+mod overrides_test;
 #[cfg(test)]
 mod profile_test;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -64,7 +69,7 @@ pub fn format_bytes(bytes: u32) -> String {
 }
 
 /// One-line summary of compiled kernel attributes.
-pub fn format_attrs(a: KernelAttrs) -> String {
+pub(crate) fn format_attrs(a: KernelAttrs) -> String {
     let spill = if a.local_bytes > 0 { " SPILL" } else { "" };
     format!(
         "regs={} smem={} lmem={} ctas/sm={}{spill}",

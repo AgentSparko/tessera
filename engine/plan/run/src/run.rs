@@ -6,7 +6,7 @@ use crate::weights::{fits_slot, fits_whole, load_extra_packed, parts};
 use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::{fmt, ops::Range, path::PathBuf};
+use std::{ops::Range, path::PathBuf};
 use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Reads, progress::Progress};
 use tessera_gpukit::Platform;
@@ -15,6 +15,7 @@ use tessera_kv::{Move, PageCopy};
 use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
 use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;
+pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.
 #[derive(Default)]
 pub struct Base {
@@ -293,32 +294,6 @@ fn split_floats(weight: u32) -> Error {
 pub fn line(count: usize) -> (usize, usize) {
     let threads = count.clamp(1, 256);
     (count.div_ceil(threads), threads)
-}
-/// The effect of a kernel file's last change.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Outcome {
-    /// Its kernel runs in place of the planned one.
-    Loaded,
-    /// The planned kernel runs again.
-    Planned,
-    /// It did not compile. The kernel before it still runs.
-    Failed(String),
-}
-/// A kernel file whose change altered what runs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reload {
-    pub path: PathBuf,
-    pub outcome: Outcome,
-}
-impl fmt::Display for Reload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let path = self.path.display();
-        match &self.outcome {
-            Outcome::Loaded => write!(f, "{path}: loaded"),
-            Outcome::Planned => write!(f, "{path}: planned kernel"),
-            Outcome::Failed(why) => write!(f, "{path}: {why}"),
-        }
-    }
 }
 /// A plan with its buffers allocated and kernels compiled.
 pub trait Run {

@@ -1,8 +1,7 @@
 //! Compiled kernels, shared by the GPU runners.
 
-use crate::Error;
-use crate::overrides::Overrides;
-use crate::run::{Outcome, Reload};
+use crate::format_attrs;
+use crate::overrides::{Outcome, Overrides, Reload};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tessera_codegen::Dialect;
@@ -10,7 +9,6 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
 use tessera_lower::{Plan, Shape, Source, Step};
-use tessera_profile::format_attrs;
 
 /// A fixed kernel's text for `backend`, and its entry.
 pub(crate) fn fixed_text(
@@ -293,13 +291,13 @@ impl<T> Kernels<T> {
 
 impl<T: Clone> Kernels<T> {
     /// `step`'s kernel, compiled once.
-    pub fn get(
+    pub fn get<E>(
         &mut self,
         step: &Step,
         backend: Backend,
-        fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, Error>,
-        made: impl FnOnce(&str, &str) -> Result<T, Error>,
-    ) -> Result<Got<T>, Error> {
+        fixed: impl FnOnce(&'static str, &'static str, bool) -> Result<T, E>,
+        made: impl FnOnce(&str, &str) -> Result<T, E>,
+    ) -> Result<Got<T>, E> {
         let (entry, hash, is_made) = step.kernel.identity_info();
         if is_made {
             let grp = group(step);
