@@ -313,8 +313,46 @@ pub fn read(dir: &Path, overrides: &Overrides) -> Result<(String, &'static Arch)
 /// Streamed checkpoint release backed by an `Offer` and weight rules.
 pub struct Streamed {
     pub graph: Graph,
+    pub(crate) offer: Box<dyn Offer>,
+    pub(crate) rules: Vec<Rule>,
+}
+
+/// Streamed checkpoint release with its graph, pins, offer, and rules.
+pub struct Pinned {
+    pub graph: Graph,
+    pub pins: Pins,
     offer: Box<dyn Offer>,
     rules: Vec<Rule>,
+}
+
+impl Pinned {
+    pub fn new(graph: Graph, pins: Pins, offer: Box<dyn Offer>, rules: Vec<Rule>) -> Self {
+        Self {
+            graph,
+            pins,
+            offer,
+            rules,
+        }
+    }
+
+    /// Each weight in graph order, one read at a time.
+    pub fn each(&self, mut take: impl FnMut(u32, Weight) -> Result<()>) -> Result<()> {
+        self.stream(&|_| None, &mut take)
+    }
+}
+
+impl Stream for Pinned {
+    fn stream(
+        &self,
+        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
+        take: &mut dyn FnMut(u32, Weight) -> Result<()>,
+    ) -> Result<()> {
+        numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)
+    }
+
+    fn decoded_float(&self) -> Vec<bool> {
+        crate::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+    }
 }
 
 impl Stream for Streamed {

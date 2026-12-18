@@ -203,12 +203,7 @@ fn check_qwen4_mtp() {
             assert_eq!((f(&["moe", "up"]), f(&["moe", "down"])), ("mxfp8", "mxfp8"));
             let fc = [PathSeg::Field("fc_hidden".into())];
             let fc_at = g.weights.iter().position(|w| w.path == fc).unwrap() as u32;
-            let s = Streamed {
-                graph: g,
-                offer: Box::new(off),
-                rules: r,
-                pins,
-            };
+            let s = Streamed::new(g, Box::new(off), r, pins);
             let mut got = None;
             tessera_bundle_core::Weights::Streamed(Box::new(s))
                 .each_share(

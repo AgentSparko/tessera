@@ -130,10 +130,21 @@ pub fn pins(
 
 /// Streamed weights from any `Offer`, repacking weights to match `pins`.
 pub struct Streamed {
-    pub graph: Graph,
-    pub offer: Box<dyn Offer>,
-    pub rules: Vec<Rule>,
-    pub pins: Pins,
+    base: crate::arch::Streamed,
+    pins: Pins,
+}
+
+impl Streamed {
+    pub fn new(graph: Graph, offer: Box<dyn Offer>, rules: Vec<Rule>, pins: Pins) -> Self {
+        Self {
+            base: crate::arch::Streamed {
+                graph,
+                offer,
+                rules,
+            },
+            pins,
+        }
+    }
 }
 
 impl Stream for Streamed {
@@ -143,9 +154,9 @@ impl Stream for Streamed {
         take: &mut dyn FnMut(u32, Weight) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         stream(
-            &self.graph,
-            &*self.offer,
-            &self.rules,
+            &self.base.graph,
+            &*self.base.offer,
+            &self.base.rules,
             &self.pins,
             shares,
             take,
@@ -153,11 +164,11 @@ impl Stream for Streamed {
     }
 
     fn offer(&self) -> Option<&dyn Offer> {
-        Some(self.offer.as_ref())
+        self.base.offer()
     }
 
     fn decoded_float(&self) -> Vec<bool> {
-        crate::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
+        self.base.decoded_float()
     }
 }
 

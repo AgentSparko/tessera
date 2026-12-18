@@ -3,12 +3,12 @@
 use serde::Deserialize;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, parse_keys};
+use tessera_bundle_core::arch::{Arch, Ask, Built, Pinned, Spot, parse_keys};
 use tessera_bundle_core::names::{Rule, has_rotated_experts};
 use tessera_bundle_core::parts::{Cut, Part, from_opened};
 use tessera_bundle_core::rope;
 use tessera_bundle_core::{
-    DecoderVision, Loaded, LoadedVision, Overrides, Stream, Weights, numbered, pins, pull_raw,
+    DecoderVision, Loaded, LoadedVision, Overrides, Weights, pins, pull_raw,
 };
 use tessera_checkpoint::{Offer, Slice};
 use tessera_engine::form::BF16_FORM;
@@ -18,7 +18,7 @@ use tessera_engine::mla::{
     Config, Index, Moe, RopeScale, RotatedMoe, program, stepper, stepper_host_embed,
 };
 use tessera_engine::rope_scale::{Base, Params, scale, yarn_mscale};
-use tessera_engine::{Graph, Linear, Pins, PleConfig, Site, Stack, Steps, Weight};
+use tessera_engine::{Linear, PleConfig, Site, Stack, Steps};
 
 const GLM53_HIDDEN: u64 = 6144;
 const GLM53F_HIDDEN: u64 = 4096;
@@ -376,27 +376,7 @@ pub fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     rules
 }
 
-pub struct Release {
-    pub graph: Graph,
-    /// Forms packed in the file, when any are.
-    pub pins: Pins,
-    offer: Box<dyn Offer>,
-    rules: Vec<Rule>,
-}
-
-impl Stream for Release {
-    fn stream(
-        &self,
-        shares: &dyn Fn(u32) -> Option<tessera_engine::WeightShare>,
-        take: &mut dyn FnMut(u32, Weight) -> Result<(), Box<dyn Error + Send + Sync>>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        numbered(&self.graph, &*self.offer, &[&self.rules], shares, take)
-    }
-
-    fn decoded_float(&self) -> Vec<bool> {
-        tessera_bundle_core::names::decoded_float(&self.graph, &*self.offer, &[&self.rules])
-    }
-}
+pub type Release = Pinned;
 
 /// `dir` as safetensors, or exlr8 with experts at `width`.
 pub fn release(
@@ -703,10 +683,5 @@ fn open(
         (false, false, _) => program::<Moe>(&config),
     };
     let pins = pins(&graph, &*offer, config.stack.layers, &[&rules])?;
-    Ok(Release {
-        graph,
-        pins,
-        offer,
-        rules,
-    })
+    Ok(Release::new(graph, pins, offer, rules))
 }

@@ -127,12 +127,7 @@ impl LoadArgs<'_> {
             &[tap],
         )
         .map_err(|e| tessera_bundle_core::names::context(e, "target", None))?;
-        let s = Streamed {
-            graph: graph.clone(),
-            offer,
-            rules,
-            pins: pins.clone(),
-        };
+        let s = Streamed::new(graph.clone(), offer, rules, pins.clone());
         Ok(Mtp {
             target,
             graph,

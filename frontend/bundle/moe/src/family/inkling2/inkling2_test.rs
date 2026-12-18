@@ -1,38 +1,16 @@
 use super::*;
 use tessera_bundle_core::testing::{St, slice};
 
-const TEXT: &str = r#"{
-    "model_type": "inkling2_loop",
-    "architectures": ["Inkling2LoopForConditionalGeneration"],
-    "text_config": {
-        "hidden_size": 2304,
-        "num_hidden_layers": 24,
-        "vocab_size": 201024,
-        "num_attention_heads": 24,
-        "num_key_value_heads": 8,
-        "head_dim": 128,
-        "d_rel": 16,
-        "rel_extent": 1024,
-        "log_scaling_n_floor": 8192,
-        "log_scaling_alpha": 0.1,
-        "rms_norm_eps": 1e-06,
-        "qk_l2_clip_threshold": 22.627416997969522,
-        "rel_l2_clip_threshold": 8.0,
-        "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
-        "sconv_kernel_size": 4,
-        "unpadded_vocab_size": 200058,
-        "final_logit_softcapping": 30.0,
-        "sliding_window_size": 1024,
-        "n_layers_per_attn_res_block": 6,
-        "n_routed_experts": 128,
-        "num_experts_per_tok": 8,
-        "intermediate_size": 1152,
-        "mlp_gate_softcap": 4.0,
-        "mlp_up_softcap": 25.0,
-        "route_scale": 8.0,
-        "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64}
-    }
-}"#;
+const TEXT: &str = concat!(
+    r#"{"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"],"text_config":{"#,
+    r#""hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,"num_attention_heads":24,"num_key_value_heads":8,"#,
+    r#""head_dim":128,"d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,"rms_norm_eps":1e-06,"#,
+    r#""qk_l2_clip_threshold":22.627416997969522,"rel_l2_clip_threshold":8.0,"sconv_kernel_size":4,"unpadded_vocab_size":200058,"#,
+    r#""local_layer_ids":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],"final_logit_softcapping":30.0,"#,
+    r#""sliding_window_size":1024,"n_layers_per_attn_res_block":6,"n_routed_experts":128,"num_experts_per_tok":8,"#,
+    r#""intermediate_size":1152,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"route_scale":8.0,"#,
+    r#""loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}}}"#,
+);
 
 #[test]
 fn parses_inkling2_config() {
