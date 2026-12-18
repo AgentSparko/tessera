@@ -1,12 +1,12 @@
-//! Fused CUDA/ROCm GDN decay and rate BF16 decode GEMV.
+//! Fused CUDA/ROCm GDN decay and rate projections.
 
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_linear::io::{mx8_code, mx8_weight};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Term, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
+    Term, Tree, load_key,
 };
 
 const SRC: &str = include_str!("gdn_ab.cu");
@@ -29,6 +29,7 @@ tessera_kernel_registry::knob_table! {
 tessera_lower::knob_table! {
     kernel "rocm_gdn_ab" as RocmGdnAbTune;
     warps = 4, knob 1..=16;
+    mm_warps = 8, knob 1..=16;
     waves_per_eu, knob 1..=16, unset;
 }
 
@@ -37,15 +38,15 @@ const FLAG_DECAY_BF16: u32 = 2;
 const FLAG_BIAS_BF16: u32 = 4;
 const FLAG_ALOG_BF16: u32 = 8;
 
-/// Fused GDN decay (`a`) and rate (`b`) BF16 decode GEMV.
+/// Fused GDN decay and rate projections.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.rocm { "rocm_gdn_ab" } else { "cuda_gdn_ab" },
-    sizes = [self.rows, self.n * 2, self.k],
-    work = self.rows * self.n * 2 * self.k,
+    sizes = [self.rows, (self.n + self.rate), self.k],
+    work = self.rows * (self.n + self.rate) * self.k,
     guess = GUESS * 0.12,
     order = Order::PerConfig,
-    needs = needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, self.warps * self.rows * 4, self.warps * 32),
+    needs = Needs { tile: self.tiled(), ..needs(if self.rocm { Backend::Rocm } else { Backend::Cuda }, self.shared(), self.warps * 32) },
     accepts = gab_accepts,
     emits = gab_emits,
     emits_at = gab_emits_at,
@@ -53,11 +54,12 @@ const FLAG_ALOG_BF16: u32 = 8;
     launches = gab_launches,
     shape = gab_shape(self),
     load = gab_load,
-    load_key = load_key((self.rows, self.n, self.k, self.x_bf16, self.w_form.name(), self.flags, self.warps, self.min_blocks, self.rocm, self.rocm_waves)),
+    load_key = load_key((self.rows, (self.n, self.rate), self.k, self.x_bf16, self.w_form.name(), self.flags, self.warps, self.min_blocks, self.rocm, self.rocm_waves)),
 )]
 struct GdnAb {
     rows: usize,
     n: usize,
+    rate: usize,
     k: usize,
     x_bf16: bool,
     w_form: &'static dyn Stored,
@@ -67,6 +69,29 @@ struct GdnAb {
     min_blocks: usize,
     rocm: bool,
     rocm_waves: Option<usize>,
+}
+
+fn use_wmma(rows: usize, n: usize, rate: usize) -> bool {
+    rate != n && rows >= 16
+}
+
+impl GdnAb {
+    fn tiled(&self) -> bool {
+        use_wmma(self.rows, self.n, self.rate)
+    }
+
+    fn shared(&self) -> usize {
+        self.warps * if self.tiled() { 16 * 16 } else { self.rows } * 4
+    }
+
+    fn grid(&self) -> (usize, usize) {
+        let cols = self.n + self.rate;
+        if self.tiled() {
+            (cols.div_ceil(16), self.rows.div_ceil(16))
+        } else {
+            (cols, 1)
+        }
+    }
 }
 
 fn plain_bf16(form: &dyn Stored) -> Option<bool> {
@@ -88,11 +113,12 @@ fn gab_accepts(k: &GdnAb, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gab_emits(k: &GdnAb, form: &dyn Stored) -> bool {
-    plain_bf16(form) == Some((k.flags & FLAG_RATE_BF16) != 0)
+    gab_emits_at(k, 0, form)
 }
 
 fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
-    match output {
+    // The later projection owns the primary output.
+    match output ^ usize::from(k.rate != k.n) {
         0 => plain_bf16(form) == Some((k.flags & FLAG_RATE_BF16) != 0),
         1 => plain_bf16(form) == Some((k.flags & FLAG_DECAY_BF16) != 0),
         _ => true,
@@ -107,7 +133,8 @@ fn gab_source(k: &GdnAb) -> Source {
         (false, false) => "cuda_gdn_ab_f32",
     };
     let blk = (!k.rocm).then_some(("GAB_BLK", k.min_blocks));
-    let rows = (k.rows > 1).then_some(("GAB_ROWS", k.rows));
+    let rows = (k.rows > 1 && !k.tiled()).then_some(("GAB_ROWS", k.rows));
+    let rate = (k.rate != k.n).then_some(("GAB_RATE", k.rate));
     let waves = k
         .rocm
         .then_some(k.rocm_waves)
@@ -117,9 +144,20 @@ fn gab_source(k: &GdnAb) -> Source {
         .into_iter()
         .chain(blk)
         .chain(rows)
+        .chain(rate)
+        .chain(k.tiled().then_some(("GAB_TILED", 1)))
         .chain(waves)
         .chain(mx8_code(k.w_form));
     if k.rocm {
+        let entry = if k.tiled() {
+            if k.x_bf16 {
+                "rocm_gdn_ab_mm_bf16"
+            } else {
+                "rocm_gdn_ab_mm_f32"
+            }
+        } else {
+            entry
+        };
         Source::rocm(cuda_prefixed(rocm_text(), defs), entry)
     } else {
         gdn_ab_source_with(entry, defs)
@@ -127,27 +165,27 @@ fn gab_source(k: &GdnAb) -> Source {
 }
 
 fn gab_shape(k: &GdnAb) -> Shape {
-    Shape::Grid {
-        across: k.n * 2,
-        down: 1,
-        threads: k.warps * 32,
-    }
+    Shape::grid(k.grid(), k.warps * 32)
 }
 
 fn gab_launches(k: &GdnAb, step: &Step) -> Vec<Launch> {
-    let args = vec![
+    let rate = usize::from(k.rate != k.n);
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
         step.read(3),
         step.read(4),
-        step.out(),
-        step.out_at(1),
+        step.out_at(rate),
+        step.out_at(1 - rate),
         Arg::count(k.n),
         Arg::count(k.k),
         Arg::value(&k.decay_scale),
         Arg::count(k.flags as usize),
     ];
+    if k.tiled() {
+        args.push(Arg::count(k.rows));
+    }
     vec![Launch {
         args,
         shape: gab_shape(k),
@@ -177,30 +215,37 @@ fn gab_load(k: &GdnAb, _: usize) -> Option<Load> {
     } else {
         4
     };
-    let w_bytes = k.w_form.bytes(k.n * k.k) as f64;
+    let (gx, gy) = k.grid();
     let r = k.rows as f64;
     Some(Load {
-        threads: k.n * 2 * threads,
+        threads: gx * gy * threads,
         group: threads,
-        trips: k.k.div_ceil(k.warps * 256) as f64,
-        trip: Ops {
-            float: 4.0 * r,
-            int: 4.0 + r,
-            loads: 2.0 + 0.25 * r,
-            width: 16.0,
-            fresh: 1.0,
-            ..Ops::default()
+        trips: k.k.div_ceil(k.warps * if k.tiled() { 16 } else { 256 }) as f64,
+        trip: if k.tiled() {
+            Ops {
+                fresh: 1.0,
+                ..Ops::default()
+            }
+        } else {
+            Ops {
+                float: 4.0 * r,
+                int: 4.0 + r,
+                loads: 2.0 + 0.25 * r,
+                width: 16.0,
+                fresh: 1.0,
+                ..Ops::default()
+            }
         },
         reads: vec![
             (k.rows * k.k * x_w) as f64,
-            w_bytes,
-            w_bytes,
+            k.w_form.bytes(k.n * k.k) as f64,
+            k.w_form.bytes(k.rate * k.k) as f64,
             (k.n * b_w) as f64,
             (k.n * a_w) as f64,
         ],
-        written: (k.rows * k.n * (r_w + d_w)) as f64,
-        flight: 32.0,
-        group_bytes: (k.warps * k.rows * 4) as f64,
+        written: (k.rows * (k.rate * r_w + k.n * d_w)) as f64,
+        flight: if k.tiled() { 1024.0 } else { 32.0 },
+        group_bytes: k.shared() as f64,
     })
 }
 
@@ -219,6 +264,7 @@ fn peel_bcast(tree: &Tree, mut t: T) -> T {
 struct DecayMatch {
     out: T,
     mat: T,
+    x: T,
     wa: T,
     dt_bias: T,
     a_log: T,
@@ -228,45 +274,44 @@ struct DecayMatch {
     alog_bf16: bool,
 }
 
-fn match_decay(
-    tree: &Tree,
-    at: T,
-    want_x: T,
-    rows: usize,
-    n: usize,
-    k: usize,
-    w_form: &str,
-) -> Option<DecayMatch> {
-    let Term::Stage(Stage::Scale(scale)) = tree.node(at).term else {
-        return None;
-    };
+fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
     let decay_bf16 = plain_bf16(tree.node(at).form)?;
-    if tree.elements(at) != rows * n || !scale.is_finite() {
+    let (mul_t, outer) = match tree.node(at).term {
+        Term::Stage(Stage::Scale(scale)) => (tree.node(at).args[0], Some(scale)),
+        Term::Stage(Stage::Mul) => (at, None),
+        _ => return None,
+    };
+    if (outer.is_some() && tree.root(mul_t)) || tree.node(mul_t).term != Term::Stage(Stage::Mul) {
         return None;
     }
-    let mul_t = tree.node(at).args[0];
-    if tree.root(mul_t) || tree.node(mul_t).term != Term::Stage(Stage::Mul) {
+    let [a, b] = tree.node(mul_t).args[..] else {
+        return None;
+    };
+    let soft = |t| tree.node(t).term == Term::Stage(Stage::Act(Act::Softplus));
+    let (sp_t, factor) = if soft(a) {
+        (a, b)
+    } else if soft(b) {
+        (b, a)
+    } else {
+        return None;
+    };
+    if outer.is_none() && tree.node(factor).shape.len() != 1 {
         return None;
     }
-    let [m0, m1] = tree.node(mul_t).args[..] else {
+    let factor = peel_bcast(tree, factor);
+    let (scale, exp_t) = match (outer, &tree.node(factor).term) {
+        (Some(s), _) => (s, factor),
+        (None, Term::Stage(Stage::Scale(s))) => (*s, tree.node(factor).args[0]),
+        _ => return None,
+    };
+    if !scale.is_finite() || tree.node(exp_t).term != Term::Stage(Stage::Act(Act::Exp)) {
         return None;
-    };
-    let (e0, e1) = (peel_bcast(tree, m0), peel_bcast(tree, m1));
-    let (sp_t, exp_t) = match (&tree.node(m0).term, &tree.node(e1).term) {
-        (Term::Stage(Stage::Act(Act::Softplus)), Term::Stage(Stage::Act(Act::Exp))) => (m0, e1),
-        _ => match (&tree.node(m1).term, &tree.node(e0).term) {
-            (Term::Stage(Stage::Act(Act::Softplus)), Term::Stage(Stage::Act(Act::Exp))) => (m1, e0),
-            _ => return None,
-        },
-    };
+    }
     if tree.root(sp_t) {
         return None;
     }
     let a_log = peel_bcast(tree, tree.node(exp_t).args[0]);
     let alog_bf16 = plain_bf16(tree.node(a_log).form)?;
-    if tree.elements(a_log) != n {
-        return None;
-    }
     let add_t = tree.node(sp_t).args[0];
     if tree.root(add_t) || tree.node(add_t).term != Term::Stage(Stage::Add) {
         return None;
@@ -282,23 +327,27 @@ fn match_decay(
     if tree.root(mat) {
         return None;
     }
-    let [mx, wa] = tree.node(mat).args[..] else {
+    let [x, wa] = tree.node(mat).args[..] else {
         return None;
     };
-    if mx != want_x || !tree.leaf(wa) || tree.node(wa).form.name() != w_form {
+    if !tree.leaf(wa) {
         return None;
     }
-    let [wn, wk] = tree.node(wa).shape[..] else {
+    let [n, _] = tree.node(wa).shape[..] else {
         return None;
     };
+    if outer.is_none() && tree.node(bias_raw).shape != [n] {
+        return None;
+    }
     let dt_bias = peel_bcast(tree, bias_raw);
-    if wn != n || wk != k || tree.elements(dt_bias) != n {
+    if tree.elements(a_log) != n || tree.elements(dt_bias) != n {
         return None;
     }
     let bias_bf16 = plain_bf16(tree.node(dt_bias).form)?;
     Some(DecayMatch {
         out: at,
         mat,
+        x,
         wa,
         dt_bias,
         a_log,
@@ -313,7 +362,6 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if tree.node(at).term != Term::Stage(Stage::Act(Act::Sigmoid)) {
         return None;
     }
-    let rate_bf16 = plain_bf16(tree.node(at).form)?;
     let mat_b = tree.node(at).args[0];
     if tree.root(mat_b) || tree.node(mat_b).term != Term::Op(Op::Matmul) {
         return None;
@@ -326,7 +374,6 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     }
     let w_form = tree.node(wb).form;
     (mx8_weight(w_form) || w_form.name() == BF16_FORM.name()).then_some(())?;
-    let x_bf16 = plain_bf16(tree.node(x).form)?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
@@ -346,8 +393,15 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let want_c = tree.compute_at(mat_b);
     let floor = (x.0 + 1).max(at.0.saturating_sub(256));
     let decay = (floor..at.0).rev().map(T).find_map(|t| {
-        let d = match_decay(tree, t, x, rows, n, k, w_form.name())?;
-        if tree.compute_at(d.mat) != want_c
+        if !matches!(tree.node(t).term, Term::Stage(Stage::Scale(_))) {
+            return None;
+        }
+        let d = match_decay(tree, t)?;
+        if d.x != x
+            || tree.node(d.wa).shape != [n, k]
+            || tree.elements(t) != rows * n
+            || tree.node(d.wa).form.name() != w_form.name()
+            || tree.compute_at(d.mat) != want_c
             || tree.outputs.iter().any(|(o, _)| *o == t)
             || ((t.0 + 1)..at.0)
                 .map(T)
@@ -357,6 +411,18 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         }
         Some(d)
     })?;
+    make_draft(tree, at, wb, decay, rocm)
+}
+
+fn make_draft(tree: &Tree, rate: T, wb: T, decay: DecayMatch, rocm: bool) -> Option<Vec<Draft>> {
+    let x = decay.x;
+    let [n, k] = tree.node(decay.wa).shape[..] else {
+        return None;
+    };
+    let rows = tree.elements(x) / k;
+    let w_form = tree.node(wb).form;
+    let x_bf16 = plain_bf16(tree.node(x).form)?;
+    let rate_bf16 = plain_bf16(tree.node(rate).form)?;
     let mut flags = 0u32;
     if rate_bf16 {
         flags |= FLAG_RATE_BF16;
@@ -370,10 +436,19 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if decay.alog_bf16 {
         flags |= FLAG_ALOG_BF16;
     }
+    let rate_width = tree.node(wb).shape[0];
     let target = crate::plan_target(tree, rows);
     let (warps, min_blocks, rocm_waves) = if rocm {
         let rt = RocmGdnAbTune::at(&tree.knobs, target);
-        (rt.warps(), 0, rt.waves_per_eu())
+        let warps = if use_wmma(rows, n, rate_width) {
+            if !x_bf16 && tree.compute_at(decay.mat) != Compute::Bf16 {
+                return None;
+            }
+            rt.mm_warps()
+        } else {
+            rt.warps()
+        };
+        (warps, 0, rt.waves_per_eu())
     } else {
         let tune = GdnAbTune::at(&tree.knobs, target);
         (tune.warps(), tune.min_blocks(), None)
@@ -381,6 +456,7 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     let kernel = GdnAb {
         rows,
         n,
+        rate: rate_width,
         k,
         x_bf16,
         w_form,
@@ -391,6 +467,15 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         rocm,
         rocm_waves,
     };
+    if kernel.rate != n {
+        let cols = kernel.rate.checked_add(n)?;
+        let limit = u32::MAX as usize;
+        if rows > limit || cols > limit || k > limit || (!kernel.tiled() && k > limit - warps * 256)
+        {
+            return None;
+        }
+        rows.checked_mul(cols)?.checked_mul(k)?;
+    }
     let reads = vec![
         Read::Node(x),
         Read::Node(decay.wa),
@@ -398,9 +483,13 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         Read::Node(decay.dt_bias),
         Read::Node(decay.a_log),
     ];
-    let elems = rows * n;
+    let (out, extra) = if kernel.rate == n {
+        (rate, decay.out)
+    } else {
+        (decay.out, rate)
+    };
     Some(vec![
-        Draft::new(kernel, reads, elems).also(decay.out, elems),
+        Draft::new(kernel, reads, tree.elements(out)).also(extra, tree.elements(extra)),
     ])
 }
 
@@ -409,7 +498,62 @@ fn propose_gdn_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    propose_with(tree, at, true)
+    if tree.node(at).term != Term::Stage(Stage::Mul) {
+        return propose_with(tree, at, true);
+    }
+    if tree.lanes != 32 || !(tree.chip.starts_with("gfx11") || tree.chip.starts_with("gfx12")) {
+        return None;
+    }
+    let decay = match_decay(tree, at)?;
+    let [n, k] = tree.node(decay.wa).shape[..] else {
+        return None;
+    };
+    let x = decay.x;
+    let [rows, xk] = tree.node(x).shape[..] else {
+        return None;
+    };
+    if rows == 0
+        || n == 0
+        || k == 0
+        || !k.is_multiple_of(16)
+        || tree.node(decay.wa).form.name() != BF16_FORM.name()
+        || xk != k
+        || tree.node(at).shape != [rows, n]
+    {
+        return None;
+    }
+    let (rate, wb) = tree.users(x).iter().find_map(|&t| {
+        if tree.node(t).term != Term::Op(Op::Matmul)
+            || tree.compute_at(t) != tree.compute_at(decay.mat)
+        {
+            return None;
+        }
+        let [mx, wb] = tree.node(t).args[..] else {
+            return None;
+        };
+        let [width, wk] = tree.node(wb).shape[..] else {
+            return None;
+        };
+        if mx != x
+            || !tree.leaf(wb)
+            || tree.node(wb).form.name() != BF16_FORM.name()
+            || wk != k
+            || width <= n
+            || !width.is_multiple_of(n)
+        {
+            return None;
+        }
+        let [sig] = *tree.users(t) else { return None };
+        let [view] = *tree.users(sig) else {
+            return None;
+        };
+        (tree.node(sig).term == Term::Stage(Stage::Act(Act::Sigmoid))
+            && matches!(tree.node(view).term, Term::Op(Op::View(View::Reshape(_))))
+            && tree.node(view).shape == [rows, n, width / n]
+            && view.0 < at.0)
+            .then_some((view, wb))
+    })?;
+    make_draft(tree, rate, wb, decay, true)
 }
 
 cuda_rule!("cuda_gdn_ab", propose_gdn_ab);

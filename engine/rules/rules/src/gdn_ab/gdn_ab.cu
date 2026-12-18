@@ -151,7 +151,12 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
                         u8* __restrict__ decay_out, u32 n, u32 k, float decay_scale, u32 flags) {
     __shared__ float sm[GAB_WARPS * GAB_ROWS];
     u32 bid = blockIdx.x;
-    if (bid >= n * 2u) return;
+#ifdef GAB_RATE
+    u32 rate_n = GAB_RATE;
+#else
+    u32 rate_n = n;
+#endif
+    if (bid >= n + rate_n) return;
     bool is_b = bid >= n;
     u32 row = is_b ? (bid - n) : bid;
     const u8* w_raw = is_b ? wb : wa;
@@ -224,11 +229,83 @@ TESSERA_FN void gab_run(const u8* __restrict__ x, const u8* __restrict__ wa,
             float s = 0.0f;
 #pragma unroll
             for (u32 wi = 0u; wi < GAB_WARPS; wi++) s += sm[wi * GAB_ROWS + r];
-            gab_emit(is_b, rate_out, decay_out, dt_bias, a_log, row, u64(r) * u64(n) + row, s,
+            gab_emit(is_b, rate_out, decay_out, dt_bias, a_log, row, u64(r) * (is_b ? rate_n : n) + row, s,
                      decay_scale, flags);
         }
     }
 }
+
+#if defined(GAB_TILED) && (defined(__GFX11__) || defined(__GFX12__))
+template <bool BF16>
+TESSERA_FN prim::wmma_bf16 gab_frag(const u8* x, u64 off, u32 lane) {
+    using Frag = prim::wmma_bf16;
+    off += (lane >> 4u) * 8u;
+    uint4 a;
+    if constexpr (BF16) {
+        a = *reinterpret_cast<const uint4*>(x + off * 2u);
+    } else {
+        const float4* p = reinterpret_cast<const float4*>(x + off * 4u);
+        float4 lo = p[0], hi = p[1];
+        a = make_uint4(prim::pack_bf16x2_rne(lo.x, lo.y), prim::pack_bf16x2_rne(lo.z, lo.w),
+                       prim::pack_bf16x2_rne(hi.x, hi.y), prim::pack_bf16x2_rne(hi.z, hi.w));
+    }
+#if defined(__GFX12__)
+    return __builtin_bit_cast(Frag, a);
+#else
+    // RDNA 3 duplicates each fragment across both half-waves.
+    uint4 b = make_uint4(__shfl_xor(a.x, 16), __shfl_xor(a.y, 16),
+                         __shfl_xor(a.z, 16), __shfl_xor(a.w, 16));
+    uint4 v[2] = {lane < 16u ? a : b, lane < 16u ? b : a};
+    return __builtin_bit_cast(Frag, v);
+#endif
+}
+
+template <bool BF16>
+TESSERA_FN void gab_mm(const u8* x, const u8* wa, const u8* wb, const u8* bias, const u8* alog,
+                       u8* rate, u8* decay, u32 n, u32 k, float scale, u32 flags, u32 m) {
+    // Waves split K within one 16x16 output tile.
+    using Acc = prim::wmma_f32;
+    __shared__ Acc sums[GAB_THREADS];
+    u32 lane = threadIdx.x & 31u;
+    u32 col = blockIdx.x * 16u + (lane & 15u);
+    u32 first = blockIdx.y * 16u;
+    bool beta = col >= n;
+    u32 head = beta ? col - n : col;
+    u32 width = beta ? GAB_RATE : n;
+    u64 woff = u64(head < width ? head : 0u) * k;
+    u32 row = first + (lane & 15u);
+    u64 xoff = u64(row < m ? row : 0u) * k;
+    Acc acc = {};
+    for (u32 tile = threadIdx.x >> 5u; tile < k / 16u; tile += GAB_WARPS) {
+        u32 i = tile * 16u;
+        auto xf = gab_frag<BF16>(x, xoff + i, lane);
+        auto wf = gab_frag<true>(beta ? wb : wa, woff + i, lane);
+        acc = prim::mma_bf16(acc, xf, wf);
+    }
+    sums[threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.x >= 32u || head >= width) return;
+#pragma unroll
+    for (u32 w = 1; w < GAB_WARPS; ++w) acc += sums[w * 32u + lane];
+#pragma unroll
+    for (u32 i = 0; i < 8u; ++i) {
+        u32 r = first + prim::wmma_row(lane >> 4u, i);
+        if (r < m) {
+            gab_emit(beta, rate, decay, bias, alog, head, u64(r) * width + head, acc[i], scale, flags);
+        }
+    }
+}
+
+#define GAB_MM(NAME, BF16) \
+extern "C" __global__ GAB_BOUNDS void NAME( \
+    const u8* x, const u8* wa, const u8* wb, const u8* bias, const u8* alog, \
+    u8* rate, u8* decay, u32 n, u32 k, float scale, u32 flags, u32 m) { \
+    gab_mm<BF16>(x, wa, wb, bias, alog, rate, decay, n, k, scale, flags, m); \
+}
+GAB_MM(rocm_gdn_ab_mm_f32, false)
+GAB_MM(rocm_gdn_ab_mm_bf16, true)
+#undef GAB_MM
+#endif
 
 }  // namespace
 
