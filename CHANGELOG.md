@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.8](https://github.com/kindlingai/tessera/compare/v0.8.7...v0.8.8) (2026-12-18)
+
+
+### Bug Fixes
+
+* **ple:** gate O_DIRECT on host RAM headroom ([#3663](https://github.com/kindlingai/tessera/issues/3663)) ([5fd8547](https://github.com/kindlingai/tessera/commit/5fd8547f5bbd533f4ed4bd6c22c466e2eef14b9b))
+
+
+### Performance
+
+* **cuda-ds41:** add BN=96 K=128 MXFP4 gate+up kernel and default on sm_121 ([#3654](https://github.com/kindlingai/tessera/issues/3654)) ([d59c16a](https://github.com/kindlingai/tessera/commit/d59c16ad903bfe95847db9b105211727bea39395))
+* **cuda-ds41:** align picked_mx4 nb=32 and curb grouped register pressure ([#3656](https://github.com/kindlingai/tessera/issues/3656)) ([572e4ec](https://github.com/kindlingai/tessera/commit/572e4ecd618981ec315f22265da44e335cf5e2a0))
+* **cuda-linear:** widen mk_mm_m1 to two rows per warp with single-pass small-K ([#3659](https://github.com/kindlingai/tessera/issues/3659)) ([942c2d3](https://github.com/kindlingai/tessera/commit/942c2d34d1cb5974fa30cfd076bbfbc8f71e705b))
+
 ## [0.8.7](https://github.com/kindlingai/tessera/compare/v0.8.6...v0.8.7) (2026-12-18)
 
 
