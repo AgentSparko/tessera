@@ -2,6 +2,7 @@
 #include <tessera/1/core>
 #include <tessera/1/trellis>
 #include "fitq_decode.cuh"
+#include "fitq_mma.cuh"
 
 #ifndef FITQ_SMEM
 #define FITQ_SMEM 8224

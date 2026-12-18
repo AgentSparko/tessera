@@ -8,8 +8,10 @@ mod moe;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Load, Ops};
 
-pub(crate) const DECODE_HDR: &[(&str, &str)] =
-    &[("fitq_decode.cuh", include_str!("fitq_decode.cuh"))];
+pub(crate) const DECODE_HDR: &[(&str, &str)] = &[
+    ("fitq_decode.cuh", include_str!("fitq_decode.cuh")),
+    ("fitq_mma.cuh", include_str!("fitq_mma.cuh")),
+];
 pub(crate) const FLAG_X_BF16: u32 = 1 << 0;
 pub(crate) const FLAG_Y_BF16: u32 = 1 << 1;
 pub(crate) const PREP_THREADS: usize = 256;
