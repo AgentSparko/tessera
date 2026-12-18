@@ -19,6 +19,5 @@ tessera-run-device = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
-tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
