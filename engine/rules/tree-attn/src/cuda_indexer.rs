@@ -1,14 +1,14 @@
 //! CUDA fused tree-masked DSA Lightning Indexer and standalone tree-causal mask.
 
 use crate::common::{LOCAL, form_bf16, io_match, kept_stride, page_shift};
-use tessera_codegen::kept::Layout;
+use tessera_attention::indexer::TiledIndexer;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DType, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T,
-    Term, Tree, sites,
+    Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    sites,
 };
 
 const IDX_THREADS: usize = 128;
@@ -100,8 +100,8 @@ fn idx_needs(k: &CudaTreeIndexer) -> Needs {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_tree_indexer",
-    sizes = [self.rows, self.out_keys, self.heads, self.dim],
-    work = self.rows * self.out_keys * self.heads * self.dim,
+    sizes = [self.idx.rows, self.idx.out_keys, self.idx.heads, self.idx.dim],
+    work = self.idx.work(),
     guess = GUESS * match self.mode {
         IdxMode::QtMx8Fp8 => 0.03,
         IdxMode::Mx8Fp8 => 0.05,
@@ -116,81 +116,54 @@ fn idx_needs(k: &CudaTreeIndexer) -> Needs {
     launches = idx_launches,
     load = idx_load,
     load_key = tessera_lower::load_key((
-        (self.rows, self.out_keys, self.keys, self.context, self.kept.name()),
-        (self.heads, self.dim, self.tile_keys, self.k_form.name(), self.mode, self.min_blocks),
-        (self.q_bf16, self.w_bf16, self.y_bf16),
+        (self.idx.rows, self.idx.out_keys, self.idx.keys, self.idx.context, self.idx.kept.name()),
+        (self.idx.heads, self.idx.dim, self.idx.tile_keys, self.idx.k_form.name(), self.mode, self.min_blocks),
+        (self.idx.q_bf16, self.idx.w_bf16, self.idx.y_bf16),
     )),
 )]
 struct CudaTreeIndexer {
-    rows: usize,
-    out_keys: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn Layout,
+    idx: TiledIndexer,
     sparse: bool,
-    heads: usize,
-    dim: usize,
-    tile_keys: usize,
     mode: IdxMode,
     min_blocks: Option<usize>,
-    q_bf16: bool,
-    w_bf16: bool,
-    y_bf16: bool,
-    k_form: &'static dyn Stored,
     entry: &'static str,
 }
 
 fn idx_accepts(k: &CudaTreeIndexer, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => io_match(k.q_bf16, form),
-        1 => form.name() == k.k_form.name(),
-        2 => io_match(k.w_bf16, form),
-        _ => !form.narrow(),
-    }
+    k.idx.accepts(input, form, |f| !f.narrow())
 }
 
 fn idx_emits(k: &CudaTreeIndexer, form: &dyn Stored) -> bool {
-    io_match(k.y_bf16, form)
+    k.idx.emits(form)
 }
 
 fn idx_load(k: &CudaTreeIndexer, _: usize) -> Option<Load> {
-    let bx = k.out_keys.div_ceil(k.tile_keys);
-    let q_elem = if k.q_bf16 { 2 } else { 4 };
-    let q_bytes = (q_elem * k.rows * k.heads * k.dim) as f64;
     let is_qt = k.mode == IdxMode::QtMx8Fp8;
-    let down = if is_qt { k.rows.div_ceil(8) } else { k.rows };
     let group = if is_qt { QT_THREADS } else { IDX_THREADS };
-    let k_bytes = k.k_form.bytes(down * k.out_keys * k.dim) as f64;
-    let out_bytes = ((if k.y_bf16 { 2 } else { 4 }) * k.rows * k.out_keys) as f64;
     let (trips, flight) = match k.mode {
         IdxMode::QtMx8Fp8 => (
-            k.tile_keys.div_ceil(64) as f64 * (k.heads / 16) as f64 * 0.5,
+            k.idx.tile_keys.div_ceil(64) as f64 * (k.idx.heads / 16) as f64 * 0.5,
             2048.0,
         ),
         IdxMode::Mx8Fp8 => (
-            k.tile_keys.div_ceil(64) as f64 * (k.heads / 16) as f64 * 0.5,
+            k.idx.tile_keys.div_ceil(64) as f64 * (k.idx.heads / 16) as f64 * 0.5,
             1024.0,
         ),
         IdxMode::Bf16Tc => (
-            k.tile_keys.div_ceil(64) as f64 * (k.heads / 16) as f64,
+            k.idx.tile_keys.div_ceil(64) as f64 * (k.idx.heads / 16) as f64,
             1024.0,
         ),
-        IdxMode::Scalar => (k.tile_keys.div_ceil(4) as f64 * k.heads as f64, 512.0),
+        IdxMode::Scalar => (
+            k.idx.tile_keys.div_ceil(4) as f64 * k.idx.heads as f64,
+            512.0,
+        ),
     };
-    Some(Load {
-        threads: bx * down * group,
-        group,
-        trips,
-        reads: vec![k_bytes, q_bytes],
-        written: out_bytes,
-        flight,
-        ..Load::default()
-    })
+    k.idx.load(is_qt, group, trips, flight)
 }
 
 fn idx_launches(k: &CudaTreeIndexer, step: &Step) -> Vec<Launch> {
     let table = step
-        .kept_for(k.kept, !k.sparse)
+        .kept_for(k.idx.kept, !k.sparse)
         .unwrap_or_else(|| step.read(3));
     let args = vec![
         step.read(0),
@@ -200,26 +173,25 @@ fn idx_launches(k: &CudaTreeIndexer, step: &Step) -> Vec<Launch> {
         step.read(3),
         step.read(4),
         step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.out_keys),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
-        Arg::count(k.dim),
-        Arg::count(k.tile_keys),
+        Arg::count(k.idx.rows),
+        Arg::count(k.idx.out_keys),
+        Arg::size(k.idx.keys),
+        Arg::count(k.idx.context),
+        Arg::count(k.idx.heads),
+        Arg::count(k.idx.dim),
+        Arg::count(k.idx.tile_keys),
         table,
-        Arg::count(page_shift(k.kept)),
-        Arg::count(usize::from(k.q_bf16)),
-        Arg::count(usize::from(k.w_bf16)),
-        Arg::count(usize::from(k.y_bf16)),
+        Arg::count(page_shift(k.idx.kept)),
+        Arg::count(usize::from(k.idx.q_bf16)),
+        Arg::count(usize::from(k.idx.w_bf16)),
+        Arg::count(usize::from(k.idx.y_bf16)),
     ];
     let is_qt = k.mode == IdxMode::QtMx8Fp8;
-    let shape = Shape::Grid {
-        across: k.out_keys.div_ceil(k.tile_keys),
-        down: if is_qt { k.rows.div_ceil(8) } else { k.rows },
-        threads: if is_qt { QT_THREADS } else { IDX_THREADS },
-    };
-    vec![Launch { args, shape }]
+    let group = if is_qt { QT_THREADS } else { IDX_THREADS };
+    vec![Launch {
+        args,
+        shape: k.idx.grid(is_qt, group),
+    }]
 }
 
 /// Matches Kimi-K3.1 DSA Lightning Indexer ending in `Stage::TreeCausal`.
@@ -319,27 +291,32 @@ fn check_tree_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> 
     let min_blocks = tune.min_blocks();
     let reads = [q, k_append, by_head, slots, tree_meta];
     let base = CudaTreeIndexer {
-        rows,
-        out_keys,
-        keys: k_node.extents[1],
-        context,
-        kept,
+        idx: TiledIndexer {
+            rows,
+            out_keys,
+            keys: k_node.extents[1],
+            context,
+            kept,
+            heads,
+            dim,
+            tile_keys,
+            q_bf16,
+            w_bf16,
+            y_bf16,
+            k_form: k_node.form,
+        },
         sparse: tree.is_sparse_kept(ki),
-        heads,
-        dim,
-        tile_keys,
         mode: IdxMode::Scalar,
         min_blocks,
-        q_bf16,
-        w_bf16,
-        y_bf16,
-        k_form: k_node.form,
         entry: scalar_entry,
     };
     let mut drafts = Vec::with_capacity(4);
     if let Some(entry) = qt_mx8_entry {
         let qt_kernel = CudaTreeIndexer {
-            tile_keys: qt_tile_keys,
+            idx: TiledIndexer {
+                tile_keys: qt_tile_keys,
+                ..base.idx
+            },
             mode: IdxMode::QtMx8Fp8,
             min_blocks: tune.qt_min_blocks(),
             entry,

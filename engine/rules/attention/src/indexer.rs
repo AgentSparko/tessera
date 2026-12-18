@@ -5,7 +5,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::{Act, DType, Mask, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Launch, Needs, Shape, Source, Step, T, Term, Tree,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
 /// Elements one wide load brings per lane.
@@ -663,6 +663,73 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         drafts.push(Draft::new(IndexerPlain(sizes), reads, out).choice(1));
     }
     (!drafts.is_empty()).then_some(drafts)
+}
+
+/// Shared geometry and forms for tiled GPU indexer kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct TiledIndexer {
+    pub rows: usize,
+    pub out_keys: usize,
+    pub keys: Extent,
+    pub context: usize,
+    pub kept: &'static dyn Layout,
+    pub heads: usize,
+    pub dim: usize,
+    pub tile_keys: usize,
+    pub q_bf16: bool,
+    pub w_bf16: bool,
+    pub y_bf16: bool,
+    pub k_form: &'static dyn Stored,
+}
+
+impl TiledIndexer {
+    pub fn io_match(bf16: bool, form: &dyn Stored) -> bool {
+        form.name() == if bf16 { "bf16" } else { "f32" }
+    }
+
+    pub fn work(&self) -> usize {
+        self.rows * self.out_keys * self.heads * self.dim
+    }
+
+    pub fn accepts(&self, input: usize, form: &dyn Stored, rest: fn(&dyn Stored) -> bool) -> bool {
+        match input {
+            0 => Self::io_match(self.q_bf16, form),
+            1 => form.name() == self.k_form.name(),
+            2 => Self::io_match(self.w_bf16, form),
+            _ => rest(form),
+        }
+    }
+
+    pub fn emits(&self, form: &dyn Stored) -> bool {
+        Self::io_match(self.y_bf16, form)
+    }
+
+    pub fn grid(&self, qt: bool, group: usize) -> Shape {
+        Shape::Grid {
+            across: self.out_keys.div_ceil(self.tile_keys),
+            down: if qt { self.rows.div_ceil(8) } else { self.rows },
+            threads: group,
+        }
+    }
+
+    pub fn load(&self, qt: bool, group: usize, trips: f64, flight: f64) -> Option<Load> {
+        let across = self.out_keys.div_ceil(self.tile_keys);
+        let down = if qt { self.rows.div_ceil(8) } else { self.rows };
+        let q_elem = if self.q_bf16 { 2 } else { 4 };
+        let y_elem = if self.y_bf16 { 2 } else { 4 };
+        let q_bytes = (q_elem * self.rows * self.heads * self.dim) as f64;
+        let k_bytes = self.k_form.bytes(down * self.out_keys * self.dim) as f64;
+        let out_bytes = (y_elem * self.rows * self.out_keys) as f64;
+        Some(Load {
+            threads: across * down * group,
+            group,
+            trips,
+            reads: vec![k_bytes, q_bytes],
+            written: out_bytes,
+            flight,
+            ..Load::default()
+        })
+    }
 }
 
 tessera_lower::rule!("indexer", propose);

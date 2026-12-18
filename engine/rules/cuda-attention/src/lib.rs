@@ -746,8 +746,8 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_indexer",
-    sizes = [self.rows, self.out_keys, self.heads, self.dim],
-    work = self.rows * self.out_keys * self.heads * self.dim,
+    sizes = [self.idx.rows, self.idx.out_keys, self.idx.heads, self.idx.dim],
+    work = self.idx.work(),
     accepts = idx_accepts,
     emits = idx_emits,
     needs = idx_needs(self),
@@ -759,44 +759,28 @@ fn idx_kv_entry(kv: &str, qt: bool, fp8_q: bool, heads: usize, dim: usize) -> Op
             self.min_blocks.map(|v| ("IDX_MIN_BLOCKS", v as usize))
         };
         let defs = mb.into_iter().chain(self.store_cs.then_some(("IDX_STORE_CS", 1)));
-        attend_entry(self.entry, false, io_defs(defs, self.x_bf16, self.y_bf16, self.o_bf16))
+        attend_entry(self.entry, false, io_defs(defs, self.idx.q_bf16, self.idx.y_bf16, self.idx.w_bf16))
     },
     launches = idx_launches,
-    load = idx_load, load_key = tessera_lower::load_key(((self.rows, self.out_keys, self.keys, self.context, self.kept.name(), self.heads), (self.dim, self.masked, self.qt, self.tile_keys, self.min_blocks, self.qt_min_blocks), (self.k_form.name(), self.entry, self.x_bf16, self.y_bf16, self.store_cs))),
+    load = idx_load, load_key = tessera_lower::load_key(((self.idx.rows, self.idx.out_keys, self.idx.keys, self.idx.context, self.idx.kept.name(), self.idx.heads), (self.idx.dim, self.masked, self.qt, self.idx.tile_keys, self.min_blocks, self.qt_min_blocks), (self.idx.k_form.name(), self.entry, self.idx.q_bf16, self.idx.y_bf16, self.store_cs))),
     unproven,
 )]
 struct FastIndexer {
-    rows: usize,
-    out_keys: usize,
-    keys: Extent,
-    context: usize,
-    kept: &'static dyn Layout,
-    heads: usize,
-    dim: usize,
+    idx: tessera_attention::indexer::TiledIndexer,
     masked: bool,
     qt: bool,
-    tile_keys: usize,
     min_blocks: Option<u32>,
     qt_min_blocks: Option<u32>,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
     store_cs: bool,
-    k_form: &'static dyn Stored,
     entry: &'static str,
 }
 
 fn idx_accepts(k: &FastIndexer, input: usize, form: &dyn Stored) -> bool {
-    match input {
-        0 => io_match(k.x_bf16, form),
-        1 => form.name() == k.k_form.name(),
-        2 => io_match(k.o_bf16, form),
-        _ => form.name() == "u32",
-    }
+    k.idx.accepts(input, form, |f| f.name() == "u32")
 }
 
 fn idx_emits(k: &FastIndexer, form: &dyn Stored) -> bool {
-    io_match(k.y_bf16, form)
+    k.idx.emits(form)
 }
 
 fn idx_needs(k: &FastIndexer) -> Needs {
@@ -811,35 +795,18 @@ fn idx_needs(k: &FastIndexer) -> Needs {
 }
 
 fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
-    let tk = k.tile_keys;
-    let blocks_x = k.out_keys.div_ceil(tk);
-    let blocks_y = if k.qt { k.rows.div_ceil(8) } else { k.rows };
     let group = if k.qt { 256 } else { 128 };
-    let q_elem = if k.x_bf16 { 2 } else { 4 };
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
-    let q_bytes = (q_elem * k.rows * k.heads * k.dim) as f64;
-    let k_bytes = k.k_form.bytes(blocks_y * k.out_keys * k.dim) as f64;
-    let out_bytes = (y_elem * k.rows * k.out_keys) as f64;
-    Some(Load {
-        threads: blocks_x * blocks_y * group,
-        group,
-        trips: tk.div_ceil(if k.qt { 32 } else { 64 }) as f64 * k.heads.div_ceil(16) as f64,
-        reads: vec![k_bytes, q_bytes],
-        written: out_bytes,
-        flight: 1024.0,
-        ..Load::default()
-    })
+    let trips = k.idx.tile_keys.div_ceil(if k.qt { 32 } else { 64 }) as f64
+        * k.idx.heads.div_ceil(16) as f64;
+    k.idx.load(k.qt, group, trips, 1024.0)
 }
 
 fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
-    let tk = k.tile_keys;
-    let shape = Shape::Grid {
-        across: k.out_keys.div_ceil(tk),
-        down: if k.qt { k.rows.div_ceil(8) } else { k.rows },
-        threads: if k.qt { 256 } else { 128 },
-    };
-    let page_shift = page_shift(k.kept);
-    let table = step.kept_for(k.kept, true).unwrap_or_else(|| step.read(3));
+    let shape = k.idx.grid(k.qt, if k.qt { 256 } else { 128 });
+    let page_shift = page_shift(k.idx.kept);
+    let table = step
+        .kept_for(k.idx.kept, true)
+        .unwrap_or_else(|| step.read(3));
     let args = vec![
         step.read(0),
         step.read(1),
@@ -847,14 +814,14 @@ fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
         step.read(3),
         step.read(4),
         step.out(),
-        Arg::count(k.rows),
-        Arg::count(k.out_keys),
-        Arg::size(k.keys),
-        Arg::count(k.context),
-        Arg::count(k.heads),
-        Arg::count(k.dim),
+        Arg::count(k.idx.rows),
+        Arg::count(k.idx.out_keys),
+        Arg::size(k.idx.keys),
+        Arg::count(k.idx.context),
+        Arg::count(k.idx.heads),
+        Arg::count(k.idx.dim),
         Arg::count(usize::from(k.masked)),
-        Arg::count(tk),
+        Arg::count(k.idx.tile_keys),
         table,
         Arg::count(page_shift),
     ];
@@ -943,23 +910,25 @@ fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         }
     };
     let kernel = FastIndexer {
-        rows,
-        out_keys,
-        keys,
-        context,
-        kept,
-        heads,
-        dim,
+        idx: tessera_attention::indexer::TiledIndexer {
+            rows,
+            out_keys,
+            keys,
+            context,
+            kept,
+            heads,
+            dim,
+            tile_keys,
+            q_bf16: x_bf16,
+            w_bf16: o_bf16,
+            y_bf16,
+            k_form: k_node.form,
+        },
         masked,
         qt,
-        tile_keys,
         min_blocks: tune.min_blocks().map(|v| v as u32),
         qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
-        x_bf16,
-        y_bf16,
-        o_bf16,
         store_cs: tune.store_cs() != 0,
-        k_form: k_node.form,
         entry,
     };
     let reads = [q, k_append, by_head, slots, positions];
