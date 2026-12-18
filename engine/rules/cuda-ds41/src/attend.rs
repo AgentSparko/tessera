@@ -20,7 +20,6 @@ const ATTN_LOCAL: &[(&str, &str)] = &[
     ("attend_mx8_64.cuh", ATTN_MX8_64_CUH),
 ];
 const THREADS: usize = 256;
-const THREADS_64: usize = 512;
 const SMEM_MX8_64: usize = 71 * 1024;
 const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
@@ -105,10 +104,6 @@ struct Ds41DaStep {
     out_bf16: bool,
 }
 
-fn da_threads(mode: u8) -> usize {
-    if mode == 5 { THREADS_64 } else { THREADS }
-}
-
 fn da_needs(k: &Ds41DaStep) -> Needs {
     let (smem, dyn_smem) = match k.mode {
         0 => (17 * 1024, 0),
@@ -122,7 +117,7 @@ fn da_needs(k: &Ds41DaStep) -> Needs {
         fp16_tile: k.mode == 1,
         mxfp8_tile: matches!(k.mode, 3..=5),
         dynamic_shared: dyn_smem,
-        ..needs(Backend::Cuda, smem, da_threads(k.mode))
+        ..needs(Backend::Cuda, smem, THREADS)
     }
 }
 
@@ -224,7 +219,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     ];
     vec![Launch {
         args,
-        shape: Shape::grid((blocks.max(1), 1), da_threads(k.mode)),
+        shape: Shape::grid((blocks.max(1), 1), THREADS),
     }]
 }
 
@@ -243,10 +238,9 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     let swa_b = k.window as f64 * fmt_elem_bytes(k.swa_fmt);
     let comp_b = k.topk as f64 * fmt_elem_bytes(k.comp_fmt);
     let bytes = rows * (swa_b + comp_b) * k.dim as f64;
-    let th = da_threads(k.mode);
     Some(Load {
-        threads: k.total_rows.most().max(1) * k.splits * th,
-        group: th,
+        threads: k.total_rows.most().max(1) * k.splits * THREADS,
+        group: THREADS,
         trips: keys,
         trip: Ops::default(),
         reads: vec![bytes],

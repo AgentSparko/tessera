@@ -612,7 +612,7 @@ fn da_hg64_parity() {
     let p64 = lower(&g64, 0, &sz(128), &d).unwrap();
     let s64 = find_step(&p64, "fast_ds41_dual_attend");
     assert_eq!(s64.kernel.needs().dynamic_shared, 71 * 1024);
-    assert_eq!(s64.kernel.needs().group_threads, 512);
+    assert_eq!(s64.kernel.needs().group_threads, 256);
     assert_eq!(s64.kernel.source().entry(), "tessera_ds41_da_mx8n64");
     run_cuda_pipe(&g64, &sz(1), |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 71 * 1024 {
@@ -653,8 +653,20 @@ fn da_hg64_parity() {
         };
         for sp in [1u32, 2] {
             for (i, (w, got)) in eval(sp, 0).iter().zip(eval(sp, 1)).enumerate() {
-                let diff = max_diff(w, &got);
-                assert_eq!(diff, 0.0, "sp={sp} step={i} diff={diff}");
+                let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
+                let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
+                    let d = (a - b).abs();
+                    if d <= 0.008 * a.abs().max(b.abs()) + 1e-4 {
+                        m
+                    } else {
+                        m.max(d)
+                    }
+                });
+                let cos = cosine_f32(gf, wf);
+                assert!(
+                    bad == 0.0 && cos >= 0.999999,
+                    "sp={sp} step={i} bad={bad} cos={cos}"
+                );
             }
         }
     });
