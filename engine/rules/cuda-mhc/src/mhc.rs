@@ -41,7 +41,13 @@ fn is_swap_last2(order: &[u32], rank: usize) -> bool {
 }
 
 /// Peels a last-axis slice off `[.., 24]`.
-fn peel_scaled_slice(tree: &Tree, t: T, rows: usize, start_v: u64, len: usize) -> Option<T> {
+pub(crate) fn peel_scaled_slice(
+    tree: &Tree,
+    t: T,
+    rows: usize,
+    start_v: u64,
+    len: usize,
+) -> Option<T> {
     if tree.root(t) {
         return None;
     }
@@ -929,11 +935,19 @@ fn propose_hc_proj(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<
     (!out.is_empty()).then_some(out)
 }
 
+fn propose_pre_site(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
+    let mut out = crate::mhc_post_rms::propose_post_rms_pre(tree, at, port).unwrap_or_default();
+    if let Some(pm) = propose_pre_mix(tree, at, port) {
+        out.extend(pm);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     propose_sinkhorn(tree, at, port)
         .or_else(|| propose_post_mix(tree, at, port))
         .or_else(|| propose_hc_proj(tree, at, port))
-        .or_else(|| propose_pre_mix(tree, at, port))
+        .or_else(|| propose_pre_site(tree, at, port))
         .map(Ok)
 }
 
