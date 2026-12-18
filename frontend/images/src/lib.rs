@@ -6,6 +6,7 @@ pub mod klein;
 pub mod paint;
 pub mod pictures;
 pub mod qwen_image;
+mod stages;
 
 #[cfg(test)]
 mod features_test;

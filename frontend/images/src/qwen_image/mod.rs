@@ -2,8 +2,9 @@
 
 use crate::flow::{Lower, euler, guide, load_with};
 use crate::klein::{Paint, Painting};
-use crate::pictures::{neighbours, open_bf16_vae};
-use std::path::{Path, PathBuf};
+use crate::pictures::{Pictures, open_bf16_vae};
+use crate::stages::{Repo, Source, Stages, rows};
+use std::path::PathBuf;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
 use tessera_bundle::family::qwen_image_vae::{config as vae_config, decoder as vae_decoder};
@@ -13,7 +14,6 @@ use tessera_engine::qwen_image::host::{
     Pipeline, Schedule, causal_lists, ids, prompt, rgba_bytes, sinusoids, system,
 };
 use tessera_engine::qwen_image::{LATENT, TIME};
-use tessera_engine::vae::TAPS;
 use tessera_engine::{Model, Settings, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::Image;
@@ -21,7 +21,7 @@ use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 /// Text encoder, tokenizer, dropped system rows, max prompt rows.
-struct Text(Model, Hf, usize, usize);
+pub(crate) struct Text(Model, Hf, usize, usize);
 
 impl Text {
     fn encode(&mut self, text: &str) -> Result<(Vec<f32>, usize), Error> {
@@ -38,47 +38,6 @@ impl Text {
         let out = self.0.run(&inputs)?[0].floats()?.to_vec();
         let width = out.len() / n;
         Ok((out[self.2 * width..].to_vec(), width))
-    }
-}
-
-/// VAE decoder, neighbour lists, latent count, output height and width.
-struct Pictures(Model, Vec<Tensor>, usize, [usize; 2]);
-
-impl Pictures {
-    fn open(
-        dir: &Path,
-        settings: &Settings,
-        grid: [usize; 2],
-        (cfg, lower): (&Overrides, &Lower),
-        progress: &Progress,
-    ) -> Result<Self, Error> {
-        let (graph, weights, sides) = vae_decoder(dir, grid.map(|n| n as u64), cfg)?;
-        let model = open_bf16_vae(graph, weights, lower, settings, progress)?;
-        let list = |&[h, w]: &[u64; 2]| {
-            let [h, w] = [h as usize, w as usize];
-            Tensor::u32(vec![h * w, TAPS as usize], neighbours([h, w]))
-        };
-        let out = sides.last().map_or([1, 1], |s| s.map(|n| n as usize));
-        Ok(Self(
-            model,
-            sides.iter().map(list).collect(),
-            grid[0] * grid[1],
-            out,
-        ))
-    }
-
-    fn decode(&mut self, tokens: &[f32]) -> Result<Image, Error> {
-        let mut inputs = vec![Tensor::f32(
-            vec![1, self.2, tokens.len() / self.2],
-            tokens.to_vec(),
-        )];
-        inputs.extend(self.1.iter().cloned());
-        let rgba = rgba_bytes(self.0.run(&inputs)?[0].floats()?);
-        Ok(Image {
-            width: self.3[1],
-            height: self.3[0],
-            rgba,
-        })
     }
 }
 
@@ -131,28 +90,15 @@ fn velocity(
         .to_vec())
 }
 
-/// The models, loaded once or per stage on small devices.
-pub struct QwenImage {
-    dir: PathBuf,
-    settings: Settings,
-    config: Overrides,
-    lower: Lower,
-    pipeline: Pipeline,
-    schedule: Schedule,
-    tokenizer: Hf,
-    text: Option<Text>,
-    flow: Option<Model>,
-    pictures: Option<([usize; 2], Pictures)>,
-    offload: bool,
-    largest: usize,
-    patch: usize,
-}
+impl Source for Repo<Pipeline> {
+    type Text = Text;
+    type Flow = Model;
+    type Pictures = Pictures;
 
-impl QwenImage {
-    fn open_text(&self, progress: &Progress) -> Result<Text, Error> {
+    fn text(&self, progress: &Progress) -> Result<Text, Error> {
         let step = progress.step("text encoder", Unit::Items, None);
         let dirs = [self.dir.join("text_encoder"), self.dir.join("processor")];
-        let (layer, rows) = (self.pipeline.layer, self.pipeline.rows);
+        let (layer, rows) = (self.plan.layer, self.plan.rows);
         let (cfg, sizes) = (&self.config.under("text_encoder"), [1, rows as u64]);
         let m = self.lower.diffusers_manifest(&self.dir, false);
         let paths = dirs.each_ref().map(PathBuf::as_path);
@@ -164,9 +110,9 @@ impl QwenImage {
         Ok(Text(model, t.tokenizer, skip, rows))
     }
 
-    fn open_flow(&self, progress: &Progress) -> Result<Model, Error> {
+    fn flow(&self, progress: &Progress) -> Result<Model, Error> {
         let step = progress.step("transformer", Unit::Items, None);
-        let (rows, side) = (self.pipeline.rows as u64, self.largest as u64);
+        let (rows, side) = (self.plan.rows as u64, self.largest as u64);
         let m = self.lower.diffusers_manifest(&self.dir, true);
         let built = transformer(&self.dir, [1, rows, side * side], &self.config, m)?;
         let p = step.progress();
@@ -175,6 +121,22 @@ impl QwenImage {
         Ok(model)
     }
 
+    fn pictures(&self, grid: [usize; 2], progress: &Progress) -> Result<Pictures, Error> {
+        let (graph, weights, sides) = vae_decoder(&self.dir, grid.map(|n| n as u64), &self.config)?;
+        let model = open_bf16_vae(graph, weights, &self.lower, &self.settings, progress)?;
+        Pictures::new(model, grid, LATENT as usize, &sides, rgba_bytes)
+    }
+}
+
+/// The models, loaded once or per stage on small devices.
+pub struct QwenImage {
+    stages: Stages<Repo<Pipeline>>,
+    schedule: Schedule,
+    tokenizer: Hf,
+    patch: usize,
+}
+
+impl QwenImage {
     /// The repository in `dir`, up to `largest` pixels a side.
     pub fn open(
         dir: PathBuf,
@@ -192,100 +154,51 @@ impl QwenImage {
         let pipeline = config.read("pipeline", None, Pipeline::read)?;
         let schedule = schedule(&dir, &config)?;
         let tokenizer = Hf::open(&dir.join("processor/tokenizer.json"))?;
-        let counting = tessera_engine::sizer::counting();
         let (offload, _) = tessera_engine::diffusers_offload(&dir, &settings);
         if offload && !settings.weight_streaming {
             return Err("qwen image needs --allow-weight-streaming on this device".into());
         }
-        let mut qwen = Self {
-            dir,
-            settings,
-            config,
-            lower,
-            pipeline,
+        let repo = Repo::new((dir, settings), (config, lower), largest, pipeline);
+        Ok(Self {
+            stages: Stages::open(repo, offload, largest, progress)?,
             schedule,
             tokenizer,
-            text: None,
-            flow: None,
-            pictures: None,
-            offload,
-            largest,
             patch,
-        };
-        if !offload {
-            qwen.text = Some(qwen.open_text(progress)?);
-            qwen.flow = Some(qwen.open_flow(progress)?);
-        } else if counting {
-            drop((qwen.open_text(progress)?, qwen.open_flow(progress)?));
-        }
-        if counting {
-            let (d, s, p) = (&qwen.dir, &qwen.settings, (&qwen.config, &qwen.lower));
-            drop(Pictures::open(d, s, [largest, largest], p, progress)?);
-        }
-        Ok(qwen)
+        })
     }
 
     /// A picture of `grid` (`[height, width]`) latent tokens from `noise`.
     pub fn paint(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
-        let [h, w] = grid;
-        let max_side = self.largest.saturating_mul(2);
-        let rows = (h > 0 && w > 0 && h <= max_side && w <= max_side)
-            .then(|| h.checked_mul(w))
-            .flatten()
-            .filter(|&r| r <= self.largest.saturating_mul(self.largest));
-        let Some(rows) = rows.filter(|&r| noise.len() == r * LATENT as usize) else {
-            return Err(format!("{} noise values for {h}x{w} tokens", noise.len()).into());
-        };
-        let (quiet, guidance) = (Progress::default(), self.pipeline.guidance);
-        if self.offload {
-            (self.flow, self.pictures) = (None, None);
-        }
-        let stage = match &mut self.text {
-            Some(t) => t,
-            None => self.text.insert(self.open_text(&quiet)?),
-        };
-        let (text, neg) = (
-            stage.encode(prompt)?,
-            (guidance > 1.0).then(|| stage.encode("")).transpose()?,
-        );
-        if self.offload {
-            self.text = None;
-        }
-        let mut times = self.schedule.times(rows, self.pipeline.steps);
-        let flow = match &mut self.flow {
-            Some(f) => f,
-            None => self.flow.insert(self.open_flow(&quiet)?),
-        };
-        let pos_kv = cache_text(flow, (&text.0, text.1), grid)?;
-        let neg_kv = neg
-            .as_ref()
-            .map(|(n, w)| cache_text(flow, (n, *w), grid))
-            .transpose()?;
-        flow.clear_static();
-        let keep = if neg_kv.is_none() { 5 } else { 0 };
+        let (largest, pipeline) = (self.stages.source.largest, &self.stages.source.plan);
+        let rows = rows(grid, largest, noise, LATENT as usize)?;
+        let guidance = pipeline.guidance;
+        let mut times = self.schedule.times(rows, pipeline.steps);
+        let (text, neg) = self.stages.text(|stage| {
+            let text = stage.encode(prompt)?;
+            Ok((
+                text,
+                (guidance > 1.0).then(|| stage.encode("")).transpose()?,
+            ))
+        })?;
         let mut x = noise.to_vec();
-        let field = |x: &[f32], [t, _]: [f32; 2]| {
-            let pos = velocity(flow, x, &pos_kv, rows, t, keep)?;
-            match &neg_kv {
-                Some(neg) => Ok(guide(&pos, velocity(flow, x, neg, rows, t, 0)?, guidance)),
-                None => Ok(pos),
-            }
-        };
-        euler(&mut x, &mut times, grid, None, field)?;
-        if self.offload {
-            self.flow = None;
-        }
-        if self.pictures.as_ref().is_none_or(|(g, _)| *g != grid) {
-            self.pictures = None;
-            let pair = (&self.config, &self.lower);
-            let p = Pictures::open(&self.dir, &self.settings, grid, pair, &quiet)?;
-            self.pictures = Some((grid, p));
-        }
-        let image = self.pictures.as_mut().expect("vae").1.decode(&x)?;
-        if self.offload {
-            self.pictures = None;
-        }
-        Ok(image)
+        self.stages.flow(|flow| {
+            let pos_kv = cache_text(flow, (&text.0, text.1), grid)?;
+            let neg_kv = neg
+                .as_ref()
+                .map(|(n, w)| cache_text(flow, (n, *w), grid))
+                .transpose()?;
+            flow.clear_static();
+            let keep = if neg_kv.is_none() { 5 } else { 0 };
+            let field = |x: &[f32], [t, _]: [f32; 2]| {
+                let pos = velocity(flow, x, &pos_kv, rows, t, keep)?;
+                match &neg_kv {
+                    Some(neg) => Ok(guide(&pos, velocity(flow, x, neg, rows, t, 0)?, guidance)),
+                    None => Ok(pos),
+                }
+            };
+            euler(&mut x, &mut times, grid, None, field)
+        })?;
+        Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
     }
 }
 
@@ -320,7 +233,7 @@ impl Paint for QwenImage {
     const RECTANGULAR: bool = true;
 
     fn extent(&self) -> [usize; 3] {
-        [self.patch, self.largest, 1024]
+        [self.patch, self.stages.source.largest, 1024]
     }
 
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {

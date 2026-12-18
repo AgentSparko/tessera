@@ -3,6 +3,7 @@
 use crate::features::Features;
 use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
 use crate::pictures::Pictures;
+use crate::stages::{Repo, Source, Stages, rows};
 use std::path::{Path, PathBuf};
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
@@ -143,7 +144,7 @@ impl Pipeline {
 }
 
 /// The transformer of either generation.
-enum Field {
+pub(crate) enum Field {
     Two(Flow),
     Three(Flow3),
 }
@@ -173,23 +174,59 @@ fn words(dir: &Path) -> PathBuf {
     }
 }
 
+impl Source for Repo<(Pipeline, Vec<LoraSpec>)> {
+    type Text = Features;
+    type Flow = Field;
+    type Pictures = Pictures;
+
+    fn text(&self, progress: &Progress) -> Result<Features, Error> {
+        let words = [self.dir.join("text_encoder"), words(&self.dir)];
+        let encoding = progress.step("text encoder", Unit::Items, None);
+        let seqs = if self.plan.0.guidance > 1.0 { 2 } else { 1 };
+        let mut features = Features::open(
+            words.each_ref().map(|d| d.as_path()),
+            &self.settings,
+            &self.plan.0.layers,
+            [seqs, self.plan.0.rows],
+            (&self.config.under("text_encoder"), &self.lower),
+            &encoding.progress(),
+        )?;
+        encoding.finish();
+        if self.plan.0.kind == Kind::Three {
+            features.multiple = Some(self.plan.0.multiple);
+            // The reference model gives pad rows position one.
+            features.pad_position = Some(1);
+        }
+        Ok(features)
+    }
+
+    fn flow(&self, progress: &Progress) -> Result<Field, Error> {
+        let sizes = [1, self.plan.0.rows, self.largest * self.largest];
+        let flowing = progress.step("transformer", Unit::Items, None);
+        let (dir, settings, pair, prog) = (
+            &self.dir,
+            &self.settings,
+            (&self.config, &self.lower),
+            &flowing.progress(),
+        );
+        let flow = match self.plan.0.kind {
+            Kind::Two => Field::Two(Flow::open(dir, settings, sizes, pair, &self.plan.1, prog)?),
+            Kind::Three => Field::Three(Flow3::open(dir, settings, sizes, pair, prog)?),
+        };
+        flowing.finish();
+        Ok(flow)
+    }
+
+    fn pictures(&self, grid: [usize; 2], progress: &Progress) -> Result<Pictures, Error> {
+        let pair = (&self.config, &self.lower);
+        Pictures::open(&self.dir, &self.settings, grid, 1, pair, progress)
+    }
+}
+
 /// The models, loaded once or per stage on small devices.
 pub struct Klein {
-    /// The diffusers repository, in Hugging Face's layout.
-    dir: PathBuf,
-    settings: Settings,
-    config: Overrides,
-    lower: Lower,
-    loras: Vec<LoraSpec>,
-    pipeline: Pipeline,
+    stages: Stages<Repo<(Pipeline, Vec<LoraSpec>)>>,
     tokenizer: Hf,
-    features: Option<Features>,
-    flow: Option<Field>,
-    pictures: Option<([usize; 2], Pictures)>,
-    /// Drop earlier stages between encode, flow, and decode.
-    offload: bool,
-    /// Latent tokens a side, at most.
-    largest: usize,
     /// Pixels a side per latent token.
     patch: usize,
     pub steps: usize,
@@ -198,44 +235,6 @@ pub struct Klein {
 }
 
 impl Klein {
-    fn open_features(&self, progress: &Progress) -> Result<Features, Error> {
-        let words = [self.dir.join("text_encoder"), words(&self.dir)];
-        let encoding = progress.step("text encoder", Unit::Items, None);
-        let seqs = if self.pipeline.guidance > 1.0 { 2 } else { 1 };
-        let mut features = Features::open(
-            words.each_ref().map(|d| d.as_path()),
-            &self.settings,
-            &self.pipeline.layers,
-            [seqs, self.pipeline.rows],
-            (&self.config.under("text_encoder"), &self.lower),
-            &encoding.progress(),
-        )?;
-        encoding.finish();
-        if self.pipeline.kind == Kind::Three {
-            features.multiple = Some(self.pipeline.multiple);
-            // The reference model gives pad rows position one.
-            features.pad_position = Some(1);
-        }
-        Ok(features)
-    }
-
-    fn open_flow(&self, progress: &Progress) -> Result<Field, Error> {
-        let sizes = [1, self.pipeline.rows, self.largest * self.largest];
-        let flowing = progress.step("transformer", Unit::Items, None);
-        let (dir, settings, pair, prog) = (
-            &self.dir,
-            &self.settings,
-            (&self.config, &self.lower),
-            &flowing.progress(),
-        );
-        let flow = match self.pipeline.kind {
-            Kind::Two => Field::Two(Flow::open(dir, settings, sizes, pair, &self.loras, prog)?),
-            Kind::Three => Field::Three(Flow3::open(dir, settings, sizes, pair, prog)?),
-        };
-        flowing.finish();
-        Ok(flow)
-    }
-
     /// The repository in `dir`, up to `largest` pixels a side.
     pub fn open(
         dir: PathBuf,
@@ -258,7 +257,6 @@ impl Klein {
             return Err("FLUX.3 klein rejects LoRA adapters".into());
         }
         let tokenizer = Hf::open(&words(&dir).join("tokenizer.json"))?;
-        let counting = tessera_engine::sizer::counting();
         let (offload, memory) = tessera_engine::diffusers_offload(&dir, &settings);
         if offload && !settings.weight_streaming {
             let why = format!(
@@ -268,107 +266,46 @@ impl Klein {
             return Err(why.into());
         }
         let steps = pipeline.steps;
-        let mut klein = Self {
-            dir,
-            settings,
-            config,
-            lower,
-            loras,
-            pipeline,
+        let repo = Repo::new((dir, settings), (config, lower), largest, (pipeline, loras));
+        Ok(Self {
+            stages: Stages::open(repo, offload, largest, progress)?,
             tokenizer,
-            features: None,
-            flow: None,
-            pictures: None,
-            offload,
-            largest,
             patch,
             steps,
             hook: None,
-        };
-        let pair = (&klein.config, &klein.lower);
-        if offload {
-            if counting {
-                drop(klein.open_features(progress)?);
-                drop(klein.open_flow(progress)?);
-            }
-        } else {
-            klein.features = Some(klein.open_features(progress)?);
-            klein.flow = Some(klein.open_flow(progress)?);
-        }
-        if counting {
-            let max = [largest, largest];
-            let _ = Pictures::open(&klein.dir, &klein.settings, max, 1, pair, progress)?;
-        }
-        Ok(klein)
+        })
     }
 
     /// A picture of `grid` (`[height, width]`) latent tokens from `noise`.
     pub fn paint(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
-        let [h, w] = grid;
-        let rows = h * w;
-        let max_side = self.largest.saturating_mul(2);
-        if h == 0
-            || w == 0
-            || h > max_side
-            || w > max_side
-            || rows > self.largest * self.largest
-            || noise.len() != rows * LATENT
-        {
-            return Err(format!("{} noise values for {h}x{w} tokens", noise.len()).into());
-        }
-        let quiet = Progress::default();
-        if self.offload {
-            (self.flow, self.pictures) = (None, None);
-        }
-        let guidance = self.pipeline.guidance;
-        let encode = |f: &mut Features| -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
+        let (largest, pipeline) = (self.stages.source.largest, &self.stages.source.plan.0);
+        let rows = rows(grid, largest, noise, LATENT)?;
+        let guidance = pipeline.guidance;
+        let mut times = match pipeline.kind {
+            Kind::Two => sigmas(rows, self.steps),
+            Kind::Three => shifted(pipeline.shift, self.steps),
+        };
+        let (text, neg) = self.stages.text(|f| {
             if guidance > 1.0 {
                 let mut both = f.encode(&[prompt, ""])?;
                 let neg = both.remove(1);
                 return Ok((both.remove(0), Some(neg)));
             }
             Ok((f.encode(&[prompt])?.remove(0), None))
-        };
-        let features = match &mut self.features {
-            Some(f) => f,
-            None => self.features.insert(self.open_features(&quiet)?),
-        };
-        let (text, neg) = encode(features)?;
-        if self.offload {
-            self.features = None;
-        }
+        })?;
         let mut x = noise.to_vec();
-        let mut times = match self.pipeline.kind {
-            Kind::Two => sigmas(rows, self.steps),
-            Kind::Three => shifted(self.pipeline.shift, self.steps),
-        };
-        let flow = match &mut self.flow {
-            Some(f) => f,
-            None => self.flow.insert(self.open_flow(&quiet)?),
-        };
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
-        let velocity = |x: &[f32], at| {
-            let pos = flow.velocity(x, &text, grid, at)?;
-            match &neg {
-                Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, grid, at)?, guidance)),
-                None => Ok(pos),
-            }
-        };
-        euler(&mut x, &mut times, grid, hook, velocity)?;
-        if self.offload {
-            self.flow = None;
-        }
-        if self.pictures.as_ref().is_none_or(|(g, _)| *g != grid) {
-            self.pictures = None;
-            let pair = (&self.config, &self.lower);
-            let p = Pictures::open(&self.dir, &self.settings, grid, 1, pair, &quiet)?;
-            self.pictures = Some((grid, p));
-        }
-        let image = self.pictures.as_mut().expect("vae").1.decode(&x)?.remove(0);
-        if self.offload {
-            self.pictures = None;
-        }
-        Ok(image)
+        self.stages.flow(|flow| {
+            let velocity = |x: &[f32], at| {
+                let pos = flow.velocity(x, &text, grid, at)?;
+                match &neg {
+                    Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, grid, at)?, guidance)),
+                    None => Ok(pos),
+                }
+            };
+            euler(&mut x, &mut times, grid, hook, velocity)
+        })?;
+        Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
     }
 }
 
@@ -433,7 +370,7 @@ impl Paint for Klein {
     const RECTANGULAR: bool = true;
 
     fn extent(&self) -> [usize; 3] {
-        [self.patch, self.largest, 512]
+        [self.patch, self.stages.source.largest, 512]
     }
 
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {

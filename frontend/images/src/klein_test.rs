@@ -1,7 +1,11 @@
 use crate::flow::Lower;
 use crate::klein::{Klein, Pipeline, shifted, sigmas};
+use crate::stages::{Source, Stages};
+use std::cell::Cell;
 use tessera_bundle::Overrides;
 use tessera_engine::Settings;
+use tessera_engine::progress::Progress;
+use tessera_tasks::Error;
 use tessera_tasks::api::Image;
 use tessera_tasks::png::encode;
 
@@ -73,5 +77,50 @@ fn pipeline_zero_rows() {
         config.set("transformer/config.json", "_class_name", "Flux2".into());
         config.set("pipeline", key, 0.into());
         assert!(Pipeline::read("".as_ref(), &config).is_err(), "{key}");
+    }
+}
+
+/// Counts the opens of each stage.
+struct Counts(Cell<[usize; 3]>);
+
+impl Counts {
+    fn bump(&self, stage: usize) -> Result<(), Error> {
+        let mut n = self.0.get();
+        n[stage] += 1;
+        self.0.set(n);
+        Ok(())
+    }
+}
+
+impl Source for Counts {
+    type Text = ();
+    type Flow = ();
+    type Pictures = [usize; 2];
+
+    fn text(&self, _: &Progress) -> Result<(), Error> {
+        self.bump(0)
+    }
+
+    fn flow(&self, _: &Progress) -> Result<(), Error> {
+        self.bump(1)
+    }
+
+    fn pictures(&self, grid: [usize; 2], _: &Progress) -> Result<[usize; 2], Error> {
+        self.bump(2)?;
+        Ok(grid)
+    }
+}
+
+#[test]
+fn offload_reopens_stages() {
+    for (offload, opens) in [(false, [1, 1, 2]), (true, [3, 3, 3])] {
+        let source = Counts(Cell::new([0; 3]));
+        let mut stages = Stages::open(source, offload, 4, &Progress::default()).unwrap();
+        for grid in [[1, 1], [1, 1], [2, 1]] {
+            stages.text(|_| Ok(())).unwrap();
+            stages.flow(|_| Ok(())).unwrap();
+            assert_eq!(stages.pictures(grid, |p| Ok(*p)).unwrap(), grid);
+        }
+        assert_eq!(stages.source.0.get(), opens);
     }
 }
