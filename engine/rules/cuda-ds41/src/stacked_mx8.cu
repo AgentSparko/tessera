@@ -223,6 +223,7 @@ static __device__ __forceinline__ void smx8_lanes_run(
     extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_BLK) void NAME(           \
         const mma::x_t* x, const u8* w, mma::y_t* out, u32 len, u32 rows, u32 n, u32 k, u32 block, \
         u32 first, u32 col_step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {                         \
+        TESSERA_PDL();                                                                             \
         smx8_lanes_run<MT>(x, w, out, len, rows, n, k, block, first, col_step, x_bs, x_rs, o_bs,   \
                            o_rs);                                                                  \
     }
@@ -440,11 +441,13 @@ static __device__ __forceinline__ void smx8_tc16_run(
 extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC16_BLK) void ds41_stacked_mx8_tc8(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
+    TESSERA_PDL();
     smx8_tc16_run<1u>(x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs);
 }
 extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC16_BLK) void ds41_stacked_mx8_tc16(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
+    TESSERA_PDL();
     smx8_tc16_run<2u>(x, w, out, batches, rows, n, k, block, first, step, x_bs, x_rs, o_bs, o_rs);
 }
 
@@ -638,11 +641,13 @@ static __device__ __forceinline__ void smx8_tc_tile(DS41_SMX8_TC_PARAMS) {
 // High-CTA 32x16x128 Blackwell MXFP8 kernel for small-batch decode.
 extern "C" __global__ __launch_bounds__(DS41_SMX8_TC32_THREADS, DS41_SMX8_TC32_BLK) void ds41_stacked_mx8_tc32(
     DS41_SMX8_TC_PARAMS) {
+    TESSERA_PDL();
     smx8_tc_tile<false>(DS41_SMX8_TC_ARGS);
 }
 
 extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC_BLK) void ds41_stacked_mx8_tc64(
     DS41_SMX8_TC_PARAMS) {
+    TESSERA_PDL();
     smx8_tc_tile<true>(DS41_SMX8_TC_ARGS);
 }
 
@@ -847,6 +852,7 @@ struct Smx128Epi {
 extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) void ds41_stacked_mx8_tc128(
     const mma::x_t* x, const u8* w, mma::y_t* out, u32 batches, u32 rows, u32 n, u32 k, u32 block,
     u32 first, u32 step, u32 x_bs, u32 x_rs, u32 o_bs, u32 o_rs) {
+    TESSERA_PDL();
     (void)n;
     union alignas(16) sm_mx128_t {
         struct { u32 sx[2][128][16]; u32 sw[2][128][20]; u32 sxs[2][128]; } k;

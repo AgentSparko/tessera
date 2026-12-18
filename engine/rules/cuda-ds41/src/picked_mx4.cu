@@ -26,6 +26,17 @@ static __device__ __forceinline__ uint4 pmx4_ld_chunk(
     return v;
 }
 
+static __device__ __forceinline__ void pmx4_ld_pair(
+    const u8* w, u64 off, u32 rb32, u64 w_total, u32 lane, uint4& pf0, uint4& pf1, u32& rem) {
+    rem = static_cast<u32>(off & 15ull);
+    u64 base_a = off - u64(rem);
+    u32 n_vec = (rem + (rb32 << 1u) + 15u) >> 4u;
+    pf0 = make_uint4(0u, 0u, 0u, 0u);
+    pf1 = make_uint4(0u, 0u, 0u, 0u);
+    if (lane < n_vec) pf0 = pmx4_ld_safe(w, base_a + (u64(lane) << 4u), w_total);
+    if (lane + 32u < n_vec) pf1 = pmx4_ld_safe(w, base_a + (u64(lane + 32u) << 4u), w_total);
+}
+
 static __device__ __forceinline__ void pmx4_stage_blks(
     u32* sm_u32, const u8* w, u64 chunk_off, u64 w_total, u32 nb, u32 lane, u32& align_rem) {
     align_rem = static_cast<u32>(chunk_off & 15ull);
@@ -261,29 +272,19 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
     if (k_blks <= 18u) {
         u32 rb32 = static_cast<u32>(row_bytes);
-        auto load_pair = [&](u32 p, uint4& pf0, uint4& pf1, u32& rem) {
-            u64 off = (w_row_base + u64(p << 1u)) * row_bytes;
-            rem = static_cast<u32>(off & 15ull);
-            u64 base_a = off - u64(rem);
-            u32 n_vec = (rem + (rb32 << 1u) + 15u) >> 4u;
-            pf0 = make_uint4(0u, 0u, 0u, 0u);
-            pf1 = make_uint4(0u, 0u, 0u, 0u);
-            if (lane < n_vec) {
-                pf0 = pmx4_ld_safe(w, base_a + (u64(lane) << 4u), w_total);
-            }
-            if (lane + 32u < n_vec) {
-                pf1 = pmx4_ld_safe(w, base_a + (u64(lane + 32u) << 4u), w_total);
-            }
-        };
         uint4 pf0, pf1;
         u32 rem = 0u, nrem = 0u;
-        load_pair(0u, pf0, pf1, rem);
+        pmx4_ld_pair(w, w_row_base * row_bytes, rb32, w_total, lane, pf0, pf1, rem);
 #pragma unroll 1
         for (u32 p = 0u; p < np; p++) {
             *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pf0;
             if (lane < 9u) *reinterpret_cast<uint4*>(sm + ((lane + 32u) << 2u)) = pf1;
             __syncwarp();
-            if (p + 1u < np) load_pair(p + 1u, pf0, pf1, nrem);
+            if (p + 1u < np) {
+                pmx4_ld_pair(
+                    w, (w_row_base + u64((p + 1u) << 1u)) * row_bytes, rb32, w_total, lane,
+                    pf0, pf1, nrem);
+            }
             float acc0[NR], acc1[NR];
 #pragma unroll
             for (u32 r = 0u; r < NR; r++) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
@@ -419,6 +420,7 @@ static __device__ __forceinline__ void pmx4_emit_tiles(
 // Single-CTA expert grouper for BM=4 tiles.
 extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void ds41_pmx4_group(
     const u32* ids, u32* meta, u32 rows, u32 count, u32 first, u32 bm) {
+    TESSERA_PDL();
     __shared__ u32 sh[2048];
     __shared__ u32 wc_tot[8], wt_tot[8];
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
@@ -459,6 +461,7 @@ extern "C" __global__ __launch_bounds__(PMX4_SORT_THREADS, PMX4_SORT_BLK) void d
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_gu(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* ids, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 first, float lim) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][108];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][108];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -484,6 +487,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_grp(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles, float lim) {
+    TESSERA_PDL();
     __shared__ __align__(16) u32 sm_g[PMX4_WARPS][108];
     __shared__ __align__(16) u32 sm_u[PMX4_WARPS][108];
     __shared__ __align__(16) float sm_out[4][16];
@@ -535,65 +539,92 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_g
 #endif
 
 #if !defined(PMX4_KIND) || PMX4_KIND == 4
-// Fused MXFP4 down_proj + top-k weighted mix kernel.
+static __device__ __forceinline__ float pmx4_dmix_blk(
+    const u32* sm, const u8* sm8, u32 bo, u32 sub_off, float4 xa, float4 xb) {
+    float sc = pmx4_e8m0(sm8[bo]);
+    u32 qo = bo + sub_off;
+    float4 w0, w1;
+    pmx4_decode8_raw(pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u), w0, w1);
+    return sc * pmx4_dot8(w0, w1, xa, xb);
+}
+
+static __device__ __forceinline__ float pmx4_ld_gate(const void* gates, u32 p_idx, u32 g_bf16) {
+    return g_bf16 ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
+                  : __ldg(static_cast<const float*>(gates) + p_idx);
+}
+
+// Fused MXFP4 down_proj + top-k weighted mix, 2 rows/warp.
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dmix(
     const mma::x_t* x, const u8* w, const u32* ids, const void* gates, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 first, u32 g_bf16) {
-    __shared__ __align__(16) u32 sm_w[PMX4_WARPS][88];
+    TESSERA_PDL();
+    __shared__ __align__(16) u32 sm_w[PMX4_WARPS][164];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
-    u32 col = (blockIdx.x << 2u) + warp;
-    if (col >= n) return;
+    u32 col0 = (blockIdx.x << 3u) + (warp << 1u);
+    if (col0 >= n) return;
+    bool has_r1 = (col0 + 1u) < n;
     u32 tok = blockIdx.y, k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
     u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
     u32* sm = sm_w[warp];
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
-    float tot = 0.0f;
-    if (k_blks <= 18u) {
-        auto find_next = [&](u32 from) -> u32 {
-            for (u32 j = from; j < top_k; j++) {
-                u32 r = ids[tok * top_k + j];
-                if (r >= first && (r - first) < count) return j;
-            }
-            return top_k;
+    float tot0 = 0.0f, tot1 = 0.0f;
+    auto find_next = [&](u32 from) -> u32 {
+        for (u32 j = from; j < top_k; j++) {
+            u32 r = __ldg(ids + tok * top_k + j);
+            if (r >= first && (r - first) < count) return j;
+        }
+        return top_k;
+    };
+    if (k_blks <= 18u && has_r1) {
+        u32 rb32 = static_cast<u32>(row_bytes);
+        auto row_off = [&](u32 p_idx) -> u64 {
+            return (u64(__ldg(ids + p_idx) - first) * u64(stride) + u64(offset) + u64(col0))
+                * row_bytes;
         };
         u32 ki = find_next(0u);
         if (ki < top_k) {
-            u32 p_idx = tok * top_k + ki;
-            u64 w_row = u64(ids[p_idx] - first) * u64(stride) + u64(offset) + u64(col);
-            u32 rem = 0u, nrem = 0u;
-            uint4 cur = pmx4_ld_chunk(w, w_row * row_bytes, w_total, k_blks, lane, rem);
+            u32 p_idx = tok * top_k + ki, rem = 0u, nrem = 0u;
+            uint4 pf0, pf1;
+            pmx4_ld_pair(w, row_off(p_idx), rb32, w_total, lane, pf0, pf1, rem);
 #pragma unroll 1
             while (ki < top_k) {
-                if (lane < 21u) *reinterpret_cast<uint4*>(sm + (lane << 2u)) = cur;
+                *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pf0;
+                if (lane < 8u) *reinterpret_cast<uint4*>(sm + ((lane + 32u) << 2u)) = pf1;
                 __syncwarp();
                 u32 nki = find_next(ki + 1u);
                 if (nki < top_k) {
-                    u32 np = tok * top_k + nki;
-                    u64 nw = u64(ids[np] - first) * u64(stride) + u64(offset) + u64(col);
-                    cur = pmx4_ld_chunk(w, nw * row_bytes, w_total, k_blks, lane, nrem);
+                    pmx4_ld_pair(w, row_off(tok * top_k + nki), rb32, w_total, lane, pf0, pf1, nrem);
                 }
-                float gw = g_bf16
-                               ? __uint_as_float(u32(static_cast<const u16*>(gates)[p_idx]) << 16u)
-                               : static_cast<const float*>(gates)[p_idx];
+                float gw = pmx4_ld_gate(gates, p_idx, g_bf16);
                 const mma::x_t* xp = x + u64(p_idx) * u64(k);
-                float acc = 0.0f;
+                float acc0 = 0.0f, acc1 = 0.0f;
 #pragma unroll
-                for (u32 step = 0u; step < 3u; step++) {
+                for (u32 step = 0u; step < 2u; step++) {
                     u32 bi = step * 8u + lb;
                     if (bi < k_blks) {
-                        u32 bo = rem + bi * 17u;
-                        float sc = pmx4_e8m0(sm8[bo]);
-                        u32 qo = bo + sub_off;
-                        u32 q = pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u);
-                        float4 w0, w1, xa, xb;
-                        pmx4_decode8_raw(q, w0, w1);
-                        pmx4_ld_x8(xp + (u64(step * 8u) << 5u) + u64(lane << 3u), xa, xb);
-                        acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
+                        u32 bo0 = rem + bi * 17u;
+                        float4 xa, xb;
+                        pmx4_ldg_x8(xp + (u64(step * 8u) << 5u) + u64(lane << 3u), xa, xb);
+                        acc0 += pmx4_dmix_blk(sm, sm8, bo0, sub_off, xa, xb);
+                        acc1 += pmx4_dmix_blk(sm, sm8, bo0 + rb32, sub_off, xa, xb);
                     }
                 }
-                tot = fmaf(gw, pmx4_warp_sum(acc), tot);
+                if (k_blks > 16u && lane < 16u) {
+                    u32 is_r1 = lane >> 3u;
+                    u32 bi = 16u + ((lane & 7u) >> 2u);
+                    if (bi < k_blks) {
+                        u32 bo = rem + bi * 17u + (is_r1 ? rb32 : 0u);
+                        float4 xa, xb;
+                        pmx4_ldg_x8(xp + (u64(bi) << 5u) + u64((lane & 3u) << 3u), xa, xb);
+                        float d = pmx4_dmix_blk(sm, sm8, bo, sub_off, xa, xb);
+                        if (is_r1) acc1 += d;
+                        else acc0 += d;
+                    }
+                }
+                tot0 = fmaf(gw, pmx4_warp_sum(acc0), tot0);
+                tot1 = fmaf(gw, pmx4_warp_sum(acc1), tot1);
                 __syncwarp();
                 ki = nki;
                 p_idx = tok * top_k + ki;
@@ -601,43 +632,42 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
             }
         }
     } else {
+        u32 n_rows = has_r1 ? 2u : 1u;
 #pragma unroll 1
-        for (u32 ki = 0u; ki < top_k; ki++) {
+        for (u32 ki = find_next(0u); ki < top_k; ki = find_next(ki + 1u)) {
             u32 p_idx = tok * top_k + ki;
-            u32 raw = ids[p_idx];
-            if (raw < first || (raw - first) >= count) continue;
-            float gw = g_bf16 ? __uint_as_float(u32(static_cast<const u16*>(gates)[p_idx]) << 16u)
-                              : static_cast<const float*>(gates)[p_idx];
-            u64 w_row = u64(raw - first) * u64(stride) + u64(offset) + u64(col);
-            u64 row_off = w_row * row_bytes;
+            float gw = pmx4_ld_gate(gates, p_idx, g_bf16);
+            u64 base_row = u64(__ldg(ids + p_idx) - first) * u64(stride) + u64(offset) + u64(col0);
             const mma::x_t* xp = x + u64(p_idx) * u64(k);
-            float acc = 0.0f;
 #pragma unroll 1
-            for (u32 b0 = 0u; b0 < k_blks; b0 += 16u) {
-                u32 nb = min(16u, k_blks - b0);
-                u32 rem;
-                pmx4_stage_blks(sm, w, row_off + u64(b0) * 17ull, w_total, nb, lane, rem);
-                __syncwarp();
+            for (u32 ri = 0u; ri < n_rows; ri++) {
+                u64 roff = (base_row + u64(ri)) * row_bytes;
+                float acc = 0.0f;
+#pragma unroll 1
+                for (u32 b0 = 0u; b0 < k_blks; b0 += 16u) {
+                    u32 nb = min(16u, k_blks - b0), rem = 0u;
+                    pmx4_stage_blks(sm, w, roff + u64(b0) * 17ull, w_total, nb, lane, rem);
+                    __syncwarp();
 #pragma unroll
-                for (u32 step = 0u; step < 2u; step++) {
-                    u32 bi = step * 8u + lb;
-                    if (bi < nb) {
-                        u32 bo = rem + bi * 17u;
-                        float sc = pmx4_e8m0(sm8[bo]);
-                        u32 qo = bo + sub_off;
-                        u32 q = pmx4_sm_u32(sm, qo >> 2u, (qo & 3u) << 3u);
-                        float4 w0, w1, xa, xb;
-                        pmx4_decode8_raw(q, w0, w1);
-                        pmx4_ld_x8(xp + (u64(b0 + step * 8u) << 5u) + u64(lane << 3u), xa, xb);
-                        acc = fmaf(sc, pmx4_dot8(w0, w1, xa, xb), acc);
+                    for (u32 step = 0u; step < 2u; step++) {
+                        u32 bi = step * 8u + lb;
+                        if (bi < nb) {
+                            float4 xa, xb;
+                            pmx4_ldg_x8(xp + (u64(b0 + step * 8u) << 5u) + u64(lane << 3u), xa, xb);
+                            acc += pmx4_dmix_blk(sm, sm8, rem + bi * 17u, sub_off, xa, xb);
+                        }
                     }
+                    __syncwarp();
                 }
-                __syncwarp();
+                if (ri == 0u) tot0 = fmaf(gw, pmx4_warp_sum(acc), tot0);
+                else tot1 = fmaf(gw, pmx4_warp_sum(acc), tot1);
             }
-            tot = fmaf(gw, pmx4_warp_sum(acc), tot);
         }
     }
-    if (lane == 0u) mma::store_y(out, u64(tok) * u64(n) + u64(col), tot);
+    if (lane == 0u) {
+        mma::store_y(out, u64(tok) * u64(n) + u64(col0), tot0);
+        if (has_r1) mma::store_y(out, u64(tok) * u64(n) + u64(col0) + 1ull, tot1);
+    }
 }
 #endif
 
@@ -646,6 +676,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dgrp(
     const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16) {
+    TESSERA_PDL();
     if (top_k == 0u) {
         u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
 #if defined(Y_BF16)

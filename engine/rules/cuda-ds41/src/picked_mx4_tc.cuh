@@ -24,9 +24,9 @@ static __device__ __forceinline__ float pmx4_e8m0(u32 eb) {
 static __device__ __forceinline__ uint4 pmx4_ld4(const void* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && PMX4_EVICT != 0
     u32 d0, d1, d2, d3;
-    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-                 : "l"(p));
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "l"(p));
     return make_uint4(d0, d1, d2, d3);
 #else
     return __ldg(reinterpret_cast<const uint4*>(p));
@@ -253,6 +253,7 @@ static __device__ __forceinline__ void pmx4_dgrp_tc_run(
 extern "C" __global__ __launch_bounds__(PMX4_GU_TC_THREADS, PMX4_GU_TC_BLK) void ds41_pmx4_grp_tc(
     const mma::x_t* x, const u8* wg, const u8* wu, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 repeat, u32 max_tiles, float lim) {
+    TESSERA_PDL();
     __shared__ Pmx4GuTcSmem sm;
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
@@ -314,6 +315,7 @@ extern "C" __global__ __launch_bounds__(PMX4_GU_TC_THREADS, PMX4_GU_TC_BLK) void
 extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds41_pmx4_dgrp_tc(
     const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16) {
+    TESSERA_PDL();
     if (top_k == 0u) {
         u64 idx = u64(blockIdx.x) * blockDim.x + threadIdx.x;
 #if defined(Y_BF16)

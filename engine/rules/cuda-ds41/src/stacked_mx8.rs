@@ -55,6 +55,7 @@ tessera_lower::knob_table! {
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
         (self.x_stride, self.o_stride, self.tc_tile, self.min_blocks, self.x_bf16, self.y_bf16),
     )),
+    pdl,
     unproven,
 )]
 struct StackedMx8 {

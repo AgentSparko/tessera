@@ -340,6 +340,8 @@ EC_DEF(cuda_ec_mxfp8_m1, 1u, false, EC_M1_BLK)
 EC_DEF(cuda_ec_mxfp8_m2, 2u, false, EC_MN_BLK)
 EC_DEF(cuda_ec_mxfp8_m3, 3u, false, EC_MN_BLK)
 EC_DEF(cuda_ec_mxfp8_m4, 4u, false, EC_MN_BLK)
+EC_DEF(cuda_ec_mxfp8_m5, 5u, false, EC_M8_BLK)
+EC_DEF(cuda_ec_mxfp8_m6, 6u, false, EC_M8_BLK)
 EC_DEF(cuda_ec_mxfp8_m8, 8u, true, EC_M8_BLK)
 EC_DEF(cuda_ec_mxfp8_mt, 4u, true, EC_MN_BLK)
 

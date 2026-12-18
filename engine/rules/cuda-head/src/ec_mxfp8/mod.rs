@@ -132,7 +132,9 @@ fn entry_name(m: usize) -> &'static str {
         2 => "cuda_ec_mxfp8_m2",
         3 => "cuda_ec_mxfp8_m3",
         4 => "cuda_ec_mxfp8_m4",
-        5..=8 => "cuda_ec_mxfp8_m8",
+        5 => "cuda_ec_mxfp8_m5",
+        6 => "cuda_ec_mxfp8_m6",
+        7 | 8 => "cuda_ec_mxfp8_m8",
         _ => "cuda_ec_mxfp8_mt",
     }
 }

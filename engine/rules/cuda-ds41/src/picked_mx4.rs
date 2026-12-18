@@ -18,7 +18,8 @@ const GU_TC_THREADS: usize = 64;
 const SORT_THREADS: usize = 256;
 const SORT_SMEM: usize = 2064 * 4;
 const GU_SMEM: usize = WARPS * 216 * 4;
-const DMIX_SMEM: usize = WARPS * 88 * 4;
+const DMIX_COLS: usize = WARPS * 2;
+const DMIX_SMEM: usize = WARPS * 164 * 4;
 const GRP_BM: usize = 4;
 const TC_BM: usize = 16;
 const GRP_SMEM: usize = (WARPS * 216 + 4 * 16 + 16) * 4;
@@ -109,6 +110,7 @@ fn mx4_ops(float: f64) -> Ops {
     load = grp_meta_load,
     load_key = load_key((self.rows, self.count, self.first, self.bm)),
     shared,
+    pdl,
     unproven,
 )]
 struct Pmx4Group {
@@ -157,6 +159,7 @@ fn grp_meta_load(g: &Pmx4Group, _: usize) -> Option<Load> {
         (self.grouped, self.tc, self.rows, self.n, self.k, self.count, self.stride, self.offset),
         (self.repeat, self.first, self.max_tiles, self.x_bf16, self.y_bf16, self.lim, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4Gu {
@@ -297,6 +300,7 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
         (self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.first, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4DownMix {
@@ -336,7 +340,7 @@ fn dmix_launches(k: &Pmx4DownMix, step: &Step) -> Vec<Launch> {
         k.first,
         usize::from(k.g_bf16),
     ];
-    let grid = Shape::grid((k.n.div_ceil(WARPS), k.x_rows), THREADS);
+    let grid = Shape::grid((k.n.div_ceil(DMIX_COLS), k.x_rows), THREADS);
     vec![Launch::plain(step, &counts, grid)]
 }
 
@@ -346,7 +350,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     let rows = k.x_rows * k.top_k;
     let w_row = (k.k / 32) * 17;
     Some(Load {
-        threads: k.n.div_ceil(WARPS) * k.x_rows * THREADS,
+        threads: k.n.div_ceil(DMIX_COLS) * k.x_rows * THREADS,
         group: THREADS,
         trips: (k.top_k as f64) * (k.k as f64 / 1024.0).max(0.5),
         trip: mx4_ops(20.0),
@@ -384,6 +388,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
         (self.tc, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.max_tiles, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
+    pdl,
     unproven,
 )]
 struct Pmx4DownGrp {
