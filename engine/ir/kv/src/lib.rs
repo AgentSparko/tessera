@@ -43,3 +43,5 @@ mod reuse_test;
 mod store_test;
 #[cfg(test)]
 mod tiering_test;
+#[cfg(test)]
+mod uring_pool_test;
