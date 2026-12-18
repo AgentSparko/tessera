@@ -2,100 +2,26 @@
 
 #[cfg(test)]
 mod check_test;
-mod ptxas;
-
-pub use ptxas::PtxStats;
-use ptxas::{ptx_entries, resolve_ptxas, run_ptxas};
 
 use crate::Error;
 use crate::kernels::group;
 use crate::overrides;
 use crate::run::Run;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tessera_engine_settings::{Backend, Settings};
 use tessera_gpukit::platform::{Asked, Platform};
 use tessera_gpukit::{Error as GpuError, Limits};
 use tessera_lower::{Plan, Source, Step};
-
-/// Verification result for one compiled kernel entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KernelResult {
-    pub entry: String,
-    pub rule: String,
-    pub kind: &'static str,
-    pub dynamic_shared: usize,
-    pub threads: usize,
-    pub ptx_bytes: usize,
-    pub stats: Option<PtxStats>,
-    pub error: Option<String>,
-}
-
-/// Options for offline NVRTC and `ptxas` verification.
-#[derive(Clone, Debug)]
-pub struct CheckConfig {
-    pub arch: String,
-    pub max_spills: Option<u32>,
-    pub ptxas: Option<PathBuf>,
-    pub run_ptxas: bool,
-    pub overrides: Option<PathBuf>,
-    pub temp: Option<PathBuf>,
-}
-
-impl Default for CheckConfig {
-    fn default() -> Self {
-        Self {
-            arch: "sm_121".into(),
-            max_spills: None,
-            ptxas: None,
-            run_ptxas: true,
-            overrides: None,
-            temp: None,
-        }
-    }
-}
-
-/// Summary of an offline kernel verification pass.
-#[derive(Clone, Debug)]
-pub struct CheckReport {
-    pub arch: String,
-    pub nvrtc: Option<String>,
-    pub ptxas: Option<String>,
-    pub kernels: Vec<KernelResult>,
-}
-
-impl CheckReport {
-    /// True when kernels ran and every kernel succeeded.
-    pub fn ok(&self) -> bool {
-        !self.kernels.is_empty() && self.kernels.iter().all(|k| k.error.is_none())
-    }
-
-    /// Count of kernels that failed compilation or spill checks.
-    pub fn failed(&self) -> usize {
-        self.kernels.iter().filter(|k| k.error.is_some()).count()
-    }
-
-    /// Count of kernels with non-zero local spills.
-    pub fn spilling(&self) -> usize {
-        self.kernels
-            .iter()
-            .filter(|k| k.stats.is_some_and(PtxStats::has_spill))
-            .count()
-    }
-}
+pub use tessera_profile::check::{CheckConfig, CheckReport, KernelResult};
+use tessera_profile::check::{Collected, check_source, file_failed, verify};
 
 /// Applies disk-cache and NVRTC flag settings before offline checks.
 pub fn configure(settings: &Settings) {
     crate::configure(settings);
-}
-
-/// Target architecture string passed to `ptxas --gpu-name`.
-fn sm_target(target: &str) -> Result<String, Error> {
-    let (major, minor, suffix) = tessera_gpukit::backend::cuda_arch(target)?;
-    Ok(format!("sm_{major}{minor}{suffix}"))
 }
 
 /// Builds a synthetic CUDA `Platform` for offline lowering.
@@ -126,19 +52,6 @@ fn target_platform(target: &str) -> Result<Platform, Error> {
         integrated: false,
         memory: 128u64 << 30,
     }))
-}
-
-#[derive(Clone)]
-struct Collected {
-    entry: String,
-    rule: String,
-    kind: &'static str,
-    source: String,
-    flags: Vec<String>,
-    prep_error: Option<String>,
-    resident: bool,
-    dynamic_shared: usize,
-    threads: usize,
 }
 
 struct Captured {
@@ -313,34 +226,6 @@ pub(crate) fn open(plan: &Plan) -> Option<Box<dyn Run>> {
     ))
 }
 
-/// Normalized compilation unit name passed to NVRTC.
-fn unit_key(name: &str) -> String {
-    match name.is_empty() {
-        true => "kernel.cu".into(),
-        false if name.contains('.') => name.to_string(),
-        false => format!("{name}.cu"),
-    }
-}
-
-type GroupKey<'a> = (String, &'a str, &'a [String], Option<&'a str>);
-
-/// Groups entries by compile unit, source, flags and error.
-fn compile_groups(entries: &[Collected]) -> BTreeMap<GroupKey<'_>, Vec<usize>> {
-    let mut groups: BTreeMap<GroupKey<'_>, Vec<usize>> = BTreeMap::new();
-    for (idx, item) in entries.iter().enumerate() {
-        groups
-            .entry((
-                unit_key(&item.entry),
-                item.source.as_str(),
-                item.flags.as_slice(),
-                item.prep_error.as_deref(),
-            ))
-            .or_default()
-            .push(idx);
-    }
-    groups
-}
-
 fn collect_step(step: &Step, out: &mut BTreeMap<(String, String), Collected>) {
     let src = step.kernel.source();
     let entry = overrides::entry(&src).to_string();
@@ -387,52 +272,6 @@ fn collect_plan(plan: &Plan, out: &mut BTreeMap<(String, String), Collected>) {
     }
 }
 
-/// Compiler tool versions and paths shared by one report.
-struct Tools {
-    sm: String,
-    ptxas: Option<PathBuf>,
-    nvrtc: Option<String>,
-}
-
-impl Tools {
-    fn resolve(cfg: &CheckConfig) -> Result<Self, Error> {
-        Ok(Self {
-            sm: sm_target(&cfg.arch)?,
-            ptxas: resolve_ptxas(cfg)?,
-            nvrtc: nvrtc_tag(),
-        })
-    }
-
-    fn report(&self, kernels: Vec<KernelResult>) -> CheckReport {
-        CheckReport {
-            arch: self.sm.clone(),
-            nvrtc: self.nvrtc.clone(),
-            ptxas: self.ptxas.as_ref().map(|p| p.display().to_string()),
-            kernels,
-        }
-    }
-}
-
-impl KernelResult {
-    fn file(
-        entry: String,
-        ptx_bytes: usize,
-        stats: Option<PtxStats>,
-        error: Option<String>,
-    ) -> Self {
-        Self {
-            entry,
-            rule: "file".into(),
-            kind: "file",
-            dynamic_shared: 0,
-            threads: 0,
-            ptx_bytes,
-            stats,
-            error,
-        }
-    }
-}
-
 /// Verifies one standalone CUDA file offline.
 pub fn check_file(
     path: &Path,
@@ -446,55 +285,13 @@ pub fn check_file(
     match overrides::load_file(path, Backend::Cuda)? {
         Ok((source, launch)) => {
             let flags = launch.as_ref().map_or_else(Vec::new, |l| l.flags());
-            check_source(name, entry, &source, &flags, cfg)
+            Ok(check_source(name, entry, &source, &flags, cfg)?)
         }
-        Err(err) => {
-            let result = KernelResult::file(entry.unwrap_or(name).to_string(), 0, None, Some(err));
-            Ok(Tools::resolve(cfg)?.report(vec![result]))
-        }
+        Err(err) => Ok(file_failed(entry.unwrap_or(name).to_string(), err, cfg)?),
     }
-}
-
-/// Verifies one standalone CUDA source string offline.
-fn check_source(
-    name: &str,
-    entry: Option<&str>,
-    source: &str,
-    flags: &[&str],
-    cfg: &CheckConfig,
-) -> Result<CheckReport, Error> {
-    let tools = Tools::resolve(cfg)?;
-    let unit = match nvrtc_compile(&cfg.arch, name, source, flags) {
-        Ok(ptx) => ptx,
-        Err(err) => {
-            let want = entry.unwrap_or(name).to_string();
-            return Ok(tools.report(vec![KernelResult::file(want, 0, None, Some(err))]));
-        }
-    };
-    let found = ptx_entries(&String::from_utf8_lossy(&unit));
-    if entry.is_none() && found.is_empty() {
-        let msg = format!("missing `.entry` kernel in PTX for `{name}`");
-        let result = KernelResult::file(name.into(), unit.len(), None, Some(msg));
-        return Ok(tools.report(vec![result]));
-    }
-    let wanted = entry.map_or_else(|| found.clone(), |e| vec![e.to_string()]);
-    let asm = tools
-        .ptxas
-        .as_deref()
-        .map(|b| run_ptxas(b, &tools.sm, &unit, cfg.temp.as_deref()));
-    let kernels = wanted
-        .into_iter()
-        .map(|want| {
-            let missing = entry.is_some() && !found.iter().any(|e| e == &want);
-            let (stats, error) = eval_entry(&want, missing, &found, asm.as_ref(), cfg.max_spills);
-            KernelResult::file(want, unit.len(), stats, error)
-        })
-        .collect();
-    Ok(tools.report(kernels))
 }
 
 fn verify_collected(mut entries: Vec<Collected>, cfg: &CheckConfig) -> Result<CheckReport, Error> {
-    let tools = Tools::resolve(cfg)?;
     if let Some(dir) = &cfg.overrides {
         for item in &mut entries {
             let planned = item.source.clone();
@@ -519,197 +316,5 @@ fn verify_collected(mut entries: Vec<Collected>, cfg: &CheckConfig) -> Result<Ch
             }
         }
     }
-    // Group entries by exact compile unit name and source text.
-    let groups: Vec<Vec<usize>> = compile_groups(&entries).into_values().collect();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16)
-        .min(groups.len().max(1));
-    let next = AtomicUsize::new(0);
-    let batch = Mutex::new(Vec::with_capacity(entries.len()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= groups.len() {
-                        break;
-                    }
-                    let done = verify_group(&entries, &groups[idx], cfg, &tools);
-                    batch.lock().expect("check results").extend(done);
-                }
-            });
-        }
-    });
-    let mut results: Vec<Option<KernelResult>> = vec![None; entries.len()];
-    for (idx, res) in batch.into_inner().expect("check results") {
-        results[idx] = Some(res);
-    }
-    let kernels = results.into_iter().flatten().collect();
-    Ok(tools.report(kernels))
-}
-
-fn item_result(
-    item: &Collected,
-    ptx_bytes: usize,
-    stats: Option<PtxStats>,
-    error: Option<String>,
-) -> KernelResult {
-    KernelResult {
-        entry: item.entry.clone(),
-        rule: item.rule.clone(),
-        kind: item.kind,
-        dynamic_shared: item.dynamic_shared,
-        threads: item.threads,
-        ptx_bytes,
-        stats,
-        error,
-    }
-}
-
-fn verify_group(
-    entries: &[Collected],
-    indices: &[usize],
-    cfg: &CheckConfig,
-    tools: &Tools,
-) -> Vec<(usize, KernelResult)> {
-    let first = &entries[indices[0]];
-    let pre_err = first.prep_error.clone().or_else(|| {
-        first
-            .source
-            .is_empty()
-            .then(|| format!("kernel `{}` has empty CUDA source", first.entry))
-    });
-    if let Some(err) = pre_err {
-        return indices
-            .iter()
-            .map(|&idx| (idx, item_result(&entries[idx], 0, None, Some(err.clone()))))
-            .collect();
-    }
-    let flags: Vec<&str> = first.flags.iter().map(String::as_str).collect();
-    let unit = nvrtc_compile(&cfg.arch, &first.entry, &first.source, &flags);
-    let (ptx_bytes, found, assembled, nvrtc_err) = match unit {
-        Ok(ptx) => {
-            let found = ptx_entries(&String::from_utf8_lossy(&ptx));
-            let asm = tools
-                .ptxas
-                .as_deref()
-                .map(|bin| run_ptxas(bin, &tools.sm, &ptx, cfg.temp.as_deref()));
-            (ptx.len(), found, asm, None)
-        }
-        Err(e) => (0, Vec::new(), None, Some(e)),
-    };
-    indices
-        .iter()
-        .map(|&idx| {
-            let item = &entries[idx];
-            let (stats, error) = match &nvrtc_err {
-                Some(e) => (None, Some(e.clone())),
-                None => {
-                    let missing = !found.iter().any(|e| e == &item.entry);
-                    eval_entry(
-                        &item.entry,
-                        missing,
-                        &found,
-                        assembled.as_ref(),
-                        cfg.max_spills,
-                    )
-                }
-            };
-            (idx, item_result(item, ptx_bytes, stats, error))
-        })
-        .collect()
-}
-
-fn eval_entry(
-    entry: &str,
-    missing: bool,
-    found: &[String],
-    assembled: Option<&Result<HashMap<String, PtxStats>, String>>,
-    max_spills: Option<u32>,
-) -> (Option<PtxStats>, Option<String>) {
-    match check_entry(entry, missing, found, assembled, max_spills) {
-        Ok(stats) => (stats, None),
-        Err((stats, msg)) => (stats, Some(msg)),
-    }
-}
-
-type EntryFailure = (Option<PtxStats>, String);
-
-fn check_entry(
-    entry: &str,
-    missing: bool,
-    found: &[String],
-    assembled: Option<&Result<HashMap<String, PtxStats>, String>>,
-    max_spills: Option<u32>,
-) -> Result<Option<PtxStats>, EntryFailure> {
-    if missing {
-        let msg = format!(
-            "entry `{entry}` not found in PTX (found: [{}])",
-            found.join(", ")
-        );
-        return Err((None, msg));
-    }
-    let stats = match assembled {
-        None => {
-            return match max_spills {
-                Some(limit) => Err((
-                    None,
-                    format!("--max-spills {limit} B requested without ptxas stats for `{entry}`"),
-                )),
-                None => Ok(None),
-            };
-        }
-        Some(Err(e)) => return Err((None, e.clone())),
-        Some(Ok(map)) => map.get(entry).copied(),
-    };
-    let Some(limit) = max_spills else {
-        return Ok(stats);
-    };
-    let s = stats.ok_or_else(|| {
-        let msg = format!("missing ptxas stats for `{entry}` under --max-spills {limit} B");
-        (None, msg)
-    })?;
-    let spill = s.spill_bytes().ok_or_else(|| {
-        let msg = format!(
-            "ptxas reported partial spill stats for `{entry}` under --max-spills {limit} B"
-        );
-        (Some(s), msg)
-    })?;
-    if spill > limit {
-        let (st, wr, rd) = (
-            s.stack_bytes.unwrap_or(0),
-            s.spill_stores.unwrap_or(0),
-            s.spill_loads.unwrap_or(0),
-        );
-        let msg = format!(
-            "spill {spill} B exceeds --max-spills {limit} B (stack={st} B, stores={wr} B, loads={rd} B)"
-        );
-        return Err((Some(s), msg));
-    }
-    Ok(stats)
-}
-
-fn nvrtc_tag() -> Option<String> {
-    #[cfg(feature = "cuda")]
-    {
-        tessera_gpukit::cuda::nvrtc_version().map(|(maj, min)| format!("{maj}.{min}"))
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        None
-    }
-}
-
-fn nvrtc_compile(arch: &str, name: &str, source: &str, flags: &[&str]) -> Result<Vec<u8>, String> {
-    #[cfg(feature = "cuda")]
-    {
-        tessera_gpukit::cuda::compile_ptx_with(arch, name, source, flags).map_err(|e| e.to_string())
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (arch, name, source, flags);
-        Err("this build has no CUDA support (enable feature `cuda`)".into())
-    }
+    Ok(verify(entries, cfg)?)
 }

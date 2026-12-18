@@ -1,6 +1,15 @@
-use super::{PtxStats, TempDir, find_ptxas, parse_ptxas, parse_release, ptx_entries};
-use crate::check::{CheckConfig, check_source, eval_entry};
+use super::{
+    CheckConfig, Collected, PtxStats, TempDir, check_source, compile_groups, eval_entry,
+    find_ptxas, parse_ptxas, parse_release, ptx_entries, sm_target, verify,
+};
 use std::collections::HashMap;
+
+fn offline() -> CheckConfig {
+    CheckConfig {
+        run_ptxas: false,
+        ..CheckConfig::default()
+    }
+}
 
 #[test]
 fn parses_ptxas_states() {
@@ -101,4 +110,108 @@ fn parses_release_versions() {
     );
     assert_eq!(parse_release("release 11.5"), Some((11, 5, 0)));
     assert_eq!(parse_release("no release line"), None);
+}
+
+#[test]
+fn checks_targets_and_config() {
+    assert_eq!(sm_target("sm_121").unwrap(), "sm_121a");
+    assert_eq!(sm_target("sm_86").unwrap(), "sm_86");
+    assert!(sm_target("sm_12é").is_err());
+    let bad = CheckConfig {
+        max_spills: Some(0),
+        ..offline()
+    };
+    assert!(check_source("k.cu", None, "", &[], &bad).is_err());
+}
+
+#[test]
+fn checks_sources_offline() {
+    if !cfg!(feature = "cuda") {
+        return;
+    }
+    let cfg = offline();
+    let good = "extern \"C\" __global__ void good_k(float* y) { y[0] = 2.0f; }\n";
+    let report = check_source("good_k.cu", Some("good_k"), good, &[], &cfg).unwrap();
+    if report.nvrtc.is_none() {
+        return;
+    }
+    assert!(report.ok() && report.kernels[0].ptx_bytes > 0);
+
+    let no_entry = "__device__ int helper(int x) { return x + 1; }\n";
+    let empty_rep = check_source("helper.cu", None, no_entry, &[], &cfg).unwrap();
+    assert!(!empty_rep.ok() && empty_rep.failed() == 1);
+
+    let bad = "extern \"C\" __global__ void bad_k(float* y) {\n    y[0] = no_such_var;\n}\n";
+    let err = check_source("bad_k.cu", Some("bad_k"), bad, &[], &cfg)
+        .unwrap()
+        .kernels[0]
+        .error
+        .clone()
+        .unwrap_or_default();
+    assert!(err.contains("bad_k.cu") && err.contains("(2)"), "{err}");
+    assert!(
+        !check_source("good_k.cu", Some("wrong_name"), good, &[], &cfg)
+            .unwrap()
+            .ok()
+    );
+}
+
+fn collected(entry: &str, source: &str) -> Collected {
+    Collected {
+        entry: entry.into(),
+        rule: "test".into(),
+        kind: "fixed",
+        source: source.into(),
+        flags: Vec::new(),
+        prep_error: None,
+        resident: false,
+        dynamic_shared: 0,
+        threads: 32,
+    }
+}
+
+#[test]
+fn distinguishes_unit_names() {
+    let shared = "\
+static_assert(__FILE__[0] == 'a', \"unit name mismatch\");
+extern \"C\" __global__ void alpha(float* y) { y[0] = 1.0f; }
+extern \"C\" __global__ void beta(float* y) { y[0] = 2.0f; }
+";
+    let items = vec![
+        collected("alpha", shared),
+        collected("alpha.cu", shared),
+        collected("beta", shared),
+    ];
+    let groups = compile_groups(&items);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        groups[&("alpha.cu".into(), shared, &[][..], None)],
+        vec![0, 1]
+    );
+    assert_eq!(groups[&("beta.cu".into(), shared, &[][..], None)], vec![2]);
+    let (mut a, mut b) = (collected("flag_k", "src"), collected("flag_k", "src"));
+    a.flags = vec!["-DMY_SCALE=4".into()];
+    b.flags = vec!["-DMY_SCALE=8".into()];
+    assert_eq!(compile_groups(&[a, b]).len(), 2);
+
+    if !cfg!(feature = "cuda") {
+        return;
+    }
+    let cfg = offline();
+    let report = verify(
+        vec![collected("alpha", shared), collected("beta", shared)],
+        &cfg,
+    )
+    .unwrap();
+    if report.nvrtc.is_none() {
+        return;
+    }
+    assert_eq!(report.kernels.len(), 2);
+    assert!(report.kernels[0].error.is_none(), "{:?}", report.kernels[0]);
+    let err = report.kernels[1].error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("beta.cu") && err.contains("unit name mismatch"),
+        "{err}"
+    );
+    assert!(!report.ok());
 }

@@ -321,9 +321,9 @@ impl Engine {
         };
         let min = self.owned.as_ref().map_or(0, |(_, m)| *m);
         let host = sizer::host_id();
-        let msg = sizer::encode_owned_vote(self.used_attn, min, host, host_need);
+        let msg = encode_owned_vote(self.used_attn, min, host, host_need);
         let votes = exchange_or_abort(&mut **control, &msg)?;
-        let (mut all_attn, agreed_min, any_shared, fit) = sizer::merge_owned_votes(&votes, host);
+        let (mut all_attn, agreed_min, any_shared, fit) = merge_owned_votes(&votes, host);
         if all_attn && any_shared {
             all_attn = self.all_ok(fit)?;
         }
@@ -399,4 +399,54 @@ pub(crate) fn exchange_or_abort(
     (!parts.iter().any(|p| p.as_slice() == [0]))
         .then_some(parts)
         .ok_or(Error::Wire)
+}
+
+/// Encodes one rank's owned-attention vote and unified-RAM need.
+fn encode_owned_vote(used: bool, min: usize, host: u64, need: u64) -> [u8; 21] {
+    let mut msg = [0u8; 21];
+    msg[0] = u8::from(used);
+    msg[1..5].copy_from_slice(&u32::try_from(min).unwrap_or(u32::MAX).to_le_bytes());
+    msg[5..13].copy_from_slice(&host.to_le_bytes());
+    msg[13..21].copy_from_slice(&need.to_le_bytes());
+    msg
+}
+
+/// Reduces owned-attention votes into `(all_attn, agreed_min, any_shared, fit)`.
+fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (bool, usize, bool, bool) {
+    let all_attn = votes.iter().all(|v| v.first().copied() == Some(1));
+    let (mut agreed, mut zero_min) = (0usize, false);
+    let (mut shared, mut peers, mut sum) = (false, 0usize, 0u64);
+    let mut seen = std::collections::HashSet::new();
+    let u64_at = |v: &[u8], r: std::ops::Range<usize>| {
+        v.get(r)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    };
+    for v in votes {
+        let m = v
+            .get(1..5)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u32::from_le_bytes) as usize;
+        zero_min |= m == 0;
+        agreed = agreed.max(m);
+        let (h, n) = (u64_at(v, 5..13), u64_at(v, 13..21));
+        if n > 0 && !seen.insert(h) {
+            shared = true;
+        }
+        if h == host && n > 0 {
+            peers += 1;
+            sum = sum.saturating_add(n);
+        }
+    }
+    if zero_min {
+        agreed = 0;
+    }
+    let total = sizer::host()[0];
+    let fit = if peers > 1 && total > 0 {
+        let avail = sizer::host_headroom();
+        sum <= avail.saturating_sub((total / 10).min(avail / 10))
+    } else {
+        true
+    };
+    (all_attn, agreed, shared, fit)
 }

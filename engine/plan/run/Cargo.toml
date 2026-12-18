@@ -9,7 +9,7 @@ description = "Runs lowered plans on the host, Metal, CUDA or ROCm"
 [features]
 default = []
 # The runtime loads when a plan first runs, as in gpukit.
-cuda = ["tessera-gpukit/cuda"]
+cuda = ["tessera-gpukit/cuda", "tessera-profile/cuda"]
 rocm = ["tessera-gpukit/rocm"]
 intel = ["tessera-gpukit/intel"]
 

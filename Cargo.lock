@@ -3691,6 +3691,7 @@ dependencies = [
  "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
+ "tessera-testkit",
 ]
 
 [[package]]

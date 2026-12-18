@@ -3,55 +3,19 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{
-    Arc,
-    mpsc::{self, Receiver, Sender},
-};
-use tessera_engine_comm::{Error as CommError, Transport};
+use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
 use tessera_lower::Plan;
 use tessera_mem::DType;
+use tessera_run::testing::{Scripted, pair};
 use tessera_run::{Base, Error as RunError, Rank, RankRun, Run, SharedSum, Sum};
 
 const PRESSURED: u8 = 1;
 const FAIL_TRIM: u8 = 2;
 const FAIL_FINISH: u8 = 4;
 const DROPPED: u8 = 8;
-
-type Link = (Sender<Vec<u8>>, Receiver<Vec<u8>>, Arc<AtomicUsize>);
-
-struct Peer(u32, Option<Link>);
-
-impl Transport for Peer {
-    fn rank(&self) -> u32 {
-        self.0
-    }
-    fn ranks(&self) -> u32 {
-        if self.1.is_some() { 2 } else { 1 }
-    }
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        let Some((tx, rx, calls)) = &self.1 else {
-            return Ok(vec![mine.to_vec()]);
-        };
-        calls.fetch_add(1, Ordering::SeqCst);
-        tx.send(mine.to_vec()).unwrap();
-        let mut out = vec![Vec::new(); 2];
-        out[self.0 as usize] = mine.to_vec();
-        out[(1 - self.0) as usize] = rx.recv().unwrap();
-        Ok(out)
-    }
-}
-
-fn chan_pair() -> (Peer, Peer, Arc<AtomicUsize>) {
-    let ((tx0, rx1), (tx1, rx0)) = (mpsc::channel(), mpsc::channel());
-    let c = Arc::new(AtomicUsize::new(0));
-    (
-        Peer(0, Some((tx0, rx0, c.clone()))),
-        Peer(1, Some((tx1, rx1, c.clone()))),
-        c,
-    )
-}
 
 struct MockDev {
     base: Base,
@@ -151,16 +115,16 @@ impl RankRun for MockDev {
     }
 }
 
-fn mk_rank(
+fn mk_rank<T: Transport>(
     platform: Platform,
     flags: Arc<AtomicU8>,
-    peer: Peer,
+    peer: T,
     excess: Option<u64>,
-) -> (Rank<Peer>, Arc<AtomicUsize>) {
+) -> (Rank<T>, Arc<AtomicUsize>) {
     let trims = Arc::new(AtomicUsize::new(0));
     let mut base = Base::new(Default::default(), &platform);
     base.plan = Arc::new(Plan {
-        rank: peer.0,
+        rank: peer.rank(),
         ranks: peer.ranks(),
         ..Plan::default()
     });
@@ -183,7 +147,7 @@ fn mixed_rank_pressure_sync() {
     let f = |v| Arc::new(AtomicU8::new(v));
 
     // Mixed integrated and discrete ranks stay in lockstep.
-    let (t0, t1, calls) = chan_pair();
+    let (t0, t1, calls) = pair();
     let (f0, d1) = (f(0), disc.clone());
     let (mut r0, c0) = mk_rank(gb10.clone(), f0.clone(), t0, None);
     let h = std::thread::spawn(move || {
@@ -199,7 +163,7 @@ fn mixed_rank_pressure_sync() {
     assert_eq!(calls.load(Ordering::SeqCst), 6);
 
     // All-discrete cluster short-circuits after the initial vote.
-    let (t0, t1, d_calls) = chan_pair();
+    let (t0, t1, d_calls) = pair();
     let (mut r0, _) = mk_rank(disc.clone(), f(PRESSURED), t0, None);
     let d2 = disc.clone();
     let h = std::thread::spawn(move || {
@@ -213,7 +177,7 @@ fn mixed_rank_pressure_sync() {
     assert_eq!(d_calls.load(Ordering::SeqCst), 2);
 
     // One rank failing trim causes peers to error before continuing.
-    let (t0, t1, _) = chan_pair();
+    let (t0, t1, _) = pair();
     let (mut r0, _) = mk_rank(gb10, f(PRESSURED | FAIL_TRIM), t0, None);
     let h =
         std::thread::spawn(move || mk_rank(disc, f(0), t1, None).0.check_memory_pressure(false));
@@ -259,7 +223,7 @@ fn rank_drop_shared_reclaim() {
             (Some(0x1000), Some(0x1000))
         );
         let flags = Arc::new(AtomicU8::new(fail));
-        let (r, _) = mk_rank(gb10.clone(), flags.clone(), Peer(0, None), None);
+        let (r, _) = mk_rank(gb10.clone(), flags.clone(), Scripted::quiet(1), None);
         drop(r.with_grid(Some(a)).unwrap());
         assert!(flags.load(Ordering::SeqCst) & DROPPED != 0);
         b.reclaim_scratch().unwrap();
@@ -277,7 +241,7 @@ fn sync_cache_budget_min() {
         (disc, 500, None, Some(500), None),
     ];
     for (other, own, peer, want0, want1) in cases {
-        let (t0, t1, _) = chan_pair();
+        let (t0, t1, _) = pair();
         let (mut r0, _) = mk_rank(gb10.clone(), f(), t0, Some(own));
         let h = std::thread::spawn(move || {
             let budget = mk_rank(other, f(), t1, peer).0.sync_cache_budget();

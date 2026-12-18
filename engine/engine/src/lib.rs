@@ -118,10 +118,18 @@ pub use tessera_registry as registries;
 pub use tessera_models::mtp as mtp_model;
 pub use tessera_models::*;
 pub use tessera_run::{
-    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, check, close_gpu,
+    CompactOptions, Grid, HostStats, Profile, Ranks, SampleRow, SavedKv, built, close_gpu,
     compact_memory, configure, configure_heap, gpu, missing, pinning, pressure, select, sizer,
     trim_heap, unbuilt,
 };
+
+/// Offline CUDA kernel checks.
+pub mod check {
+    pub use tessera_run::check::{
+        CheckConfig, CheckReport, KernelResult, Scope, active, check_file, configure,
+        current_scope, start,
+    };
+}
 pub use tessera_trace::{Linear, Norm, Vector};
 pub use tessera_turns as turns;
 pub use tessera_wasm as wasm;

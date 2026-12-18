@@ -4,6 +4,7 @@ use crate::run::Outcome;
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::backend::Backend;
 use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
+use tessera_testkit::Scratch;
 
 fn check(files: &mut Overrides<(String, Vec<String>)>) -> Option<Outcome> {
     let compile = |text: &str, flags: &[&str]| match text.contains("bad") {
@@ -41,10 +42,8 @@ fn files_replace_kernels() {
 
 #[test]
 fn headers_expand_watch() {
-    let dir = tessera_testkit::scratch(&format!("overrides-hdr-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut files = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = Scratch::new("overrides-hdr");
+    let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     // Missing header fails, then creating it reloads automatically.
     std::fs::write(
         files.path("k"),
@@ -85,15 +84,12 @@ fn headers_expand_watch() {
     std::fs::write(files.path("k"), "#include \"a.cuh\"\n").unwrap();
     assert!(matches!(check(&mut files), Some(Outcome::Failed(_))));
     assert!(files.text("k").unwrap().contains("int m2 = 2;"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn sidecar_and_flattener_work() {
-    let dir = tessera_testkit::scratch(&format!("overrides-cfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut files = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = Scratch::new("overrides-cfg");
+    let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     let cfg = "threads = 128\ndynamic_shared = 4096\nnvrtc_flags = [\"--maxrregcount=64\"]\n";
     std::fs::write(files.launch_path("k"), cfg).unwrap();
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
@@ -151,7 +147,6 @@ fn sidecar_and_flattener_work() {
     .unwrap();
     assert_eq!(check(&mut files), Some(Outcome::Loaded));
     assert!(files.text("k").unwrap().contains("int wrap_v = 99;"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[derive(Debug)]
@@ -230,10 +225,8 @@ fn edits_wake_watch() {
         files.settle([]);
         !stale
     }
-    let dir = tessera_testkit::scratch(&format!("overrides-watch-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut files = Overrides::new(dir.clone(), Backend::Cuda);
+    let dir = Scratch::new("overrides-watch");
+    let mut files = Overrides::new(dir.to_path_buf(), Backend::Cuda);
     assert!(!quiet(&mut files));
     assert!(quiet(&mut files));
     std::fs::write(files.path("k"), "#include \"sub/h.cuh\"\n").unwrap();
@@ -246,5 +239,4 @@ fn edits_wake_watch() {
     std::fs::write(dir.join("sub/h.cuh"), "int x;\n").unwrap();
     assert!(!quiet(&mut files));
     assert!(quiet(&mut files));
-    let _ = std::fs::remove_dir_all(&dir);
 }

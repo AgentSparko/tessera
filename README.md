@@ -195,7 +195,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/jit">jit/</a></td><td>tessera-jit</td><td>Compiles kernel bodies for the host with Cranelift as plans are made</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/kernel-macro">kernel-macro/</a></td><td>tessera-kernel-macro</td><td>#[kernel]: a Rust function body as a kernel tree</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/lower">lower/</a></td><td>tessera-lower</td><td>Lowers a graph to a plan of kernel launches</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Seconds spent per kernel or phase, summed over launches</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Kernel seconds per launch and offline ptxas resource checks</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>

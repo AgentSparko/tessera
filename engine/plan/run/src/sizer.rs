@@ -507,56 +507,6 @@ pub fn stage_fits(
     (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(reserve)).then_some(0)
 }
 
-/// Encodes one rank's owned-attention vote and unified-RAM need.
-pub fn encode_owned_vote(used: bool, min: usize, host: u64, need: u64) -> [u8; 21] {
-    let mut msg = [0u8; 21];
-    msg[0] = u8::from(used);
-    msg[1..5].copy_from_slice(&u32::try_from(min).unwrap_or(u32::MAX).to_le_bytes());
-    msg[5..13].copy_from_slice(&host.to_le_bytes());
-    msg[13..21].copy_from_slice(&need.to_le_bytes());
-    msg
-}
-
-/// Reduces owned-attention votes into `(all_attn, agreed_min, any_shared, fit)`.
-pub fn merge_owned_votes(votes: &[Vec<u8>], host: u64) -> (bool, usize, bool, bool) {
-    let all_attn = votes.iter().all(|v| v.first().copied() == Some(1));
-    let (mut agreed, mut zero_min) = (0usize, false);
-    let (mut shared, mut peers, mut sum) = (false, 0usize, 0u64);
-    let mut seen = std::collections::HashSet::new();
-    let u64_at = |v: &[u8], r: std::ops::Range<usize>| {
-        v.get(r)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0, u64::from_le_bytes)
-    };
-    for v in votes {
-        let m = v
-            .get(1..5)
-            .and_then(|s| s.try_into().ok())
-            .map_or(0, u32::from_le_bytes) as usize;
-        zero_min |= m == 0;
-        agreed = agreed.max(m);
-        let (h, n) = (u64_at(v, 5..13), u64_at(v, 13..21));
-        if n > 0 && !seen.insert(h) {
-            shared = true;
-        }
-        if h == host && n > 0 {
-            peers += 1;
-            sum = sum.saturating_add(n);
-        }
-    }
-    if zero_min {
-        agreed = 0;
-    }
-    let total = host_memory();
-    let fit = if peers > 1 && total > 0 {
-        let avail = host_headroom();
-        sum <= avail.saturating_sub((total / 10).min(avail / 10))
-    } else {
-        true
-    };
-    (all_attn, agreed, shared, fit)
-}
-
 /// The platform a runner for `settings` would report.
 pub fn platform(settings: &Settings) -> Platform {
     let host = || Platform::host(Limits::host(settings.host_lanes));

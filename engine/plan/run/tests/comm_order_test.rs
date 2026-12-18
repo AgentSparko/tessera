@@ -9,7 +9,9 @@ use tessera_lower::{
     schedule_waves,
 };
 use tessera_mem::DType;
-use tessera_run::testing::{all_reduce, host, op as base_op, value};
+use tessera_run::testing::{
+    Pair, Scripted, all_reduce, host, op as base_op, pair, step as base_step, value,
+};
 use tessera_run::{Base, Error as RunError, Loopback, Rank, RankRun, Run, Sum};
 
 fn single_cross(
@@ -106,24 +108,6 @@ fn ag(rows: usize) -> KernelRef {
     })
 }
 
-struct ScriptedPeer {
-    packets: Vec<Vec<u8>>,
-}
-
-impl Transport for ScriptedPeer {
-    fn rank(&self) -> u32 {
-        0
-    }
-    fn ranks(&self) -> u32 {
-        self.packets.len() as u32
-    }
-    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        let mut out = self.packets.clone();
-        out[0] = part.to_vec();
-        Ok(out)
-    }
-}
-
 fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
     let ar = || all_reduce(64);
     // Two independent branches ending in crossing ops.
@@ -194,7 +178,7 @@ fn loopback_checks_covers() {
 #[test]
 fn rank_checks_len() {
     let plan = single_cross(0, 2, &[8], 0, 8, all_reduce(8), NodeId(1));
-    let peer = ScriptedPeer {
+    let peer = Scripted {
         packets: vec![Vec::new(), vec![0u8; 64]],
     };
     let mut rank = Rank::open(plan, &host(), peer).unwrap();
@@ -206,7 +190,7 @@ fn rank_checks_len() {
 #[test]
 fn gather_checks_elem() {
     // Reject packets that split F32 elements across rows.
-    let bad = ScriptedPeer {
+    let bad = Scripted {
         packets: vec![Vec::new(), vec![0u8; 4], vec![0u8; 12]],
     };
     let plan = || single_cross(0, 3, &[4], 0, 8, ag(2), NodeId(3));
@@ -217,7 +201,7 @@ fn gather_checks_elem() {
 
     // Allow ragged whole-element packets per rank.
     let f_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|x| x.to_le_bytes()).collect() };
-    let good = ScriptedPeer {
+    let good = Scripted {
         packets: vec![Vec::new(), f_bytes(&[5.0, 6.0]), f_bytes(&[7.0, 8.0])],
     };
     let mut r_ok = Rank::open(plan(), &host(), good).unwrap();
@@ -476,27 +460,6 @@ fn unpack_scratch_bounded() {
     }
 }
 
-struct PairLink(
-    u32,
-    std::sync::mpsc::Sender<Vec<u8>>,
-    std::sync::mpsc::Receiver<Vec<u8>>,
-);
-impl Transport for PairLink {
-    fn rank(&self) -> u32 {
-        self.0
-    }
-    fn ranks(&self) -> u32 {
-        2
-    }
-    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        let err = || CommError::Link("closed".into());
-        self.1.send(part.to_vec()).map_err(|_| err())?;
-        let peer = self.2.recv().map_err(|_| err())?;
-        let (a, b) = (part.to_vec(), peer);
-        Ok(if self.0 == 0 { vec![a, b] } else { vec![b, a] })
-    }
-}
-
 struct FailRun {
     inner: Box<dyn Run>,
     flags: [bool; 4],
@@ -612,7 +575,7 @@ fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Pla
     assign(&s, &[0, 1])
 }
 
-fn fail_rank(p: Plan, l: PairLink, flags: [bool; 4], split_at: Option<usize>) -> Rank<PairLink> {
+fn fail_rank(p: Plan, l: Pair, flags: [bool; 4], split_at: Option<usize>) -> Rank<Pair> {
     let inner = tessera_run::open(p, &host()).unwrap();
     let r = Rank::with_runner(
         Box::new(FailRun {
@@ -630,7 +593,7 @@ fn fail_rank(p: Plan, l: PairLink, flags: [bool; 4], split_at: Option<usize>) ->
     }
 }
 
-fn check_abort(steps: usize, r: &mut Rank<PairLink>, want_order: bool) {
+fn check_abort(steps: usize, r: &mut Rank<Pair>, want_order: bool) {
     let ran = r.submit(0..steps);
     if want_order {
         assert!(matches!(r.agree_prep(ran), Err(RunError::RankOrder)));
@@ -641,16 +604,11 @@ fn check_abort(steps: usize, r: &mut Rank<PairLink>, want_order: bool) {
     r.agree_prep(Ok(())).unwrap();
 }
 
-fn pair_links() -> (PairLink, PairLink) {
-    let ((tx0, rx1), (tx1, rx0)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
-    (PairLink(0, tx0, rx0), PairLink(1, tx1, rx1))
-}
-
 #[test]
 fn tp_precross_abort() {
     for prof in [false, true] {
         for fail in [true, false] {
-            let (l0, l1) = pair_links();
+            let (l0, l1, _) = pair();
             let (p0, p1) = (
                 two_step_cross(0, 8, 8, all_reduce(8)),
                 two_step_cross(1, 8, 8, all_reduce(8)),
@@ -683,7 +641,7 @@ fn tp_grid_abort() {
         })
     };
     for g in [false, true] {
-        let (l0, l1) = pair_links();
+        let (l0, l1, _) = pair();
         let (p0, p1) = (two_step_cross(0, 4, 8, ag()), two_step_cross(1, 4, 8, ag()));
         let h = std::thread::spawn(move || {
             let mut r1 = fail_rank(p1, l1, [false, false, g, true], g.then_some(1));
@@ -715,17 +673,10 @@ impl<T: Transport> Transport for CapLink<T> {
 
 fn cross_step(kernel: KernelRef, rule: &'static str, read: Slot, write: Slot) -> Step {
     Step {
-        kernel,
         rule,
-        site: None,
-        reads: vec![read],
-        write,
-        also: Vec::new(),
         covers: vec![NodeId(0)],
         lane: 1,
-        table: None,
-        index_table: None,
-        zone: 0,
+        ..base_step(kernel, vec![read], write)
     }
 }
 
@@ -750,7 +701,7 @@ fn tp_rank_fit_u32() {
         )],
         ..Plan::default()
     };
-    let (l0, l1) = pair_links();
+    let (l0, l1, _) = pair();
     let (c0, c1) = (CapLink(l0, 16), CapLink(l1, 16));
     let (p0, p1) = (ag_plan(0, 8, 12), ag_plan(1, 4, 12));
     let h = std::thread::spawn(move || {
@@ -799,7 +750,7 @@ fn tp_rank_fit_u32() {
         )],
         ..Plan::default()
     };
-    let (u0, u1) = pair_links();
+    let (u0, u1, _) = pair();
     let (p0, p1) = (u32_plan(0), u32_plan(1));
     let h = std::thread::spawn(move || {
         let mut r1 = Rank::open(p1, &host(), u1).unwrap();

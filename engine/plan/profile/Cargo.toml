@@ -4,9 +4,16 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Seconds spent per kernel or phase, summed over launches"
+description = "Kernel seconds per launch and offline ptxas resource checks"
+
+[features]
+default = []
+cuda = ["tessera-gpukit/cuda"]
 
 [dependencies]
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-lower = { workspace = true }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }
