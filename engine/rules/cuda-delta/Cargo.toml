@@ -14,7 +14,7 @@ tessera-lower = { workspace = true }
 tessera-kernel-registry = { workspace = true }
 
 [dev-dependencies]
-tessera-cuda-attention = { workspace = true }
+tessera-cuda-rocm-qsa = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }

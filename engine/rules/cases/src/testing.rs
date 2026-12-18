@@ -3,6 +3,7 @@
 mod case;
 mod check;
 pub mod cuda;
+pub mod indexer;
 pub mod int8;
 mod kit;
 pub mod metal;

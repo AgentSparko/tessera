@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod attend_test;
-mod delta_dec;
 mod flash512;
 mod flash_mma;
 mod flash_mma512;
@@ -18,7 +17,8 @@ mod stage_test;
 mod tune;
 
 #[cfg(test)]
-use indexer::{check_indexer, check_rocm_indexer, rocm_indexer_source};
+use indexer::check_indexer;
+pub use indexer::{indexer_args, indexer_site};
 pub use stage::{KeptSpan, io_forms, kept_stride, page_shift, parse_span};
 use stage::{StageHost, kept_context};
 pub use tune::wave_splits;

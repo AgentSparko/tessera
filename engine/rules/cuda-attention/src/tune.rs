@@ -95,21 +95,6 @@ tessera_kernel_registry::knob_table! {
     store_cs = 1, rows 128..=65536, chip "sm_121";
 }
 
-tessera_kernel_registry::knob_table! {
-    kernel "rocm_indexer" as RocmIndexerTune;
-    min_rows = 2, knob 1..=65_536;
-    tile_keys, knob 16..=4096, unset;
-    small_rows = 4, knob 1..=4096;
-    small_tile_keys = 64, knob 16..=4096;
-    large_tile_keys = 256, knob 16..=4096;
-    qt_min_rows = 4, knob 1..=65_536;
-    qt_wave = 80, knob 1..=512;
-    qt_max_tile = 512, knob 32..=4096;
-    qt_tile_keys, knob 32..=4096, dynamic;
-    waves_per_eu, knob 1..=16, unset;
-    qt_waves_per_eu, knob 1..=16, unset;
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum AttendTune<'a> {
     Mla(MlaTune<'a>),
@@ -204,23 +189,6 @@ impl<'a> AttendTune<'a> {
 
 pub(super) fn indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> IndexerTune<'a> {
     IndexerTune::at(&tree.knobs, plan_target(tree, rows))
-}
-
-pub(super) fn rocm_indexer<'a>(tree: &'a Tree<'_>, rows: usize) -> RocmIndexerTune<'a> {
-    RocmIndexerTune::at(&tree.knobs, plan_target(tree, rows))
-}
-
-pub(super) fn rocm_qt_tile(
-    rows: usize,
-    out_keys: usize,
-    bq: usize,
-    tune: RocmIndexerTune<'_>,
-) -> usize {
-    let blocks_y = rows.div_ceil(bq.max(1)).max(1);
-    let max_tile = tune.qt_max_tile();
-    let target_x = tune.qt_wave().div_ceil(blocks_y).max(1);
-    let raw = out_keys.div_ceil(target_x).div_ceil(32).max(1) * 32;
-    raw.min(max_tile)
 }
 
 pub(super) fn indexer_qt_tile(rows: usize, out_keys: usize, tune: IndexerTune<'_>) -> usize {

@@ -1,7 +1,7 @@
 //! Selection and live CUDA parity tests for `cuda_delta_dec_fast`.
 
 use tessera_attention as _;
-use tessera_cuda_attention as _;
+use tessera_cuda_rocm_qsa as _;
 
 use tessera_graph::DimName::{self, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};

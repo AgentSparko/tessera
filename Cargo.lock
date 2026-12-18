@@ -2501,7 +2501,7 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-cuda-attention",
+ "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
