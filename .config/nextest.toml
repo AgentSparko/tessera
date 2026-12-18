@@ -25,6 +25,12 @@ filter = 'binary_id(tessera-tasks) & test(/^detect_test::(pose|yoloe)_e2e$/)'
 test-group = 'checkpoint'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Four interpreter runs at 4k–8k context on the host CPU. Takes 9–15 s on
+# the x64 CI runner and over 60 s when the runner is busy.
+[[profile.default.overrides]]
+filter = 'binary_id(tessera-intel-attention::qsa_keys_test) & test(=runs_bf16_pinned)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Every planned kernel through each toolkit's compiler, for each target.
 # The kernel count grows with each new kernel, and a change to a shared
 # header compiles every kernel again. No kill: the job timeout stops a hang.
