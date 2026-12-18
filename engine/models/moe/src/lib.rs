@@ -5,8 +5,6 @@ pub mod bailing_mtp;
 #[cfg(test)]
 mod bailing_test;
 pub mod ergo;
-pub mod ernie55;
-pub mod glm53_vision;
 pub mod glm53f;
 pub mod hy4;
 pub mod inkling2;

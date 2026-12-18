@@ -487,9 +487,8 @@ fn dspark_attn(
     let kv_raw = kv_in.matmul(&w.wkv).rms_norm(&w.kv_norm, c.eps);
     let kv_l = [kv_rows.clone()];
     let kv_cs = [cos_kv, sin_kv];
-    let win_kv =
-        tessera_models_moe::ernie55::rope_tail_at(&kv_raw, 1, NOPE, kv_cs, [&kv_l, &kv_l], false)
-            .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
+    let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, kv_cs, [&kv_l, &kv_l], false)
+        .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
     let swa = win_kv.append(kept, [&p.kv_slots, &p.kv_pos]);
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
     let mask = Mask::Back(c.sliding_window + c.block_size - 1);
@@ -604,9 +603,8 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     let (rl, by) = ([Rows.into()], [&ctx_slots, &ctx_pos]);
     for (i, l) in w.layers.iter().enumerate() {
         let kv_raw = main_x2.matmul(&l.attn.wkv).rms_norm(&l.attn.kv_norm, c.eps);
-        let win_kv =
-            tessera_models_moe::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
-                .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
+        let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
+            .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
         let _ = win_kv.append(&kept[i], by);
     }
     m.finish([])

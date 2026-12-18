@@ -3614,7 +3614,6 @@ dependencies = [
  "tessera-models-core",
  "tessera-models-dense",
  "tessera-rules",
- "tessera-run",
  "tessera-run-device",
  "tessera-steps",
  "tessera-testkit",

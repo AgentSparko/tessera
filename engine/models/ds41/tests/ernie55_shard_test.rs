@@ -4,7 +4,7 @@ use tessera_graph::{
     Graph, MoeShard, Op, Output, Parts, PathSeg, Placement, Role, Select, shard_mode, verify,
 };
 use tessera_interp::{Tensor, run, run_parts};
-use tessera_models_moe::ernie55::{Config, Moe, RotatedMoe, program, stepper};
+use tessera_models_ds41::ernie55::{Config, Moe, RotatedMoe, program, stepper};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn place(g: &Graph, name: &str) -> Placement {

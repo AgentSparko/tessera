@@ -1,12 +1,12 @@
 //! ERNIE 5.5 Flash: 4-stream Sinkhorn mHC, HCA/MLA-DSA, Latent MoE.
 
 mod moe;
-pub use crate::kimi_k31::Index;
 pub use moe::{FfnBlock, Moe, RotatedMoe, Routed};
 
 use tessera_models_core::rope_scale::{Base, Params, Scaled, scale};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{HyperWeights, ROPE, Stack, Steps, cat, hc_post, part, rows};
+use tessera_models_moe::kimi_k31::{Index, pick_index_keys_tree};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, Embed, Graph, Kept, Linear, Mask, Model, Norm,
@@ -437,7 +437,7 @@ fn scale_by_one(x: &Tensor, s: &Vector, shape: Vec<DimExpr>) -> Tensor {
     x.reshape(with_one).mul_vector(s).reshape(shape)
 }
 
-pub fn rope_tail_at(
+pub(crate) fn rope_tail_at(
     x: &Tensor,
     ax: u32,
     nope: DimName,
@@ -459,7 +459,26 @@ pub fn rope_tail_at(
         .concat(&re.concat(&ro).reshape(cat(pre, [ROPE.into()])))
 }
 
-pub fn group_out_proj(o: &Tensor, w: &Linear, lead: &[DimExpr], step: bool) -> Tensor {
+fn pick_index_keys(
+    w: &Indexer,
+    [qr, h, positions]: [&Tensor; 3],
+    k_proj: Tensor,
+    lead: &[DimExpr],
+    step: Option<(&Tensor, &Kept)>,
+    cfg: (u64, u64, f32, Pairs, f32, DimName),
+) -> Tensor {
+    pick_index_keys_tree(
+        w,
+        [qr, h, positions, positions],
+        k_proj,
+        lead,
+        step,
+        None,
+        cfg,
+    )
+}
+
+pub(crate) fn group_out_proj(o: &Tensor, w: &Linear, lead: &[DimExpr], step: bool) -> Tensor {
     let n_rows = if step { Rows.into() } else { Seqs * Context };
     let og = o.reshape(vec![n_rows, O_GROUPS.into(), O_GROUP_IN.into()]);
     let wo = w
@@ -671,7 +690,7 @@ impl Pass<'_> {
             };
             (*slots, index.as_ref().expect("an index cache"))
         });
-        crate::kimi_k31::pick_index_keys(
+        pick_index_keys(
             w,
             [qr, h, self.positions],
             k_proj,

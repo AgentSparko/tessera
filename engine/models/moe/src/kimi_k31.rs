@@ -247,18 +247,12 @@ fn situ_parts(gate: &Tensor, up: &Tensor, beta: f32, linear_beta: f32) -> Situ {
     }
 }
 
-pub(crate) fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
+pub fn situ_join(gate: Tensor, up: Tensor, beta: f32, linear_beta: f32) -> Tensor {
     situ_parts(&gate, &up, beta, linear_beta).y
 }
 
 /// The SiTU MLP, with gate and up as one composite.
-pub(crate) fn eval_situ(
-    m: &Model,
-    mlp: &Swiglu,
-    h: &Tensor,
-    beta: f32,
-    linear_beta: f32,
-) -> Tensor {
+pub fn eval_situ(m: &Model, mlp: &Swiglu, h: &Tensor, beta: f32, linear_beta: f32) -> Tensor {
     let name = if linear_beta > 0.0 {
         "situ"
     } else {
@@ -754,26 +748,7 @@ fn absorbed(
         .permute(&swap)
 }
 
-pub(crate) fn pick_index_keys(
-    w: &Indexer,
-    [qr, h, positions]: [&Tensor; 3],
-    k_proj: Tensor,
-    lead: &[DimExpr],
-    step: Option<(&Tensor, &Kept)>,
-    cfg: (u64, u64, f32, Pairs, f32, DimName),
-) -> Tensor {
-    pick_index_keys_tree(
-        w,
-        [qr, h, positions, positions],
-        k_proj,
-        lead,
-        step,
-        None,
-        cfg,
-    )
-}
-
-pub(crate) fn pick_index_keys_tree(
+pub fn pick_index_keys_tree(
     w: &Indexer,
     [qr, h, kv_pos, rope_pos]: [&Tensor; 4],
     k_proj: Tensor,

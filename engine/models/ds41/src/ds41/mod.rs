@@ -7,10 +7,10 @@ mod engram;
 mod moe;
 pub mod vision;
 
+use crate::ernie55::Yarn;
 use engram::DsEngram;
 pub use engram::engram_specs;
 pub use moe::{Moe, RotatedMoe, Routed};
-use tessera_models_moe::ernie55::Yarn;
 
 use tessera_models_core::shared::{
     Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
@@ -497,8 +497,7 @@ pub(super) fn rope_heads(
         .into_iter()
         .chain(lead.iter().cloned())
         .collect();
-    tessera_models_moe::ernie55::rope_tail_at(&x.permute(&to), r + 1, nope, cs, [&pre, lead], inv)
-        .permute(&back)
+    crate::ernie55::rope_tail_at(&x.permute(&to), r + 1, nope, cs, [&pre, lead], inv).permute(&back)
 }
 
 /// Applies partial RoPE across `heads` without permuting axis 0.
@@ -517,7 +516,7 @@ fn rope_heads_owned(
             .expand(r, heads)
     };
     let (c, s) = (exp(cos), exp(sin));
-    tessera_models_moe::ernie55::rope_tail_at(x, r + 1, nope, [&c, &s], [&pre, &pre], inv)
+    crate::ernie55::rope_tail_at(x, r + 1, nope, [&c, &s], [&pre, &pre], inv)
 }
 
 fn sinkhorn_row(x: &Tensor, eps: f32) -> Tensor {
@@ -607,7 +606,7 @@ impl Pass<'_> {
     }
 
     fn group_out(&self, o: &Tensor, w: &Linear) -> Tensor {
-        tessera_models_moe::ernie55::group_out_proj(o, w, &self.lead([]), self.step.is_some())
+        crate::ernie55::group_out_proj(o, w, &self.lead([]), self.step.is_some())
     }
 
     fn attn(
@@ -656,7 +655,7 @@ impl Pass<'_> {
                 } else {
                     [cos, sin]
                 };
-                let comp_row = tessera_models_moe::ernie55::rope_tail_at(
+                let comp_row = crate::ernie55::rope_tail_at(
                     &pre,
                     feat,
                     NOPE,
@@ -682,7 +681,7 @@ impl Pass<'_> {
                     let k_raw = pre
                         .matmul(ix.wk.as_ref().expect("idx wk"))
                         .rms_norm(ix.k_norm.as_ref().expect("idx k_norm"), c.eps);
-                    let k_row = tessera_models_moe::ernie55::rope_tail_at(
+                    let k_row = crate::ernie55::rope_tail_at(
                         &k_raw,
                         feat,
                         INDEX_NOPE,
@@ -742,14 +741,8 @@ impl Pass<'_> {
             }
         }
         let kv_raw = wkv_raw.rms_norm(&w.kv_norm, c.eps);
-        let win_kv_row = tessera_models_moe::ernie55::rope_tail_at(
-            &kv_raw,
-            feat,
-            NOPE,
-            [cos, sin],
-            [&lead, &lead],
-            false,
-        );
+        let win_kv_row =
+            crate::ernie55::rope_tail_at(&kv_raw, feat, NOPE, [cos, sin], [&lead, &lead], false);
         let [y] = m.composite(Composite::Attention, || {
             let q_raw = qr
                 .matmul(&w.wq_b)

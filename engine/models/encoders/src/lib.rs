@@ -2,6 +2,7 @@
 
 mod audio_codec;
 pub mod clef_head;
+pub mod glm53_vision;
 pub mod inkling2_vision;
 pub mod mobileclip2;
 #[cfg(test)]

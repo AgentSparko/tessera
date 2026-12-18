@@ -1,8 +1,8 @@
 //! SiTU MLP and Latent MoE blocks for ERNIE 5.5 Flash.
 
 use super::{Config, ROUTED_HIDDEN, SHARED_FFN};
-use crate::kimi_k31::{eval_situ, situ_join};
 use tessera_models_core::shared::{CodedExperts, ExpertSet, PlainExperts, Swiglu, cat};
+use tessera_models_moe::kimi_k31::{eval_situ, situ_join};
 use tessera_trace::DimName::*;
 use tessera_trace::{Act, Embed, Linear, Model, Norm, Tensor, Vector, Weights};
 

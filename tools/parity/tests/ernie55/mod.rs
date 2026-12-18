@@ -4,9 +4,8 @@ mod golden_test;
 
 use tessera_interp::Tensor as HostTensor;
 use tessera_models::Stack;
-use tessera_models::ernie55::{
-    Config, Index, Mixing, Moe, RotatedMoe, hca_rope_tables, program, stepper,
-};
+use tessera_models::ernie55::{Config, Mixing, Moe, RotatedMoe, hca_rope_tables, program, stepper};
+use tessera_models::kimi_k31::Index;
 use tessera_parity::{Spec, Stepper, interpreted, suite};
 use tessera_testkit::{cosine_f32, max_abs_diff};
 use tessera_trace::Composite::{Attention, Layer, Mlp, Model, Moe as MoeRegion, Named};

@@ -10,8 +10,9 @@ use tessera_bundle_core::parts::Family;
 use tessera_bundle_core::rope::Floats;
 use tessera_checkpoint::{Offer, OfferOverlay, Slice, Stored};
 use tessera_engine::ernie55::{
-    Config, Index, Mixing, Moe, RotatedMoe, Yarn, hca_rope_tables, program, stepper,
+    Config, Mixing, Moe, RotatedMoe, Yarn, hca_rope_tables, program, stepper,
 };
+use tessera_engine::kimi_k31::Index;
 use tessera_engine::{Filed, Stack};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;

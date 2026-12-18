@@ -1,7 +1,7 @@
 use tessera_graph::{PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Settings, View, lower};
-use tessera_models_moe::glm53_vision::{Config, MERGED, vision_program};
+use tessera_models_encoders::glm53_vision::{Config, MERGED, vision_program};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, weights};
