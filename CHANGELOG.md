@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.8.7](https://github.com/kindlingai/tessera/compare/v0.8.6...v0.8.7) (2026-12-18)
+
+
+### Features
+
+* **cli:** group serve flags by endpoint, move transcribe to task, add task defaults ([#3619](https://github.com/kindlingai/tessera/issues/3619)) ([bd001f2](https://github.com/kindlingai/tessera/commit/bd001f2977e5033edbe4fe8923dfabe3a91fd2b6))
+* **mistral5:** add Mistral 5 (NemoChonk) model, multi-Householder delta, Tekken tokenizer, and loader ([#3628](https://github.com/kindlingai/tessera/issues/3628)) ([732bc87](https://github.com/kindlingai/tessera/commit/732bc8772e7b8d75368d39f6fa869c0c18dd4cab))
+* **speculate,serve:** allow batched DFlash with --bounded-kv ([#3652](https://github.com/kindlingai/tessera/issues/3652)) ([ae98352](https://github.com/kindlingai/tessera/commit/ae983523065811118961384354bc1d8e8f507791))
+
+
+### Bug Fixes
+
+* **bundle:** map DS4.1 rotated and EXLR8 shared MoE weights ([#3400](https://github.com/kindlingai/tessera/issues/3400)) ([e04c9d6](https://github.com/kindlingai/tessera/commit/e04c9d6f7ee0a30fab0cc7051652a10da1760806))
+* **chat:** coerce case-insensitive booleans for boolean-typed XML tool args ([#3578](https://github.com/kindlingai/tessera/issues/3578)) ([af6c487](https://github.com/kindlingai/tessera/commit/af6c487d89ea680cff81225763a4cbe6ef698be3))
+* **comm:** relay ring round after complete() in verbs::Engine::wait ([#3603](https://github.com/kindlingai/tessera/issues/3603)) ([f4976cb](https://github.com/kindlingai/tessera/commit/f4976cb7248e8a90ddde946506fbae945d1c3345))
+* **intel-attention:** define _XOPEN_SOURCE so the qsa parity harness builds on macOS ([#3649](https://github.com/kindlingai/tessera/issues/3649)) ([49a96e3](https://github.com/kindlingai/tessera/commit/49a96e3803f41461404f1a0a62cb9d153f598621))
+* **run-device:** scale discrete plan-cache budgets from host headroom ([#3643](https://github.com/kindlingai/tessera/issues/3643)) ([fabd6c0](https://github.com/kindlingai/tessera/commit/fabd6c06a9463b083f999057c7141eba1877f0f2))
+* **speculate:** skip DFly prefill feed when taps are absent ([#3607](https://github.com/kindlingai/tessera/issues/3607)) ([12a2871](https://github.com/kindlingai/tessera/commit/12a287183156bf601bc11e8947ab9e71a6815231))
+
+
+### Performance
+
+* **comm:** defer RDMA control yield past 2ms and inline small raw writes ([#3633](https://github.com/kindlingai/tessera/issues/3633)) ([c5f6856](https://github.com/kindlingai/tessera/commit/c5f68567a4df7ed223a8265c316d0b1a894f333b))
+* **cpu:** execute embedding waves concurrently over shared weights ([#3615](https://github.com/kindlingai/tessera/issues/3615)) ([2ad2e12](https://github.com/kindlingai/tessera/commit/2ad2e127de1645da5a0a956d344718ef8ec71362))
+* **cpu:** predecode trellis_a8 superblocks and fuse AVX-512 decode/store ([#3608](https://github.com/kindlingai/tessera/issues/3608)) ([ad17030](https://github.com/kindlingai/tessera/commit/ad170300d104f04918886f3b8e90d2c9b92af333))
+* **cpu:** vectorize attention, gated_act, elemwise, rope in AVX-512 and cache tiled KV ([#3629](https://github.com/kindlingai/tessera/issues/3629)) ([16a4efa](https://github.com/kindlingai/tessera/commit/16a4efacd34913e385d4d366e6b28d1f04b43d07))
+* **cuda:** add Mistral 5 fast-path kernels (clamped ReLU^2, native 4/8-head indexer, fused wide-residual) ([#3641](https://github.com/kindlingai/tessera/issues/3641)) ([9fc1bb5](https://github.com/kindlingai/tessera/commit/9fc1bb5b606b22ef1ff3adf3f4423f5372068d2a))
+* **cuda:** eliminate register spills in tessera_wide_write_read_norm ([#3648](https://github.com/kindlingai/tessera/issues/3648)) ([2c82e5c](https://github.com/kindlingai/tessera/commit/2c82e5c59d5a2df74b41c0ccfcadb8bda7474009))
+* **cuda:** optimize DS4.1 ec_mxfp8, picked_mx4, and stacked_mx8 decode kernels ([#3646](https://github.com/kindlingai/tessera/issues/3646)) ([ba15af7](https://github.com/kindlingai/tessera/commit/ba15af7e97999e815bce4d5ed6622989bb63a1e1))
+* **dflash,dspark:** keep markov w2 in L2, bypass m=1 TC, and use int4_g32 head ([#3631](https://github.com/kindlingai/tessera/issues/3631)) ([bdb84c0](https://github.com/kindlingai/tessera/commit/bdb84c093a93cbf46636616c9859ac12922b0b5e))
+* **graph:** add opt-in shard:own_unshard_elems for owned-graph matmuls ([#3634](https://github.com/kindlingai/tessera/issues/3634)) ([e8e344f](https://github.com/kindlingai/tessera/commit/e8e344f4c9d777dc07cdaf3ca2270a2f35aeb620))
+* **ple,sizer:** trim host PLE RAM budget and account host PLE in sizer ([#3639](https://github.com/kindlingai/tessera/issues/3639)) ([cc960c2](https://github.com/kindlingai/tessera/commit/cc960c212a92ab2f25e70291ec67a33ca768f196))
+* **ple:** use 512B O_DIRECT align, small-batch io_uring padding, and ple-bg spin ([#3632](https://github.com/kindlingai/tessera/issues/3632)) ([fb3791a](https://github.com/kindlingai/tessera/commit/fb3791a3d6afd6fc673669bf462a20a6b42509e6))
+
 ## [0.8.6](https://github.com/kindlingai/tessera/compare/v0.8.5...v0.8.6) (2026-12-17)
 
 
