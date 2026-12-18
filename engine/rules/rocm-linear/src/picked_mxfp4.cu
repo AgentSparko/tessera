@@ -30,16 +30,19 @@ TESSERA_FN f16x2 mx4_nib2(u32 v) {
     constexpr f16x2 s14 = {static_cast<_Float16>(16384.0f), static_cast<_Float16>(16384.0f)};
     return __builtin_bit_cast(f16x2, h) * s14;
 }
-TESSERA_FN float mx4_step8(const u32* sm, u32 b_off, u32 sub_off, float4 xa, float4 xb, float acc) {
-    float sc = __uint_as_float(((sm[b_off >> 2u] >> ((b_off & 3u) << 3u)) & 0xFFu) << 23u);
-    u32 q_off = b_off + sub_off, wi = q_off >> 2u, sh = q_off & 3u;
-    u32 q = (sh == 0u) ? sm[wi] : __builtin_amdgcn_alignbyte(sm[wi + 1u], sm[wi], sh);
+TESSERA_FN float mx4_dot8(u32 q, float sc, float4 xa, float4 xb, float acc) {
     f16x2 h04 = mx4_nib2(q), h15 = mx4_nib2(q >> 4u), h26 = mx4_nib2(q >> 8u), h37 = mx4_nib2(q >> 12u);
     float p0 = fmaf(float(h04[0]) * sc, xa.x, (float(h15[0]) * sc) * xa.y);
     float p1 = fmaf(float(h26[0]) * sc, xa.z, (float(h37[0]) * sc) * xa.w);
     float p2 = fmaf(float(h04[1]) * sc, xb.x, (float(h15[1]) * sc) * xb.y);
     float p3 = fmaf(float(h26[1]) * sc, xb.z, (float(h37[1]) * sc) * xb.w);
     return acc + ((p0 + p1) + (p2 + p3));
+}
+TESSERA_FN float mx4_step8(const u32* sm, u32 b_off, u32 sub_off, float4 xa, float4 xb, float acc) {
+    float sc = __uint_as_float(((sm[b_off >> 2u] >> ((b_off & 3u) << 3u)) & 0xFFu) << 23u);
+    u32 q_off = b_off + sub_off, wi = q_off >> 2u, sh = q_off & 3u;
+    u32 q = (sh == 0u) ? sm[wi] : __builtin_amdgcn_alignbyte(sm[wi + 1u], sm[wi], sh);
+    return mx4_dot8(q, sc, xa, xb, acc);
 }
 TESSERA_FN u32 mx4_pf_full(const u8* __restrict__ w, u64 off, u64 w_total, u32 lane, uint4& lo, uint4& hi) {
 #if defined(MX4_K512)
@@ -162,7 +165,9 @@ TESSERA_FN void mx4_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w
                         const mma::o_t* __restrict__ mix_w, mma::y_t* __restrict__ out, float* __restrict__ part,
                         u32* __restrict__ cnt_buf, u32 n, u32 k, u32 count, u32 stride, u32 offset,
                         u32 repeat, u32 first, u32 k_top) {
+#if !defined(MX4_REG_STEPS)
     alignas(16) __shared__ u32 sm[2][140];
+#endif
     __shared__ u32 is_last;
     constexpr u32 WG_COLS = 2u * RN;
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -176,10 +181,29 @@ TESSERA_FN void mx4_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w
                 else mma::store_y(out, base_out + u64(r), 0.0f);
             }
         } else {
-            u64 row_bytes = u64(k >> 5u) * 17ull, w_total = u64(count) * u64(stride) * row_bytes;
+            u64 row_bytes = u64(k >> 5u) * 17ull;
             u64 w_row0 = u64(raw - first) * u64(stride) + u64(offset) + u64(col0);
-            float acc[RN];
-            mx4_accum<RN, 1u>(acc, sm[warp], x + u64(row / repeat) * u64(k), w, w_row0, cnt, row_bytes, w_total, k, 0u, lane, true);
+            const mma::x_t* xp = x + u64(row / repeat) * u64(k);
+            float acc[RN] = {};
+#if defined(MX4_REG_STEPS)
+            // Four lanes share each 17-byte block.
+            u32 sub_off = 1u + ((lane & 3u) << 2u);
+#pragma unroll MX4_REG_STEPS
+            for (u32 i = 0u; i < MX4_REG_GROUPS; i++) {
+                const mma::x_t* p = xp + u64(i) * 256ull + u64(lane * 8u);
+                float4 xa = mma::load_x4(p), xb = mma::load_x4(p + 4u);
+#pragma unroll
+                for (u32 r = 0u; r < RN; r++) {
+                    const u8* b = w + (w_row0 + u64(r)) * row_bytes + u64(i) * 136ull + u64(lane >> 2u) * 17ull;
+                    u32 q;
+                    __builtin_memcpy(&q, b + sub_off, 4u);
+                    acc[r] = mx4_dot8(q, __uint_as_float(u32(*b) << 23u), xa, xb, acc[r]);
+                }
+            }
+#else
+            u64 w_total = u64(count) * u64(stride) * row_bytes;
+            mx4_accum<RN, 1u>(acc, sm[warp], xp, w, w_row0, cnt, row_bytes, w_total, k, 0u, lane, true);
+#endif
             float wt = MIX ? mma::load_o(mix_w, u64(row)) : 1.0f;
 #pragma unroll
             for (u32 r = 0u; r < RN; r++) if (r < cnt) {

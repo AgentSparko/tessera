@@ -18,9 +18,12 @@ use tessera_testkit::graphs::{push_node as pn, push_picked_entry};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn mx4_pins(bf16: bool) -> Pins {
-    let f = if bf16 { BF16_FORM } else { F32_FORM };
-    let mx4 = named("mxfp4").unwrap();
-    Pins::default().pin("w", mx4).activations(f).outputs(f)
+    let pins = Pins::default().pin("w", named("mxfp4").unwrap());
+    if bf16 {
+        pins.activations(BF16_FORM).outputs(BF16_FORM)
+    } else {
+        pins.activations(F32_FORM).outputs(F32_FORM)
+    }
 }
 
 fn mx4_graph(d: [u64; 6], f: (bool, bool, bool, f32, bool)) -> Graph {
@@ -211,57 +214,90 @@ fn check_mx4_case(
     );
 }
 
-fn check_mx4_edges(env: &GpuEnv) {
+fn check_mx4_edges(env: &GpuEnv, direct: bool) {
+    let (k, mid_k, bf16) = if direct {
+        (256, 256, true)
+    } else {
+        (128, 32, false)
+    };
+    let device = |bf16| {
+        let dev = dev_on(&env.platform, mx4_pins(bf16));
+        if direct {
+            tuned(
+                &dev,
+                &[
+                    "rocm_picked_mxfp4:tile_mode=3",
+                    "rocm_picked_mxfp4:reg_steps=2",
+                ],
+            )
+        } else {
+            dev
+        }
+    };
     let mx4 = named("mxfp4").unwrap();
     let e2m1 = [
         0.0f32, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
     ];
-    let mut w_raw = vec![0.0f32; 2 * 8 * 128];
+    let mut w_raw = vec![0.0f32; 2 * 8 * k];
     w_raw[..16].copy_from_slice(&e2m1);
-    w_raw[128 + 32..128 + 40].fill(6.0 * 2.0f32.powi(-96));
+    w_raw[k + 32..k + 40].fill(6.0 * 2.0f32.powi(-96));
     let mut bytes = mx4.pack(&w_raw);
     let blk = |eb: u8, nb: u8| {
         let mut b = [nb; 17];
         b[0] = eb;
         b
     };
-    let rb = 4 * 17;
+    let rb = k / 32 * 17;
     bytes[2 * rb + 17..2 * rb + 34].copy_from_slice(&blk(0x00, 0x66));
     bytes[3 * rb + 34..3 * rb + 51].copy_from_slice(&blk(0xFF, 0x66));
     bytes[4 * rb + 34..4 * rb + 51].copy_from_slice(&blk(0xFF, 0x00));
     let mut b_mix = blk(0xFF, 0x66);
     b_mix[1] = 0x60;
     bytes[5 * rb + 34..5 * rb + 51].copy_from_slice(&b_mix);
-    let mut x_v = vec![0.0f32; 128];
+    let mut x_v = vec![0.0f32; k];
     (0..16).for_each(|i| x_v[i] = (i + 1) as f32);
     x_v[32..40].fill(2.0f32.powi(125));
     x_v[64..96].fill(1.0);
-    let g = mx4_graph([2, 2, 8, 128, 8, 0], (true, false, false, -1.0, false));
-    let dev = dev_on(&env.platform, mx4_pins(false));
+    let g = mx4_graph([2, 2, 8, k as u64, 8, 0], (true, bf16, false, -1.0, false));
+    let dev = device(bf16);
     let want0: f32 = e2m1
         .iter()
         .enumerate()
         .map(|(i, &v)| v * (i + 1) as f32)
         .sum();
     // BF16 mid-rounding sensitive clamped ReLU^2 check.
-    let g_bf = mx4_graph([2, 2, 4, 32, 4, 0], (true, true, false, 16.0, false));
-    let (mut w_bf, mut x_bf) = (vec![0.0f32; 2 * 4 * 32], vec![0.0f32; 32]);
+    let g_bf = mx4_graph(
+        [2, 2, 4, mid_k as u64, 4, 0],
+        (true, true, false, 16.0, false),
+    );
+    let (mut w_bf, mut x_bf) = (vec![0.0f32; 2 * 4 * mid_k], vec![0.0f32; mid_k]);
     w_bf[..32].fill(1.0);
     (x_bf[0], x_bf[1]) = (8.0, 0.03125);
     let bf_bytes = mx4.pack(&w_bf);
-    let dev_bf = dev_on(&env.platform, mx4_pins(true));
+    let dev_bf = device(true);
+    if direct {
+        for graph in [&g, &g_bf] {
+            let plan = low(graph, 1, &dev_bf);
+            let (entry, text) = fixed_rocm(plan.steps[0].kernel.source());
+            assert_eq!(entry, "rocm_mx4_r4");
+            assert!(text.contains("#define MX4_REG_STEPS 2"));
+        }
+    }
     let mid = BF16_FORM.roundtrip(&[8.03125f32])[0];
     let r = (16.0 * (mid / 16.0).tanh()).max(0.0);
     let want_bf = BF16_FORM.roundtrip(&[r * r])[0];
     for (toks, want_k) in [(1usize, "rocm_picked_mxfp4"), (32, "rocm_picked_mxfp4_pf")] {
+        if direct && toks != 1 {
+            continue;
+        }
         let ids = Tensor::u32(vec![toks, 2], vec![0; toks * 2]);
-        let ins = [Tensor::f32(vec![toks, 128], x_v.repeat(toks)), ids.clone()];
-        let got = run_gpu(env, &g, &dev, bytes.clone(), &ins, false, Some(want_k));
+        let ins = [Tensor::f32(vec![toks, k], x_v.repeat(toks)), ids.clone()];
+        let got = run_gpu(env, &g, &dev, bytes.clone(), &ins, bf16, Some(want_k));
         // gfx1151 BF16 WMMA rounds -144.0 by 1 FP32 ULP.
         assert!((got[0] - want0).abs() <= if toks == 1 { 0.0 } else { 2e-5 });
         assert_eq!((got[1], got[2]), (48.0 * 2.0f32.powi(29), 0.0));
         assert!(got[3].is_infinite() && got[3] > 0.0 && got[4].is_nan() && got[5].is_nan());
-        let bf_ins = [Tensor::f32(vec![toks, 32], x_bf.repeat(toks)), ids];
+        let bf_ins = [Tensor::f32(vec![toks, mid_k], x_bf.repeat(toks)), ids];
         let got_bf = run_gpu(
             env,
             &g_bf,
@@ -282,6 +318,7 @@ fn check_mx4_lowers() {
         &[
             "rocm_picked_mxfp4:waves_per_eu=0",
             "rocm_picked_mxfp4:tile_mode=4",
+            "rocm_picked_mxfp4:reg_steps=5",
         ],
     );
     let rdna = rdna3_platform();
@@ -310,6 +347,15 @@ fn check_mx4_lowers() {
         assert!(
             step_names(&p_dn) == ["rocm_picked_mxfp4_mix"] && src(&p_dn).0 == "rocm_mx4_mix_r1"
         );
+        for (g, plan) in [(&g_up, &p_up), (&g_dn, &p_dn)] {
+            assert!(src(plan).1.contains("#define MX4_REG_STEPS 4"));
+            let steps = |value| {
+                let device = tuned(&dev, &[format!("rocm_picked_mxfp4:reg_steps={value}")]);
+                src(&low(g, 1, &device)).1
+            };
+            assert!(steps(2).contains("#define MX4_REG_STEPS 2"));
+            assert!(!steps(0).contains("#define MX4_REG_STEPS"));
+        }
         let g_nar = mx4_graph([32, 4, 64, 2048, 64, 0], (true, bf16, false, -1.0, false));
         assert_eq!(src(&low(&g_nar, 1, &dev)).0, "rocm_mx4_nar4");
         let sp = [
@@ -361,9 +407,12 @@ fn rocm_mx4_parity() {
         ([16, 4, 195, 576, 195, 0], (true, true, true, 16.0, false), 32, Some((4, 2)), 1);
         ([16, 8, 768, 1056, 768, 0], (false, false, false, -1.0, true), 32, None, 0);
         ([16, 4, 67, 128, 67, 0], (true, false, true, -1.0, false), 16, Some((4, 2)), 2);
+        ([4, 2, 2052, 768, 2052, 0], (true, true, false, 16.0, false), 1, None, 0);
+        ([16, 10, 768, 4096, 768, 0], (false, true, false, -1.0, true), 1, None, 0);
     ];
     for (ci, &(d, f, t, ep, oob)) in list.iter().enumerate() {
         check_mx4_case(&env, ci, d, f, t, ep, oob);
     }
-    check_mx4_edges(&env);
+    check_mx4_edges(&env, false);
+    check_mx4_edges(&env, true);
 }

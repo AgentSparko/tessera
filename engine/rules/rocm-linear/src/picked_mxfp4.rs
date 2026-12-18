@@ -27,6 +27,8 @@ tessera_kernel_registry::knob_table! {
     mix_max_rows = 256, knob 0..=65535;
     nt = 0, knob 0..=1;
     nt = 1, chip "gfx1151";
+    reg_steps = 0, knob 0..=4;
+    reg_steps = 4, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
     waves_per_eu = 8, chip "gfx1151";
     pf_min_rows = 64, knob 16..=65535;
@@ -55,7 +57,7 @@ impl Mx4Kind {
         }
     }
 
-    fn meta(self, mix: bool) -> (usize, usize, usize, &'static str, usize) {
+    fn meta(self, mix: bool, direct: bool) -> (usize, usize, usize, &'static str, usize) {
         let (rn, th) = match self {
             Self::R1 => (1, 64),
             Self::R2 => (2, 64),
@@ -66,6 +68,7 @@ impl Mx4Kind {
         let smem = match self {
             Self::Pf => PF_SMEM,
             Self::Nar4 => (4 * SMEM_U32 + 4) * 4,
+            _ if direct => usize::from(mix) * 4,
             _ => (2 * SMEM_U32 + usize::from(mix)) * 4,
         };
         let (entry, id) = match (mix, self) {
@@ -100,15 +103,15 @@ impl Mx4Kind {
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = mx4_accepts,
     emits = x_accepts(self.io[1], form),
-    needs = { let (_, th, smem, _, _) = self.kind.meta(self.k_top > 0); rocm_needs(smem, th, self.kind == Mx4Kind::Pf) },
+    needs = { let (_, th, smem, _, _) = self.meta(); rocm_needs(smem, th, self.kind == Mx4Kind::Pf) },
     order = Order::PerConfig,
     source = mx4_source(self),
     launches = mx4_launches,
-    shape = Shape::grid((self.kind.across(self.dims[1]), if self.kind == Mx4Kind::Pf { max_pick_tiles(self.dims[0], self.pick[0], PF_BM) } else { self.dims[0] }), self.kind.meta(false).1),
+    shape = Shape::grid((self.kind.across(self.dims[1]), if self.kind == Mx4Kind::Pf { max_pick_tiles(self.dims[0], self.pick[0], PF_BM) } else { self.dims[0] }), self.meta().1),
     load = mx4_load,
     load_key = load_key((
         self.kind, self.dims, self.pick, self.k_top, self.io,
-        self.relu2, self.clamp_bits, self.nt, self.waves, self.form.name(),
+        self.relu2, self.clamp_bits, self.nt, self.waves, self.reg_steps, self.form.name(),
     )),
     unproven,
 )]
@@ -121,8 +124,15 @@ struct RocmPickedMx4 {
     relu2: bool,
     clamp_bits: u32,
     nt: bool,
+    reg_steps: usize,
     waves: Option<usize>,
     form: &'static dyn Stored,
+}
+
+impl RocmPickedMx4 {
+    fn meta(&self) -> (usize, usize, usize, &'static str, usize) {
+        self.kind.meta(self.k_top > 0, self.reg_steps != 0)
+    }
 }
 
 fn mx4_accepts(k: &RocmPickedMx4, input: usize, form: &dyn Stored) -> bool {
@@ -136,7 +146,7 @@ fn mx4_accepts(k: &RocmPickedMx4, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn mx4_source(k: &RocmPickedMx4) -> Source {
-    let (_, _, _, entry, kind_id) = k.kind.meta(k.k_top > 0);
+    let (_, _, _, entry, kind_id) = k.meta();
     let mut defs = io_defs([("MX4_ONLY_KIND", kind_id)], k.io[0], k.io[1], k.io[2]);
     let mut push = |c: bool, name, val| {
         if c {
@@ -154,7 +164,10 @@ fn mx4_source(k: &RocmPickedMx4) -> Source {
         k.clamp_bits as usize,
     );
     push(k.io[3], "MID_BF16", 1);
-    if k.kind != Mx4Kind::Pf {
+    if k.reg_steps != 0 {
+        push(true, "MX4_REG_STEPS", k.reg_steps);
+        push(true, "MX4_REG_GROUPS", k.dims[2] / 256);
+    } else if k.kind != Mx4Kind::Pf {
         let depth = k.dims[2];
         push(depth < 1024, "MX4_NO_MAIN", 1);
         push(depth.is_multiple_of(512), "MX4_K512", 1);
@@ -198,7 +211,7 @@ fn mx4_launches(k: &RocmPickedMx4, step: &Step) -> Vec<Launch> {
 
 fn mx4_load(k: &RocmPickedMx4, _: usize) -> Option<Load> {
     let [rows, n, depth] = k.dims;
-    let (rn, th, smem, _, _) = k.kind.meta(k.k_top > 0);
+    let (rn, th, smem, _, _) = k.meta();
     let rnf = rn as f64;
     let pf = k.kind == Mx4Kind::Pf;
     let tiles = if pf {
@@ -239,7 +252,7 @@ fn mx4_load(k: &RocmPickedMx4, _: usize) -> Option<Load> {
             loads: 1.5 * rnf,
             width: 16.0,
             fresh: 1.0,
-            shared: rnf,
+            shared: if k.reg_steps == 0 { rnf } else { 0.0 },
             held: 32.0,
             e2m1: 32.0 * rnf,
             ..Ops::default()
@@ -364,6 +377,16 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let across = kind.across(s.n);
     u32::try_from(across).ok()?;
+    let direct = match kind {
+        Mx4Kind::R4 => k_top == 0 && s.k < 1024 && s.n.is_multiple_of(4),
+        Mx4Kind::R1 => k_top > 0,
+        _ => false,
+    };
+    let reg_steps = if direct && s.k.is_multiple_of(256) {
+        tune.reg_steps()
+    } else {
+        0
+    };
     let k = RocmPickedMx4 {
         kind,
         dims: [s.m, s.n, s.k],
@@ -373,6 +396,7 @@ fn propose_mx4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         relu2,
         clamp_bits,
         nt: tune.nt() != 0,
+        reg_steps,
         waves: if kind == Mx4Kind::Pf {
             tune.pf_waves_per_eu()
         } else {
