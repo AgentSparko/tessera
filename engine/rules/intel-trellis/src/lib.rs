@@ -181,6 +181,13 @@ pub(crate) fn down_meta(dk2: u32, dbook: u32) -> &'static str {
     })
 }
 
+/// Rows one unsplit multi-row group decodes each tile for.
+pub(crate) fn multi_chunk(k2: u32, book: u32, rows: usize) -> usize {
+    // 3-bit mcg and mul1 decodes spill at four rows.
+    let wide = book <= 1 && k2 == 6;
+    rows.min(4 >> usize::from(wide))
+}
+
 type DenseCache = Leaked<(u32, u32, usize, usize, usize, bool), (String, String)>;
 
 /// Dense source and entry, multi-row ones folded in pairs.
@@ -201,11 +208,18 @@ pub(crate) fn dense_meta(
             String::new()
         };
         let d = if tile_read != 0 { "_d2" } else { "" };
-        let (m, fold, body, split) = if multi {
-            let fold = "#define TRELLIS_FOLD 2u\n";
-            (format!("_m{rows}"), fold, DECODE_MULTI, stripes > 1)
+        let (m, body, split) = if multi {
+            (format!("_m{rows}"), DECODE_MULTI, stripes > 1)
         } else {
-            (String::new(), "", DECODE, rows == 1 && stripes > 1)
+            (String::new(), DECODE, rows == 1 && stripes > 1)
+        };
+        // Multi-row sources fold pairs and group rows per tile.
+        let fold = match multi {
+            true => {
+                let chunk = multi_chunk(k2, book, rows);
+                format!("#define TRELLIS_FOLD 2u\n#define TRELLIS_M_CHUNK {chunk}u\n")
+            }
+            false => String::new(),
         };
         let split = usize::from(split);
         let entry = format!("intel_trellis_k{k2}_b{book}_r{rows}{s}{d}{m}");

@@ -120,93 +120,68 @@ fn host_c(src: &str) -> String {
     res
 }
 
-const UNDEF_DECODE: &[&str] = &[
-    "INTEL_TRELLIS_DECODE",
-    "TRELLIS_WQ_N",
-    "TRELLIS_WQ_OFF",
-    "TRELLIS_WQ_PAIR",
-    "TRELLIS_PAIR_WEIGHT",
-    "TRELLIS_TWO_WEIGHTS",
+const UNDEF_DECODE: &str = "INTEL_TRELLIS_DECODE TRELLIS_WQ_N TRELLIS_WQ_OFF \
+    TRELLIS_WQ_PAIR TRELLIS_PAIR_WEIGHT TRELLIS_TWO_WEIGHTS TRELLIS_M_CHUNK";
+
+const UNDEF_MULTI: &str = "INTEL_TRELLIS_DECODE_MULTI TRELLIS_M_TWO_WEIGHTS \
+    TRELLIS_M_SPLIT_TILE TRELLIS_M_PULL_ROWS TRELLIS_M_PUSH_ROWS TRELLIS_M_CHUNK";
+
+/// Served shared-expert shapes at TP4 and unsharded.
+pub const SERVED: [(&str, u64, u64); 5] = [
+    ("k2560_n128", 2560, 128),
+    ("k128_n2560", 128, 2560),
+    ("k2560_n256", 2560, 256),
+    ("k256_n2560", 256, 2560),
+    ("k2560_n2560", 2560, 2560),
 ];
 
-const UNDEF_MULTI: &[&str] = &[
-    "INTEL_TRELLIS_DECODE_MULTI",
-    "TRELLIS_M_TWO_WEIGHTS",
-    "TRELLIS_M_SPLIT_TILE",
-    "TRELLIS_M_PULL_ROWS",
-    "TRELLIS_M_PUSH_ROWS",
-];
+/// Planned K-stripes of each `SERVED` shape.
+pub type Stripes = [usize; 5];
 
-fn macros(
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    split: usize,
-    e: &str,
-    r: &str,
-) -> String {
-    format!(
+/// Multi-row variants the harness builds.
+const MULTI_ROWS: [usize; 4] = [2, 4, 8, 16];
+
+/// Row sum of the unsplit kernel, rewritten by the control.
+const MULTI_SUM: &str = "acc[row][0] + acc[row][1] + acc[row][2] + acc[row][3]";
+
+/// One kernel text, helpers renamed to `tag`, plus run wrappers.
+fn section(tag: &str, (k2, book, rows, stripes): (u32, u32, usize, usize), text: &str) -> String {
+    let split = usize::from(stripes > 1);
+    let chunk = crate::multi_chunk(k2, book, rows);
+    let mut s = format!(
         "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
          #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
+         #define TRELLIS_M_CHUNK {chunk}u\n\
          #define TRELLIS_KSTRIPES {stripes}u\n#define TRELLIS_TILE_READ 0u\n\
          #define TRELLIS_SPLIT {split}u\n\
-         #define INTEL_TRELLIS_ENTRY {e}\n#define INTEL_TRELLIS_ENTRY_RED {r}\n"
-    )
-}
-
-fn decode_section(
-    tag: &str,
-    k2: u32,
-    book: u32,
-    rows: usize,
-    stripes: usize,
-    split: usize,
-) -> String {
-    let entry = format!("e_{tag}");
-    let red = format!("r_{tag}");
-    let mut s = macros(k2, book, rows, stripes, split, &entry, &red);
-    s.push_str(&host_c(DECODE));
-    for m in UNDEF_DECODE {
-        s.push_str(&format!("#undef {m}\n"));
-    }
-    let args = "g_job.x, g_job.w, g_job.suh, g_job.part, g_job.m, g_job.n, g_job.k, g_job.flags";
-    if split == 1 {
-        s.push_str(&format!(
-            "static void run_e_{tag}(void) {{ e_{tag}({args}); }}\n\
-             static void run_r_{tag}(void) {{ r_{tag}(g_job.part, g_job.svh, g_job.out, g_job.n, g_job.flags); }}\n"
-        ));
-    } else {
-        s.push_str(&format!(
-            "static void run_e_{tag}(void) {{ e_{tag}(g_job.x, g_job.w, g_job.suh, g_job.svh, g_job.out, g_job.m, g_job.n, g_job.k, g_job.flags); }}\n"
-        ));
-    }
-    s
-}
-
-fn multi_section(tag: &str, k2: u32, book: u32, stripes: usize, split: usize) -> String {
-    let entry = format!("e_{tag}");
-    let red = format!("r_{tag}");
-    let mut s = macros(k2, book, 16, stripes, split, &entry, &red);
-    for name in ["mstage_pull", "mstage_push"] {
+         #define INTEL_TRELLIS_ENTRY e_{tag}\n#define INTEL_TRELLIS_ENTRY_RED r_{tag}\n"
+    );
+    let multi = text.contains("INTEL_TRELLIS_DECODE_MULTI");
+    let (names, undef) = match multi {
+        true => ("mstage_pull mstage_push", UNDEF_MULTI),
+        false => ("", UNDEF_DECODE),
+    };
+    for name in names.split_whitespace() {
         s.push_str(&format!("#define {name} {name}_{tag}\n"));
     }
-    s.push_str(&host_c(DECODE_MULTI));
-    for name in ["mstage_pull", "mstage_push"] {
-        s.push_str(&format!("\n#undef {name}\n"));
+    s.push_str(&host_c(text));
+    let all = names.split_whitespace().chain(undef.split_whitespace());
+    for m in all {
+        s.push_str(&format!("\n#undef {m}\n"));
     }
-    for m in UNDEF_MULTI {
-        s.push_str(&format!("#undef {m}\n"));
-    }
-    let args = "g_job.x, g_job.w, g_job.suh, g_job.part, g_job.m, g_job.n, g_job.k, g_job.flags";
+    let args = match split {
+        1 => "g_job.x, g_job.w, g_job.suh, g_job.part, g_job.m, g_job.n, g_job.k, g_job.flags",
+        _ => {
+            "g_job.x, g_job.w, g_job.suh, g_job.svh, g_job.out, g_job.m, g_job.n, g_job.k, g_job.flags"
+        }
+    };
+    s.push_str(&format!(
+        "static void run_e_{tag}(void) {{ e_{tag}({args}); }}\n"
+    ));
     if split == 1 {
+        let m = if multi { "g_job.m, " } else { "" };
         s.push_str(&format!(
-            "static void run_e_{tag}(void) {{ e_{tag}({args}); }}\n\
-             static void run_r_{tag}(void) {{ r_{tag}(g_job.part, g_job.svh, g_job.out, g_job.m, g_job.n, g_job.flags); }}\n"
-        ));
-    } else {
-        s.push_str(&format!(
-            "static void run_e_{tag}(void) {{ e_{tag}(g_job.x, g_job.w, g_job.suh, g_job.svh, g_job.out, g_job.m, g_job.n, g_job.k, g_job.flags); }}\n"
+            "static void run_r_{tag}(void) {{ r_{tag}(g_job.part, g_job.svh, g_job.out, {m}g_job.n, g_job.flags); }}\n"
         ));
     }
     s
@@ -239,7 +214,7 @@ static unsigned row_groups(unsigned n) {
     unsigned tiles = n / 128u; unsigned rg = (20u + tiles - 1u) / tiles; return rg == 0u ? 1u : rg;
 }
 typedef struct {
-    const char *name; unsigned k, n, stripes, split, red_blocks; void (*ref)(void), (*ref_red)(void), (*mul)(void), (*mul_red)(void);
+    const char *name; unsigned k, n, stripes, split, red_blocks; void (*ref)(void), (*ref_red)(void), (*mul_red)(void), (*mul_r[4])(void); unsigned chunk[4];
 } Shape; static float *g_x, *g_suh, *g_svh, *g_part, *g_ref, *g_mul; static unsigned char *g_w; static int run_shape(const Shape *s, unsigned si, unsigned flags) {
     const unsigned k2 = TEST_K2, book = TEST_BOOK; const unsigned max_m = 16u, max_n = s->n, max_k = s->k; unsigned xsz = (flags & 1u) ? 2u : 4u, esz = (flags & 2u) ? 2u : 4u;
     rng_state = 0x9e3779b9u ^ (si * 977u + TEST_K2 * 17u + TEST_BOOK * 29u);
@@ -264,14 +239,17 @@ typedef struct {
                          flags, ngx, 1u);
             }
         }
-        static const unsigned ms[] = {2u, 3u, 4u, 5u, 8u, 16u}; for (unsigned mi2 = 0; mi2 < sizeof(ms) / sizeof(ms[0]); mi2++) {
-            unsigned m = ms[mi2], ngx = s->n / 128u; if (s->split) {
-                run_grid(s->mul, g_x, g_w, g_suh, g_svh, g_part, g_mul, m, s->n, s->k,
+        // Split shapes keep six counts. Unsplit ones take all.
+        static const unsigned ms_split[] = {2u, 3u, 4u, 5u, 8u, 16u}; unsigned nms = s->split ? 6u : 15u; for (unsigned mi2 = 0; mi2 < nms; mi2++) {
+            unsigned m = s->split ? ms_split[mi2] : mi2 + 2u, ngx = s->n / 128u; unsigned ri = m <= 2u ? 0u : (m <= 4u ? 1u : (m <= 8u ? 2u : 3u));
+            // A NaN fill fails any row a launch leaves unwritten.
+            memset(g_mul, 0xFF, (size_t)max_m * max_n * esz); if (s->split) {
+                run_grid(s->mul_r[ri], g_x, g_w, g_suh, g_svh, g_part, g_mul, m, s->n, s->k,
                          flags, ngx, s->stripes); unsigned rg = row_groups(s->n), need = (m + 7u) / 8u; if (need < rg) rg = need; run_grid(s->mul_red, g_x, g_w, g_suh, g_svh, g_part, g_mul, m, s->n, s->k,
                          flags, ngx, rg);
             } else {
-                run_grid(s->mul, g_x, g_w, g_suh, g_svh, g_part, g_mul, m, s->n, s->k,
-                         flags, ngx, 1u);
+                unsigned ch = s->chunk[ri]; run_grid(s->mul_r[ri], g_x, g_w, g_suh, g_svh, g_part, g_mul, m, s->n, s->k,
+                         flags, ngx, (m + ch - 1u) / ch);
             }
             unsigned want = block_count(s->k, s->n / 128u); for (unsigned r = 0; r < m; r++) {
                 if ((flags & 2u) != 0u) {
@@ -303,39 +281,48 @@ int main(void) {
 }
 "#;
 
-/// Source for one host-parity binary: all three served shapes.
-fn build_source(k2: u32, book: u32, flag: u32, stripes: [usize; 3]) -> String {
+/// Host-parity source: served shapes and a multi-block unsplit one.
+fn build_source(k2: u32, book: u32, flag: u32, stripes: Stripes, kernel: &str) -> String {
+    let mut shapes = SERVED.to_vec();
+    shapes.push(("k256_n128", 256, 128));
+    let mut stripes = stripes.to_vec();
+    stripes.push(1);
     let mut s = String::from(HOST_HEAD);
     s.push_str(super::FIBER_WALK);
     s.push_str(HOST_SHIM);
     s.push_str(&host_c(COMMON));
-    let mut uniq = Vec::new();
-    for &n in &stripes {
-        if !uniq.contains(&n) {
-            uniq.push(n);
+    let mut uniq = stripes.clone();
+    uniq.sort_unstable();
+    uniq.dedup();
+    // The split kernel ignores its row count, so one variant.
+    let variants = |n: usize| {
+        if n > 1 {
+            &MULTI_ROWS[3..]
+        } else {
+            &MULTI_ROWS[..]
+        }
+    };
+    for &n in &uniq {
+        s.push_str(&section(&format!("ref{n}"), (k2, book, 1, n), DECODE));
+        for &rows in variants(n) {
+            let tag = format!("mul{n}_r{rows}");
+            s.push_str(&section(&tag, (k2, book, rows, n), kernel));
         }
     }
-    for &n in &uniq {
-        let split = usize::from(n > 1);
-        s.push_str(&decode_section(&format!("ref{n}"), k2, book, 1, n, split));
-        s.push_str(&multi_section(&format!("mul{n}"), k2, book, n, split));
-    }
-    let shapes = [
-        ("k2560_n128", 2560u64, 128u64),
-        ("k128_n2560", 128, 2560),
-        ("k2560_n2560", 2560, 2560),
-    ];
     let mut rows = String::new();
     for (i, (name, k, n)) in shapes.iter().enumerate() {
         let sn = stripes[i];
         let split = usize::from(sn > 1);
         let (rr, mr) = match split {
-            1 => (format!("run_r_ref{sn}"), format!("run_r_mul{sn}")),
+            1 => (format!("run_r_ref{sn}"), format!("run_r_mul{sn}_r16")),
             _ => ("NULL".to_string(), "NULL".to_string()),
         };
+        let fns = MULTI_ROWS.map(|r| format!("run_e_mul{sn}_r{}", if sn > 1 { 16 } else { r }));
+        let fns = fns.join(", ");
+        let chunks = MULTI_ROWS.map(|r| format!("{}u", crate::multi_chunk(k2, book, r)));
         rows.push_str(&format!(
-            "{{\"{name}\", {k}u, {n}u, {sn}u, {split}u, 1u, \
-             run_e_ref{sn}, {rr}, run_e_mul{sn}, {mr}}}, "
+            "{{\"{name}\", {k}u, {n}u, {sn}u, {split}u, 1u, run_e_ref{sn}, {rr}, {mr}, {{{fns}}}, {{{}}}}}, ",
+            chunks.join(", ")
         ));
     }
     s.push_str(&format!("#define SHAPES_ROWS {rows}\n"));
@@ -347,7 +334,39 @@ fn build_source(k2: u32, book: u32, flag: u32, stripes: [usize; 3]) -> String {
 }
 
 /// Compiles and runs each combo, four at a time.
-pub fn run_host_parity(combos: &[(u32, u32, u32, [usize; 3])]) {
+pub fn run_host_parity(combos: &[(u32, u32, u32, Stripes)]) {
+    let mut fails = Vec::new();
+    for (ok, log) in run_combos(combos, DECODE_MULTI, "host") {
+        if ok {
+            eprint!("{log}");
+        } else {
+            fails.push(log);
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Positive control: row five sums its four lanes reversed.
+pub fn run_host_control() {
+    assert_eq!(DECODE_MULTI.matches(MULTI_SUM).count(), 1, "sum moved");
+    let flipped = "acc[row][3] + acc[row][2] + acc[row][1] + acc[row][0]";
+    let mutated = DECODE_MULTI.replace(
+        MULTI_SUM,
+        &format!("(r0 + row == 5u) ? {flipped} : {MULTI_SUM}"),
+    );
+    let logs = run_combos(&[(8, 2, 4, [1; 5])], &mutated, "control");
+    assert_eq!(logs.len(), 1, "control did not run");
+    for (ok, log) in logs {
+        assert!(!ok, "control passed:\n{log}");
+        // Row five computed, so a value mismatch, not a gap.
+        assert!(log.contains("FAIL") && log.contains(" m=6 r=5 "), "{log}");
+        assert!(!log.contains("got=ffffffff"), "{log}");
+        eprint!("control failed as meant: {log}");
+    }
+}
+
+/// Per combo: whether it printed PASS, and its log.
+fn run_combos(combos: &[(u32, u32, u32, Stripes)], kernel: &str, tag: &str) -> Vec<(bool, String)> {
     let ready = Command::new("clang")
         .arg("--version")
         .output()
@@ -355,123 +374,92 @@ pub fn run_host_parity(combos: &[(u32, u32, u32, [usize; 3])]) {
         .unwrap_or(false);
     if !ready {
         eprintln!("skip: clang not found");
-        return;
+        return Vec::new();
     }
-    let dir = PathBuf::from("/tmp").join(format!("tessera-multi-host-{}", std::process::id()));
+    let dir = PathBuf::from("/tmp").join(format!("tessera-multi-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let jobs: Vec<(u32, u32, u32, PathBuf, PathBuf)> = combos
+    let jobs: Vec<(String, PathBuf, PathBuf)> = combos
         .iter()
         .map(|&(k2, book, flag, stripes)| {
-            let tag = format!("k{k2}_b{book}_f{flag}");
-            let cpath = dir.join(format!("{tag}.c"));
-            let bin = dir.join(tag);
-            std::fs::write(&cpath, build_source(k2, book, flag, stripes)).expect("write source");
-            (k2, book, flag, cpath, bin)
+            let name = format!("k{k2}_b{book}_f{flag}");
+            let cpath = dir.join(format!("{name}.c"));
+            let bin = dir.join(&name);
+            let src = build_source(k2, book, flag, stripes, kernel);
+            std::fs::write(&cpath, src).expect("write source");
+            (name, cpath, bin)
         })
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let fails = std::sync::Mutex::new(Vec::<String>::new());
+    let results = std::sync::Mutex::new(Vec::<(bool, String)>::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((k2, book, flag, cpath, bin)) = jobs.get(i) else {
+                    let Some((name, cpath, bin)) = jobs.get(i) else {
                         break;
                     };
-                    let out = Command::new("clang")
-                        .args([
-                            "-O2",
-                            "-fno-unroll-loops",
-                            "-ffp-contract=off",
-                            "-Wno-unknown-pragmas",
-                            "-Wno-unused-function",
-                            "-Wno-unused-variable",
-                            "-Wno-unused-value",
-                            "-pthread",
-                            "-std=gnu11",
-                        ])
-                        .arg(cpath)
-                        .arg("-lm")
-                        .arg("-o")
-                        .arg(bin)
-                        .output()
-                        .expect("clang");
-                    if !out.status.success() {
-                        let msg = format!(
-                            "k{k2}_b{book}_f{flag} compile failed:\n{}",
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        fails.lock().unwrap().push(msg);
-                        continue;
-                    }
-                    let run = Command::new(bin).output().expect("run host parity");
-                    let stdout = String::from_utf8_lossy(&run.stdout);
-                    if !run.status.success() || !stdout.contains("PASS") {
-                        let msg = format!(
-                            "k{k2}_b{book}_f{flag} failed:\n{stdout}{}",
-                            String::from_utf8_lossy(&run.stderr)
-                        );
-                        fails.lock().unwrap().push(msg);
-                    }
+                    let res = compile_run(name, cpath, bin);
+                    results.lock().unwrap().push(res);
                 }
             });
         }
     });
     let _ = std::fs::remove_dir_all(&dir);
-    let fails = fails.into_inner().unwrap();
-    assert!(fails.is_empty(), "{}", fails.join("\n"));
+    results.into_inner().unwrap()
 }
 
-const UNDEF_GATE: &[&str] = &[
-    "INTEL_TRELLIS_DECODE_MULTI",
-    "TRELLIS_FLAG_XBF16",
-    "TRELLIS_FLAG_YBF16",
-    "TRELLIS_FLAG_TURNED",
-    "TRELLIS_FOLD",
-    "TRELLIS_TILE_READ",
-    "TRELLIS_K2",
-    "TRELLIS_BOOK",
-    "TRELLIS_ROWS",
-    "TRELLIS_KSTRIPES",
-    "TRELLIS_SPLIT",
-    "INTEL_TRELLIS_ENTRY",
-    "INTEL_TRELLIS_ENTRY_RED",
-    "TRELLIS_M_WORD",
-    "TRELLIS_M_TILE_WORDS",
-    "TRELLIS_M_TWO_WEIGHTS",
-    "TRELLIS_M_SPLIT_TILE",
-    "TRELLIS_M_PULL_ROWS",
-    "TRELLIS_M_PUSH_ROWS",
-    "TRELLIS_M_DEC",
-];
+/// Builds and runs one host binary.
+fn compile_run(name: &str, cpath: &PathBuf, bin: &PathBuf) -> (bool, String) {
+    let flags = "-O2 -fno-unroll-loops -ffp-contract=off -Wno-unknown-pragmas \
+        -Wno-unused-function -Wno-unused-variable -Wno-unused-value -pthread -std=gnu11";
+    let out = Command::new("clang")
+        .args(flags.split_whitespace())
+        .arg(cpath)
+        .arg("-lm")
+        .arg("-o")
+        .arg(bin)
+        .output()
+        .expect("clang");
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return (false, format!("{name} compile failed:\n{err}"));
+    }
+    let run = Command::new(bin).output().expect("run host parity");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let ok = run.status.success() && stdout.contains("PASS");
+    let err = String::from_utf8_lossy(&run.stderr);
+    (ok, format!("{name}:\n{stdout}{err}"))
+}
 
-const GATE_CASES: [(usize, usize, bool); 12] = [
-    (2, 20, true),
-    (2, 8, true),
-    (2, 1, false),
-    (4, 20, true),
-    (4, 8, true),
-    (4, 1, false),
-    (8, 20, true),
-    (8, 8, true),
-    (8, 1, false),
-    (16, 20, true),
-    (16, 8, true),
-    (16, 1, false),
-];
+/// Gate-module undefs beyond `UNDEF_MULTI`.
+const UNDEF_GATE: &str = "TRELLIS_FLAG_XBF16 TRELLIS_FLAG_YBF16 TRELLIS_FLAG_TURNED \
+    TRELLIS_FOLD TRELLIS_TILE_READ TRELLIS_K2 TRELLIS_BOOK TRELLIS_ROWS TRELLIS_KSTRIPES \
+    TRELLIS_SPLIT INTEL_TRELLIS_ENTRY INTEL_TRELLIS_ENTRY_RED";
 
+/// Book 2 at every stripe count, other books unsplit.
+fn gate_cases() -> Vec<(u32, usize, usize, bool)> {
+    let stripes = |book| if book == 2 { vec![20, 8, 1] } else { vec![1] };
+    let rows = |book| MULTI_ROWS.into_iter().map(move |r| (book, r));
+    let cases = [2, 0, 1, 3, 4].into_iter().flat_map(rows);
+    let all = cases.flat_map(|(b, r)| stripes(b).into_iter().map(move |s| (b, r, s, s > 1)));
+    all.collect()
+}
+
+/// Every gate case, renamed to share one module.
 fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
     let mut out = String::from(COMMON);
     out.push('\n');
     let mut names = Vec::new();
-    for (rows, stripes, split) in GATE_CASES {
-        let (_, entry) = crate::dense_meta(k2, 2, rows, stripes, 0, true);
-        let tag = format!("r{rows}_s{stripes}");
+    for (book, rows, stripes, split) in gate_cases() {
+        let (_, entry) = crate::dense_meta(k2, book, rows, stripes, 0, true);
+        let chunk = crate::multi_chunk(k2, book, rows);
+        let tag = format!("b{book}_r{rows}_s{stripes}");
         out.push_str(&format!(
-            "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK 2u\n\
+            "#define TRELLIS_K2 {k2}u\n#define TRELLIS_BOOK {book}u\n\
              #define TRELLIS_ROWS {rows}u\n#define TRELLIS_FOLD 2u\n\
+             #define TRELLIS_M_CHUNK {chunk}u\n\
              #define TRELLIS_KSTRIPES {stripes}u\n\
              #define TRELLIS_TILE_READ 0u\n\
              #define TRELLIS_SPLIT {}\n\
@@ -479,15 +467,15 @@ fn gate_source(k2: u32) -> (String, Vec<(String, bool)>) {
              #define INTEL_TRELLIS_ENTRY_RED {entry}_red\n",
             usize::from(split)
         ));
-        for name in ["mword", "mstage_pull", "mstage_push"] {
+        for name in ["mstage_pull", "mstage_push"] {
             out.push_str(&format!("#define {name} {name}_{tag}\n"));
         }
         out.push_str(DECODE_MULTI);
         out.push('\n');
-        for name in ["mword", "mstage_pull", "mstage_push"] {
-            out.push_str(&format!("#undef {name}\n"));
-        }
-        for name in UNDEF_GATE {
+        let undef = UNDEF_MULTI
+            .split_whitespace()
+            .chain(UNDEF_GATE.split_whitespace());
+        for name in ["mstage_pull", "mstage_push"].into_iter().chain(undef) {
             out.push_str(&format!("#undef {name}\n"));
         }
         names.push((entry.to_string(), split));

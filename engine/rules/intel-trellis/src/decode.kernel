@@ -280,23 +280,12 @@ kernel void INTEL_TRELLIS_ENTRY(
         uint cb = b << 7u;
 #pragma unroll
         for (uint r = 0u; r < TRELLIS_ROWS; r++) {
-            float v = (r < m) ? tloadf(x, (ulong)r * k + cb + cl, x_bf) : 0.0f;
-            if (turned) {
-                v *= suh[cb + cl];
-            }
-            sa[r][sg_k][cl] = v;
-        }
-        if (turned) {
-#pragma unroll
-            for (uint r = 0u; r < TRELLIS_ROWS; r++) {
-                sa[r][sg_k][cl] = twht(sa[r][sg_k][cl], sm[sg_k], cl);
-            }
+            sa[r][sg_k][cl] = trellis_stage_row(x, r, m, k, cb, cl, x_bf, suh, turned, sm[sg_k]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         for (uint t = 0u; t < 8u; t++) {
-            uint ti = (b << 3u) + t;
             global const uint *tw =
-                (global const uint *)(w + wbase + tlocal(ti, to, k, n, side) * (16u * k2));
+                trellis_tile_ptr(w, wbase, (b << 3u) + t, to, k, n, side, k2);
             uint w0, w1;
 #if TRELLIS_TILE_READ
             // Aligned base, tile at coord (4, 0).

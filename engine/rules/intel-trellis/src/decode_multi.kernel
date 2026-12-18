@@ -197,7 +197,12 @@ kernel void INTEL_TRELLIS_ENTRY_RED(
 #endif
 
 #if !TRELLIS_SPLIT
-// Multi-row single-pass kernel, matching the one-row accumulation.
+// Each work-group carries up to this many rows.
+#ifndef TRELLIS_M_CHUNK
+#define TRELLIS_M_CHUNK (TRELLIS_ROWS < 4u ? TRELLIS_ROWS : 4u)
+#endif
+
+// Multi-row kernel: one tile decode serves the group's rows.
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void INTEL_TRELLIS_ENTRY(
     __global const float *x,
@@ -212,6 +217,7 @@ kernel void INTEL_TRELLIS_ENTRY(
     uint cl = lid & 127u;
     ulong gc = ((ulong)get_group_id(0) << 7u) + cl;
     uint col = (uint)(gc < (ulong)n ? gc : (ulong)(n - 1u));
+    uint r0 = (uint)get_group_id(1) * TRELLIS_M_CHUNK;
     uint k2 = TRELLIS_K2, book = TRELLIS_BOOK;
     uint wc = 4u * k2;
     uint st_sh = (book >= BOOK_PMCGX) ? 12u : 16u;
@@ -223,47 +229,68 @@ kernel void INTEL_TRELLIS_ENTRY(
     ulong wbase = twbase(w, 0u, k, n, k2);
     uint blocks = k >> 7u;
     uint lane = get_sub_group_local_id();
-    local float sa[128];
+    local float sa[TRELLIS_M_CHUNK][128];
     local float sm[128];
-    for (uint row = 0u; row < m; row++) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint b = 0u; b < blocks; b++) {
-            uint cb = b << 7u;
-            float xv = tloadf(x, (ulong)row * k + cb + cl, x_bf);
-            if (turned) {
-                xv *= suh[cb + cl];
-                xv = twht(xv, sm, cl);
-            }
-            sa[cl] = xv;
-            barrier(CLK_LOCAL_MEM_FENCE);
-            for (uint t = 0u; t < 8u; t++) {
-                uint ti = (b << 3u) + t;
-                global const uint *tw =
-                    (global const uint *)(w + wbase +
-                                          tlocal(ti, to, k, n, side) * (16u * k2));
-                uint w0 = 0u, w1 = 0u;
-                TRELLIS_TILE_WORDS(tw, lane, wc, w0, w1);
+    // Each row keeps the one-row kernel's four lane sums.
+    float acc[TRELLIS_M_CHUNK][4];
 #pragma unroll
-                for (uint r = 0u; r < 16u; r += 4u) {
-                    float v0, v1, v2, v3;
-                    TRELLIS_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
-                    TRELLIS_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
-                    TRELLIS_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
-                    TRELLIS_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
-                    a0 = fma(v0, sa[(t << 4u) + r + 0u], a0);
-                    a1 = fma(v1, sa[(t << 4u) + r + 1u], a1);
-                    a2 = fma(v2, sa[(t << 4u) + r + 2u], a2);
-                    a3 = fma(v3, sa[(t << 4u) + r + 3u], a3);
+    for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
+#pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            acc[row][j] = 0.0f;
+        }
+    }
+    for (uint b = 0u; b < blocks; b++) {
+        uint cb = b << 7u;
+#pragma unroll
+        for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
+            sa[row][cl] = trellis_stage_row(x, r0 + row, m, k, cb, cl, x_bf, suh, turned, sm);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint t = 0u; t < 8u; t++) {
+            global const uint *tw =
+                trellis_tile_ptr(w, wbase, (b << 3u) + t, to, k, n, side, k2);
+            uint w0 = 0u, w1 = 0u;
+            TRELLIS_TILE_WORDS(tw, lane, wc, w0, w1);
+            // Lane `i` holds channel `16t + i` per row.
+            float xr[TRELLIS_M_CHUNK];
+#pragma unroll
+            for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
+                xr[row] = sa[row][(t << 4u) + lane];
+            }
+#pragma unroll
+            for (uint r = 0u; r < 16u; r += 4u) {
+                float v0, v1, v2, v3;
+                TRELLIS_DEC(r + 0u, 0u, w0, w1, wc, st_sh, book, c, k2, v0);
+                TRELLIS_DEC(r + 1u, 1u, w0, w1, wc, st_sh, book, c, k2, v1);
+                TRELLIS_DEC(r + 2u, 0u, w0, w1, wc, st_sh, book, c, k2, v2);
+                TRELLIS_DEC(r + 3u, 1u, w0, w1, wc, st_sh, book, c, k2, v3);
+#pragma unroll
+                for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
+                    float x0 = sub_group_broadcast(xr[row], r + 0u);
+                    float x1 = sub_group_broadcast(xr[row], r + 1u);
+                    float x2 = sub_group_broadcast(xr[row], r + 2u);
+                    float x3 = sub_group_broadcast(xr[row], r + 3u);
+                    acc[row][0] = fma(v0, x0, acc[row][0]);
+                    acc[row][1] = fma(v1, x1, acc[row][1]);
+                    acc[row][2] = fma(v2, x2, acc[row][2]);
+                    acc[row][3] = fma(v3, x3, acc[row][3]);
                 }
             }
-            barrier(CLK_LOCAL_MEM_FENCE);
         }
-        float tot = a0 + a1 + a2 + a3;
-        if (turned) {
-            float v = twht(tot, sm, cl);
-            tstoref(out, (ulong)row * n + col, v * svh[col], y_bf);
-        } else {
-            tstoref(out, (ulong)row * n + col, tot, y_bf);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#pragma unroll
+    for (uint row = 0u; row < TRELLIS_M_CHUNK; row++) {
+        if (r0 + row < m) {
+            float tot = acc[row][0] + acc[row][1] + acc[row][2] + acc[row][3];
+            ulong at = (ulong)(r0 + row) * n + col;
+            if (turned) {
+                float v = twht(tot, sm, cl);
+                tstoref(out, at, v * svh[col], y_bf);
+            } else {
+                tstoref(out, at, tot, y_bf);
+            }
         }
     }
 }

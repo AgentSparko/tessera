@@ -514,4 +514,40 @@ static inline void trellis_reduce_row(
     }
 }
 
+// Stages one row block with optional turn and WHT.
+static inline float trellis_stage_row(
+    global const float *x,
+    uint row,
+    uint m,
+    uint k,
+    uint cb,
+    uint cl,
+    bool x_bf,
+    global const float *suh,
+    bool turned,
+    local float *sm) {
+    if (row >= m) {
+        return 0.0f;
+    }
+    float v = tloadf(x, (ulong)row * k + cb + cl, x_bf);
+    if (turned) {
+        v *= suh[cb + cl];
+        v = twht(v, sm, cl);
+    }
+    return v;
+}
+
+// Pointer to one quantized tile in the weight buffer.
+static inline global const uint *trellis_tile_ptr(
+    global const uchar *w,
+    ulong wbase,
+    uint ti,
+    uint to,
+    uint k,
+    uint n,
+    uint side,
+    uint k2) {
+    return (global const uint *)(w + wbase + tlocal(ti, to, k, n, side) * (16u * k2));
+}
+
 #endif

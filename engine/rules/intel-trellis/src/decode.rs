@@ -8,7 +8,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree
 
 use crate::{
     BLOCK, INTEL_LACKS, MAX_ROWS, THREADS, dense_meta, dense_meta_red, group_needs, intel,
-    parse_book, rows_for, xw_accepts,
+    multi_chunk, parse_book, rows_for, xw_accepts,
 };
 
 tessera_lower::knob_table! {
@@ -253,9 +253,11 @@ pub(crate) fn red_cost(stripes: usize, outs: usize, turned: bool, y_bf16: bool) 
 }
 
 walk_kernel! { self, input, form, step; (
-    needs = group_needs(2 * BLOCK * 4, THREADS),
-    shape = Shape::grid((self.n / BLOCK, 1), THREADS),
-    load = walk_load(self.form.bytes(self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * THREADS, THREADS, self.k / BLOCK], width(self.y_bf16) * self.m * self.n),
+    // Staged rows plus the rotation scratch.
+    needs = group_needs((self.chunks().0 + 1) * BLOCK * 4, THREADS),
+    shape = Shape::grid((self.n / BLOCK, self.chunks().1), THREADS),
+    // Every row group reads the whole weight.
+    load = walk_load(self.chunks().1 * self.form.bytes(self.n * self.k), width(self.x_bf16) * self.m * self.k, turn_widths(self.turned, &[self.k, self.n]), [(self.n / BLOCK) * self.chunks().1 * THREADS, THREADS, self.k / BLOCK], width(self.y_bf16) * self.m * self.n),
     load_key = load_key((self.m, self.n, self.k, self.k2, self.book, self.rows, self.tile_read, self.turned, self.x_bf16, self.y_bf16)),
 )
 /// Dense trellis decode for 2..=16 rows, unstriped.
@@ -351,6 +353,14 @@ walk_hooks! {
     IntelMultiDense: dense_meta(rows, 1, true), [0, 1], [2, 3], [m, n, k], x_bf16, y_bf16;
     IntelMultiSplit: dense_meta(rows, stripes, true), [0, 1], [2], [m, n, k], x_bf16, false;
     IntelMultiRed: dense_meta_red(rows, stripes, true), [0], [1], [m, n], false, y_bf16;
+}
+
+impl IntelMultiDense {
+    /// Rows per group and the `grid.y` groups covering `m`.
+    fn chunks(&self) -> (usize, usize) {
+        let chunk = multi_chunk(self.k2, self.book, self.rows);
+        (chunk, self.m.div_ceil(chunk).max(1))
+    }
 }
 
 /// Row groups for the multi-row reduce.
