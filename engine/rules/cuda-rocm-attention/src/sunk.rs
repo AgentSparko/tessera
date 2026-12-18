@@ -144,7 +144,7 @@ impl SunkSpec {
             } else {
                 bf16_total
             };
-            return body + meta + 144;
+            return body + meta + 176;
         }
         let bk = self.rocm_tile_bk();
         let q = BQ * self.m.width * 2;
