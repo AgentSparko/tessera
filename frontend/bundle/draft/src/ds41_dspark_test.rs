@@ -241,10 +241,10 @@ fn speculate_ds41_e2e() {
     dr.load(&dw).unwrap();
     assert!(dr.has_conf() && dr.has_ctx_pre() && dr.draft_k() == blk);
 
+    // `allow_zero` skips by wall-clock time. Solo must draft.
     let sl = SpecLen::adaptive(blk, CostModel::dual_dflash())
         .with_fine_levels()
-        .with_conf_prior()
-        .with_allow_zero();
+        .with_conf_prior();
     let mut ev: Vec<Event> = Vec::new();
     let stats = Speculate::new(&mut te, &mut dr)
         .unwrap()
@@ -258,6 +258,6 @@ fn speculate_ds41_e2e() {
     assert!(stats.steps > 0);
     let mut batch = BatchDFlash::new(&mut te, &mut dr)
         .unwrap()
-        .with_spec_len(sl);
+        .with_spec_len(sl.with_allow_zero());
     assert_eq!(run_batch(&mut batch, &[p0, p1], 8), vec![w0, w1]);
 }
