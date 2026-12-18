@@ -191,6 +191,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
           "flag": "--draft-shape",
           "takes": true
         },
@@ -614,6 +618,10 @@
         },
         {
           "flag": "--head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-head-dtype",
           "takes": true
         },
         {
@@ -1119,6 +1127,10 @@
           "takes": true
         },
         {
+          "flag": "--draft-head-dtype",
+          "takes": true
+        },
+        {
           "flag": "--draft-shape",
           "takes": true
         },
@@ -1620,6 +1632,10 @@
         },
         {
           "flag": "--head-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--draft-head-dtype",
           "takes": true
         },
         {
@@ -2299,6 +2315,10 @@
               "takes": true
             },
             {
+              "flag": "--draft-head-dtype",
+              "takes": true
+            },
+            {
               "flag": "--draft-shape",
               "takes": true
             },
@@ -2749,6 +2769,7 @@
       "default_reasoning_effort",
       "default_thinking_budget",
       "diarizer_manifest",
+      "draft_head_dtype",
       "draft_shape",
       "dtype",
       "explain_lowering",

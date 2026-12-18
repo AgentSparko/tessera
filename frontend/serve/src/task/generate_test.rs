@@ -43,13 +43,14 @@ fn flags_pick_entries() {
         o.flag("--kv-dtype", k.into()).unwrap();
         assert!(kept(&o, bf.clone()) == "bf16" && kept(&o, Pins::default()) == "fp8");
     }
-    for bad in ["bogus", "int4"] {
-        assert!(o.flag("--head-dtype", bad.into()).is_none());
+    for f in ["--head-dtype", "--draft-head-dtype"] {
+        let _ = ["bogus", "int4"].map(|d| assert!(fl.contains(f) && o.flag(f, d.into()).is_none()));
+        let _ = ["native", "ec_mxfp8", "int4_g32"].map(|d| o.flag(f, d.into()).unwrap());
     }
-    let _ = ["native", "ec_mxfp8", "int4_g32"].map(|d| o.flag("--head-dtype", d.into()).unwrap());
-    assert_eq!(o.head_dtype.as_deref(), Some("int4_g32"));
-    o.flag("--head-dtype", "native".into()).unwrap();
-    assert_eq!(o.head_dtype.as_deref(), Some("native"));
+    let cfg = super::generate::config_with_vision(&o, &Settings::default());
+    assert!(o.head_dtype.as_deref() == Some("int4_g32") && cfg.draft_head() == Some("int4_g32"));
+    let _ = ["--head-dtype", "--draft-head-dtype"].map(|f| o.flag(f, "native".into()).unwrap());
+    assert!(o.head_dtype.as_deref() == Some("native") && o.config.draft_head() == Some("native"));
     let base = Pins::all(BF16_FORM).pin("*.down", BF16_FORM);
     let pinned = |pins| {
         Some(Recipe {

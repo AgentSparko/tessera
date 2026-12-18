@@ -249,4 +249,26 @@ fn dfly_needs_kv_layers() {
     assert!(detect(
         r#"{"dfly_num_hidden_layers": 1, "dfly_target_kv_layers": [7]}"#
     ));
+    let mut c = tessera_engine::hy4::dfly::DflyConfig::small();
+    (c.layers, c.hidden, c.v_head, c.target_kv_layers) = (1, 256, 64, vec![7]);
+    let g = tessera_engine::hy4::dfly::stepper(&c);
+    let r = crate::hy4_dfly::rules(1, c.post_proj_norm);
+    let mut sl = rule_slices(&g, &r, Stored::BF16, |s| s.ends_with("sinks"));
+    let p = |s: &[Slice], h| crate::hy4_dfly::draft_pins(&g, &MockOffer(s.to_vec()), 1, &[&r], h);
+    let f = |s: &str| PathSeg::Field(s.into());
+    let ls = |n| [f("layers"), PathSeg::Index(0), f(n)];
+    let (hd, o, sk) = ([f("head")], ls("o"), ls("sinks"));
+    for (k, w) in [
+        (None, "mxfp8"),
+        (Some("native"), "bf16"),
+        (Some("int4_g32"), "int4_g32"),
+    ] {
+        let q = p(&sl, k).unwrap();
+        let got = [q.form(&hd).name(), q.form(&o).name(), q.form(&sk).name()];
+        assert_eq!(got, [w, "mxfp8", "f32"]);
+    }
+    let hi = sl.iter().position(|s| s.name == "lm_head.weight").unwrap();
+    sl[hi].stored = Stored::Form(named("mxfp8").unwrap());
+    let nat = p(&sl, Some("native")).unwrap();
+    assert!(p(&sl, Some("int4_g32")).is_err() && nat.form(&hd).name() == "mxfp8");
 }

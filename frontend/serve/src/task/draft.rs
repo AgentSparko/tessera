@@ -386,7 +386,7 @@ impl DraftBundle {
 }
 
 /// Builds the initial DFlash drafter recipe from CLI/recipe options.
-fn initial_draft_recipe(o: &Options, pins: Pins) -> Recipe {
+pub(super) fn initial_draft_recipe(o: &Options, pins: Pins) -> Recipe {
     let base = match &o.draft_lower {
         Some(dl) => {
             let mut r = dl.clone();
@@ -402,7 +402,7 @@ fn initial_draft_recipe(o: &Options, pins: Pins) -> Recipe {
             ..Recipe::default()
         },
     };
-    super::generate::draft_recipe(o, pins, base)
+    super::headed_draft_recipe(o, pins, base)
 }
 
 /// Opens a DFlash drafter under an explicit `recipe`.

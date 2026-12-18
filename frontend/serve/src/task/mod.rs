@@ -507,7 +507,7 @@ pub(super) fn forward_lower(load: &Load) -> tessera_tasks::flow::Lower {
     }
 }
 
-/// Refuses `--script` unless `entry` owns that flag.
+/// Validates task-specific flag rules before opening an entry.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
     let takes = entry.flags.iter().any(|f| f.name == "--script");
     if options.given.contains_key("--script") && !takes {
@@ -516,7 +516,37 @@ pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
             entry.task
         ));
     }
+    let has_drafter = matches!(
+        entry.pick,
+        Pick::Given(flags) if flags.contains(&"--draft") || flags.contains(&"--mtp")
+    );
+    if !has_drafter {
+        reject_draft_head(options, "requires a headed drafter (`--draft` or `--mtp`)")?;
+    }
     Ok(())
+}
+
+/// Refuses non-native `--draft-head-dtype` without a headed drafter.
+pub(super) fn reject_draft_head(options: &Options, why: &str) -> Result<(), String> {
+    if let Some(form) = options.config.draft_head().filter(|&f| f != "native") {
+        return Err(format!("--draft-head-dtype `{form}` unsupported: {why}"));
+    }
+    Ok(())
+}
+
+/// Builds a drafter recipe, preserving explicit draft head pins.
+pub(super) fn headed_draft_recipe(
+    o: &Options,
+    pins: tessera_engine::Pins,
+    base: tessera_engine::Recipe,
+) -> tessera_engine::Recipe {
+    let head = [tessera_engine::PathSeg::Field("head".into())];
+    let want = pins.form(&head);
+    let mut recipe = generate::draft_recipe(o, pins, base);
+    if o.config.draft_head().is_some() && recipe.pins.form(&head).name() != want.name() {
+        recipe.pins = recipe.pins.pin("head", want);
+    }
+    recipe
 }
 
 /// Applies overlays, then repacks target weights for dtype overrides.

@@ -122,6 +122,23 @@ fn widen_bf16_sink(w: Weight) -> Weight {
     Weight::Floats(Tensor::f32(vec![f.len()], f))
 }
 
+/// Pins eligible float DFly2 weights to MXFP8, honoring `draft_head`.
+pub(crate) fn draft_pins(
+    graph: &Graph,
+    offer: &dyn Offer,
+    layers: u64,
+    rules: &[&[Rule]],
+    draft_head: Option<&str>,
+) -> Result<Pins> {
+    let mxfp8 = repack::Repack::mxfp8();
+    Ok(
+        crate::head_pins(graph, offer, layers, rules, draft_head, |p, _| {
+            select_mxfp8(p).then_some(mxfp8).flatten()
+        })?
+        .pin("layers.*.sinks", F32_FORM),
+    )
+}
+
 fn map_sink(path: &[PathSeg], w: Weight) -> Weight {
     let sink = matches!(path.last(), Some(PathSeg::Field(f)) if f == "sinks");
     if sink { widen_bf16_sink(w) } else { w }
@@ -171,12 +188,14 @@ pub fn load(
     let mut all_rules = rules(dcfg.layers, dcfg.post_proj_norm);
     all_rules.extend_from_slice(user);
     let combined = Overlay::new(draft_offer.as_ref(), target_offer.as_ref());
-    let mxfp8 = repack::Repack::mxfp8();
-    let pins = repack::pins(&graph, &combined, dcfg.layers, &[&all_rules], |p, _| {
-        select_mxfp8(p).then_some(mxfp8).flatten()
-    })
-    .map_err(|e| tessera_bundle_core::names::context(e, "Hy4 DFly2 drafter", None))?
-    .pin("layers.*.sinks", F32_FORM);
+    let pins = draft_pins(
+        &graph,
+        &combined,
+        dcfg.layers,
+        &[&all_rules],
+        overrides.draft_head(),
+    )
+    .map_err(|e| tessera_bundle_core::names::context(e, "Hy4 DFly2 drafter", None))?;
     let weights = Weights::Streamed(Box::new(DraftWeights {
         graph: graph.clone(),
         draft: draft_offer,

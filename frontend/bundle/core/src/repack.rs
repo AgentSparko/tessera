@@ -228,7 +228,7 @@ fn keep_float(path: &[PathSeg]) -> bool {
             .any(|seg| matches!(seg, PathSeg::Field(f) if f == "overlay"))
 }
 
-fn is_head(path: &[PathSeg]) -> bool {
+pub fn is_head(path: &[PathSeg]) -> bool {
     matches!(path, [PathSeg::Field(f)] if f == "head")
 }
 
@@ -246,15 +246,16 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
     }
 }
 
-fn head_repack(form: &str) -> Result<Repack, Failure> {
+/// Head repack policy for a named weight form.
+pub fn head_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
         "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
         other => named(other)
-            .filter(|f| f.packs())
+            .filter(|f| f.packs() && f.name() != "int4")
             .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0))
-            .ok_or_else(|| format!("unsupported --head-dtype `{other}`").into()),
+            .ok_or_else(|| format!("unsupported head dtype `{other}`").into()),
     }
 }
 

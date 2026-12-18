@@ -64,6 +64,7 @@ pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-keep <system|sessions|all>]",
     "[--kv-system-after <n>]",
     "[--head-dtype <form>]",
+    "[--draft-head-dtype <form>]",
     "[--draft-shape <kernel>:<knob>=<n>[,rows=<first>..<last>][,chip=<arch>]]...",
     "[--loop-guard <spec>]...",
     "[--default-reasoning-effort <effort>]",
@@ -342,9 +343,9 @@ impl Options {
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
             }
-            "--head-dtype" => {
-                let ok = |f: Form| (f.packs() || f.name() == "ec_mxfp8") && f.name() != "int4";
-                self.head_dtype = Some(form_name(&value, ok)?)
+            "--head-dtype" => self.head_dtype = Some(form_name(&value, head_form)?),
+            "--draft-head-dtype" => {
+                self.config.set_draft_head(form_name(&value, head_form)?);
             }
             "--shape" => self.shapes.parse(&value).ok()?,
             "--draft-shape" => {
@@ -880,6 +881,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 type Form = &'static dyn tessera_engine::form::Load;
+
+/// Whether `form` is valid for `--head-dtype` and `--draft-head-dtype`.
+fn head_form(form: Form) -> bool {
+    (form.packs() || form.name() == "ec_mxfp8") && form.name() != "int4"
+}
 
 /// A form name `ok` takes, or `native`.
 fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {

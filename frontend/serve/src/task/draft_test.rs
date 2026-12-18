@@ -1,12 +1,12 @@
 use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
-use std::sync::mpsc;
-use tessera_engine::metrics::WAITING;
+use std::sync::{Arc, mpsc};
 use tessera_engine::{Engine, Error, Norm, Recipe, Request, Settings, Sink, SpecStats};
-use tessera_engine::{testing::host_settings, turns::Turns};
+use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
+use tessera_engine::{metrics::WAITING, progress::Progress, progress::Unit};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
-use tessera_tasks::{Job, api::Tune};
+use tessera_tasks::{Job, api::Info, api::Tune};
 #[test]
 fn draft_waiting_metrics() {
     struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize);
@@ -313,4 +313,47 @@ fn spec_kv_startup() {
     for dir in [d0, d1, d2, d3] {
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+#[test]
+fn draft_head_recipe() {
+    let (h, bf) = ([PathSeg::Field("head".into())], form::BF16_FORM);
+    let (s, lm) = (host_settings(), Pins::all(form::named("mxfp8").unwrap()));
+    let bp = lm.clone().pin("head", form::named("int4_g32").unwrap());
+    let nat = lm.clone().pin("head", bf);
+    let lb = Pins::all(bf).pin("head", bf);
+    let mut o = spec_opts(Default::default(), 1, vec![]);
+    let nm = |p: &Pins| (p.form(&h).name(), p.weights.name());
+    let dr = |o: &_, p: &Pins, k| super::mtp::draft_recipe((o, &s), p.clone(), &None, k).pins;
+    let chk = |o: &mut crate::start::Options, d: &str, l: &Pins, p: &Pins, w| {
+        o.draft_lower.insert(Recipe::default()).pins = l.clone();
+        let _ = (!d.is_empty()).then(|| o.flag("--draft-head-dtype", d.into()).unwrap());
+        let a = nm(&super::draft::initial_draft_recipe(o, p.clone()).pins);
+        assert_eq!((a, nm(&dr(o, p, false))), (w, w));
+    };
+    chk(&mut o, "", &lb, &bp, ("bf16", "bf16"));
+    chk(&mut o, "int4_g32", &lb, &bp, ("int4_g32", "bf16"));
+    assert_eq!(nm(&dr(&o, &Pins::default(), true)), ("bf16", "bf16"));
+    assert_eq!(nm(&super::lowering(&o, Some(Pins::all(bf))).pins).0, "bf16");
+    chk(&mut o, "native", &lm, &nat, ("bf16", "mxfp8"));
+}
+#[test]
+fn draft_head_rejects() {
+    let gate = |o: &_| super::pick(o).and_then(|e| super::hooks(o, e));
+    let mut o = spec_opts(Default::default(), 1, Vec::new());
+    let m = serde_json::from_str(r#"{"config.json":{}}"#).unwrap();
+    o.config = tessera_bundle::Overrides::new(m);
+    assert!(gate(&o).is_ok() && o.flag("--draft-head-dtype", "native".into()).is_some());
+    assert!(gate(&o).is_ok() && o.flag("--draft-head-dtype", "int4_g32".into()).is_some());
+    assert!(gate(&o).is_err() && o.given.insert("--draft", vec![]).is_none() && gate(&o).is_ok());
+    assert!(o.given.insert("--mtp", vec![]).is_none() && gate(&o).is_ok());
+    assert!(o.given.remove("--draft").is_some() && gate(&o).is_ok());
+    let t = Arc::new(Turns::new(tessera_routes::mocks::RULES));
+    let sl = Default::default();
+    let st = Progress::default().step("l", Unit::Items, None);
+    let info = Info {
+        name: "m".into(),
+        context: 16,
+    };
+    let l = super::Load::new(&o, info, &sl, st, None, &t);
+    assert!(super::mtp::open(&l, host_settings()).is_err_and(|e| e.contains("headless")));
 }

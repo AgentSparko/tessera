@@ -60,11 +60,9 @@ fn draft_slices(layers: usize) -> Vec<Slice> {
     ];
     for i in 0..layers {
         for (shape, stems) in groups {
-            out.extend(
-                stems
-                    .split_whitespace()
-                    .map(|s| sl(format!("layers.{i}.{s}.weight"), shape)),
-            );
+            for s in stems.split(' ') {
+                out.push(sl(format!("layers.{i}.{s}.weight"), shape));
+            }
         }
     }
     out
@@ -181,20 +179,16 @@ fn config_and_names() {
     let claims4 = names::resolve(&g4, &ov4.slices(), &[&rules4]).unwrap();
     assert_eq!(claims4.len(), g4.weights.len());
     assert_eq!(claims4[0].name, "tok_embeddings.weight");
-    let pins4 = draft_pins(&g4, &ov4, cfg4.stack.layers, &[&rules4], DraftQuant::MxFp8).unwrap();
-    for dot in [
-        "markov_head.markov_w1",
-        "markov_head.markov_w2",
-        "confidence_head.proj",
-        "confidence_head.bias",
-    ] {
-        assert_eq!(pin_form(&g4, &pins4, dot), Some("bf16"), "{dot}");
+    let dp4 = |h| draft_pins(&g4, &ov4, 2, &[&rules4], DraftQuant::MxFp8, h);
+    let (pins4, q4_p) = (dp4(None).unwrap(), dp4(Some("q4_0")).unwrap());
+    assert!(dp4(Some("int4_g32")).is_err() && pin_form(&g4, &q4_p, "head") == Some("q4_0"));
+    let m = "markov_head.markov_w1 markov_head.markov_w2 confidence_head.proj confidence_head.bias";
+    for dot in m.split(' ') {
+        let pair = (pin_form(&g4, &pins4, dot), pin_form(&g4, &q4_p, dot));
+        assert_eq!(pair, (Some("bf16"), Some("bf16")), "{dot}");
     }
-    let bad = Offered::parse(
-        "bad.json",
-        r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"markov_head_type":"rnn","markov_rank":16,"mask_token_id":4,"target_layer_ids":[1]}}"#,
-    )
-    .unwrap();
+    let bad_j = r#"{"block_size":8,"hidden_size":64,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":16,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"markov_head_type":"rnn","markov_rank":16,"mask_token_id":4,"target_layer_ids":[1]}}"#;
+    let bad = Offered::parse("bad.json", bad_j).unwrap();
     let mut keys = Keys::new(std::slice::from_ref(&bad));
     let _ = Config::read(&mut keys, &target, 1, 64);
     assert!(keys.finish().is_err());
@@ -209,24 +203,24 @@ fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
         sl("candidate_selector.predecessor_codebook", &[64, 16]),
         sl("candidate_selector.successor_codebook", &[64, 16]),
     ];
-    for (stem, shape) in [
-        ("input_layernorm.weight", &[512usize][..]),
-        ("post_attention_layernorm.weight", &[512]),
-        ("self_attn.q_norm.weight", &[128]),
-        ("self_attn.k_norm.weight", &[128]),
-        ("self_attn.q_proj.weight", &[512, 512]),
-        ("self_attn.k_proj.weight", &[256, 512]),
-        ("self_attn.v_proj.weight", &[256, 512]),
-        ("self_attn.o_proj.weight", &[512, 512]),
-        ("mlp.gate_proj.weight", &[1024, 512]),
-        ("mlp.up_proj.weight", &[1024, 512]),
-        ("mlp.down_proj.weight", &[512, 1024]),
-        ("attention_conv.base_kernel", &[2, 2, 512]),
-        ("attention_conv.kernel_projection.weight", &[32, 512]),
-        ("mlp_conv.base_kernel", &[2, 2, 512]),
-        ("mlp_conv.kernel_projection.weight", &[32, 512]),
+    for (sh, stems) in [
+        (&[512usize][..], "input_layernorm post_attention_layernorm"),
+        (&[128], "self_attn.q_norm self_attn.k_norm"),
+        (&[512, 512], "self_attn.q_proj self_attn.o_proj"),
+        (&[256, 512], "self_attn.k_proj self_attn.v_proj"),
+        (&[1024, 512], "mlp.gate_proj mlp.up_proj"),
+        (&[512, 1024], "mlp.down_proj"),
+        (&[32, 512], "attention_conv.kernel_projection"),
+        (&[32, 512], "mlp_conv.kernel_projection"),
     ] {
-        draft.push(sl(format!("layers.0.{stem}"), shape));
+        draft.extend(
+            stems
+                .split(' ')
+                .map(|s| sl(format!("layers.0.{s}.weight"), sh)),
+        );
+    }
+    for s in ["attention_conv", "mlp_conv"] {
+        draft.push(sl(format!("layers.0.{s}.base_kernel"), &[2, 2, 512]));
     }
     let tgt = vec![
         sl("model.embed_tokens.weight", &[64, 512]),
@@ -235,17 +229,16 @@ fn mxfp8_slices() -> (Vec<Slice>, Vec<Slice>) {
     (draft, tgt)
 }
 
-#[test]
-fn mxfp8_quant() {
-    let target = target(64, 512);
+fn check_mxfp8_quant() {
     let json = r#"{"block_size":8,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"num_hidden_layers":1,"rms_norm_eps":1e-6,"rope_theta":1e6,"dflash_config":{"block_size":8,"conv_group_size":64,"conv_kernel_size":2,"mask_token_id":0,"selector_rank":16,"selector_top_k":4,"target_layer_ids":[1,5]}}"#;
-    let cfg = read_cfg(json, &target);
+    let cfg = read_cfg(json, &target(64, 512));
     let (draft, tgt) = mxfp8_slices();
     let g = stepper::<Norm>(&cfg);
     let extra = extra_rules(&cfg, &draft);
     let (a, b) = (Mock(draft), Mock(tgt));
     let ov = Overlay::new(&a, &b);
-    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
+    let h = |o: &dyn Offer, q, d| draft_pins(&g, o, 1, &[&extra], q, d);
+    let pins = h(&ov, DraftQuant::MxFp8, None).unwrap();
     let layer_mx = "layers.0.q layers.0.k layers.0.v layers.0.o layers.0.mlp.gate layers.0.mlp.up layers.0.mlp.down layers.0.attention_conv.kernel_projection layers.0.mlp_conv.kernel_projection";
     for w in &g.weights {
         let dot = PathSeg::dotted(&w.path);
@@ -256,32 +249,44 @@ fn mxfp8_quant() {
         };
         assert_eq!(pins.form(&w.path).name(), want, "weight {dot}");
     }
-    let p = |q| draft_pins(&g, &ov, cfg.stack.layers, &[&extra], q).unwrap();
-    let bf = p(DraftQuant::Bf16);
+    let bf = h(&ov, DraftQuant::Bf16, None).unwrap();
     assert!(g.weights.iter().all(|w| bf.form(&w.path).name() == "bf16"));
     for (q, fc, l0) in [
         (DraftQuant::MxFp8All, "mxfp8", "mxfp8"),
         (DraftQuant::Int4, "bf16", "int4_g32"),
         (DraftQuant::Int4All, "int4_g32", "int4_g32"),
     ] {
-        let got = p(q);
-        assert_eq!(
-            (pin_form(&g, &got, "fc"), pin_form(&g, &got, "layers.0.q")),
-            (Some(fc), Some(l0))
-        );
+        let got = h(&ov, q, None).unwrap();
+        let pf = |n| pin_form(&g, &got, n);
+        assert_eq!((pf("fc"), pf("layers.0.q")), (Some(fc), Some(l0)));
     }
+    use DraftQuant::{Bf16, MxFp8};
     let (d2, mut t2) = mxfp8_slices();
-    t2[1].stored = Stored::Form(tessera_engine::form::named("fp8_g128").unwrap());
-    let (a2, b2) = (Mock(d2), Mock(t2));
-    let fp8_p = draft_pins(
-        &g,
-        &Overlay::new(&a2, &b2),
-        cfg.stack.layers,
-        &[&extra],
-        DraftQuant::MxFp8,
-    )
-    .unwrap();
-    assert_eq!(pin_form(&g, &fp8_p, "head"), Some("int4_g32"));
+    for (q, src, ask, want, l0) in [
+        (MxFp8, "bf16", Some("native"), Some("bf16"), "mxfp8"),
+        (Bf16, "bf16", Some("int4_g32"), Some("int4_g32"), "bf16"),
+        (MxFp8, "bf16", Some("mxfp8"), Some("mxfp8"), "mxfp8"),
+        (MxFp8, "bf16", Some("ec_mxfp8"), Some("ec_mxfp8"), "mxfp8"),
+        (MxFp8, "bf16", Some("bogus"), None, "mxfp8"),
+        (MxFp8, "bf16", Some("int4"), None, "mxfp8"),
+        (MxFp8, "fp8_g128", None, Some("int4_g32"), "mxfp8"),
+        (MxFp8, "fp8_g128", Some("native"), Some("fp8_g128"), "mxfp8"),
+        (MxFp8, "mxfp8", Some("int4_g32"), None, "mxfp8"),
+        (MxFp8, "mxfp8", Some("native"), Some("mxfp8"), "mxfp8"),
+        (MxFp8, "mxfp8", Some("mxfp8"), Some("mxfp8"), "mxfp8"),
+        (MxFp8, "mxfp8", Some("ec_mxfp8"), Some("ec_mxfp8"), "mxfp8"),
+    ] {
+        t2[1].stored = Stored::Form(tessera_engine::form::named(src).unwrap());
+        let (a2, b2) = (Mock(d2.clone()), Mock(t2.clone()));
+        let got = h(&Overlay::new(&a2, &b2), q, ask).ok();
+        assert_eq!(got.as_ref().and_then(|p| pin_form(&g, p, "head")), want);
+        assert!(got.is_none_or(|p| pin_form(&g, &p, "layers.0.q") == Some(l0)));
+    }
+}
+
+#[test]
+fn mxfp8_quant() {
+    check_mxfp8_quant();
 }
 
 fn rotated_slices() -> Vec<Slice> {
@@ -290,6 +295,10 @@ fn rotated_slices() -> Vec<Slice> {
     let i4 = Stored::Form(&INT4_G32);
     let i2 = Stored::Form(&INT2_G32);
     let bf = Stored::BF16;
+    let (akp, chp) = (
+        "layers.0.attention_conv.kernel_projection.weight",
+        "candidate_selector.hidden_projection.weight",
+    );
     let mut out: Vec<Slice> = [
         ("hidden_norm.weight", &[512usize][..], bf),
         ("norm.weight", &[512], bf),
@@ -298,21 +307,13 @@ fn rotated_slices() -> Vec<Slice> {
         ("layers.0.self_attn.q_norm.weight", &[128], bf),
         ("layers.0.self_attn.k_norm.weight", &[128], bf),
         ("layers.0.attention_conv.base_kernel", &[2, 2, 512], bf),
-        (
-            "layers.0.attention_conv.kernel_projection.weight",
-            &[32, 512],
-            bf,
-        ),
+        (akp, &[32, 512], bf),
         ("layers.0.mlp_conv.base_kernel", &[2, 2, 512], bf),
         ("layers.0.mlp_conv.kernel_projection.weight", &[32, 512], bf),
         ("tiered_head.proj.weight", &[256, 512], bf),
         ("tiered_head.hi.weight", &[256, 128], i4),
         ("tiered_head.lo.weight", &[256, 128], i2),
-        (
-            "candidate_selector.hidden_projection.weight",
-            &[64, 512],
-            bf,
-        ),
+        (chp, &[64, 512], bf),
         ("candidate_selector.pred_u.weight", &[256, 32], i4),
         ("candidate_selector.pred_v.weight", &[64, 32], bf),
         ("candidate_selector.succ_u.weight", &[256, 32], i4),
@@ -348,7 +349,9 @@ fn check_rotated_pins(cfg: &Config) {
     let extra = extra_rules(cfg, &draft);
     let (a, b) = (Mock(draft), Mock(tgt));
     let ov = Overlay::new(&a, &b);
-    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8).unwrap();
+    let dp = |h| draft_pins(&g, &ov, cfg.stack.layers, &[&extra], DraftQuant::MxFp8, h);
+    let pins = dp(None).unwrap();
+    assert!(dp(Some("native")).is_ok() && dp(Some("int4_g32")).is_err());
     let f = |dot: &str| pin_form(&g, &pins, dot);
     assert_eq!(f("head"), None);
     for (dot, want) in [
@@ -453,10 +456,8 @@ fn melded_offer_and_rules() {
     ]);
     let ov = Overlay::new(&melded, &tgt);
     let ovs = ov.slices();
-    assert!(
-        !ovs.iter()
-            .any(|s| s.name == "model.llm.norm.weight" || s.name.contains("visual"))
-    );
+    let no_v = |s: &Slice| s.name == "model.llm.norm.weight" || s.name.contains("visual");
+    assert!(!ovs.iter().any(no_v));
 
     let offered = Offered::value("melded", json);
     let mut keys = Keys::new(std::slice::from_ref(&offered));
@@ -467,7 +468,7 @@ fn melded_offer_and_rules() {
     let g = stepper::<Norm>(&cfg);
     let mut rules = extra_rules(&cfg, &ms);
     rules.extend(shared_rules(&ovs));
-    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&rules], cfg.quant).unwrap();
+    let pins = draft_pins(&g, &ov, cfg.stack.layers, &[&rules], cfg.quant, None).unwrap();
     let form = |dot: &str| pin_form(&g, &pins, dot);
     for (dot, want) in [
         ("embed", "bf16"),
@@ -544,8 +545,10 @@ fn check_host_embed() {
     let (bf, ov) = (BF16_FORM.pack(&vals), Overrides::default());
     let he = crate::dflash_ple::host_embed;
     let cfg = Config::toy(&target(4, 8), 7, 3, 1, 32);
-    let mut tied = cfg.clone();
-    tied.tied = true;
+    let tied = Config {
+        tied: true,
+        ..cfg.clone()
+    };
     let dir = tessera_testkit::Scratch::new("dflash-ple-exlr8");
     let hf = r#"{"embed_tokens":"language_model.model.embed_tokens","lm_head":"lm_head"}"#;
     let mut v = St::default();
@@ -558,11 +561,12 @@ fn check_host_embed() {
     let comb = Overlay::new(&d_off, t_off.as_ref());
     let rules = shared_rules(&comb.slices());
     let mut s0 = PleStore::open(he(&cfg, &ov, &[], &comb, &rules).unwrap().unwrap()).unwrap();
-    let got0 = s0.fill_tokens(&[2], 1).unwrap();
-    assert_eq!(got0.floats().unwrap(), &vals[16..24]);
-    let mut no_h = Overrides::default();
+    assert_eq!(
+        s0.fill_tokens(&[2], 1).unwrap().floats().unwrap(),
+        &vals[16..24]
+    );
+    let (mut no_h, u) = (Overrides::default(), [("embed".into(), "x".into())]);
     no_h.device_embed();
-    let u = [("embed".into(), "x".into())];
     assert!(he(&cfg, &no_h, &[], &comb, &rules).unwrap().is_none());
     assert!(he(&cfg, &ov, &u, &comb, &rules).unwrap().is_none());
     assert!(he(&tied, &ov, &[], &comb, &rules).unwrap().is_none());
@@ -577,10 +581,8 @@ fn check_host_embed() {
         if k == 0 {
             s.zeros(ew, "F16", &[4, 8]);
         } else if k == 1 {
-            let (pk, sc) = (
-                "model.embed_tokens.weight_packed",
-                "model.embed_tokens.weight_scale",
-            );
+            let pk = "model.embed_tokens.weight_packed";
+            let sc = "model.embed_tokens.weight_scale";
             s.raw(ew, "BF16", &[4, 8], &bf);
             s.raw(pk, "F8_E4M3", &[4, 8], &[0; 32]);
             s.f32(sc, &[4, 1], &[1.0; 4]);
@@ -594,16 +596,19 @@ fn check_host_embed() {
     let ddir = tessera_testkit::Scratch::new("dflash-ple-own");
     let own_v: Vec<f32> = (0..32).map(|i| 10.0 + i as f32 * 0.25).collect();
     let (mp, tmp) = (ddir.join("m.safetensors"), ddir.join("tmp.safetensors"));
-    let mut st = St::default();
-    st.f32("embed_tokens.weight", &[4, 8], &own_v).write(&mp);
+    St::default()
+        .f32("embed_tokens.weight", &[4, 8], &own_v)
+        .write(&mp);
     let own_off = offer(&ddir, None).unwrap();
     let oc = Overlay::new(own_off.as_ref(), t_off.as_ref());
     let mut own_s = PleStore::open(he(&cfg, &ov, &[], &oc, &[]).unwrap().unwrap()).unwrap();
     // Atomic rename keeps pinned inode reading own_v.
     std::fs::write(&tmp, vec![0xFFu8; 512]).unwrap();
     std::fs::rename(&tmp, &mp).unwrap();
-    let got1 = own_s.fill_tokens(&[1], 1).unwrap();
-    assert_eq!(got1.floats().unwrap(), &own_v[8..16]);
+    assert_eq!(
+        own_s.fill_tokens(&[1], 1).unwrap().floats().unwrap(),
+        &own_v[8..16]
+    );
 }
 
 #[test]

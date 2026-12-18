@@ -153,7 +153,11 @@ pub(super) fn draft_recipe(
     if super::generate::wants_paged(o, s) && r.kept.page().is_none() {
         r.kept = Engine::paged_layout();
     }
-    let mut r = super::generate::draft_recipe(o, pins, r);
+    let mut r = if share_kept {
+        super::generate::draft_recipe(o, pins, r)
+    } else {
+        super::headed_draft_recipe(o, pins, r)
+    };
     r.require_favored |= o.require_favored;
     r.config = r.config.or_else(|| config.clone());
     r
@@ -609,7 +613,7 @@ fn mtp_depth(load: &Load) -> usize {
     }
 }
 
-fn open(load: &Load, settings: Settings) -> Result<(), String> {
+pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     if let Some(b) = built_in(o)? {
         if mtp_auto(load) && !b.auto_ok {
@@ -621,6 +625,7 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         let cap = (!mtp_auto(load)).then_some(depth);
         return (b.open)(load, settings, cap);
     }
+    super::reject_draft_head(o, "native MTP drafter is headless")?;
     let b = begin(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];

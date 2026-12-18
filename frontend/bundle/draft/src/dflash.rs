@@ -37,16 +37,16 @@ pub(crate) fn draft_pins(
     layers: u64,
     rules: &[&[Rule]],
     quant: DraftQuant,
+    draft_head: Option<&str>,
 ) -> Result<Pins> {
     let mx = [Repack::mxfp8(), Repack::q4_0()];
     let i4 = [Repack::int4_g32(), Repack::mxfp8(), Repack::q4_0()];
-    repack::pins(graph, offer, layers, rules, |path, dims| {
+    crate::head_pins(graph, offer, layers, rules, draft_head, |path, dims| {
         if quant == DraftQuant::Bf16 || keep_bf16(path, quant) {
             return None;
         }
-        let is_head = matches!(path, [PathSeg::Field(f)] if f == "head");
         let list: &[Option<Repack>] =
-            if is_head || matches!(quant, DraftQuant::Int4 | DraftQuant::Int4All) {
+            if repack::is_head(path) || matches!(quant, DraftQuant::Int4 | DraftQuant::Int4All) {
                 &i4
             } else {
                 &mx
@@ -945,6 +945,7 @@ pub fn load(
         config.stack.layers,
         &[&rules],
         config.quant,
+        overrides.draft_head(),
     )
     .map(|p| {
         if config.markov.is_some() {
