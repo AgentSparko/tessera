@@ -1,4 +1,4 @@
-use crate::Release;
+use crate::testing::opened;
 use tessera_checkpoint::{File, Offer, Stored};
 use tessera_engine::Bf16;
 
@@ -9,7 +9,7 @@ fn row_trellis_table() {
         return;
     };
     let name = "model.language_model.embed_tokens_per_layer.weight";
-    let release = Release::open(&dir);
+    let release = opened(&dir);
     let slice = release.slices().into_iter().find(|s| s.name == name);
     let slice = slice.expect("the table is on offer");
     assert_eq!(slice.stored, Stored::BF16);

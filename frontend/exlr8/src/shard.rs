@@ -622,7 +622,7 @@ impl Groups {
 }
 
 /// A shard's slices, keeping each matrix in its compact form.
-pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
+pub(crate) fn offered(f: &File, shard: &Shard) -> Result<Vec<Slice>, Error> {
     let raw = f.slices();
     let mut out = Vec::new();
     for s in &raw {
@@ -645,14 +645,27 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
             }
             continue;
         };
-        let (inp, outp) = (suh[0], svh[0]);
+        let bad = |why: String| Error::Format(format!("{stem}: {why}"));
+        let (&[inp], &[outp]) = (suh, svh) else {
+            return Err(bad(format!("suh {suh:?} and svh {svh:?} are not vectors")));
+        };
         let Ok((tensor, book)) = coded(plain, &format!("{stem}.trellis")) else {
             continue;
         };
         let Some(entries) = f.shape(&tensor) else {
             continue;
         };
-        let k4 = (entries[0] * entries[1] * 32 / (inp * outp)) as u32;
+        let bits = match entries {
+            &[rows, cols] => rows.checked_mul(cols).and_then(|n| n.checked_mul(32)),
+            _ => None,
+        };
+        let k4 = bits
+            .zip(inp.checked_mul(outp).filter(|&n| n > 0))
+            .and_then(|(b, n)| u32::try_from(b / n).ok());
+        let Some(k4) = k4 else {
+            let why = format!("{tensor} {entries:?} does not fit a [{outp}, {inp}] matrix");
+            return Err(bad(why));
+        };
         let Some(form) = trellis::form_for_quarter(k4, book) else {
             continue;
         };
@@ -689,7 +702,7 @@ pub(crate) fn offered(f: &File, shard: &Shard) -> Vec<Slice> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// Validates or composes `vocab` against manifest overlays on `shard`.

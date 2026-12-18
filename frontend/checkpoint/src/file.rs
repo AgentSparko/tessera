@@ -135,12 +135,6 @@ impl File {
         self.reads
     }
 
-    /// A file served over http, one tensor per request.
-    pub fn remote(url: &str) -> Result<Self, Error> {
-        let chunk = fetch(url, 0, HEADER_PAD, false)?;
-        Self::from_remote(url, chunk)
-    }
-
     /// A remote file, or `None` when the server returns 404.
     pub fn remote_opt(url: &str) -> Result<Option<Self>, Error> {
         let Some(chunk) = get_range(url, 0, HEADER_PAD, false)? else {

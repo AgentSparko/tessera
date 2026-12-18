@@ -255,9 +255,9 @@ fn wrap_exlr8_mtp(
 
 /// Opens weights, replacing an exlr8 vocabulary shard.
 pub fn open_with_vocab(
-    path: &std::path::Path,
+    path: &Path,
     manifest: Option<&str>,
-    vocab: Option<&std::path::Path>,
+    vocab: Option<&Path>,
 ) -> Result<Box<dyn Offer>, Error> {
     let Some(vocab) = vocab else {
         return tessera_checkpoint::open(path, manifest);
@@ -270,25 +270,34 @@ pub fn open_with_vocab(
         )));
     }
     let reads = tessera_frontend_settings::current_reads();
-    Ok(Box::new(crate::release::open_with_vocab(
-        path,
-        manifest,
-        Some(vocab),
-        reads,
-    )?))
+    let release = crate::release::open_with_vocab(path, manifest, Some(vocab), reads)?;
+    wrap_release(path, release, reads)
 }
 
-fn open_exlr8(
-    path: &std::path::Path,
+/// Opens release `path` with routed experts at width `width`.
+pub fn open_width(
+    path: &Path,
     manifest: Option<&str>,
-    reads: tessera_engine::Reads,
-) -> tessera_checkpoint::Opened {
-    (!path.is_file() && crate::is_release(path)).then(|| {
-        let release = crate::open_with(path, manifest, reads)?;
-        let overrides = release.dense_overrides().to_vec();
-        let base: Box<dyn Offer> = Box::new(release);
-        wrap_exlr8_mtp(path, &overrides, base, reads)
-    })
+    width: u32,
+    vocab: Option<&Path>,
+) -> Result<Box<dyn Offer>, Error> {
+    let reads = tessera_frontend_settings::current_reads();
+    let release = crate::release::open_with_vocab(path, manifest, vocab, reads)?;
+    wrap_release(path, release.width(width), reads)
+}
+
+fn wrap_release(
+    path: &Path,
+    release: crate::Release,
+    reads: Reads,
+) -> Result<Box<dyn Offer>, Error> {
+    let overrides = release.dense_overrides().to_vec();
+    wrap_exlr8_mtp(path, &overrides, Box::new(release), reads)
+}
+
+fn open_exlr8(path: &Path, manifest: Option<&str>, reads: Reads) -> tessera_checkpoint::Opened {
+    (!path.is_file() && crate::is_release(path))
+        .then(|| wrap_release(path, crate::open_with(path, manifest, reads)?, reads))
 }
 
 tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);

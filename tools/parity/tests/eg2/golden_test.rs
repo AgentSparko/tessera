@@ -17,9 +17,9 @@ fn check_exlr8(dir: &Path, g: &Graph, cases: &[Case]) {
         Ok(repo) => {
             let (repo, revision) = repo.trim().split_once('@').unwrap_or((repo.trim(), "main"));
             eprintln!("exlr8: streaming {repo} at {revision}");
-            Release::remote(repo, revision)
+            Release::remote(repo, revision).unwrap()
         }
-        Err(_) => Release::open(&dir.join("exlr8")),
+        Err(_) => Release::open(&dir.join("exlr8")).unwrap(),
     };
     let w = pulled("eg2", g, &release);
     for c in cases {

@@ -254,12 +254,21 @@ pub(crate) fn apply_meta(
     dense: &mut Dense,
 ) -> Result<(), Error> {
     let bad = |why: String| Error::DType(format!("{source}: {why}"));
-    let needs = m["requires"]["trellis"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let requires = &m["requires"];
+    if !requires.is_null() && !requires.is_object() {
+        return Err(bad(format!("requires {requires} is not an object")));
+    }
+    let needs = match &requires["trellis"] {
+        serde_json::Value::Null => &[][..],
+        serde_json::Value::Array(needs) => needs,
+        other => return Err(bad(format!("requires.trellis {other} is not an array"))),
+    };
     for need in needs {
-        let need = need.as_str().unwrap_or_default();
+        let Some(need) = need.as_str() else {
+            return Err(bad(format!(
+                "requires.trellis entry {need} is not a string"
+            )));
+        };
         let known = need.split_once(' ').is_some_and(|(width, book)| {
             let found = experts::parse_tag(width).zip(Codebook::named(book));
             found.is_some_and(|(k4, book)| trellis::form_for_quarter(k4, book).is_some())

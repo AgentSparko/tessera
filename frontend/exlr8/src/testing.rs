@@ -7,6 +7,11 @@ pub(crate) use tessera_checkpoint::testing::{
 };
 use tessera_engine::{E4M3, F16};
 
+/// The release at `dir`.
+pub(crate) fn opened(dir: &Path) -> crate::Release {
+    crate::Release::open(dir).unwrap()
+}
+
 /// A record: format, out, in, K, side, then zeros.
 pub(crate) fn record(format: i64, out: usize, inp: usize, side: i64) -> Vec<u8> {
     let fields = [format, out as i64, inp as i64, 0, side, 0, 0, 0];

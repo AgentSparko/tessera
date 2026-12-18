@@ -103,7 +103,7 @@ pub(crate) fn open_with_vocab(
 
 /// As `open_manifest`, using `reads` for local shard reads.
 pub fn open_with(dir: &Path, name: Option<&str>, reads: Reads) -> Result<Release, Error> {
-    let release = Release::open_with(dir, reads);
+    let release = Release::open_with(dir, reads)?;
     let all = release.manifests();
     match pick_manifest(name, &all, true)? {
         Some(picked) => release.manifest(&picked),
@@ -112,23 +112,23 @@ pub fn open_with(dir: &Path, name: Option<&str>, reads: Reads) -> Result<Release
 }
 
 impl Release {
-    pub fn open(dir: &Path) -> Self {
+    pub fn open(dir: &Path) -> Result<Self, Error> {
         Self::open_with(dir, tessera_frontend_settings::current_reads())
     }
 
     /// Opens `dir` using `reads` for local shard reads.
-    pub fn open_with(dir: &Path, reads: Reads) -> Self {
+    pub fn open_with(dir: &Path, reads: Reads) -> Result<Self, Error> {
         Self::new(Where::Dir(dir.to_path_buf()), reads)
     }
 
     /// Streams `owner/name` on Hugging Face at `revision`.
-    pub fn remote(repo: &str, revision: &str) -> Self {
+    pub fn remote(repo: &str, revision: &str) -> Result<Self, Error> {
         let url = tessera_frontend_settings::resolve(repo, revision, "");
         Self::from_url(url)
     }
 
     /// Streams an exlr8 release from an HTTP base URL.
-    pub fn from_url(base: impl Into<String>) -> Self {
+    pub fn from_url(base: impl Into<String>) -> Result<Self, Error> {
         let mut url = base.into();
         if !url.ends_with('/') {
             url.push('/');
@@ -136,7 +136,7 @@ impl Release {
         Self::new(Where::Url(url), Reads::Cached)
     }
 
-    fn new(at: Where, reads: Reads) -> Self {
+    fn new(at: Where, reads: Reads) -> Result<Self, Error> {
         let mut release = Self {
             at,
             files: Mutex::new(HashMap::new()),
@@ -146,8 +146,8 @@ impl Release {
             reads,
             overlay: None,
         };
-        release.layout = release.detect_layout(&[]);
-        release
+        release.layout = release.detect_layout(&[])?;
+        Ok(release)
     }
 
     /// The names of a release with one whole-tensor file.
@@ -164,23 +164,25 @@ impl Release {
         })
     }
 
-    fn detect_layout(&self, overrides: &[String]) -> Layout {
+    /// Release layout, or fallback groups without a vocabulary shard.
+    fn detect_layout(&self, overrides: &[String]) -> Result<Layout, Error> {
         let vocab = self.resolve_dense(overrides, VOCAB);
         for (v, subdir) in [(vocab.as_str(), "dense/"), ("exlr8-vocab", "")] {
-            if let Ok(Some(mut g)) = self.with(v, |f| Groups::read(f, subdir)) {
+            let named = |e| Error::Format(format!("layout from {v}.safetensors: {e}"));
+            let has_vocab = self.found(v)?;
+            let groups = || self.with(v, |f| Groups::read(f, subdir)).map_err(named);
+            if has_vocab && let Some(mut g) = groups()? {
                 g.overrides = overrides.to_vec();
                 if let Where::Dir(dir) = &self.at {
                     g.scan_dir(dir);
                 }
-                return Layout::Groups(g);
+                return Ok(Layout::Groups(g));
             }
-            if subdir == "dense/"
-                && let Ok(d) = self.read_dense(overrides)
-            {
-                return Layout::Dense(d);
+            if subdir == "dense/" && (has_vocab || (overrides.is_empty() && self.found(WHOLE)?)) {
+                return Ok(Layout::Dense(self.read_dense(overrides).map_err(named)?));
             }
         }
-        Layout::Groups(Groups::fallback())
+        Ok(Layout::Groups(Groups::fallback()))
     }
 
     /// Resolves a `dense/` shard stem through `overrides` (later wins).
@@ -224,11 +226,8 @@ impl Release {
     /// The `dense/` layout's names, if the release has that layout.
     fn read_dense(&self, overrides: &[String]) -> Result<Dense, Error> {
         let vocab_file = self.resolve_dense(overrides, VOCAB);
-        if !self.has(&vocab_file)
-            && overrides.is_empty()
-            && let Ok(whole) = self.read_whole()
-        {
-            return Ok(whole);
+        if !self.found(&vocab_file)? && overrides.is_empty() {
+            return self.read_whole();
         }
         let single_file = self.resolve_dense(overrides, "dense/exlr8-dense");
         let single = self
@@ -275,7 +274,7 @@ impl Release {
         }
         let had_overrides = !self.dense_overrides().is_empty();
         if !overrides.is_empty() || had_overrides {
-            self.layout = self.detect_layout(&overrides);
+            self.layout = self.detect_layout(&overrides)?;
         }
         let meta_for_check = match &mut self.layout {
             Layout::Dense(dense) => {
@@ -550,7 +549,13 @@ impl Release {
         let name = format!("{file}.safetensors");
         match &self.at {
             Where::Dir(dir) => File::open_with(&dir.join(name), self.reads),
-            Where::Url(base) => File::remote(&format!("{base}{name}")),
+            Where::Url(base) => {
+                let url = format!("{base}{name}");
+                File::remote_opt(&url)?.ok_or_else(|| {
+                    let why = format!("{url}: status 404");
+                    Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, why))
+                })
+            }
         }
     }
 
@@ -579,6 +584,15 @@ impl Release {
         self.with(file, |f| read(View::with(f, self.overlay.as_ref(), file)))
     }
 
+    /// Whether release file `file` exists. Other errors pass through.
+    fn found(&self, file: &str) -> Result<bool, Error> {
+        match self.with(file, |_| Ok(())) {
+            Ok(()) => Ok(true),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::Format(format!("{file}.safetensors: {e}"))),
+        }
+    }
+
     /// Whether release file `file` opens.
     fn has(&self, file: &str) -> bool {
         self.with(file, |_| Ok(())).is_ok()
@@ -590,11 +604,8 @@ impl Release {
         read: impl FnOnce(View<'_>, &str) -> Result<Option<T>, Error>,
     ) -> Result<Option<T>, Error> {
         let (file, local) = self.place(name);
-        match self.with(&file, |_| Ok(())) {
-            Ok(()) => {}
-            Err(Error::Missing(_)) => return Ok(None),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        if !self.found(&file)? {
+            return Ok(None);
         }
         self.view(&file, |f| read(f, &local))
     }
@@ -735,14 +746,14 @@ impl Release {
             }
             Layout::Dense(d) => d,
         };
-        let vocab = Shard {
-            renames: d.vocab.clone(),
-            ..Shard::new(
-                self.resolve_dense(&d.overrides, VOCAB),
-                d.vocab_prefix.clone(),
-            )
-        };
-        let mut out = vec![vocab];
+        let vocab = self.resolve_dense(&d.overrides, VOCAB);
+        let mut out = Vec::new();
+        if self.exists(&vocab) {
+            out.push(Shard {
+                renames: d.vocab.clone(),
+                ..Shard::new(vocab, d.vocab_prefix.clone())
+            });
+        }
         for extra in &d.extras {
             out.push(Shard {
                 plain: d.plain,
@@ -782,8 +793,10 @@ impl Release {
         let mut out = Vec::new();
         let mut notes = Vec::new();
         for shard in shards {
-            let slices = self.with(&shard.file, |f| Ok(offered(f, &shard)));
-            out.extend(slices.unwrap_or_default());
+            match self.with(&shard.file, |f| offered(f, &shard)) {
+                Ok(slices) => out.extend(slices),
+                Err(e) => notes.push(format!("{}.safetensors: {e}", shard.file)),
+            }
         }
         let Some(prefix) = self.expert_prefix().map(str::to_string) else {
             let pair = (out, notes);

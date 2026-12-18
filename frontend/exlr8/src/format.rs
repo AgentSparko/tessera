@@ -499,22 +499,21 @@ fn int8_shapes(f: View<'_>, name: &str, r: &Record) -> Result<(), Error> {
 /// A matrix in a format other than trellis, as `[out][in]`.
 pub(crate) fn plain(f: View<'_>, name: &str, r: &Record, format: i64) -> Result<Vec<f32>, Error> {
     let inp = r.inp;
-    let fp8 = || f.bytes(&format!("{name}.fp8"));
     if let Some(form) = block_form(r) {
         return Ok(form.unpack_all(&blocks(f, name, r, (0, r.out))?));
     }
     let lut = e4m3_lut();
     match format {
         FP8_ROW => {
-            let scale = f.floats(&format!("{name}.scale"))?;
+            let (codes, scale) = fp8_planes(f, name, r, format)?;
             let row = |(i, c): (usize, &u8)| lut[*c as usize] * scale[i / inp];
-            Ok(fp8()?.iter().enumerate().map(row).collect())
+            Ok(codes.iter().enumerate().map(row).collect())
         }
         FP8_BLOCK => {
-            let scale = f.floats(&format!("{name}.scale"))?;
+            let (codes, scale) = fp8_planes(f, name, r, format)?;
             let at = |i: usize| scale[i / inp / 128 * inp.div_ceil(128) + i % inp / 128];
             let value = |(i, c): (usize, &u8)| lut[*c as usize] * at(i);
-            Ok(fp8()?.iter().enumerate().map(value).collect())
+            Ok(codes.iter().enumerate().map(value).collect())
         }
         BF16 => f.floats(&format!("{name}.bf16")),
         FP32 => f.floats(&format!("{name}.fp32")),
@@ -523,13 +522,48 @@ pub(crate) fn plain(f: View<'_>, name: &str, r: &Record, format: i64) -> Result<
     }
 }
 
-/// Element range of rows `(first, count)`, clamped to `len`.
-pub(crate) fn bounds(len: usize, rows: Option<(usize, usize)>, width: usize) -> Range<usize> {
-    let Some((first, count)) = rows else {
-        return 0..len;
+/// Checked fp8 codes and scales of an fp8 matrix.
+fn fp8_planes(
+    f: View<'_>,
+    name: &str,
+    r: &Record,
+    format: i64,
+) -> Result<(Vec<u8>, Vec<f32>), Error> {
+    let codes = f.bytes(&format!("{name}.fp8"))?;
+    let scale = f.floats(&format!("{name}.scale"))?;
+    let scales = match format {
+        FP8_ROW => Some(r.out),
+        _ => r.out.div_ceil(128).checked_mul(r.inp.div_ceil(128)),
     };
-    let end = ((first + count) * width).min(len);
-    (first * width).min(end)..end
+    if r.out.checked_mul(r.inp) != Some(codes.len()) || scales != Some(scale.len()) {
+        return Err(Error::Format(format!(
+            "{name}: {} fp8 codes and {} scales do not fit [{}, {}]",
+            codes.len(),
+            scale.len(),
+            r.out,
+            r.inp
+        )));
+    }
+    Ok((codes, scale))
+}
+
+/// Element range of rows `(first, count)`, `width` per row.
+pub(crate) fn bounds(
+    name: &str,
+    len: usize,
+    rows: Option<(usize, usize)>,
+    width: usize,
+) -> Result<Range<usize>, Error> {
+    let Some((first, count)) = rows else {
+        return Ok(0..len);
+    };
+    let end = first.checked_add(count).and_then(|e| e.checked_mul(width));
+    match end {
+        Some(end) if end <= len => Ok(first * width..end),
+        _ => Err(Error::DType(format!(
+            "{name}: rows {first}..+{count} of {width} past {len} elements"
+        ))),
+    }
 }
 
 /// Packed dense bytes, slicing `range` rows when supported.
@@ -588,7 +622,7 @@ fn packed_dense_with(
                 }
                 ROWS => {
                     let mut all = rows(f, matrix, &r, narrow)?;
-                    let keep = bounds(all.len(), range, r.inp);
+                    let keep = bounds(matrix, all.len(), range, r.inp)?;
                     all.truncate(keep.end);
                     all.drain(..keep.start);
                     Ok(all.into_flattened())
@@ -599,7 +633,7 @@ fn packed_dense_with(
                 FP8_ROW => fp8_row_bf16(f, matrix, r.out, r.inp, range.unwrap_or((0, r.out))),
                 FP8_BLOCK => {
                     let floats = plain(f, matrix, &r, r.format)?;
-                    Ok(span(&floats, range, r.inp)
+                    Ok(span(matrix, &floats, range, r.inp)?
                         .iter()
                         .flat_map(narrow)
                         .collect())
@@ -630,8 +664,13 @@ fn packed_dense_with(
 }
 
 /// Rows `first..first + count` of `all`, each `width` long.
-pub(crate) fn span<T>(all: &[T], rows: Option<(usize, usize)>, width: usize) -> &[T] {
-    &all[bounds(all.len(), rows, width)]
+pub(crate) fn span<'a, T>(
+    name: &str,
+    all: &'a [T],
+    rows: Option<(usize, usize)>,
+    width: usize,
+) -> Result<&'a [T], Error> {
+    Ok(&all[bounds(name, all.len(), rows, width)?])
 }
 
 const XXH_P1: u64 = 0x9E37_79B1_85EB_CA87;

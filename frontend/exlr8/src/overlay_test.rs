@@ -3,8 +3,8 @@ use crate::format;
 use crate::overlay::View;
 use crate::testing::{
     Tensor, bf16_bytes, bf16t, f16t, f32t, flip_tensor_byte, floats, halves, i64s,
-    make_overlay_release, ramp, record, serve, serve_with, sum_u64, u64s, write, write_manifest,
-    write_meta, write_overlay, xxh64,
+    make_overlay_release, opened, ramp, record, serve, serve_with, sum_u64, u64s, write,
+    write_manifest, write_meta, write_overlay, xxh64,
 };
 use crate::{self as exlr8, Release};
 use std::path::Path;
@@ -29,9 +29,9 @@ fn check_xxh64_vectors() {
 }
 fn check_overlay_dense(dir: &Path) {
     make_overlay_release(dir);
-    assert_eq!(Release::open(dir).manifests(), ["bit225", "ov225"]);
-    let base = Release::open(dir).manifest("bit225").unwrap();
-    let ov = Release::open(dir).manifest("ov225").unwrap();
+    assert_eq!(opened(dir).manifests(), ["bit225", "ov225"]);
+    let base = opened(dir).manifest("bit225").unwrap();
+    let ov = opened(dir).manifest("ov225").unwrap();
     let ov_file = dir.join("manifests/exlr8-manifest-ov225.safetensors");
     let l0n = "model.layers.0.norm.weight";
     assert_eq!(ov.floats(l0n).unwrap(), [2.0; 4]);
@@ -121,7 +121,7 @@ fn check_whole_manifest(dir: &Path) {
         f32t("vocab.model.llm.attn_res.output_query", &[7.0, 8.0]),
     ];
     write_overlay(dir, "m", &EMPTY, &ok_ts);
-    let rel = Release::open(dir).manifest("m").unwrap();
+    let rel = opened(dir).manifest("m").unwrap();
     assert_eq!(rel.floats(l).unwrap(), [3.0, 4.0]);
     assert_eq!(rel.floats(n).unwrap(), [5.0, 6.0]);
     assert_eq!(Offer::packed(&rel, n).unwrap(), bf16_bytes(&[5.0, 6.0]));
@@ -130,7 +130,7 @@ fn check_whole_manifest(dir: &Path) {
     assert_eq!(rel.raw_location(q).unwrap().unwrap().path, ok);
     let bad = |name, ts: &[Tensor], msg| {
         write_overlay(dir, name, &EMPTY, ts);
-        let err = Release::open(dir).manifest(name).err().unwrap().to_string();
+        let err = opened(dir).manifest(name).err().unwrap().to_string();
         assert!(err.contains(msg), "{name}: {err}");
     };
     let dup = [
@@ -162,14 +162,15 @@ fn check_overlay_remote(dir: &Path) {
     write_manifest(dir, "rdup", "{}");
     write_overlay(dir, "rdup", &EMPTY, &[]);
     let (base, server) = serve(dir.to_path_buf());
-    let ov = Release::from_url(&base).manifest("ov225").unwrap();
+    let at = |m: &str| Release::from_url(&base).and_then(|r| r.manifest(m));
+    let ov = at("ov225").unwrap();
     assert_eq!(ov.floats("model.norm.weight").unwrap(), [3.0; 4]);
     assert_eq!(ov.floats("model.layers.0.tr.suh").unwrap(), [1.0; 128]);
-    let big = Release::from_url(&base).manifest("big").unwrap();
+    let big = at("big").unwrap();
     assert_eq!(big.floats("model.norm.weight").unwrap(), [4.0; 4]);
-    let dup = Release::from_url(&base).manifest("rdup").err().unwrap();
+    let dup = at("rdup").err().unwrap();
     assert!(dup.to_string().contains("ambiguous manifest"), "{dup}");
-    let rnan = Release::from_url(&base).manifest("rnan").unwrap();
+    let rnan = at("rnan").unwrap();
     let err = rnan.floats("model.norm.weight").unwrap_err();
     assert!(err.to_string().contains("non-finite"), "{err}");
     let _ = ureq::get(&format!("{base}/stop")).call();
@@ -246,11 +247,12 @@ fn check_remote_range_faults(dir: &Path) {
     ];
     for (name, read, fault, want) in cases {
         let (base, srv) = serve_faulty_remote(dir.to_path_buf(), fault);
+        let got = Release::from_url(&base).and_then(|r| r.manifest(name));
         let err = if read {
-            let ov = Release::from_url(&base).manifest(name).unwrap();
+            let ov = got.unwrap();
             ov.floats("model.norm.weight").unwrap_err().to_string()
         } else {
-            let Err(e) = Release::from_url(&base).manifest(name) else {
+            let Err(e) = got else {
                 panic!("{fault:?}");
             };
             e.to_string()
@@ -266,7 +268,7 @@ fn check_overlay_bad(dir: &Path) {
     let ok_meta = [("format", "exlr8-v4-manifest"), ("manifest", valid_json)];
     let check_err = |name: &str, meta: &[(&str, &str)], tensors: &[Tensor], want: &str| {
         write_overlay(dir, name, meta, tensors);
-        let err = Release::open(dir).manifest(name).err().expect(name);
+        let err = opened(dir).manifest(name).err().expect(name);
         assert!(err.to_string().contains(want), "{name}: {err}");
         let _ =
             std::fs::remove_file(dir.join(format!("manifests/exlr8-manifest-{name}.safetensors")));
@@ -277,7 +279,7 @@ fn check_overlay_bad(dir: &Path) {
     write_overlay(&dup_dir, "a", &EMPTY, &[]);
     let err = exlr8::open_manifest(&dup_dir, None).err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "{err}");
-    let err = Release::open(&dup_dir).manifest("a").err().unwrap();
+    let err = opened(&dup_dir).manifest("a").err().unwrap();
     assert!(err.to_string().contains("ambiguous manifest"), "{err}");
     let vnorm = bf16t("vocab.norm.weight", &[1.0; 4]);
     let (f, vj, m) = ("exlr8-v4-manifest", valid_json, "manifest");
@@ -359,7 +361,7 @@ fn check_corrupt_base(dir: &Path) {
     let vocab = d1.join("dense/exlr8-vocab.safetensors");
     flip_tensor_byte(&vocab, "embed_tokens.fp8");
     // Sparse header-only inspection (manifest + slices) stays valid.
-    let overridden = Release::open(&d1).manifest("ov225").unwrap();
+    let overridden = opened(&d1).manifest("ov225").unwrap();
     assert!(!overridden.slices().is_empty());
     // Every read on a corrupted overridden matrix must fail.
     for name in [
@@ -388,7 +390,7 @@ fn check_corrupt_base(dir: &Path) {
     write(&d2.join("dense/exlr8-vocab.safetensors"), &v2);
     let o2 = [f32t("vocab.embed_tokens.scale", &[2.0, 4.0])];
     write_overlay(&d2, "ov", &EMPTY, &o2);
-    let r2 = Release::open(&d2).manifest("ov").unwrap();
+    let r2 = opened(&d2).manifest("ov").unwrap();
     let err = r2.floats("model.embed_tokens.weight").unwrap_err();
     assert!(err.to_string().contains("missing base checksum"), "{err}");
     // Multi-block matrix catches block 1 corruption on row 0.
@@ -405,7 +407,7 @@ fn check_corrupt_base(dir: &Path) {
     write(&d3.join("dense/exlr8-vocab.safetensors"), &v3);
     let o3 = [f32t("vocab.embed_tokens.scale", &vec![2.0; rows])];
     write_overlay(&d3, "ov", &EMPTY, &o3);
-    let r3 = Release::open(&d3).manifest("ov").unwrap();
+    let r3 = opened(&d3).manifest("ov").unwrap();
     let err = Offer::packed_rows(&r3, "model.embed_tokens.weight", (0, 1)).unwrap_err();
     assert!(err.to_string().contains("block 1: base checksum"), "{err}");
 }
@@ -430,7 +432,7 @@ fn check_malformed_record(dir: &Path) {
         ];
         write(&sub.join("dense/exlr8-dense-000.safetensors"), &dn);
         write_overlay(&sub, "ov", &EMPTY, &ov);
-        let err = Release::open(&sub).manifest("ov").err().expect(tag);
+        let err = opened(&sub).manifest("ov").err().expect(tag);
         assert!(err.to_string().contains(want), "{tag}: {err}");
     }
 }
@@ -681,7 +683,7 @@ fn check_int8(dir: &Path) {
     let layer = dir.join("dense/exlr8-dense-000.safetensors");
     let want = build(&layer, descs, &|_| {});
     write(&dir.join("dense/exlr8-vocab.safetensors"), &[]);
-    let release = Release::open(dir);
+    let release = opened(dir);
     let (slices, file) = (release.slices(), File::open(&layer).unwrap());
     assert!(
         slices
@@ -798,7 +800,7 @@ fn check_dense_overrides(dir: &Path) {
         ("stack", 3.0, 2.5, 4.0),
         ("comb", 1.0, 1.5, 4.0),
     ] {
-        let r = Release::open(dir).manifest(name).unwrap();
+        let r = opened(dir).manifest(name).unwrap();
         let got = [fl(&r, l0n)[0], fl(&r, l1n)[0], fl(&r, p0)[0]];
         assert_eq!(got, [e0, e1, e0 + 0.5]);
         assert_eq!([fl(&r, vn)[0], fl(&r, "aux.norm.weight")[0]], [ev, ev]);
@@ -810,7 +812,7 @@ fn check_dense_overrides(dir: &Path) {
     let om = [("format", "exlr8-v4-manifest"), ("manifest", ov_j)];
     let l0t = [bf16t("dense.L000.norm.weight", &[9.0; 4])];
     write_overlay(dir, "ov_mx", &om, &l0t);
-    let ov = Release::open(dir).manifest("ov_mx").unwrap();
+    let ov = opened(dir).manifest("ov_mx").unwrap();
     assert_eq!([fl(&ov, l0n)[0], fl(&ov, p0)[0]], [9.0, 2.5]);
     std::fs::create_dir_all(dir.join("dense/empty_opt")).unwrap();
     for (n, d) in [
@@ -821,7 +823,7 @@ fn check_dense_overrides(dir: &Path) {
         ("badtype", r#""mxfp8""#),
     ] {
         write_manifest(dir, n, &format!(r#"{{"dense":{d},"layers":{{}}}}"#));
-        assert!(Release::open(dir).manifest(n).is_err(), "{n}");
+        assert!(opened(dir).manifest(n).is_err(), "{n}");
     }
     let gdir = dir.join("groups");
     let gm = [("format", "exlr8-v4"), ("model_profile", "qwen4_text")];

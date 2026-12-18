@@ -676,11 +676,7 @@ fn open(
     let target_vocab = overrides.and_then(Overrides::target_vocab);
     let offer: Box<dyn Offer> = match width {
         Some(w) if tessera_exlr8::is_release(dir) => {
-            let mut rel = tessera_exlr8::open_manifest(dir, manifest)?.width(w);
-            if let Some(vocab) = target_vocab {
-                rel = rel.with_vocab_override(vocab)?;
-            }
-            Box::new(rel)
+            tessera_exlr8::open_width(dir, manifest, w, target_vocab)?
         }
         _ => tessera_exlr8::open_with_vocab(dir, manifest, target_vocab)?,
     };

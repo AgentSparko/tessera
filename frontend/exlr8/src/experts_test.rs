@@ -1,7 +1,7 @@
 use crate::Release;
 use crate::testing::{
-    Entry, Tensor, f16t, f32t, flip_tensor_byte, floats, halves, i64s, ramp, record, refs, u64s,
-    write, write_manifest, write_meta, xxh64,
+    Entry, Tensor, f16t, f32t, flip_tensor_byte, floats, halves, i64s, opened, ramp, record, refs,
+    u64s, write, write_manifest, write_meta, xxh64,
 };
 use std::path::Path;
 use tessera_checkpoint::{File, Offer, Stored};
@@ -131,7 +131,7 @@ pub(crate) fn form_name(release: &Release, name: &str) -> &'static str {
 fn check_single_width(dir: &Path) {
     write_dense_stubs(dir, 2);
     write_layer(dir, 1, &[3], "");
-    let release = Release::open(dir).width(3);
+    let release = opened(dir).width(3);
     let at = "model.layers.1.mlp.";
     let gate = format!("{at}experts.gate.weight");
     let offered = release.slices().into_iter().find(|s| s.name == gate);
@@ -158,7 +158,7 @@ fn check_single_width(dir: &Path) {
     assert_eq!(release.packed_share(&shared_gate, (0, 64)).unwrap(), file);
     // A `.mul1` suffix selects mul1 forms for the same bytes.
     write_layer(dir, 1, &[3], ".mul1");
-    let release = Release::open(dir).width(3);
+    let release = opened(dir).width(3);
     assert_eq!(form_name(&release, &name), "trellis_k3_mul1");
     assert_eq!(release.packed(&name, None).unwrap(), down);
 }
@@ -178,7 +178,7 @@ fn check_axis_slicing(dir: &Path) {
         codes("trellis.down".into(), &big_set),
     ];
     write(&k3_path, &refs(&both));
-    let brel = Release::open(&big).width(3);
+    let brel = opened(&big).width(3);
     let bg = "model.layers.1.mlp.experts.gate.weight";
     let bd = "model.layers.1.mlp.experts.down.weight";
     let gw = brel.packed(bg, None).unwrap();
@@ -197,7 +197,7 @@ fn check_axis_slicing(dir: &Path) {
     let half = sparse.len() / 2;
     sparse[half..].fill(0);
     write(&k3_path, &refs(&[codes("trellis.gate".into(), &sparse)]));
-    let srel = Release::open(&big).width(3);
+    let srel = opened(&big).width(3);
     assert!(srel.packed_axis(bg, 1, (0, 128)).is_err());
 }
 fn check_manifest_widths(dir: &Path) {
@@ -207,7 +207,7 @@ fn check_manifest_widths(dir: &Path) {
     let bit200 = r#"{"format":"exlr8-v2-manifest","layers":{"1":{"gate":[[2,2],[2,2]],"up":[[2,2],[2,2]],"down":[2,2],"shared":{"gate":[4,4],"up":[4,4],"down":4}},"2":{"gate":[[3,3],[3,3]],"up":[[3,3],[3,3]],"down":[3,3],"shared":{"gate":[3,3],"up":[3,3],"down":3}}}}"#;
     write_manifest(dir, "bit200", bit200);
     // Calling `.width(3)` after `.manifest()` must not clobber manifest widths.
-    let r = Release::open(dir).manifest("bit200").unwrap().width(3);
+    let r = opened(dir).manifest("bit200").unwrap().width(3);
     let l1 = "model.layers.1.mlp.";
     let forms = |r: &Release, want: &[(u8, &str, &str)]| {
         for &(l, s, f) in want {
@@ -232,7 +232,7 @@ fn check_manifest_widths(dir: &Path) {
     // Mixed projection widths on one layer, shared omitted.
     let mixed = r#"{"layers": {"1": {"gate": [[2, 2]], "up": [[2, 2]], "down": [3, 3]}}}"#;
     write_manifest(dir, "mixed", mixed);
-    let m = Release::open(dir).manifest("mixed").unwrap();
+    let m = opened(dir).manifest("mixed").unwrap();
     let m_want = [
         (1, "experts.gate", "trellis_k2_mul1"),
         (1, "experts.down", "trellis_k3_mul1"),
@@ -242,7 +242,7 @@ fn check_manifest_widths(dir: &Path) {
     assert_eq!(m.floats(&format!("{l1}experts.gate.su")).unwrap()[0], 2.5);
     assert_eq!(m.floats(&format!("{l1}experts.down.sv")).unwrap()[0], 4.5);
     // Fallback without manifest uses `.width(k)` and `k.max(3)` for shared.
-    let fb = Release::open(dir).width(2);
+    let fb = opened(dir).width(2);
     let fb_want = [
         (1, "experts.gate", "trellis_k2_mul1"),
         (1, "shared_experts.gate_proj", "trellis_k3_mul1_rot"),
@@ -250,7 +250,7 @@ fn check_manifest_widths(dir: &Path) {
     forms(&fb, &fb_want);
     // Mixed widths inside one tensor fail closed with an error.
     write_manifest(dir, "bad", r#"{"layers": {"1": {"gate": [[2, 3]]}}}"#);
-    let err = Release::open(dir).manifest("bad").err().unwrap();
+    let err = opened(dir).manifest("bad").err().unwrap();
     assert!(err.to_string().contains("mixed widths"));
 }
 
@@ -290,7 +290,7 @@ fn check_latent_moe(dir: &Path) {
         names.push(codes(format!("shared.trellis.{proj}"), &sone));
     }
     put(dir, "experts/exlr8-layer-001.k4.safetensors", &refs(&names));
-    let rel = Release::open(dir).width(4);
+    let rel = opened(dir).width(4);
     let slices = rel.slices();
     let shape = |n: &str| slices.iter().find(|s| s.name == n).unwrap().shape.clone();
     let at = "model.layers.1.mlp.";
@@ -313,7 +313,7 @@ fn check_mixed_widths(dir: &Path) {
     let mix =
         r#"{"layers": {"0": {"gate": [[3, 3], [2, 2]], "up": [[4, 4], [4, 4]], "down": [3, 2]}}}"#;
     write_manifest(dir, "mix", mix);
-    let r = Release::open(dir).manifest("mix").unwrap();
+    let r = opened(dir).manifest("mix").unwrap();
     assert_eq!(r.floats(scale).unwrap(), [7.0]);
     let at = "model.layers.0.mlp.experts.";
     assert_eq!(form_name(&r, &format!("{at}up.weight")), "trellis_k4");
@@ -331,7 +331,7 @@ fn check_mixed_widths(dir: &Path) {
         let set = r.packed(&name, None).unwrap();
         let mut want = Vec::new();
         for (e, k) in [3, 2].into_iter().enumerate() {
-            let one = Release::open(dir).width(k).packed(&name, None).unwrap();
+            let one = opened(dir).width(k).packed(&name, None).unwrap();
             let form = trellis::form_for(k, trellis::Codebook::Mcg).unwrap();
             let n = 128 * 128;
             want.extend_from_slice(&form.unpack_all(&one)[e * n..(e + 1) * n]);
@@ -346,7 +346,7 @@ fn check_mixed_widths(dir: &Path) {
         assert_eq!(Some(grid), mix.share(&e1, e1_shape, [0, 128]), "{p}");
     }
     write_manifest(dir, "short", r#"{"layers": {"0": {"down": [3, 2, 4]}}}"#);
-    let short = Release::open(dir).manifest("short").unwrap();
+    let short = opened(dir).manifest("short").unwrap();
     assert!(short.packed(&format!("{at}down.weight"), None).is_err());
 }
 /// Reports missing codes files when an expert index exists alone.
@@ -357,7 +357,7 @@ fn check_missing_codes(dir: &Path) {
         f16t("k3.gate.svh", &[2, 128], &[1.0; 256]),
     ];
     put(dir, "experts/exlr8-layer-078.index.safetensors", &idx);
-    let rel = Release::open(dir).width(3);
+    let rel = opened(dir).width(3);
     assert_eq!(rel.origin().as_deref(), Some(dir.to_str().unwrap()));
     assert!(rel.slices().iter().all(|s| !s.name.contains("layers.78.")));
     let want = "layer 78: experts/exlr8-layer-078.index.safetensors has no experts/exlr8-layer-078.k3.safetensors";
@@ -380,7 +380,7 @@ fn check_overlay_experts(dir: &Path) {
         f16t("experts.L001.shared.k4.gate.svh", &[1, 128], &[19.0; 128]),
     ];
     write_meta(&path("ov"), &meta, &ovs);
-    let r = Release::open(dir).manifest("ov").unwrap();
+    let r = opened(dir).manifest("ov").unwrap();
     let at = "model.layers.1.mlp.";
     let read = |s: &str| r.floats(&format!("{at}{s}")).unwrap();
     let checks = [
@@ -418,7 +418,7 @@ fn check_overlay_experts(dir: &Path) {
     for (i, (k, dt, sh, b, want)) in bad.iter().enumerate() {
         let name = format!("bad{i}");
         write_meta(&path(&name), &meta, &[(k, dt, sh.clone(), b.clone())]);
-        let err = Release::open(dir).manifest(&name).err().expect(k);
+        let err = opened(dir).manifest(&name).err().expect(k);
         assert!(err.to_string().contains(want), "{k}: {err}");
     }
     // Corrupting unselected expert 1 in k3 leaves mixed gate valid.
@@ -430,18 +430,18 @@ fn check_overlay_experts(dir: &Path) {
     std::fs::write(&k3_path, &k3_bytes).unwrap();
     let su = format!("{at}experts.gate.su");
     let gate = format!("{at}experts.gate.weight");
-    let ok_mixed = Release::open(dir).manifest("ov").unwrap();
+    let ok_mixed = opened(dir).manifest("ov").unwrap();
     assert!(ok_mixed.floats(&su).is_ok() && ok_mixed.packed(&gate, None).is_ok());
     // Corrupted selected base codes fail before serving overridden vectors.
     let has_ck =
         |e: tessera_checkpoint::Error| assert!(e.to_string().contains("base checksum"), "{e}");
     flip_tensor_byte(&k3_path, "trellis.gate.mul1");
-    let bad_routed = Release::open(dir).manifest("ov").unwrap();
+    let bad_routed = opened(dir).manifest("ov").unwrap();
     has_ck(bad_routed.floats(&su).unwrap_err());
     has_ck(bad_routed.packed(&gate, None).unwrap_err());
     let k4_path = dir.join("experts/exlr8-layer-001.k4.safetensors");
     flip_tensor_byte(&k4_path, "shared.trellis.gate.mul1");
-    let bad_shared = Release::open(dir).manifest("ov").unwrap();
+    let bad_shared = opened(dir).manifest("ov").unwrap();
     let s_suh = format!("{at}shared_experts.gate_proj.suh");
     has_ck(bad_shared.floats(&s_suh).unwrap_err());
     has_ck(bad_shared.packed(&s_gate, None).unwrap_err());
@@ -476,7 +476,7 @@ fn single_file_prefix() {
     put(&dir, "dense/exlr8-dense.safetensors", &dense);
     put_vocab(&dir);
     write_layer(&dir, 0, &[3], "");
-    let release = Release::open(&dir).width(3);
+    let release = opened(&dir).width(3);
     let names: Vec<String> = release.slices().into_iter().map(|s| s.name).collect();
     let gate = format!("{lm}0.mlp.experts.gate.weight");
     assert!(names.contains(&gate), "{names:?}");
@@ -522,10 +522,10 @@ fn half_width_book(book: &str) {
     }
     let bad = format!(r#"{{"requires":{{"trellis":["k9 {book}"]}},"layers":{{}}}}"#);
     write_manifest(&dir, "bad-req", &bad);
-    let err = Release::open(&dir).manifest("bad-req").err().unwrap();
+    let err = opened(&dir).manifest("bad-req").err().unwrap();
     let need = format!("needs trellis k9 {book}");
     assert!(err.to_string().contains(&need));
-    let r = Release::open(&dir).manifest("k1p5").unwrap();
+    let r = opened(&dir).manifest("k1p5").unwrap();
     let l1 = format!("{lm}1.mlp.");
     let gate = format!("{l1}experts.gate.weight");
     let s_gate = format!("{l1}shared_experts.gate_proj.weight");
@@ -546,13 +546,13 @@ fn half_width_book(book: &str) {
     assert_eq!(r.floats(&format!("{l1}experts.gate.su")).unwrap()[0], 1.25);
     let svh_k = format!("{l1}shared_experts.gate_proj.svh");
     assert_eq!(r.floats(&svh_k).unwrap().len(), 256);
-    let r2 = Release::open(&dir).manifest("k2p5").unwrap();
+    let r2 = opened(&dir).manifest("k2p5").unwrap();
     assert_eq!(form_name(&r2, &gate), form("k2p5"));
     let w25 = trellis::packed(128, 128, 1, &r2p5);
     assert_eq!(r2.packed(&gate, None).unwrap(), w25);
     // Codes padded to whole bits fail instead of decoding wrong.
     write_codes("k2p5", "", &ramp(2 * 128 * 128 * 8 / 16, 13));
-    let padded = Release::open(&dir).manifest("k2p5").unwrap();
+    let padded = opened(&dir).manifest("k2p5").unwrap();
     let err = padded.packed(&gate, None).unwrap_err();
     assert!(err.to_string().contains("natural k2p5 width"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
@@ -578,7 +578,7 @@ fn non_gated_experts() {
     let hdr = [("format", "exlr8-v4-manifest"), ("manifest", mjson)];
     let mpath = dir.join("manifests/exlr8-manifest-ng.safetensors");
     write_meta(&mpath, &hdr, &ov);
-    let r = Release::open(&dir).manifest("ng").unwrap();
+    let r = opened(&dir).manifest("ng").unwrap();
     let names: Vec<String> = r.slices().into_iter().map(|s| s.name).collect();
     assert!(!names.iter().any(|n| n.contains(".gate")));
     let at = "layers.1.mlp.";
@@ -595,7 +595,7 @@ fn non_gated_experts() {
     assert!(r.packed(&sdown, None).is_ok());
     let k3 = dir.join("experts/exlr8-layer-001.k3.safetensors");
     flip_tensor_byte(&k3, "trellis.up.mul1");
-    let bad = Release::open(&dir).manifest("ng").unwrap();
+    let bad = opened(&dir).manifest("ng").unwrap();
     assert!(bad.floats(&format!("{at}experts.up.su")).is_err());
     let llm = dir.join("llm");
     let v = "llm.model.embed_tokens.weight llm.model.norm.weight llm.lm_head.weight";
@@ -606,7 +606,7 @@ fn non_gated_experts() {
     write_layer_projs(&llm, 1, &[4], ".mul1", false);
     let km = r#"{"format":"exlr8-v4-manifest","layers":{"1":{"up":[[4],[4]],"down":[4,4],"shared":{"up":[4],"down":4}}}}"#;
     write_manifest(&llm, "k4", km);
-    let lr = Release::open(&llm).manifest("k4").unwrap();
+    let lr = opened(&llm).manifest("k4").unwrap();
     assert!(lr.notes().is_empty(), "{:?}", lr.notes());
     for k in format!("{v} perception.proj.weight").split_whitespace() {
         assert_eq!(lr.floats(k).unwrap()[0], 1.0, "{k}");
@@ -639,7 +639,7 @@ fn q7x_widths() {
     }
     put(&ddir, "dense/exlr8-dense-000.safetensors", &refs(&owned));
     put_vocab(&ddir);
-    let rel = Release::open(&ddir);
+    let rel = opened(&ddir);
     for (i, &(tag, _, k4, _)) in widths.iter().enumerate() {
         let name = format!("model.layers.0.{tag}.weight");
         assert_eq!(form_name(&rel, &name), format!("trellis_{tag}_q7x_rot"));
@@ -674,7 +674,7 @@ fn q7x_widths() {
     let gate = format!("{lm}1.mlp.experts.gate.weight");
     let s_gate = format!("{lm}1.mlp.shared_experts.gate_proj.weight");
     for &(tag, _, k4, _) in &widths {
-        let r = Release::open(&edir).manifest(tag).unwrap();
+        let r = opened(&edir).manifest(tag).unwrap();
         assert_eq!(form_name(&r, &gate), format!("trellis_{tag}_q7x"));
         assert_eq!(form_name(&r, &s_gate), "trellis_k1_q7x_rot");
         let want = trellis::packed(128, 128, 1, &set(k4));
