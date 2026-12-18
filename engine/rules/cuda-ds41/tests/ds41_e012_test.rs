@@ -23,6 +23,7 @@ fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
     let mut p = LowerPlatform::host(Limits::assumed());
     (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), "sm_121".into(), 48, 273e9);
     (p.limits.lanes, p.limits.group_bytes, p.limits.compiler) = (32, 48 * 1024, true);
+    p.limits.dynamic_group_bytes = 99 * 1024;
     p.row = platform_rows().into_iter().find(|r| r.mxfp8_tile.is_some());
     Device::default()
         .on(p)
@@ -37,11 +38,11 @@ fn dmix_bn256_parity() {
     let mut dev = sm121_dev(mx4, F32_FORM);
     let has_e =
         |p: &tessera_lower::Plan, e: &str| p.steps.iter().any(|s| s.kernel.source().entry() == e);
-    // Default sm_121 enables resident down_proj (<=2048 rows) and BM=128 gu_q.
+    // Default sm_121 enables resident down_proj (<=2048 rows) and BM=128 guq_bn96.
     let p64_r = lower(&g_wide, 0, &[(Rows, 64)], &dev).unwrap();
     assert!(has_e(&p64_r, "ds41_mx4_dmres_sq_f32"));
     let p320_r = lower(&g_wide, 0, &[(Rows, 320)], &dev).unwrap();
-    assert!(has_e(&p320_r, "ds41_mx4_gu_q") && has_e(&p320_r, "ds41_mx4_dmres_sq_f32"));
+    assert!(has_e(&p320_r, "ds41_mx4_guq_bn96") && has_e(&p320_r, "ds41_mx4_dmres_sq_f32"));
     let p2560_r = lower(&g_wide, 0, &[(Rows, 2560)], &dev).unwrap();
     assert!(has_e(&p2560_r, "ds41_mx4_dm256_sq_f32"));
     dev.knobs.parse("cuda_grouped_mx4:dmix_res=0").unwrap();
@@ -58,6 +59,21 @@ fn dmix_bn256_parity() {
     assert!(has_e(&p64_b, "ds41_mx4_dmix_sq_bm64_f32"));
     let p256_b = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn128).unwrap();
     assert!(has_e(&p256_b, "ds41_mx4_dmix_sq_f32"));
+
+    let mut dev_bn96 = sm121_dev(mx4, BF16_FORM);
+    dev_bn96.knobs.parse("cuda_grouped_mx4:dmix_res=0").unwrap();
+    let p_bn96 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
+    let st_bn96 = p_bn96
+        .steps
+        .iter()
+        .find(|st| st.kernel.source().entry() == "ds41_mx4_guq_bn96")
+        .expect("missing ds41_mx4_guq_bn96");
+    assert_eq!(st_bn96.kernel.needs().dynamic_shared, 77_568);
+    dev_bn96.knobs.parse("cuda_grouped_mx4:gu_bn96=0").unwrap();
+    assert!(has_e(
+        &lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap(),
+        "ds41_mx4_gu_q"
+    ));
 
     if picked() != Some(Backend::Cuda) {
         return;
@@ -129,6 +145,34 @@ fn dmix_bn256_parity() {
             &mut rng,
             cfg,
             &format!("rows={rows} hid={hid} bf16={bf16} evict={evict}"),
+        );
+    }
+    for (rows, hid, bf16) in [(192usize, 512u64, true), (251, 640, false)] {
+        let g = moe_down_graph(256, [16, 6, hid, 576], 10.0);
+        let io = if bf16 { BF16_FORM } else { F32_FORM };
+        let mut d = Device::default()
+            .on(cplat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::all(mx4).activations(io).outputs(io));
+        d.knobs.parse("cuda_grouped_mx4:dmix_res=0").unwrap();
+        d.knobs.parse("cuda_grouped_mx4:bm=128").unwrap();
+        d.knobs.parse("cuda_grouped_mx4:gu_bn96=1").unwrap();
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
+        assert!(has_e(&plan, "ds41_mx4_guq_bn96"));
+        let cfg = MoeParity {
+            dims: [rows, 16, 6, hid as usize, 576],
+            bf16,
+            add_b: false,
+            hot: false,
+            min_cos: 0.998,
+        };
+        check_moe_parity(
+            &g,
+            open(plan, &s).unwrap(),
+            mx4,
+            &mut rng,
+            cfg,
+            &format!("gu_bn96 rows={rows} hid={hid}"),
         );
     }
 }

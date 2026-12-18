@@ -33,6 +33,7 @@ fn cuda_sm121(kept: &'static dyn Load) -> Device {
         driver: String::new(),
         limits: Limits {
             group_bytes: 48 * 1024,
+            dynamic_group_bytes: 99 * 1024,
             ..Limits::assumed()
         },
         units: 48,
@@ -767,7 +768,7 @@ fn ds41_pmx4_parity() {
     );
     assert!(has_e(&p64, "ds41_mx4_gu_q_bm64") && has_e(&p64, "ds41_mx4_dmres_sq_bf16"));
     let p640 = lower(&g_lo, 0, &[(Rows, 640)], &dev).unwrap();
-    assert!(has_e(&p640, "ds41_mx4_gu_q") && has_e(&p640, "ds41_mx4_dmres_sq_bf16"));
+    assert!(has_e(&p640, "ds41_mx4_guq_bn96") && has_e(&p640, "ds41_mx4_dmres_sq_bf16"));
     let p_add = lower(&with_bias_out(g_lo.clone(), 512), 0, &[(Rows, 64)], &dev).unwrap();
     assert_eq!(p_add.steps.last().unwrap().kernel.name(), "ds41_mx4_dmix");
     assert_eq!(p_add.steps.len(), p64.steps.len());

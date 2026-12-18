@@ -14,9 +14,12 @@ const TILE: usize = 128;
 const BM_SMALL: usize = 64;
 const BM_LARGE: usize = 256;
 const BN_WIDE: usize = 256;
+const BN_GU96: usize = 96;
+const THREADS_96: usize = 384;
 const SMEM_BN256: usize = 41_792;
 const SMEM_RES: usize = 47_520;
 const SMEM_GU256: usize = 46_144;
+const SMEM_GU96: usize = 77_568;
 const RES_MAX_K: usize = 576;
 
 tessera_lower::knob_table! {
@@ -38,6 +41,8 @@ tessera_lower::knob_table! {
     dmix_gn = 0, knob 0..=16;
     dmix_evict = 0, knob 0..=2;
     dmix_evict = 2, rows 1..=1024, chip "sm_121";
+    gu_bn96 = 0, knob 0..=1;
+    gu_bn96 = 1, chip "sm_121";
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
     dmix_res = 0, knob 0..=1;
@@ -97,7 +102,9 @@ fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static str {
 
 fn gemm_source(k: &GroupedMx4) -> Source {
     let entry = if k.gu_q {
-        if k.tile_m == BM_LARGE {
+        if k.gu_bn96 {
+            "ds41_mx4_guq_bn96"
+        } else if k.tile_m == BM_LARGE {
             "ds41_mx4_guq_bm256"
         } else if k.tile_m == BM_SMALL {
             "ds41_mx4_gu_q_bm64"
@@ -138,6 +145,37 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     tessera_device::cuda_source_with(mx4_source(), entry, defs)
 }
 
+fn gemm_needs(k: &GroupedMx4) -> Needs {
+    let (smem, dyn_smem, th) = if k.gu_bn96 {
+        (0, SMEM_GU96, THREADS_96)
+    } else {
+        (
+            mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res),
+            0,
+            THREADS,
+        )
+    };
+    Needs {
+        mxfp8_tile: true,
+        dynamic_shared: dyn_smem,
+        ..needs(Backend::Cuda, smem, th)
+    }
+}
+
+fn gemm_n_tile(k: &GroupedMx4) -> usize {
+    if k.gu_q && k.tile_m == BM_LARGE {
+        32
+    } else if k.gu_bn96 {
+        BN_GU96
+    } else if k.fused {
+        64
+    } else if k.dmix_bn256 {
+        BN_WIDE
+    } else {
+        TILE
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = if self.fused { "ds41_mx4_gu" } else if self.dmix_topk > 0 { "ds41_mx4_dmix" } else { "ds41_mx4_gemm" },
@@ -145,7 +183,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     work = self.rows * self.n * self.k * if self.fused { 2 } else { 1 },
     accepts = gemm_accepts,
     emits = gemm_emits,
-    needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, mx4_smem(self.tile_m, self.gu_q, self.dmix_bn256, self.dmix_res), THREADS) },
+    needs = gemm_needs(self),
     order = Order::PerConfig,
     source = gemm_source(self),
     launches = gemm_launches,
@@ -153,7 +191,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     load_key = load_key((
         (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
         (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.dmix_gn, self.dmix_evict),
-        (self.fused, self.gu_q, self.sorted_x, self.dmix_bn256, self.dmix_res, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
+        (self.fused, self.gu_q, self.gu_bn96, self.sorted_x, self.dmix_bn256, self.dmix_res, self.shared, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
     )),
     unproven,
 )]
@@ -161,6 +199,7 @@ struct GroupedMx4 {
     out_form: &'static dyn Stored,
     fused: bool,
     gu_q: bool,
+    gu_bn96: bool,
     sorted_x: bool,
     dmix_bn256: bool,
     dmix_res: bool,
@@ -209,15 +248,7 @@ fn gemm_emits(k: &GroupedMx4, form: &dyn Stored) -> bool {
 }
 
 fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
-    let n_tile = if k.gu_q && k.tile_m == BM_LARGE {
-        32
-    } else if k.fused {
-        64
-    } else if k.dmix_bn256 {
-        BN_WIDE
-    } else {
-        TILE
-    };
+    let n_tile = gemm_n_tile(k);
     let active = k.count.min(k.rows);
     let eff_m = if k.dmix_res {
         32
@@ -252,9 +283,10 @@ fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
     } else {
         k.out_form.bytes(out_rows * k.n) as f64
     };
+    let th = if k.gu_bn96 { THREADS_96 } else { THREADS };
     let mut load = Load {
-        threads: groups * THREADS,
-        group: THREADS,
+        threads: groups * th,
+        group: th,
         trips: (k.k / BK) as f64,
         reads,
         written,
@@ -268,15 +300,7 @@ fn gemm_load(k: &GroupedMx4, _: usize) -> Option<Load> {
 }
 
 fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
-    let n_tile = if k.gu_q && k.tile_m == BM_LARGE {
-        32
-    } else if k.fused {
-        64
-    } else if k.dmix_bn256 {
-        BN_WIDE
-    } else {
-        TILE
-    };
+    let n_tile = gemm_n_tile(k);
     let y_tiles = if k.dmix_res {
         k.count
     } else if k.dmix_bn256 && k.tile_m == TILE {
@@ -322,9 +346,10 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
         }
         args
     };
+    let th = if k.gu_bn96 { THREADS_96 } else { THREADS };
     let main = Launch {
         args: make_args(k.k, k.repeat),
-        shape: Shape::grid((k.n.div_ceil(n_tile), y_tiles), THREADS),
+        shape: Shape::grid((k.n.div_ceil(n_tile), y_tiles), th),
     };
     if k.gu_q || (!k.shared && k.dmix_topk == 0) {
         return vec![main];
@@ -549,6 +574,7 @@ fn build_drafts(
         dmix_evict: tune.dmix_evict() as u32,
         fused: w_up.is_some(),
         gu_q: false,
+        gu_bn96: false,
         sorted_x: false,
         dmix_bn256: !dmix_res && dmix_topk > 0 && use_dmix_bn256(&tune, site.n(), tile_m),
         dmix_res,
@@ -751,10 +777,15 @@ fn match_routed_ffn(
     );
     let (mut drafts, max_tiles) = prep_drafts(&gs, m.x_rows, sort_blocks, tile_m);
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
+    let gu_bn96 = tile_m == TILE
+        && tune.gu_bn96() != 0
+        && gs.n().is_multiple_of(BN_GU96)
+        && gs.k().is_multiple_of(128);
     let gu = GroupedMx4 {
         out_form,
         fused: true,
         gu_q: true,
+        gu_bn96,
         sorted_x: false,
         dmix_bn256: false,
         dmix_res: false,
@@ -781,6 +812,7 @@ fn match_routed_ffn(
     let dmix = GroupedMx4 {
         fused: false,
         gu_q: false,
+        gu_bn96: false,
         sorted_x: true,
         dmix_bn256: !dmix_res && use_dmix_bn256(&tune, ds.n(), tile_m),
         dmix_res,
