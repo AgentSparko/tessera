@@ -13,13 +13,13 @@ pub use engram::engram_specs;
 pub use moe::{Moe, NonBosGuard, RotatedMoe, Routed};
 
 use tessera_models_core::shared::{
-    Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
+    HyperWeights, Stack, Steps, cat, hc_post, part, port, push_visual, rows, step_ports_vis,
 };
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, DimName, DualAttend, Embed, EntryKind, Graph, Kept,
     Linear, Mask, Model, Norm, PathSeg, PoolKv, Port, Role, Size, SparseIndex, Tensor, TensorType,
-    Vector, Weights, pick,
+    Vector, pick,
 };
 
 pub(super) const HC: DimName = DimName::named("Hc");
@@ -309,17 +309,6 @@ pub fn rope_tables(c: &Config) -> [[Vec<f32>; 2]; 3] {
     [plain, yarn, yarn_r2]
 }
 
-/// Shifted mHC projection, 3-entry scale, and 24-entry base bias.
-#[derive(Weights)]
-pub struct ShiftedHc {
-    #[shape(HC * Hidden, HC_MAP)]
-    pub fn_w: Linear,
-    #[shape(HC_SCALE)]
-    pub scale: Vector,
-    #[shape(HC_MAP)]
-    pub base: Vector,
-}
-
 /// KV compressor weights owned by `kv_source_layer_ids`.
 pub struct Compressor {
     pub wkv: Linear,
@@ -406,10 +395,10 @@ impl DsAttn {
 
 /// One DeepSeek-V4.1 transformer layer.
 pub struct Layer<R: Routed> {
-    pub hc_attn: ShiftedHc,
+    pub hc_attn: HyperWeights,
     pub attn_norm: Norm,
     pub attn: DsAttn,
-    pub hc_ffn: ShiftedHc,
+    pub hc_ffn: HyperWeights,
     pub ffn_norm: Norm,
     pub ffn: R,
     pub engram: Option<DsEngram>,
@@ -448,11 +437,12 @@ impl<R: Routed> Ds41<R> {
             p.push(PathSeg::Field("ffn".into()));
             let ffn = R::declare(m, &mut p, c, l);
             p.pop();
+            let hc = [HC * Hidden, HC_MAP.into(), HC_SCALE.into()];
             layers.push(Layer {
-                hc_attn: part(m, &mut p, "hc_attn", &[]),
+                hc_attn: part(m, &mut p, "hc_attn", &hc),
                 attn_norm: part(m, &mut p, "attn_norm", &[Hidden.into()]),
                 attn,
-                hc_ffn: part(m, &mut p, "hc_ffn", &[]),
+                hc_ffn: part(m, &mut p, "hc_ffn", &hc),
                 ffn_norm: part(m, &mut p, "ffn_norm", &[Hidden.into()]),
                 ffn,
                 engram,
@@ -530,7 +520,7 @@ fn sinkhorn_row(x: &Tensor, eps: f32) -> Tensor {
     x.concat(&pad).unit_sum().slice(last, 0u64, HC)
 }
 
-fn hc_proj_at(hc: &ShiftedHc, state: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
+fn hc_proj_at(hc: &HyperWeights, state: &Tensor, lead: &[DimExpr], eps: f32) -> Tensor {
     let flat = state.reshape(cat(lead, [HC * Hidden]));
     let mixes = flat.rms(eps).matmul(&hc.fn_w);
     let sc = hc.scale.stored().scale(1.0);
@@ -559,7 +549,7 @@ fn hc_split_mixes(biased: &Tensor, lead: &[DimExpr], (m, it): (u64, u64), eps: f
 }
 
 pub(super) fn hc_mixes_at(
-    hc: &ShiftedHc,
+    hc: &HyperWeights,
     state: &Tensor,
     lead: &[DimExpr],
     cfg: (u64, u64),
@@ -597,7 +587,7 @@ tessera_models_core::pass!('a, Config, StepCaches);
 impl Pass<'_> {
     fn hc_step(
         &self,
-        hc: &ShiftedHc,
+        hc: &HyperWeights,
         state: &Tensor,
         pre: Option<&Tensor>,
         norm: &Norm,

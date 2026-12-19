@@ -2,10 +2,9 @@
 
 use super::{
     HC, HC_MAP, HC_SCALE, NOPE, O_GROUP_IN, O_GROUPS, O_RANK, Q_LATENT, ROPE, ROPE_HALF, ROPE_POS,
-    Routed, SHARED_FFN, ShiftedHc, build_rope, hc_apply_at, hc_collapse_at, hc_mixes_at,
-    rope_heads,
+    Routed, SHARED_FFN, build_rope, hc_apply_at, hc_collapse_at, hc_mixes_at, rope_heads,
 };
-use tessera_models_core::shared::{Stack, join, join_rows, part, port, rows};
+use tessera_models_core::shared::{HyperWeights, Stack, join, join_rows, part, port, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, Embed, EntryKind, Graph, Kept, Linear, Mask, Model, Norm,
@@ -185,10 +184,10 @@ impl DsparkAttn {
 }
 
 struct DsparkLayer<R: Routed> {
-    hc_attn: ShiftedHc,
+    hc_attn: HyperWeights,
     attn_norm: Norm,
     attn: DsparkAttn,
-    hc_ffn: ShiftedHc,
+    hc_ffn: HyperWeights,
     ffn_norm: Norm,
     ffn: R,
 }
@@ -374,11 +373,12 @@ impl<R: Routed> DsparkWeights<R> {
                 p.push(PathSeg::Field("ffn".into()));
                 let ffn = R::declare(m, &mut p, &moe_c, l);
                 p.pop();
+                let hc = [HC * Hidden, HC_MAP.into(), HC_SCALE.into()];
                 DsparkLayer {
-                    hc_attn: part(m, &mut p, "hc_attn", &[]),
+                    hc_attn: part(m, &mut p, "hc_attn", &hc),
                     attn_norm: part(m, &mut p, "attn_norm", &[Hidden.into()]),
                     attn,
-                    hc_ffn: part(m, &mut p, "hc_ffn", &[]),
+                    hc_ffn: part(m, &mut p, "hc_ffn", &hc),
                     ffn_norm: part(m, &mut p, "ffn_norm", &[Hidden.into()]),
                     ffn,
                 }

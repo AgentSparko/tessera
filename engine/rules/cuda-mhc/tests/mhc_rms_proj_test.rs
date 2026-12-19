@@ -8,7 +8,7 @@ use tessera_lower::{Device, Pins, Settings, form::BF16_FORM, form::F32_FORM, low
 use tessera_rule_cases::testing::cuda::cuda_settings;
 use tessera_run::open;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{Linear, Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
+use tessera_trace::{HyperWeights, Model, Norm, Port, Tensor as TrTensor, Weights};
 
 use DimName::{Hidden, Rows};
 const HC: DimName = DimName::named("Hc");
@@ -18,16 +18,6 @@ const KP: &str = "cuda_mhc_rms_proj";
 const KW: &str = "cuda_mhc_rms_wide";
 const KPR: &str = "cuda_mhc_post_rms";
 const KPRP: &str = "cuda_mhc_post_rms_pre";
-
-#[derive(Weights)]
-struct RmsProjW {
-    #[shape(HC * Hidden, PROJ)]
-    fn_w: Linear,
-    #[shape(SCALES)]
-    scale: Vector,
-    #[shape(PROJ)]
-    base: Vector,
-}
 
 #[derive(Weights)]
 struct GainW {
@@ -48,7 +38,11 @@ fn mhc_graph(r: u64, h: u64, post: Option<bool>, fl: u8, sl: Option<(u64, u64)>)
     let mut d = vec![(Rows, r), (HC, 4), (Hidden, h), (PROJ, 24), (SCALES, 3)];
     d.extend(sl.map(|(_, take)| (sub, take)));
     let m = Model::new(d.into_iter().map(|(n, v)| Dim::fixed(n, v)).collect());
-    let w: RmsProjW = tessera_trace::declare(&m);
+    let w = HyperWeights::declare(
+        &m,
+        &mut Vec::new(),
+        &[HC * Hidden, PROJ.into(), SCALES.into()],
+    );
     let rms_proj = |x: &TrTensor| {
         let sc = w.scale.stored().scale(1.0);
         let s = |i, n| sc.slice(0, i, 1u64).expand(0, n);
@@ -115,7 +109,7 @@ fn draw(r: &mut Noise, sh: &[usize], sc: f32) -> Tensor {
 
 fn mhc_w(r: &mut Noise, h: usize) -> [Tensor; 3] {
     let a = draw(r, &[24, 4 * h], 0.25);
-    [a, draw(r, &[3], 0.5), draw(r, &[24], 0.5)]
+    [a, draw(r, &[24], 0.5), draw(r, &[3], 0.5)]
 }
 
 fn run_parity(

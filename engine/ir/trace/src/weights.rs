@@ -201,6 +201,23 @@ impl Weights for Rotated {
     }
 }
 
+/// Hyper-connection projection parameterized by `[in_dim, out_dim, scale_dim]`.
+pub struct HyperWeights {
+    pub fn_w: Linear,
+    pub base: Vector,
+    pub scale: Vector,
+}
+
+impl Weights for HyperWeights {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        Self {
+            fn_w: part(m, path, "fn_w", &[shape[0].clone(), shape[1].clone()]),
+            base: part(m, path, "base", &[shape[1].clone()]),
+            scale: part(m, path, "scale", &[shape[2].clone()]),
+        }
+    }
+}
+
 /// The first `#[shape]` entry is a fixed count, like `Layers`.
 impl<T: Weights> Weights for Vec<T> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {

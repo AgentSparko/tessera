@@ -63,7 +63,7 @@ pub fn norm_gate(m: &Model, by: &NormGate, x: &Tensor, z: &Tensor, shape: Vec<Di
 /// exlr8 rotates in blocks of this many channels.
 pub const ROTATION: u32 = 128;
 
-pub use tessera_trace::Rotated;
+pub use tessera_trace::{HyperWeights, Rotated};
 
 /// Concatenates `lead` axes with `tail`.
 pub fn cat<const N: usize>(lead: &[DimExpr], tail: [DimExpr; N]) -> Vec<DimExpr> {
@@ -820,23 +820,6 @@ impl Weights for Indexer {
             k_norm: part(m, p, "k_norm", std::slice::from_ref(&d)),
             k_bias: part(m, p, "k_bias", &[d]),
             weights: part(m, p, "weights", &[Hidden.into(), h]),
-        }
-    }
-}
-
-/// Shared hyper-connection projection parameterized by `[in_dim, out_dim, scale_dim]`.
-pub struct HyperWeights {
-    pub fn_w: Linear,
-    pub base: Vector,
-    pub scale: Vector,
-}
-
-impl Weights for HyperWeights {
-    fn declare(m: &Model, p: &mut Vec<PathSeg>, s: &[DimExpr]) -> Self {
-        Self {
-            fn_w: part(m, p, "fn_w", &[s[0].clone(), s[1].clone()]),
-            base: part(m, p, "base", &[s[1].clone()]),
-            scale: part(m, p, "scale", &[s[2].clone()]),
         }
     }
 }
