@@ -80,13 +80,13 @@ __device__ __forceinline__ void fitq_moe_dispatch(
     uint32_t y_bf16
 ) {
     switch (code_id) {
-        case 0: fitq_packed_block<0, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 1: fitq_packed_block<1, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 2: fitq_packed_block<2, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 3: fitq_packed_block<3, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 4: fitq_packed_block<4, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 5: fitq_packed_block<5, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
-        case 6: fitq_packed_block<6, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 0: fitq_packed_block<trellis::fitq::Book<0>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 1: fitq_packed_block<trellis::fitq::Book<1>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 2: fitq_packed_block<trellis::fitq::Book<2>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 3: fitq_packed_block<trellis::fitq::Book<3>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 4: fitq_packed_block<trellis::fitq::Book<4>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 5: fitq_packed_block<trellis::fitq::Book<5>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
+        case 6: fitq_packed_block<trellis::fitq::Book<6>, 1, SPLIT>(streams, s_row, prep, meta_off, unit, y, y_smem, k_red, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
         default: fitq_plain8_block<1, SPLIT>(streams, s_row, prep, meta_off, y, y_smem, part_out, kt_start, kt_end, slot, 1u, n, k, out_base, ob, rot_out, y_bf16); break;
     }
 }
@@ -296,7 +296,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MOE_MIN_BLOCKS) 
     uint32_t k,
     uint32_t flags
 ) {
-    __shared__ FitqMmaSmem<FITQ_MOE_NT> smem;
+    __shared__ trellis::MmaI8Smem<FITQ_MOE_NT> smem;
 
     uint32_t total_tiles = bin[0];
     uint32_t tile_idx = blockIdx.y;
@@ -326,14 +326,14 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MOE_MIN_BLOCKS) 
     const uint32_t* tile_slots = slots + slot_start;
 
     switch (code_id) {
-        case 0: fitq_mma_block<0, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 1: fitq_mma_block<1, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 2: fitq_mma_block<2, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 3: fitq_mma_block<3, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 4: fitq_mma_block<4, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 5: fitq_mma_block<5, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        case 6: fitq_mma_block<6, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
-        default: fitq_mma_block<7, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 0: fitq_mma_block<trellis::fitq::Book<0>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 1: fitq_mma_block<trellis::fitq::Book<1>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 2: fitq_mma_block<trellis::fitq::Book<2>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 3: fitq_mma_block<trellis::fitq::Book<3>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 4: fitq_mma_block<trellis::fitq::Book<4>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 5: fitq_mma_block<trellis::fitq::Book<5>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        case 6: fitq_mma_block<trellis::fitq::Book<6>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
+        default: fitq_mma_block<trellis::fitq::Book<7>, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
     }
 }
 #endif

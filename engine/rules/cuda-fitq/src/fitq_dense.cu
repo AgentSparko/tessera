@@ -93,7 +93,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS) void fitq_dense_gemm(
         m_base, m_cnt, n, k, out_base, ob, rot_out, y_bf16
     );
 #else
-    fitq_packed_block<FITQ_CODE_ID, FITQ_BM, false>(
+    fitq_packed_block<trellis::fitq::Book<FITQ_CODE_ID>, FITQ_BM, false>(
         streams, s_row, prep, meta_off, unit, y, y_smem, k_red, nullptr, 0u, k >> 4,
         m_base, m_cnt, n, k, out_base, ob, rot_out, y_bf16
     );
@@ -132,7 +132,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MIN_BLOCKS) void
         0u, 1u, n, k, out_base, ob, 1u, 0u
     );
 #else
-    fitq_packed_block<FITQ_CODE_ID, 1, true>(
+    fitq_packed_block<trellis::fitq::Book<FITQ_CODE_ID>, 1, true>(
         streams, nullptr, prep, 0ull, 1.0f, nullptr, nullptr, k_red, part_out,
         kt_start, kt_end, 0u, 1u, n, k, out_base, ob, 1u, 0u
     );
@@ -177,7 +177,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MMA_MIN_BLOCKS) 
     uint32_t k,
     uint32_t flags
 ) {
-    __shared__ FitqMmaSmem<FITQ_MMA_NT> smem;
+    __shared__ trellis::MmaI8Smem<FITQ_MMA_NT> smem;
 
     uint32_t out_base = blockIdx.x * 128u;
     if (out_base >= n) return;
@@ -186,7 +186,7 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MMA_MIN_BLOCKS) 
     uint32_t m_cnt = m - m_base;
     if (m_cnt > FITQ_MMA_NT * 8u) m_cnt = FITQ_MMA_NT * 8u;
 
-    fitq_mma_block<FITQ_CODE_ID, FITQ_MMA_NT>(
+    fitq_mma_block<trellis::fitq::Book<FITQ_CODE_ID>, FITQ_MMA_NT>(
         w,
         prep,
         y,

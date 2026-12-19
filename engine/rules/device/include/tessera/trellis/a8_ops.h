@@ -107,6 +107,98 @@ TESSERA_FN void mma_i8_m16n8k32(int d[4], const u32 a[4], uint2 b) {
     (void)d; (void)a; (void)b;
 #endif
 }
+
+template <u32 NT>
+union alignas(16) MmaI8Smem {
+    u32 b[2][NT][2][32];
+    float y[8 * 128];
+};
+
+// Software-pipelined int8 m16n8k32 MMA K-loop for any `Book` policy.
+template <typename Book, u32 NT>
+TESSERA_FN void mma_i8_k_loop(
+    const u8* streams,
+    const u32* a_row,
+    MmaI8Smem<NT>& smem,
+    int d[NT][4],
+    u32 out_base,
+    u32 k,
+    u32 warp,
+    u32 lane
+) {
+    u32 r_lo = lane >> 2u;
+    u32 lane4 = lane & 3u;
+    u32 warp_r = warp << 4u;
+
+    #pragma unroll
+    for (u32 ti = 0u; ti < NT; ti++) {
+        d[ti][0] = 0;
+        d[ti][1] = 0;
+        d[ti][2] = 0;
+        d[ti][3] = 0;
+    }
+
+    if (warp < NT) {
+        smem.b[0][warp][0][lane] = ldg(a_row + lane4);
+        smem.b[0][warp][1][lane] = ldg(a_row + 4u + lane4);
+    }
+    __syncthreads();
+
+    typename Book::state_t st = Book::make_state(r_lo, lane4);
+    u32 kt = k >> 4u;
+    const u32* tile_row = reinterpret_cast<const u32*>(streams)
+        + static_cast<u64>((out_base + warp_r) >> 4u) * static_cast<u64>(kt)
+        * static_cast<u64>(Book::TILE_WORDS);
+
+    u32 buf = 0u;
+    u32 k32_n = k >> 5u;
+    for (u32 k32 = 0u; k32 < k32_n; k32++) {
+        u32 next_buf = buf ^ 1u;
+        bool has_next = (k32 + 1u < k32_n) && (warp < NT);
+        u32 nb0 = 0u;
+        u32 nb1 = 0u;
+        if (has_next) {
+            const u32* ap = a_row + ((k32 + 1u) << 3u);
+            nb0 = ldg(ap + lane4);
+            nb1 = ldg(ap + 4u + lane4);
+        }
+
+        u32 a[4];
+        if constexpr (Book::DIRECT_BYTES) {
+            u32 r_lo_g = out_base + warp_r + r_lo;
+            const u32* w_lo = reinterpret_cast<const u32*>(
+                streams + static_cast<u64>(r_lo_g) * static_cast<u64>(k)
+            ) + (k32 << 3u);
+            const u32* w_hi = reinterpret_cast<const u32*>(
+                streams + static_cast<u64>(r_lo_g + 8u) * static_cast<u64>(k)
+            ) + (k32 << 3u);
+            a[0] = ldg(w_lo + lane4);
+            a[1] = ldg(w_hi + lane4);
+            a[2] = ldg(w_lo + 4u + lane4);
+            a[3] = ldg(w_hi + 4u + lane4);
+        } else {
+            const u32* t0 = tile_row
+                + static_cast<u64>(k32 << 1u) * static_cast<u64>(Book::TILE_WORDS);
+            const u32* t1 = t0 + Book::TILE_WORDS;
+            a[0] = Book::decode_lo(t0, st);
+            a[1] = Book::decode_hi(t0, st);
+            a[2] = Book::decode_lo(t1, st);
+            a[3] = Book::decode_hi(t1, st);
+        }
+
+        #pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            uint2 bv = make_uint2(smem.b[buf][ti][0][lane], smem.b[buf][ti][1][lane]);
+            mma_i8_m16n8k32<Book::UNSIGNED_W>(d[ti], a, bv);
+        }
+        if (has_next) {
+            smem.b[next_buf][warp][0][lane] = nb0;
+            smem.b[next_buf][warp][1][lane] = nb1;
+        }
+        __syncthreads();
+        buf = next_buf;
+    }
+}
 #endif
 
 // Warp-register Walsh-Hadamard on 4 consecutive floats for `rot <= 128`.

@@ -191,6 +191,52 @@ TESSERA_FN float epilogue(int acc, int suma, float amax, u32 code_id, int c256, 
          * (amax / 127.0f) * unit * sr * (1.0f / 256.0f);
 }
 
+// Pluggable codebook policy for FITQ 1.0 tiled and plain-8 streams.
+template <int CODE>
+struct Book {
+    static constexpr bool UNSIGNED_W = true;
+    static constexpr bool DIRECT_BYTES = (CODE == 7);
+    static constexpr u32 TILE_WORDS = (CODE == 0) ? 16u
+                                    : (CODE == 1) ? 20u
+                                    : (CODE == 2) ? 24u
+                                    : (CODE == 3) ? 28u
+                                    : (CODE == 4) ? 32u
+                                    : (CODE == 5) ? 40u
+                                    : (CODE == 6) ? 48u
+                                                  : 64u;
+    static constexpr int C256 = (CODE <= 2) ? 32347
+                              : (CODE == 3) ? 5376
+                              : (CODE == 4) ? 7296
+                              : (CODE == 5) ? 29312
+                              : (CODE == 6) ? 28800
+                                            : 32768;
+    using state_t = step;
+
+    TESSERA_FN static u32 stream_len(u32 n, u32 k) {
+        return stream_bytes(u32(CODE), n, k);
+    }
+
+    TESSERA_FN static state_t make_state(u32 r_lo, u32 lane4) {
+        if constexpr (DIRECT_BYTES) {
+            return {};
+        } else {
+            return make_step<CODE>((r_lo << 2u) | lane4);
+        }
+    }
+
+    TESSERA_FN static u32 decode_lo(const u32* tile, const state_t& st) {
+        return decode_step<CODE, false>(tile, st);
+    }
+
+    TESSERA_FN static u32 decode_hi(const u32* tile, const state_t& st) {
+        return decode_step<CODE, true>(tile, st);
+    }
+
+    TESSERA_FN static float epilogue(int acc, int suma, float amax, float unit, float sr) {
+        return fitq::epilogue(acc, suma, amax, u32(CODE), C256, unit, sr);
+    }
+};
+
 }  // namespace fitq
 }  // namespace trellis
 }  // namespace tessera

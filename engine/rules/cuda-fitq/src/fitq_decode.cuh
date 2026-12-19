@@ -524,8 +524,8 @@ __device__ __forceinline__ void fitq_plain8_block(
     }
 }
 
-// 8-way K-parallel packed FITQ block on 8 warps.
-template <int CODE, int BM, bool SPLIT = false>
+// 8-way K-parallel packed block for a `Book` policy.
+template <typename Book, int BM, bool SPLIT = false>
 __device__ __forceinline__ void fitq_packed_block(
     const uint8_t* streams,
     const uint16_t* s_row,
@@ -556,19 +556,8 @@ __device__ __forceinline__ void fitq_packed_block(
     uint32_t kt = k >> 4;
     uint32_t tj_s = SPLIT ? kt_start : 0u;
     uint32_t tj_e = SPLIT ? kt_end : kt;
-    constexpr uint32_t TW = (CODE == 0) ? 16u
-                          : (CODE == 1) ? 20u
-                          : (CODE == 2) ? 24u
-                          : (CODE == 3) ? 28u
-                          : (CODE == 4) ? 32u
-                          : (CODE == 5) ? 40u
-                                        : 48u;
-    constexpr int32_t C256 = (CODE <= 2) ? 32347
-                           : (CODE == 3) ? 5376
-                           : (CODE == 4) ? 7296
-                           : (CODE == 5) ? 29312
-                                         : 28800;
-    trellis::fitq::step st_lo = trellis::fitq::make_step<CODE>((r_lo << 2) | lane4);
+    constexpr uint32_t TW = Book::TILE_WORDS;
+    typename Book::state_t st_lo = Book::make_state(r_lo, lane4);
     const uint32_t* sbase = reinterpret_cast<const uint32_t*>(streams);
     const uint8_t* a_base = prep + (uint64_t)m_base * (uint64_t)k;
     const uint8_t* meta_base = prep + meta_off + (uint64_t)m_base * 8ull;
@@ -588,11 +577,11 @@ __device__ __forceinline__ void fitq_packed_block(
             for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
                 uint32_t av = fitq_ldg(a0_ptr + ((tj << 2) | lane4));
                 const uint32_t* t0 = row0 + (uint64_t)tj * (uint64_t)TW;
-                a0_lo = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE>(t0, st_lo), a0_lo);
-                a0_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t0, st_lo), a0_hi);
+                a0_lo = trellis::dp4a<Book::UNSIGNED_W>(av, Book::decode_lo(t0, st_lo), a0_lo);
+                a0_hi = trellis::dp4a<Book::UNSIGNED_W>(av, Book::decode_hi(t0, st_lo), a0_hi);
                 const uint32_t* t1 = row1 + (uint64_t)tj * (uint64_t)TW;
-                a1_lo = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE>(t1, st_lo), a1_lo);
-                a1_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t1, st_lo), a1_hi);
+                a1_lo = trellis::dp4a<Book::UNSIGNED_W>(av, Book::decode_lo(t1, st_lo), a1_lo);
+                a1_hi = trellis::dp4a<Book::UNSIGNED_W>(av, Book::decode_hi(t1, st_lo), a1_hi);
             }
 
             a0_lo += fitq_shfl_xor(a0_lo, 1);
@@ -622,7 +611,7 @@ __device__ __forceinline__ void fitq_packed_block(
                     part_out[r] = sum;
                 } else {
                     float sr = fitq_f16(s_row[r]);
-                    float y_tilde = trellis::fitq::epilogue(sum, suma0, amax0, CODE, C256, unit, sr);
+                    float y_tilde = Book::epilogue(sum, suma0, amax0, unit, sr);
                     if (rot_out > 1u) {
                         y_smem[lr0 + tid] = y_tilde;
                     } else {
@@ -648,16 +637,16 @@ __device__ __forceinline__ void fitq_packed_block(
 
         for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
             const uint32_t* tptr = tile_row + (uint64_t)tj * (uint64_t)TW;
-            uint32_t q_lo = trellis::fitq::decode_step<CODE>(tptr, st_lo);
-            uint32_t q_hi = trellis::fitq::decode_step<CODE, true>(tptr, st_lo);
+            uint32_t q_lo = Book::decode_lo(tptr, st_lo);
+            uint32_t q_hi = Book::decode_hi(tptr, st_lo);
             uint32_t col4 = (tj << 2) | lane4;
             #pragma unroll
             for (int b = 0; b < BM; b++) {
                 uint32_t bb = ((uint32_t)b < m_cnt) ? (uint32_t)b : (m_cnt - 1u);
                 const uint32_t* ap = reinterpret_cast<const uint32_t*>(a_base + (uint64_t)bb * (uint64_t)k);
                 uint32_t av = fitq_ldg(ap + col4);
-                acc_lo[b] = fitq_dp4a_su(av, q_lo, acc_lo[b]);
-                acc_hi[b] = fitq_dp4a_su(av, q_hi, acc_hi[b]);
+                acc_lo[b] = trellis::dp4a<Book::UNSIGNED_W>(av, q_lo, acc_lo[b]);
+                acc_hi[b] = trellis::dp4a<Book::UNSIGNED_W>(av, q_hi, acc_hi[b]);
             }
         }
 
@@ -686,7 +675,7 @@ __device__ __forceinline__ void fitq_packed_block(
                     float am = *reinterpret_cast<const float*>(meta_base + (uint64_t)b * 8ull);
                     int32_t sa = *reinterpret_cast<const int32_t*>(meta_base + (uint64_t)b * 8ull + 4ull);
                     float sr = fitq_f16(s_row[r]);
-                    float y_tilde = trellis::fitq::epilogue(sum, sa, am, CODE, C256, unit, sr);
+                    float y_tilde = Book::epilogue(sum, sa, am, unit, sr);
                     if (rot_out > 1u) {
                         y_smem[b * ob + lr0 + tid] = y_tilde;
                     } else {
