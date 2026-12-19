@@ -65,7 +65,7 @@ impl PickGroupBackend for MetalGroupBackend {
     }
 
     fn source() -> Source {
-        fixed("tm_pick_group")
+        Source::metal(include_str!("group.metal"), "tm_pick_group")
     }
 
     fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
