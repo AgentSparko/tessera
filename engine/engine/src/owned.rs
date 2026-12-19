@@ -137,8 +137,8 @@ pub(crate) fn stage_owned(
             .collect()
     };
     let upto = &[Context, Segments];
-    let bctx = (
-        bucket_ranks(device),
+    let bctx = crate::schedule::buckets(
+        device,
         graph_row_cap(
             &g,
             slots,
@@ -195,11 +195,11 @@ pub(crate) fn stage_owned(
     };
     let mut r = 1usize;
     while r <= hi {
-        let filled = row_bucket_capped(r, bctx.0, bctx.1);
+        let filled = bctx.rows(r);
         r = filled.saturating_add(1);
         let picks: Vec<u32> = (0..filled.min(verify.max(slots).max(1)) as u32).collect();
         let rows = make_rows(filled);
-        let peeks = stateful && filled <= row_bucket_capped(verify, bctx.0, bctx.1);
+        let peeks = stateful && filled <= bctx.rows(verify);
         for peek in [false, true].into_iter().filter(|&p| !p || peeks) {
             let sized = || {
                 let mut sizes = sizes_for(&rows, &picks);

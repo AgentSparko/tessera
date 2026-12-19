@@ -184,11 +184,12 @@ impl Engine {
         picks: &[u32],
         headless: Wants,
         with_head: Wants,
-    ) -> (usize, usize, Wants, Wants, u64) {
-        let (ranks, cap) = self.row_bucket_ctx();
+    ) -> (usize, usize, usize, Wants, Wants, u64) {
+        let b = self.row_bucket_ctx();
         (
-            crate::ranks::row_bucket_capped(rows.len(), ranks, cap),
-            crate::ranks::row_bucket_capped(picks.len(), ranks, cap),
+            b.prompt(rows.len()),
+            b.fill(rows.len(), picks.len()),
+            b.rows(picks.len()),
             headless,
             with_head,
             self.device.generation(),

@@ -2,9 +2,7 @@
 
 use crate::add_frame_dim;
 use crate::recipe::ring_chunk;
-use crate::variants::{
-    Variant, Variants, bucket_ranks, graph_row_cap, pick_graph, row_bucket_capped,
-};
+use crate::variants::{Buckets, Variant, Variants, buckets, graph_row_cap, pick_graph};
 use serde::Deserialize;
 use tessera_engine_hooks::{Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
@@ -24,20 +22,20 @@ pub fn launch_of(
     picks: &[u32],
     slots: usize,
     max_context: usize,
-    (align, cap): ((usize, usize), usize),
+    buckets: Buckets,
 ) -> (Vec<(DimName, u64)>, [usize; 2]) {
     let furthest = rows.iter().map(|r| r.position).max().unwrap_or(0);
     let mut seen: Vec<u32> = rows.iter().map(|r| r.slot).collect();
     seen.sort_unstable();
     seen.dedup();
-    let filled = row_bucket_capped(rows.len(), align, cap);
+    let filled = buckets.fill(rows.len(), picks.len());
     // Collapse prefill tail picks {2, 3} into 4.
     let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
         4
     } else {
         picks.len()
     };
-    let wanted = row_bucket_capped(raw_picks, align, cap).min(filled);
+    let wanted = buckets.rows(raw_picks).min(filled);
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),
@@ -142,7 +140,7 @@ impl Lowering<'_> {
             self.context,
             ring_chunk(base, &self.device.knobs),
         );
-        let bctx = (bucket_ranks(self.device), cap);
+        let bctx = buckets(self.device, cap);
         let (mut sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, bctx);
         add_frame_dim(base, &mut sizes);
         let wants = match self.taps {
@@ -258,8 +256,7 @@ impl Probe {
         if let Some((wants, block)) = self.draft {
             return self.explain_draft(recipe, launch, wants, block);
         }
-        let (mut sizes, _) =
-            launch_of(&FIRST, &[0], self.slots, self.context, ((1, 0), usize::MAX));
+        let (mut sizes, _) = launch_of(&FIRST, &[0], self.slots, self.context, Buckets::PLAIN);
         add_frame_dim(&self.graph, &mut sizes);
         let device = self.cost.clone().with(recipe);
         let device = resolve_engine(&device, &self.graph, self.full, &sizes)?;

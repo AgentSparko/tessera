@@ -252,6 +252,16 @@ fn runtime_knob_scopes() {
     );
 }
 
+#[test]
+fn fine_rows_one_rank() {
+    let mut eng = toy_knobs(2, &[]);
+    eng.device.platform.arch = "sm_121".into();
+    let b = eng.row_bucket_ctx();
+    assert_eq!([257, 769, 2049].map(|n| b.fill(n, 1)), [384, 896, 3072]);
+    eng.device = eng.device.clone().ranked(vec![0; 2]);
+    assert_eq!((b.fill(769, 769), eng.row_bucket_ctx().fine), (1024, false));
+}
+
 /// Steps until a prompt ends that joins one decoding answer.
 fn joined(flags: &[&str]) -> (usize, Vec<u32>) {
     let mut engine = toy_knobs(2, flags);
@@ -553,7 +563,7 @@ fn prefill_tail_fold() {
 #[test]
 fn launch_clamps_prefill_picks() {
     let rows: Vec<_> = (0..64).map(|i| row(i / 16, 1, i % 16)).collect();
-    let ctx = ((1, 0), usize::MAX);
+    let ctx = crate::ranks::Buckets::PLAIN;
     assert_eq!(crate::launch_of(&rows, &[15], 4, 2048, ctx).1[1], 1);
     assert_eq!(crate::launch_of(&rows, &[15, 31], 4, 2048, ctx).1[1], 4);
     assert_eq!(crate::launch_of(&rows, &[15, 31, 47], 4, 2048, ctx).1[1], 4);

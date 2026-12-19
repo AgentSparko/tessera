@@ -121,6 +121,61 @@ pub fn row_bucket_capped(n: usize, (ranks, floor): (usize, usize), cap: usize) -
     }
 }
 
+/// Launch row buckets: rank alignment, row cap, one-rank steps.
+#[derive(Clone, Copy, Debug)]
+pub struct Buckets {
+    pub ranks: (usize, usize),
+    pub cap: usize,
+    /// 128-row steps for 257-2048 prompt rows.
+    pub fine: bool,
+}
+
+impl Buckets {
+    /// Legacy buckets without a row cap.
+    pub const PLAIN: Self = Self {
+        ranks: (1, 0),
+        cap: usize::MAX,
+        fine: false,
+    };
+
+    /// Padded launch rows for `n` rows.
+    pub fn rows(&self, n: usize) -> usize {
+        row_bucket_capped(n, self.ranks, self.cap)
+    }
+
+    /// Padded launch rows for `n` prompt rows.
+    pub fn prompt(&self, n: usize) -> usize {
+        let b = self.rows(n);
+        if self.fine && (257..=tessera_engine_settings::FAST_MAX_ROWS).contains(&n) {
+            b.min(n.div_ceil(128) * 128)
+        } else {
+            b
+        }
+    }
+
+    /// Padded rows when `picks` of `n` rows return logits.
+    pub fn fill(&self, n: usize, picks: usize) -> usize {
+        if picks < n {
+            self.prompt(n)
+        } else {
+            self.rows(n)
+        }
+    }
+}
+
+/// Launch row buckets for `device` up to `cap` rows.
+pub fn buckets(device: &Device, cap: usize) -> Buckets {
+    let chip = device.platform.arch.as_str();
+    let t = tessera_lower::module::Target { rows: 0, chip };
+    let def = usize::from(chip == "sm_121");
+    let fine = device.ranks() <= 1 && device.knobs.at("batch", "fine_rows", &t).unwrap_or(def) == 1;
+    Buckets {
+        ranks: bucket_ranks(device),
+        cap,
+        fine,
+    }
+}
+
 fn even_rows(device: &Device, rows: usize) -> bool {
     let parts = device.division();
     let ranks = parts.ranks();

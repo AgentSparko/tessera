@@ -19,7 +19,7 @@ pub(super) struct WarmEntry {
 pub(super) struct HeadCheck {
     pub wants_idx: usize,
     pub headless_idx: usize,
-    pub key: (usize, usize, Wants, Wants, u64),
+    pub key: (usize, usize, usize, Wants, Wants, u64),
 }
 
 /// Maximum plans lowered per parallel prebuild chunk.

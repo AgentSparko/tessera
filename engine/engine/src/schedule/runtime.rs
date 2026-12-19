@@ -2,7 +2,7 @@
 
 use super::{Batch, Picked, Policy, Seq};
 use crate::kept::{Kept, SnapTrack};
-use crate::ranks::{bucket_ranks, graph_row_cap, row_bucket_capped};
+use crate::ranks::{Buckets, bucket_ranks, graph_row_cap};
 use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
@@ -10,6 +10,7 @@ use tessera_engine_hooks::{
     EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, prompt_tail_split, snap_need,
     state_ops_fit,
 };
+use tessera_lower::Device;
 use tessera_lower::module::Target;
 use tessera_run::run::stage_bytes;
 use tessera_run::sizer;
@@ -26,6 +27,8 @@ tessera_lower::knob_table! {
     tail_fold = 25, knob 0..=100;
     // Bucket padding rows allowed per folded row.
     tail_fold_pad = 4, knob 0..=usize::MAX as u64;
+    // One rank pads 257-2048 prompt rows to 128-row steps.
+    fine_rows = 0, knob 0..=1;
     // Maximum speculative verification rows across active slots.
     verify_rows = 0, knob 0..=usize::MAX as u64;
     // Minimum prefill row count probed for weight staging.
@@ -38,6 +41,7 @@ tessera_lower::knob_table! {
     order = 1, knob 0..=1;
     // Host MiB cap for F32 logits in one prompt-logprobs chunk.
     prompt_lp_mib = tessera_engine_hooks::sample::DEFAULT_PROMPT_LP_MIB, knob 1..=usize::MAX as u64;
+    fine_rows = 1, chip "sm_121";
 }
 
 tessera_lower::knob_table! {
@@ -111,25 +115,22 @@ impl Engine {
         KvKnobs::at(&self.device.knobs, self.target(0)).keep_percent()
     }
 
-    /// Rank alignment and row cap for `row_bucket_capped`.
-    pub(crate) fn row_bucket_ctx(&self) -> ((usize, usize), usize) {
-        (
-            bucket_ranks(&self.device),
-            graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-        )
+    /// Launch row buckets for this engine's graph.
+    pub(crate) fn row_bucket_ctx(&self) -> Buckets {
+        let cap = graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk);
+        buckets(&self.device, cap)
     }
 
     /// Padded row count this engine launches for `rows`.
     pub fn launch_bucket(&self, rows: usize) -> usize {
-        let (ranks, cap) = self.row_bucket_ctx();
-        row_bucket_capped(rows, ranks, cap)
+        self.row_bucket_ctx().rows(rows)
     }
 
     /// Upper bound on rows a folded prefill step launches.
     pub(super) fn fold_cap(&self) -> usize {
-        let (ranks, cap) = self.row_bucket_ctx();
-        let fast = row_bucket_capped(tessera_engine_settings::FAST_MAX_ROWS, ranks, cap);
-        self.context.min(fast).min(cap)
+        let b = self.row_bucket_ctx();
+        let fast = b.prompt(tessera_engine_settings::FAST_MAX_ROWS);
+        self.context.min(fast).min(b.cap)
     }
 
     /// As `knob` with no answers decoding, apart from the engine.
@@ -310,14 +311,25 @@ impl Batch<'_> {
 
     /// Folded row count absorbing `need` past `budget`, when worthwhile.
     pub(crate) fn fold_take(&self, budget: usize, used: usize, need: usize) -> Option<usize> {
+        self.fold_scored(budget, used, need, false)
+    }
+
+    /// As `fold_take`, sizing every row as picked when `scored`.
+    pub(crate) fn fold_scored(
+        &self,
+        budget: usize,
+        used: usize,
+        need: usize,
+        scored: bool,
+    ) -> Option<usize> {
         let (next, max_rows) = (used.saturating_add(need), self.engine.fold_cap());
         let target = self.engine.target(self.decoding());
         let k = BatchKnobs::at(&self.engine.device.knobs, target);
         let cap = budget.saturating_add(budget.saturating_mul(k.tail_fold()) / 100);
-        let (ranks, rcap) = self.engine.row_bucket_ctx();
-        let bucket = (next > budget && next <= cap.min(max_rows))
-            .then(|| row_bucket_capped(next, ranks, rcap))?;
-        let pad = bucket.saturating_sub(row_bucket_capped(budget, ranks, rcap));
+        let b = self.engine.row_bucket_ctx();
+        let size = |n| if scored { b.rows(n) } else { b.prompt(n) };
+        let bucket = (next > budget && next <= cap.min(max_rows)).then(|| size(next))?;
+        let pad = bucket.saturating_sub(size(budget));
         let r = k.tail_fold_pad();
         let fits = r == 0 || (next - budget).saturating_mul(r) >= pad;
         (bucket <= max_rows && fits).then_some(next)
@@ -781,7 +793,10 @@ impl Batch<'_> {
                     continue 'reads;
                 }
                 let need = seq.pending();
-                let n = self.fold_take(budget, 0, need).unwrap_or(need.min(budget));
+                let scored = seq.request.reads.len() > scores.len();
+                let n = self
+                    .fold_scored(budget, 0, need, scored)
+                    .unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
                 self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());
@@ -899,5 +914,17 @@ impl Batch<'_> {
             self.save_points(at, true)?;
         }
         Ok(true)
+    }
+}
+
+/// Launch row buckets for `device` up to `cap` rows.
+pub(crate) fn buckets(device: &Device, cap: usize) -> Buckets {
+    let chip = &device.platform.arch;
+    let k = BatchKnobs::at(&device.knobs, Target { rows: 0, chip });
+    let fine = device.ranks() <= 1 && k.fine_rows() == 1;
+    Buckets {
+        ranks: bucket_ranks(device),
+        cap,
+        fine,
     }
 }

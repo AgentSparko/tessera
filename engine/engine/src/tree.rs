@@ -1,6 +1,6 @@
 //! Tree-mask speculative verification and snapshot KV compaction.
 
-use crate::{Engine, Error, Row, launch_of, ranks, row_bucket};
+use crate::{Engine, Error, Row, launch_of, row_bucket};
 use std::time::Instant;
 use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
@@ -343,14 +343,9 @@ impl Engine {
             return Err(Error::Rows);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
-        let (align, cap) = self.row_bucket_ctx();
-        let (mut sizes, [filled, wanted]) = launch_of(
-            rows,
-            &all,
-            self.slots,
-            self.context,
-            (align, cap.min(TREE_MASK_BITS)),
-        );
+        let mut b = self.row_bucket_ctx();
+        b.cap = b.cap.min(TREE_MASK_BITS);
+        let (mut sizes, [filled, wanted]) = launch_of(rows, &all, self.slots, self.context, b);
         let peek = self.stateful;
         let ins = &self.graph.entries[entry].inputs;
         let slots_port = ins.iter().position(|p| p.role == Role::Slots);
@@ -473,8 +468,7 @@ impl Engine {
                 return Err(Error::RowPlace);
             }
         }
-        let (align, cap) = self.row_bucket_ctx();
-        let filled = ranks::row_bucket_capped(slots.len(), align, cap).max(slots.len());
+        let filled = self.row_bucket_ctx().rows(slots.len()).max(slots.len());
         let pad = |src: &[u32], fill| {
             let mut out = Vec::with_capacity(filled);
             out.extend_from_slice(src);

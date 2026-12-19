@@ -179,11 +179,7 @@ impl crate::Engine {
         if self.ple.is_none() || rows.is_empty() {
             return;
         }
-        let (ranks, cap) = (
-            ranks::bucket_ranks(&self.device),
-            ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-        );
-        let filled = ranks::row_bucket_capped(rows.len(), ranks, cap);
+        let filled = self.row_bucket_ctx().prompt(rows.len());
         let ple_ports: Vec<usize> = self.graph.entries[self.full]
             .inputs
             .iter()
@@ -207,10 +203,7 @@ impl crate::Engine {
         if self.ple.is_none() {
             return;
         }
-        let (ranks, cap) = (
-            ranks::bucket_ranks(&self.device),
-            ranks::graph_row_cap(&self.graph, self.slots, self.context, self.ring_chunk),
-        );
+        let buckets = self.row_bucket_ctx();
         let hint_owned = self.device.ranks() > 1
             && self.owned.as_ref().is_some_and(|(og, _)| {
                 !ple_feeds.is_empty() && ple_feeds.iter().all(|&p| ple_is_owned(og, entry, p))
@@ -225,7 +218,7 @@ impl crate::Engine {
         let dev = &self.device;
         if let Some(ple) = &mut self.ple {
             ple.start_hint_inv(
-                |n| ranks::row_bucket_capped(n, ranks, cap),
+                |n| buckets.prompt(n),
                 |rows, nf| {
                     let own = if !hint_owned || own_min == 0 || nf < own_min {
                         None

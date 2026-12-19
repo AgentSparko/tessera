@@ -26,6 +26,7 @@ mod warm;
 
 pub use live::LiveId;
 pub use runtime::Hold;
+pub(crate) use runtime::buckets;
 use tessera_engine_forward::probe::{Lowering, sample_at};
 pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
