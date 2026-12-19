@@ -6,17 +6,53 @@ use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::{Dim, DimName::Rows};
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::cuda::{opt_bf16_x, ref_out};
 use tessera_testkit::{Noise, graphs::linear};
 
 #[test]
 fn packed_rows() {
+    exercise(257, 528, None, "cuda_nvfp4_mm");
+    exercise(267, 576, Some(0.002), "cuda_nvfp4_pack");
+}
+
+#[test]
+fn calibration_requires_opt_in() {
+    let mut pins = Pins::default().pin("w", named("nvfp4").unwrap());
+    let device = Device::default()
+        .favoring("cuda_nvfp4_mm")
+        .with_compute(Compute::Bf16);
+    for (arch, k, scale, enable) in [
+        ("sm_121", 64, 0.1, false),
+        ("sm_121", 64, 0.0, true),
+        ("sm_121", 64, f32::NAN, true),
+        ("sm_121", 48, 0.1, true),
+        ("sm_90", 64, 0.1, true),
+    ] {
+        let g = linear(&[Dim::bounded(Rows, 4)], k, 16);
+        std::sync::Arc::make_mut(&mut pins.input_scales).insert("w".into(), scale);
+        let mut d = device.clone().on(cuda_gb10(arch)).pinned(pins.clone());
+        if enable {
+            d.knobs.parse("nvfp4:a4=1").unwrap();
+        }
+        let plan = lower(&g, 0, &[(Rows, 4)], &d).unwrap();
+        assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_mm");
+    }
+}
+
+fn exercise(n: usize, k: usize, scale: Option<f32>, first: &str) {
     let nv = named("nvfp4").unwrap();
     let device = Device::default().on(cuda_gb10("sm_121"));
-    let live = cuda_settings_strict();
+    let live = cuda_settings_strict().filter(|set| {
+        let p = tessera_run::sizer::platform(set);
+        let cuda = tessera_gpukit::backend::Backend::Cuda;
+        assert!(p.backend == cuda.name() || !tessera_gpukit::testing::gpu_required(cuda));
+        p.backend == cuda.name()
+            && p.bf16_tile().is_some()
+            && (scale.is_none()
+                || matches!(p.arch.as_str(), "sm_120" | "sm_121" | "sm_120a" | "sm_121a"))
+    });
     let mut rng = Noise(349);
-    let (n, k) = (257, 528);
     let w = rand_tensor(&mut rng, vec![n, k], 0.125, nv);
     let reference = linear(&[Dim::bounded(Rows, 129)], k as u64, n as u64);
     for bf in [false, true] {
@@ -25,15 +61,31 @@ fn packed_rows() {
         if bf {
             pins = pins.outputs(BF16_FORM);
         }
-        let d = device.clone().pinned(pins).favoring("cuda_nvfp4_mm");
-        for m in [1, 2, 3, 4, 5, 16, 33, 129] {
+        if let Some(v) = scale {
+            std::sync::Arc::make_mut(&mut pins.input_scales).insert("w".into(), v);
+        }
+        let mut d = device.clone().pinned(pins).favoring("cuda_nvfp4_mm");
+        d.knobs.parse("nvfp4:a4=1").unwrap();
+        let exact = lower(&g, 0, &[(Rows, 16)], &d).unwrap();
+        assert_eq!(exact.steps[0].kernel.name(), "cuda_nvfp4_mm");
+        if scale.is_some() {
+            d = d.with_compute(Compute::Bf16);
+        }
+        for m in [1, 2, 3, 4, 5, 7, 16, 33, 129] {
             let plan = lower(&g, 0, &[(Rows, m as u64)], &d).unwrap();
-            assert_eq!(plan.steps[0].kernel.name(), "cuda_nvfp4_mm");
+            assert_eq!(plan.steps[0].kernel.name(), first);
             if let Some(set) = &live {
-                let vals: Vec<_> = (0..m * k).map(|_| rng.draw()).collect();
+                let mut vals: Vec<_> = (0..m * k).map(|_| rng.draw()).collect();
+                vals[..16].fill(0.0);
                 let xs = [act_in(vec![m, k], &vals, bf)];
-                let rounded = if bf { BF16_FORM.roundtrip(&vals) } else { vals };
-                let f32_input = act_in(vec![m, k], &rounded, false);
+                let mut x = if bf { BF16_FORM.roundtrip(&vals) } else { vals };
+                if let Some(v) = scale {
+                    let blocks = named("nvfp4_g16").unwrap();
+                    x.iter_mut().for_each(|a| *a /= v);
+                    x = blocks.roundtrip(&x);
+                    x.iter_mut().for_each(|a| *a *= v);
+                }
+                let f32_input = act_in(vec![m, k], &x, false);
                 let want = ref_out(&reference, std::slice::from_ref(&w), &[f32_input]);
                 let got = gpu_out(plan, set, &[&w], &xs);
                 assert_close(&want, &got, 0.9999, if bf { 0.025 } else { 1e-4 }, "nvfp4");

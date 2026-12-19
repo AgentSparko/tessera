@@ -34,6 +34,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         sites,
         named,
         spots,
+        input_scales,
         mixed,
     } = pins;
     let Wires {
@@ -41,7 +42,16 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         named: sum_named,
         spots: sum_spots,
     } = sums;
-    let mut out = vec![1];
+    let mut out = if input_scales.is_empty() {
+        vec![1]
+    } else {
+        let mut v = vec![2, input_scales.len() as u32];
+        for (path, scale) in input_scales.iter() {
+            push_str(&mut v, path);
+            v.push(scale.to_bits());
+        }
+        v
+    };
     push_compute(&mut out, *compute);
     push_str(&mut out, kept.name());
     push_str(&mut out, weights.name());

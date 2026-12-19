@@ -66,4 +66,11 @@ fn disk_recipe_isolation() {
     assert!(s5.hits > 0 && s5.saves == 0 && ma_hit == ma_toks);
     let (_, s6) = ssd_run(case, &mixed_b, &store);
     assert!(s6.hits == 0 && s6.saves > 0);
+    let mut calibrated = base;
+    for (scale, hit) in [(0.125, false), (0.25, false), (0.125, true)] {
+        std::sync::Arc::make_mut(&mut calibrated.pins.input_scales).insert("w0".into(), scale);
+        let (_, stats) = ssd_run(case, &calibrated, &store);
+        assert_eq!(stats.hits > 0, hit);
+        assert_eq!(stats.saves == 0, hit);
+    }
 }

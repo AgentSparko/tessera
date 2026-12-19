@@ -15,7 +15,8 @@ use crate::{Error, Size, Unsupported};
 pub(crate) use own::{kept_flags, sliding_ring_window};
 pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::yoco_tail;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use tessera_codegen::kept::Layout;
 use tessera_graph::{
     Composite, DType, DimName, Graph, NodeId, Op, Parts, Placement, Region, Role, Select, Shape,
@@ -86,6 +87,7 @@ pub(crate) fn lookup(sizes: &[(DimName, u64)], name: DimName) -> Option<u64> {
 pub struct Tree<'a> {
     pub g: &'a Graph,
     nodes: Vec<Node>,
+    input_scales: Arc<BTreeMap<String, f32>>,
     /// Per node: product of `node.shape`.
     elements: Vec<usize>,
     /// Per node: how many arguments and outputs name it.
@@ -372,6 +374,7 @@ impl<'a> Tree<'a> {
         let kept_forms = pin::kept_forms(g, base_pins, labels.as_deref(), &mut spotted, &mla_int4);
         let mut tree = Tree {
             g,
+            input_scales: pins.input_scales.clone(),
             nodes: Vec::with_capacity(g.nodes.len()),
             elements: Vec::with_capacity(g.nodes.len()),
             readers: Vec::new(),
@@ -794,6 +797,14 @@ impl<'a> Tree<'a> {
                 _ => return false,
             }
         }
+    }
+    /// Checkpoint calibration of a direct matrix input.
+    pub fn input_scale(&self, t: T) -> Option<f32> {
+        let Term::Leaf(Home::Weight(w)) = self.node(t).term else {
+            return None;
+        };
+        let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
+        self.input_scales.get(&p).copied()
     }
     /// Bytes of every weight the tree reads.
     pub fn weight_bytes(&self, pins: &Pins) -> usize {

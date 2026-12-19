@@ -74,6 +74,21 @@ TESSERA_FN u32 nv4_x2(const u8* x, u64 index, u32 flags) {
     float2 v = *reinterpret_cast<const float2*>(x + index * 4);
     return prim::to_bf16x2(v.x, v.y);
 }
+
+TESSERA_FN void nv4_store(const float acc[][4], u8* y, u64 base, u64 col,
+                          u32 m, u32 n, u32 flags, float head, u32 r, u32 q) {
+#pragma unroll
+    for (u32 j = 0; j < NV4_TILES; j++) {
+#pragma unroll
+        for (u32 t = 0; t < 4; t++) {
+            u64 rr = base + j * 16 + r + (t / 2) * 8, cc = col + q * 2 + t % 2;
+            if (rr >= m || cc >= n) continue;
+            float v = acc[j][t] * head;
+            if (flags & 2u) reinterpret_cast<u16*>(y)[rr * n + cc] = prim::to_bf16(v);
+            else reinterpret_cast<float*>(y)[rr * n + cc] = v;
+        }
+    }
+}
 } // namespace
 
 // Group products fit BF16. Apply the tensor scale after accumulation.
@@ -104,16 +119,100 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
         }
     }
     float head = *reinterpret_cast<const float*>(w);
+    nv4_store(acc, y, base, col, m, n, flags, head, r, q);
+}
+#endif
+
+#if defined(TESSERA_CUDA) && NV4_A4 && defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+namespace {
+struct Nv4Block {
+    u32 p[8];
+    u32 scales;
+};
+
+TESSERA_FN u32 nv4_encode(float x, float y) {
+    u16 pair;
+    asm("{.reg .b8 e; cvt.rn.satfinite.e2m1x2.f32 e,%1,%2; cvt.u16.u8 %0,e;}"
+        : "=h"(pair) : "f"(y), "f"(x));
+    return pair;
+}
+
+TESSERA_FN u32 nv4_scales(u32 mask, u32 s) {
+    s |= __shfl_xor_sync(mask, s, 1, 4) << 8;
+    return s | (__shfl_xor_sync(mask, s, 2, 4) << 16);
+}
+
+// Four lanes unpack nine words.
+TESSERA_FN u32 nv4_weight(const u8* w, u32 q, u32& b0, u32& b1) {
+    const u32* u = reinterpret_cast<const u32*>(w) + q * 2;
+    u32 l = u[0], m = u[1], h = u[2];
+    u32 x = q == 3 ? m : __funnelshift_r(l, m, 8 * (q + 1));
+    u32 y = q == 3 ? h : __funnelshift_r(m, h, 8 * (q + 1));
+    u32 p0 = __shfl_sync(0xffffffff, x, q / 2, 4);
+    u32 p1 = __shfl_sync(0xffffffff, y, q / 2, 4);
+    u32 p2 = __shfl_sync(0xffffffff, x, 2 + q / 2, 4);
+    u32 p3 = __shfl_sync(0xffffffff, y, 2 + q / 2, 4);
+    b0 = (q & 1) ? p1 : p0;
+    b1 = (q & 1) ? p3 : p2;
+    return nv4_scales(0xffffffff, (l >> (8 * q)) & 255);
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_pack(
+    const u8* x, Nv4Block* out, u32 groups, u32 bf, float scale) {
+    u64 i = u64(blockIdx.x) * blockDim.x + threadIdx.x;
+    u32 mask = __ballot_sync(0xffffffff, i < groups);
+    if (i >= groups) return;
+    float v[16], mx = 0;
 #pragma unroll
-    for (u32 j = 0; j < NV4_TILES; j++) {
+    for (u32 t = 0; t < 4; t++) {
+        float4 a = nv4_input(x, 16ull * i + 4 * t, bf);
+        v[4 * t] = a.x; v[4 * t + 1] = a.y; v[4 * t + 2] = a.z; v[4 * t + 3] = a.w;
+    }
 #pragma unroll
-        for (u32 t = 0; t < 4; t++) {
-            u64 rr = base + j * 16 + r + (t / 2) * 8, cc = col + q * 2 + t % 2;
-            if (rr >= m || cc >= n) continue;
-            float v = acc[j][t] * head;
-            if (flags & 2u) reinterpret_cast<u16*>(y)[rr * n + cc] = prim::to_bf16(v);
-            else reinterpret_cast<float*>(y)[rr * n + cc] = v;
+    for (u32 t = 0; t < 16; t++) mx = fmaxf(mx, fabsf(v[t]));
+    u8 s = prim::to_e4m3(fminf(448.0f, (mx / 6.0f) / scale));
+    float den = scale * prim::from_e4m3(s);
+    u32 p[2] = {};
+#pragma unroll
+    for (u32 t = 0; t < 8; t++) {
+        u32 code = s ? nv4_encode(v[2 * t] / den, v[2 * t + 1] / den) : 0;
+        p[t / 4] |= code << (8 * (t % 4));
+    }
+    Nv4Block& r = out[i / 4];
+    r.p[2 * (i % 4)] = p[0];
+    r.p[2 * (i % 4) + 1] = p[1];
+    u32 scales = nv4_scales(mask, s);
+    if (i % 4 == 0) r.scales = scales;
+}
+
+extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_a4(
+    const Nv4Block* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags, float scale) {
+    u32 lane = threadIdx.x % 32u, r = lane / 4, q = lane % 4;
+    u64 col = (u64(blockIdx.x) * NV4_WARPS + threadIdx.x / 32u) * 8;
+    if (col >= n) return;
+    u64 base = u64(blockIdx.y) * 16 * NV4_TILES;
+    u64 src = col + r < n ? col + r : col;
+    const u8* row = w + 4 + src * (k / 16u) * 9;
+    float acc[NV4_TILES][4] = {};
+#pragma unroll 1
+    for (u32 i = 0; i < k / 64; i++) {
+        u32 b0, b1;
+        u32 sb = nv4_weight(row + 36ull * i, q, b0, b1);
+#pragma unroll
+        for (u32 j = 0; j < NV4_TILES; j++) {
+            u64 rr = base + 16 * j + r;
+            const Nv4Block& lo = x[(rr < m ? rr : base) * (k / 64) + i];
+            const Nv4Block& hi = x[(rr + 8 < m ? rr + 8 : base) * (k / 64) + i];
+            u32 sa = (q & 1) ? hi.scales : lo.scales;
+            asm("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};"
+                : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                : "r"(lo.p[q]), "r"(hi.p[q]), "r"(lo.p[4 + q]), "r"(hi.p[4 + q]),
+                  "r"(b0), "r"(b1), "r"(sa), "r"(sb));
         }
     }
+    float head = *reinterpret_cast<const float*>(w) * scale;
+    nv4_store(acc, y, base, col, m, n, flags, head, r, q);
 }
 #endif

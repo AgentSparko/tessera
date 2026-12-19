@@ -47,7 +47,7 @@ const KNOBS: [&str; 4] = [
     r#"[{"kernel":"k","name":"w","least":1,"most":6,"default":2},{"kernel":"k2","name":"b","least":1,"most":2,"default":1},{"kernel":"metal","name":"x","least":1,"most":2,"default":1}]"#,
     r#"[{"kernel":"cuda_picked_bf16","name":"max_rows","least":0,"most":16,"default":8},{"kernel":"cuda_picked_bf16","name":"min_blocks","least":1,"most":4,"default":2}]"#,
     r#"[{"kernel":"k1","name":"w","least":1,"most":1024,"default":1},{"kernel":"k_cold","name":"w","least":1,"most":1024,"default":1},{"kernel":"k4","name":"w","least":1,"most":4,"default":1},{"kernel":"kp","name":"w","least":1,"most":4,"default":1},{"kernel":"arx_sum","name":"single_lane_bytes","least":0,"most":134217728,"default":null},{"kernel":"batch","name":"prefill_rows","least":1,"most":65536,"default":null},{"kernel":"cuda_l2_persist","name":"mib","least":0,"most":64,"default":null},{"kernel":"arx_sum","name":"max_grid","least":1,"most":256,"default":null}]"#,
-    r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
+    r#"[{"kernel":"k_attn","name":"w","least":1,"most":5,"default":1},{"kernel":"k_moe","name":"w","least":1,"most":5,"default":1},{"kernel":"k_proj","name":"w","least":1,"most":5,"default":1},{"kernel":"k_q","name":"fp8_q","least":0,"most":1,"default":0},{"kernel":"k_proj","name":"a4","least":0,"most":1,"default":0},{"kernel":"k_c","name":"m","least":0,"most":1,"default":0,"lossy":true}]"#,
 ];
 impl Mock {
     fn of(mode: u8) -> Rc<Self> {
@@ -432,6 +432,7 @@ fn bundle_and_quarantine() {
     let q = arr(&tb, "quarantined");
     assert!(q.contains(&json!("k_q:fp8_q")) && q.contains(&json!("k_c:m")));
     assert!(!has(&tb, "trials", "knob", "k_q:fp8_q"));
+    assert!(q.contains(&json!("k_proj:a4")) && !has(&tb, "trials", "knob", "k_proj:a4"));
     let al = &[("passes", json!(1)), ("allow_lossy", json!(true))];
     let opt = run_m(4, &["shape"], &[], al).0;
     assert!(has(&opt, "pending", "knob", "k_q:fp8_q") && has(&opt, "pending", "status", "quality"));

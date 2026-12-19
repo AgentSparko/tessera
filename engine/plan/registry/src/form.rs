@@ -83,6 +83,8 @@ pub struct Pins {
     pub named: Vec<(String, &'static dyn Load)>,
     /// Forms for some regions. The last match wins.
     pub spots: Vec<Spot>,
+    /// Checkpoint input scale for each calibrated matrix, by graph path.
+    pub input_scales: Arc<BTreeMap<String, f32>>,
     /// Per-expert widths for mixed trellis weights.
     pub mixed: BTreeMap<String, Vec<u32>>,
 }
@@ -115,6 +117,7 @@ impl Pins {
             sites: BTreeMap::new(),
             named: Vec::new(),
             spots: Vec::new(),
+            input_scales: Arc::default(),
             mixed: BTreeMap::new(),
         }
     }
@@ -266,6 +269,7 @@ impl Pins {
             sites: self.sites.clone(),
             named: self.named.clone(),
             spots: Vec::new(),
+            input_scales: self.input_scales.clone(),
             mixed: self.mixed.clone(),
             ..*self
         };

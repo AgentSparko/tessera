@@ -5,6 +5,7 @@ const MIN_GAIN = 0.005;
 const DEFAULT_GUARD_MAX_DROP = 0.015;
 const MAX_CANDIDATES = 12;
 const LOSSY_KNOBS = new Set([
+  "a4",
   "fp8_q",
   "fp8_mma",
   "fp8_score",

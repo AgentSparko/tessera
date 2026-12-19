@@ -675,11 +675,12 @@ pub(crate) fn attach_mixed(
     claims: &[names::Claim],
 ) -> Pins {
     for (at, c) in claims.iter().enumerate() {
+        let key = || tessera_engine::PathSeg::dotted(&graph.weights[at].path);
+        if let Some(v) = offer.input_scale(&c.name) {
+            std::sync::Arc::make_mut(&mut pins.input_scales).insert(key(), v);
+        }
         if let Some(widths) = offer.mixed_widths(&c.name) {
-            pins.mixed.insert(
-                tessera_engine::PathSeg::dotted(&graph.weights[at].path),
-                widths,
-            );
+            pins.mixed.insert(key(), widths);
         }
     }
     pins

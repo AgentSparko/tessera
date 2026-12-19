@@ -61,6 +61,7 @@ pub(crate) fn merge_recipe(
     }
     let mut recipe: Recipe = serde_json::from_value(fields).map_err(|e| e.to_string())?;
     recipe.settle();
+    recipe.pins.input_scales = now.pins.input_scales.clone();
     recipe.pins.mixed = now.pins.mixed.clone();
     recipe.rules = now.rules.clone();
     recipe.config = now.config.clone();
