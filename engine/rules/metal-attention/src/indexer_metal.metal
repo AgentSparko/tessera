@@ -13,41 +13,87 @@ static inline float idx_load1_plain(device const uchar *base, ulong elem_off, ui
     return float(*(device const half *)(base + (elem_off << 1u)));
 }
 
+struct IdxFlags {
+    uint kept_mode;
+    uint ragged;
+    uint masked;
+    uint q_fmt;
+    uint w_fmt;
+    uint out_fmt;
+};
+
+static inline IdxFlags idx_unpack_flags(uint flags) {
+    return {
+        flags & 3u,
+        (flags >> 2u) & 1u,
+        (flags >> 3u) & 1u,
+        (flags >> 4u) & 3u,
+        (flags >> 6u) & 3u,
+        (flags >> 8u) & 3u,
+    };
+}
+
+struct IdxArgs {
+    device const uchar *q_buf;
+    device const uchar *k_buf;
+    device const uchar *w_buf;
+    device const uint *slots;
+    device const uint *positions;
+    device const uint *page_table;
+    device uchar *out_buf;
+    uint rows;
+    uint out_keys;
+    uint live_keys;
+    uint heads;
+    uint dim;
+    uint tile_keys;
+    uint kept_param;
+    uint page_shift;
+    uint page_mask;
+    uint queries;
+    uint past;
+    uint back;
+    uint ahead;
+    IdxFlags f;
+};
+
 struct IdxWindow {
     uint slot;
     uint from;
     uint to;
 };
 
-static inline IdxWindow idx_row_window(
-    uint row,
-    uint ragged,
-    uint masked,
-    uint out_keys,
-    uint live_keys,
-    uint queries,
-    uint past,
-    uint back,
-    uint ahead,
-    device const uint *slots,
-    device const uint *positions) {
-    IdxWindow w = {0u, 0u, out_keys};
-    if (ragged == 1u) {
-        w.slot = slots[row];
-        w.to = live_keys;
-        if (masked == 1u) {
-            uint pos = positions[row];
+static inline IdxWindow idx_row_window(uint row, thread const IdxArgs &a) {
+    IdxWindow w = {0u, 0u, a.out_keys};
+    if (a.f.ragged == 1u) {
+        w.slot = a.slots[row];
+        w.to = a.live_keys;
+        if (a.f.masked == 1u) {
+            uint pos = a.positions[row];
             if (pos < w.to) w.to = pos + 1u;
         }
     } else {
-        w.slot = row / queries;
-        if (masked == 1u) {
-            uint pos = past + (row % queries);
-            if (pos > back) w.from = pos - back;
-            if (out_keys > pos && out_keys - pos - 1u > ahead) w.to = pos + ahead + 1u;
+        w.slot = row / a.queries;
+        if (a.f.masked == 1u) {
+            uint pos = a.past + (row % a.queries);
+            if (pos > a.back) w.from = pos - a.back;
+            if (a.out_keys > pos && a.out_keys - pos - 1u > a.ahead) w.to = pos + a.ahead + 1u;
         }
     }
     return w;
+}
+
+template <uint K_FMT, typename T, typename T4>
+static inline T4 idx_load_k4(thread const IdxArgs &a, uint slot, uint j, uint q4) {
+    uint krow = (a.f.ragged == 1u)
+        ? kv_kept_row(slot, j, a.f.kept_mode, a.kept_param, a.page_shift, a.page_mask, a.page_table)
+        : (slot * a.out_keys + j);
+    ulong koff = ulong(krow) * a.dim + ulong(q4) * 4ull;
+    if constexpr (sizeof(T) == 2u) {
+        return kv_load4_h4<K_FMT>(a.k_buf, koff);
+    } else {
+        return kv_load4_f32<K_FMT>(a.k_buf, koff);
+    }
 }
 
 template <uint HQ, uint BK, uint STRIDE, typename T>
@@ -61,57 +107,29 @@ struct IdxSmem {
 // Simdgroup-matrix Lightning Indexer scoring kernel.
 template <uint K_FMT, uint HQ, uint BK, uint STRIDE, typename T, typename T4, typename Mat8>
 static inline void idx_mma_body(
-    device const uchar *q_buf,
-    device const uchar *k_buf,
-    device const uchar *w_buf,
-    device const uint *slots,
-    device const uint *positions,
-    device const uint *page_table,
-    device uchar *out_buf,
-    uint rows,
-    uint out_keys,
-    uint live_keys,
-    uint heads,
-    uint dim,
-    uint tile_keys,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    uint queries,
-    uint past,
-    uint back,
-    uint ahead,
-    uint flags,
+    thread const IdxArgs &a,
     uint3 tg,
     uint tid,
     threadgroup IdxSmem<HQ, BK, STRIDE, T> &sm) {
-    uint kept_mode = flags & 3u;
-    uint ragged = (flags >> 2u) & 1u;
-    uint masked = (flags >> 3u) & 1u;
-    uint q_fmt = (flags >> 4u) & 3u;
-    uint w_fmt = (flags >> 6u) & 3u;
-    uint out_fmt = (flags >> 8u) & 3u;
-
     uint row = tg.y;
-    uint j_begin = tg.x * tile_keys;
-    uint j_end = min(j_begin + tile_keys, out_keys);
-    if (row >= rows || j_begin >= j_end) return;
+    uint j_begin = tg.x * a.tile_keys;
+    uint j_end = min(j_begin + a.tile_keys, a.out_keys);
+    if (row >= a.rows || j_begin >= j_end) return;
 
-    IdxWindow win = idx_row_window(
-        row, ragged, masked, out_keys, live_keys, queries, past, back, ahead, slots, positions);
+    IdxWindow win = idx_row_window(row, a);
     uint slot = win.slot;
     uint from = win.from;
     uint to = win.to;
 
-    ulong out_row = ulong(row) * out_keys;
+    ulong out_row = ulong(row) * a.out_keys;
     if (j_begin >= to || j_end <= from) {
         for (uint j = j_begin + tid; j < j_end; j += IDX_THREADS) {
-            kv_store1(out_buf, out_row + j, -INFINITY, out_fmt);
+            kv_store1(a.out_buf, out_row + j, -INFINITY, a.f.out_fmt);
         }
         return;
     }
 
-    bool multi = (heads > HQ);
+    bool multi = (a.heads > HQ);
     if (multi) {
         uint span = j_end - j_begin;
         for (uint idx = tid; idx < span; idx += IDX_THREADS) {
@@ -123,14 +141,14 @@ static inline void idx_mma_body(
     uint lane = tid & 31u;
     uint tile_row = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
     uint tile_col = (((lane >> 2u) & 2u) << 1u) + ((lane & 1u) << 1u);
-    uint q4_dim = dim >> 2u;
+    uint q4_dim = a.dim >> 2u;
     threadgroup T *k_mine = sm.k_s + simd * (BK * STRIDE);
 
-    for (uint hc = 0u; hc < heads; hc += HQ) {
-        uint nh = min(HQ, heads - hc);
+    for (uint hc = 0u; hc < a.heads; hc += HQ) {
+        uint nh = min(HQ, a.heads - hc);
         uint nh_pad = (nh + 7u) & ~7u;
         if (tid < nh) {
-            sm.w_s[tid] = idx_load1_plain(w_buf, ulong(row) * heads + hc + tid, w_fmt);
+            sm.w_s[tid] = idx_load1_plain(a.w_buf, ulong(row) * a.heads + hc + tid, a.f.w_fmt);
         } else if (tid < HQ) {
             sm.w_s[tid] = 0.0f;
         }
@@ -140,8 +158,8 @@ static inline void idx_mma_body(
             uint q4 = idx - h * q4_dim;
             T4 qv = T4(0);
             if (h < nh) {
-                ulong qoff = (ulong(row) * heads + hc + h) * dim + ulong(q4) * 4ull;
-                qv = T4(kv_load4_plain(q_buf, qoff, q_fmt));
+                ulong qoff = (ulong(row) * a.heads + hc + h) * a.dim + ulong(q4) * 4ull;
+                qv = T4(kv_load4_plain(a.q_buf, qoff, a.f.q_fmt));
             }
             *(threadgroup T4 *)(sm.q_s + h * STRIDE + q4 * 4u) = qv;
         }
@@ -150,7 +168,7 @@ static inline void idx_mma_body(
         for (uint j0 = j_begin + simd * BK; j0 < j_end; j0 += IDX_WARPS * BK) {
             if (j0 >= to || j0 + BK <= from) {
                 if (!multi && lane < BK && j0 + lane < j_end) {
-                    kv_store1(out_buf, out_row + j0 + lane, -INFINITY, out_fmt);
+                    kv_store1(a.out_buf, out_row + j0 + lane, -INFINITY, a.f.out_fmt);
                 }
                 continue;
             }
@@ -159,18 +177,9 @@ static inline void idx_mma_body(
                 uint kr = idx / q4_dim;
                 uint q4 = idx - kr * q4_dim;
                 uint j = j0 + kr;
-                T4 kv = T4(0);
-                if (j >= from && j < to && j < j_end) {
-                    uint krow = (ragged == 1u)
-                        ? kv_kept_row(slot, j, kept_mode, kept_param, page_shift, page_mask, page_table)
-                        : (slot * out_keys + j);
-                    ulong koff = ulong(krow) * dim + ulong(q4) * 4ull;
-                    if constexpr (sizeof(T) == 2u) {
-                        kv = kv_load4_h4<K_FMT>(k_buf, koff);
-                    } else {
-                        kv = kv_load4_f32<K_FMT>(k_buf, koff);
-                    }
-                }
+                T4 kv = (j >= from && j < to && j < j_end)
+                    ? idx_load_k4<K_FMT, T, T4>(a, slot, j, q4)
+                    : T4(0);
                 *(threadgroup T4 *)(k_mine + kr * STRIDE + q4 * 4u) = kv;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -182,7 +191,7 @@ static inline void idx_mma_body(
             for (uint h0 = 0u; h0 < nh_pad; h0 += 8u) {
                 simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                 simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                for (uint d = 0u; d < dim; d += 8u) {
+                for (uint d = 0u; d < a.dim; d += 8u) {
                     Mat8 qa, kb0;
                     simdgroup_load(qa, sm.q_s + h0 * STRIDE + d, STRIDE);
                     simdgroup_load(kb0, k_mine + d, STRIDE, ulong2(0, 0), true);
@@ -236,22 +245,22 @@ static inline void idx_mma_body(
                 } else {
                     if (k0 < j_end) {
                         float v = (k0 >= from && k0 < to) ? acc0 : -INFINITY;
-                        kv_store1(out_buf, out_row + k0, v, out_fmt);
+                        kv_store1(a.out_buf, out_row + k0, v, a.f.out_fmt);
                     }
                     if (k1 < j_end) {
                         float v = (k1 >= from && k1 < to) ? acc1 : -INFINITY;
-                        kv_store1(out_buf, out_row + k1, v, out_fmt);
+                        kv_store1(a.out_buf, out_row + k1, v, a.f.out_fmt);
                     }
                     if constexpr (BK == 16u) {
                         uint k2 = j0 + 8u + tile_col;
                         uint k3 = k2 + 1u;
                         if (k2 < j_end) {
                             float v = (k2 >= from && k2 < to) ? acc2 : -INFINITY;
-                            kv_store1(out_buf, out_row + k2, v, out_fmt);
+                            kv_store1(a.out_buf, out_row + k2, v, a.f.out_fmt);
                         }
                         if (k3 < j_end) {
                             float v = (k3 >= from && k3 < to) ? acc3 : -INFINITY;
-                            kv_store1(out_buf, out_row + k3, v, out_fmt);
+                            kv_store1(a.out_buf, out_row + k3, v, a.f.out_fmt);
                         }
                     }
                 }
@@ -267,7 +276,7 @@ static inline void idx_mma_body(
         for (uint idx = tid; idx < span; idx += IDX_THREADS) {
             uint j = j_begin + idx;
             float v = (j >= from && j < to) ? sm.acc_s[idx] : -INFINITY;
-            kv_store1(out_buf, out_row + j, v, out_fmt);
+            kv_store1(a.out_buf, out_row + j, v, a.f.out_fmt);
         }
     }
 }
@@ -300,10 +309,12 @@ static inline void idx_mma_body(
 #define IDX_ENTRY(NAME, SMEM, BODY, FMT, P0, BK, STRIDE, T, T4, MAT)                         \
     kernel void NAME(IDX_ARGS) {                                                             \
         threadgroup SMEM<P0, BK, STRIDE, T> sm;                                              \
-        BODY<FMT, P0, BK, STRIDE, T, T4, MAT>(                                               \
+        IdxArgs a = {                                                                        \
             q_buf, k_buf, w_buf, slots, positions, page_table, out_buf, rows, out_keys,      \
             live_keys, heads, dim, tile_keys, kept_param, page_shift, page_mask, queries,    \
-            past, back, ahead, flags, tg, tid, sm);                                          \
+            past, back, ahead, idx_unpack_flags(flags),                                      \
+        };                                                                                   \
+        BODY<FMT, P0, BK, STRIDE, T, T4, MAT>(a, tg, tid, sm);                               \
     }
 
 IDX_ENTRY(idx_128_f32, IdxSmem, idx_mma_body, KV_F32, 16u, 8u, 136u, float, float4, simdgroup_float8x8)
@@ -409,55 +420,26 @@ static inline void idx_qt_finish_tile(
 // Query-tiled Metal MMA indexer sharing K tiles across rows.
 template <uint K_FMT, uint Q_TILES, uint BK, uint STRIDE, typename T, typename T4, typename Mat8>
 static inline void idx_qt_mma_body(
-    device const uchar *q_buf,
-    device const uchar *k_buf,
-    device const uchar *w_buf,
-    device const uint *slots,
-    device const uint *positions,
-    device const uint *page_table,
-    device uchar *out_buf,
-    uint rows,
-    uint out_keys,
-    uint live_keys,
-    uint heads,
-    uint dim,
-    uint tile_keys,
-    uint kept_param,
-    uint page_shift,
-    uint page_mask,
-    uint queries,
-    uint past,
-    uint back,
-    uint ahead,
-    uint flags,
+    thread const IdxArgs &a,
     uint3 tg,
     uint tid,
     threadgroup IdxQtSmem<Q_TILES, BK, STRIDE, T> &sm) {
     constexpr uint Q_ROWS = IDX_WARPS * Q_TILES * 8u;
-    uint kept_mode = flags & 3u;
-    uint ragged = (flags >> 2u) & 1u;
-    uint masked = (flags >> 3u) & 1u;
-    uint q_fmt = (flags >> 4u) & 3u;
-    uint w_fmt = (flags >> 6u) & 3u;
-    uint out_fmt = (flags >> 8u) & 3u;
-
-    bool pack2 = (heads <= 4u);
+    bool pack2 = (a.heads <= 4u);
     uint h_stride = pack2 ? 4u : 8u;
     uint bq = Q_ROWS / h_stride;
     uint r0 = tg.y * bq;
-    uint j_begin = tg.x * tile_keys;
-    uint j_end = min(j_begin + tile_keys, out_keys);
-    if (r0 >= rows || j_begin >= j_end) return;
-    uint nr = min(bq, rows - r0);
+    uint j_begin = tg.x * a.tile_keys;
+    uint j_end = min(j_begin + a.tile_keys, a.out_keys);
+    if (r0 >= a.rows || j_begin >= j_end) return;
+    uint nr = min(bq, a.rows - r0);
 
     if (tid == 0u) {
-        uint min_from = out_keys;
+        uint min_from = a.out_keys;
         uint max_to = 0u;
         uint ng = 0u;
         for (uint i = 0u; i < nr; i++) {
-            IdxWindow win = idx_row_window(
-                r0 + i, ragged, masked, out_keys, live_keys, queries, past, back, ahead, slots,
-                positions);
+            IdxWindow win = idx_row_window(r0 + i, a);
             uint slot = win.slot;
             uint from = win.from;
             uint to = win.to;
@@ -493,7 +475,7 @@ static inline void idx_qt_mma_body(
         for (uint idx = tid; idx < tot; idx += IDX_THREADS) {
             uint qi = idx / span;
             uint j = j_begin + (idx - qi * span);
-            kv_store1(out_buf, ulong(r0 + qi) * out_keys + j, -INFINITY, out_fmt);
+            kv_store1(a.out_buf, ulong(r0 + qi) * a.out_keys + j, -INFINITY, a.f.out_fmt);
         }
         return;
     }
@@ -501,11 +483,11 @@ static inline void idx_qt_mma_body(
     if (tid < Q_ROWS) {
         uint qi = tid / h_stride;
         uint hi = tid - qi * h_stride;
-        sm.w_s[tid] = (qi < nr && hi < heads)
-            ? idx_load1_plain(w_buf, ulong(r0 + qi) * heads + hi, w_fmt)
+        sm.w_s[tid] = (qi < nr && hi < a.heads)
+            ? idx_load1_plain(a.w_buf, ulong(r0 + qi) * a.heads + hi, a.f.w_fmt)
             : 0.0f;
     }
-    uint q4_dim = dim >> 2u;
+    uint q4_dim = a.dim >> 2u;
     uint tot_q = Q_ROWS * q4_dim;
     for (uint idx = tid; idx < tot_q; idx += IDX_THREADS) {
         uint qr = idx / q4_dim;
@@ -513,9 +495,9 @@ static inline void idx_qt_mma_body(
         uint qi = qr / h_stride;
         uint hi = qr - qi * h_stride;
         T4 qv = T4(0);
-        if (qi < nr && hi < heads) {
-            ulong qoff = (ulong(r0 + qi) * heads + hi) * dim + ulong(q4) * 4ull;
-            qv = T4(kv_load4_plain(q_buf, qoff, q_fmt));
+        if (qi < nr && hi < a.heads) {
+            ulong qoff = (ulong(r0 + qi) * a.heads + hi) * a.dim + ulong(q4) * 4ull;
+            qv = T4(kv_load4_plain(a.q_buf, qoff, a.f.q_fmt));
         }
         *(threadgroup T4 *)(sm.q_s + qr * STRIDE + q4 * 4u) = qv;
     }
@@ -545,10 +527,10 @@ static inline void idx_qt_mma_body(
                         uint qi = warp_q0 + q;
                         if (((g_mask >> qi) & 1u) != 0u && lane < span) {
                             kv_store1(
-                                out_buf,
-                                ulong(r0 + qi) * out_keys + j0 + lane,
+                                a.out_buf,
+                                ulong(r0 + qi) * a.out_keys + j0 + lane,
                                 -INFINITY,
-                                out_fmt);
+                                a.f.out_fmt);
                         }
                     }
                 }
@@ -560,18 +542,9 @@ static inline void idx_qt_mma_body(
                 uint kr = idx / q4_dim;
                 uint q4 = idx - kr * q4_dim;
                 uint j = j0 + kr;
-                T4 kv = T4(0);
-                if (j >= g_from && j < g_to && j < j_lim) {
-                    uint krow = (ragged == 1u)
-                        ? kv_kept_row(cur_slot, j, kept_mode, kept_param, page_shift, page_mask, page_table)
-                        : (cur_slot * out_keys + j);
-                    ulong koff = ulong(krow) * dim + ulong(q4) * 4ull;
-                    if constexpr (sizeof(T) == 2u) {
-                        kv = kv_load4_h4<K_FMT>(k_buf, koff);
-                    } else {
-                        kv = kv_load4_f32<K_FMT>(k_buf, koff);
-                    }
-                }
+                T4 kv = (j >= g_from && j < g_to && j < j_lim)
+                    ? idx_load_k4<K_FMT, T, T4>(a, cur_slot, j, q4)
+                    : T4(0);
                 *(threadgroup T4 *)(sm.k_s + kr * STRIDE + q4 * 4u) = kv;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -585,7 +558,7 @@ static inline void idx_qt_mma_body(
                     simdgroup_float8x8 s01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     simdgroup_float8x8 s10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
                     simdgroup_float8x8 s11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-                    for (uint d = 0u; d < dim; d += 8u) {
+                    for (uint d = 0u; d < a.dim; d += 8u) {
                         Mat8 kb0, kb1, qa0;
                         simdgroup_load(kb0, sm.k_s + k_off * STRIDE + d, STRIDE, ulong2(0, 0), true);
                         simdgroup_load(kb1, sm.k_s + (k_off + 8u) * STRIDE + d, STRIDE, ulong2(0, 0), true);
@@ -600,14 +573,14 @@ static inline void idx_qt_mma_body(
                         }
                     }
                     idx_qt_finish_tile(
-                        s00, s01, sm.w_s[q_base0 + tile_row], heads, pack2,
+                        s00, s01, sm.w_s[q_base0 + tile_row], a.heads, pack2,
                         q_base0 / h_stride, g_mask, sm.h.q_from, sm.h.q_to,
-                        r0, out_keys, jk, j_lim, tile_row, tile_col, out_fmt, out_buf);
+                        r0, a.out_keys, jk, j_lim, tile_row, tile_col, a.f.out_fmt, a.out_buf);
                     if constexpr (Q_TILES == 2u) {
                         idx_qt_finish_tile(
-                            s10, s11, sm.w_s[q_base0 + 8u + tile_row], heads, pack2,
+                            s10, s11, sm.w_s[q_base0 + 8u + tile_row], a.heads, pack2,
                             (q_base0 + 8u) / h_stride, g_mask, sm.h.q_from, sm.h.q_to,
-                            r0, out_keys, jk, j_lim, tile_row, tile_col, out_fmt, out_buf);
+                            r0, a.out_keys, jk, j_lim, tile_row, tile_col, a.f.out_fmt, a.out_buf);
                     }
                 }
             }
