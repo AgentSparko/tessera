@@ -20,6 +20,8 @@ const TC_THREADS: usize = 128;
 const MM_TC_THREADS: usize = 256;
 const MAX_HC: usize = 8;
 const TC_MIN_M: usize = 17;
+/// Max rows using BF16 activations in HyperConn mix.
+const A16_MAX_M: usize = 32;
 
 pub(crate) const MAX_M: usize = (u32::MAX as usize) - 128;
 pub(crate) const MAX_N: usize = (u32::MAX as usize) - 128;
@@ -68,6 +70,7 @@ tessera_kernel_registry::knob_table! {
     mm_tc_min_ctas = 32, chip "sm_121";
     mm_128_min_ctas = 0, knob 0..=512;
     mm_128_min_ctas = 48, chip "sm_121";
+    a16_max_m = A16_MAX_M, knob 0..=32;
 }
 
 fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
@@ -94,6 +97,8 @@ enum ExecMode {
     Hc4M32Tc,
     Hc4M64Tc,
     Hc4Tc,
+    /// `Hc4Tc` with BF16 activations: the weights widen exactly.
+    Hc4Bf16,
     Hc4128Tc,
     Mm128Tc,
 }
@@ -118,6 +123,8 @@ impl ExecMode {
                 || out_cols.div_ceil(16) < d.mm_m16_min_ctas())
         {
             Self::M8
+        } else if allow_tc && hc_mix && hc == 4 && m <= d.a16_max_m() {
+            Self::Hc4Bf16
         } else if allow_tc && hc_mix && hc == 4 && m >= d.m128_min_rows() {
             Self::Hc4128Tc
         } else if allow_tc && hc_mix && hc == 4 && m <= d.hc4_n16_max_m() {
@@ -156,7 +163,7 @@ impl ExecMode {
 
     fn threads(self, hc_mix: bool) -> usize {
         match self {
-            Self::Hc4Tc | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
+            Self::Hc4Tc | Self::Hc4Bf16 | Self::Hc4128Tc | Self::Mm128Tc => MM_TC_THREADS,
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc | Self::Hc4M16Tc | Self::Hc4M32Tc | Self::Hc4M64Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
@@ -173,6 +180,7 @@ impl ExecMode {
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
             (Self::Hc4M32Tc, _) => [17_024, 18_208][usize::from(bw)],
             (Self::Hc4M64Tc, _) => [21_632, 26_656][usize::from(bw)],
+            (Self::Hc4Bf16, _) => 38_208,
             (Self::Hc4Tc, _) | (Self::Tc, false) => [38_144, 37_632][usize::from(bw)],
             (Self::Hc4128Tc | Self::Mm128Tc, _) => [47_360, 46_336][usize::from(bw)],
             (Self::Tc, true) => 44_928,
@@ -189,6 +197,7 @@ impl ExecMode {
             (Self::Hc4M32Tc, _) => "mk_hc4_m32_tc",
             (Self::Hc4M64Tc, _) => "mk_hc4_m64_tc",
             (Self::Hc4Tc, _) => "mk_hc4_tc",
+            (Self::Hc4Bf16, _) => "mk_hc4_bf16_tc",
             (Self::Hc4128Tc, _) => "mk_hc4_128_tc",
             (Self::Tc, true) => "mk_hc_tc",
             (Self::M1, false) => "mk_mm_m1",
@@ -210,6 +219,7 @@ impl ExecMode {
             Self::Hc4M16Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), TC_THREADS),
             Self::Hc4M32Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(32)), TC_THREADS),
             Self::Hc4M64Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(64)), TC_THREADS),
+            Self::Hc4Bf16 => Shape::grid((out_cols.div_ceil(32), m.div_ceil(32)), MM_TC_THREADS),
             Self::Hc4Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(64)), MM_TC_THREADS),
             Self::Hc4128Tc => Shape::grid((out_cols.div_ceil(32), m.div_ceil(128)), MM_TC_THREADS),
             Self::Mm128Tc => Shape::grid((out_cols.div_ceil(128), m.div_ceil(128)), MM_TC_THREADS),
@@ -325,14 +335,14 @@ fn shared_load(
     else {
         return None;
     };
-    let tc_ops = |flops: usize, w: usize| {
+    let tc_ops = |flops: usize, w: usize, force_bf16: bool| {
         let mut o = Ops {
             loads: 1.0,
             width: 16.0,
             fresh: 1.0,
             ..Ops::default()
         };
-        if blackwell {
+        if blackwell && !force_bf16 {
             o.fp8_flops = (flops / threads) as f64;
         } else {
             (o.bf16_flops, o.e4m3) = ((flops / threads) as f64, (w / threads) as f64);
@@ -341,45 +351,36 @@ fn shared_load(
     };
     let (trips, trip) = match mode {
         ExecMode::Hc4128Tc | ExecMode::Mm128Tc => {
-            let mut o = tc_ops(2 * 128 * 128 * 64, 128 * 64);
+            let mut o = tc_ops(2 * 128 * 128 * 64, 128 * 64, false);
             let fl = if blackwell { 72.0 } else { 328.0 };
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 48.0, 7.0, 13.0, 128.0);
             ((k / 32) as f64 * 0.5, o)
         }
+        ExecMode::Hc4Bf16 => (k.div_ceil(64) as f64, tc_ops(2 * 32 * 128 * 64, 0, true)),
         ExecMode::Hc4M16Tc | ExecMode::Hc4M32Tc | ExecMode::Hc4M64Tc => {
             let (bm, held) = match mode {
                 ExecMode::Hc4M16Tc => (16, 72.0),
                 ExecMode::Hc4M32Tc => (32, 96.0),
                 _ => (64, 126.0),
             };
-            let mut o = tc_ops(2 * bm * 64 * 64, 64 * 64);
+            let mut o = tc_ops(2 * bm * 64 * 64, 64 * 64, false);
             let fl = (if blackwell { 36.0 } else { 164.0 }) * (bm as f64 / 64.0);
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 24.0, 4.0, 7.0, held);
             ((k / 32) as f64 * 0.5, o)
         }
         ExecMode::Hc4Tc | ExecMode::Tc if !hc_mix || mode == ExecMode::Hc4Tc => {
-            let mut o = tc_ops(2 * 64 * 128 * 64, 128 * 64);
+            let mut o = tc_ops(2 * 64 * 128 * 64, 128 * 64, false);
             let fl = if blackwell { 36.0 } else { 164.0 };
             (o.float, o.int, o.loads, o.shared, o.held) = (fl, 24.0, 4.0, 7.0, 126.0);
             ((k / 32) as f64 * 0.5, o)
         }
         ExecMode::Tc => (
             (hc * k.div_ceil(128)) as f64,
-            tc_ops(2 * 64 * 64 * 128, 64 * 128),
+            tc_ops(2 * 64 * 64 * 128, 64 * 128, false),
         ),
         ExecMode::M16 => {
-            let mut o = Ops {
-                bf16_flops: (2 * 16 * 16 * 128 / threads) as f64,
-                e4m3: (16 * 128 / threads) as f64,
-                float: 32.0,
-                int: 24.0,
-                loads: 4.0,
-                width: 16.0,
-                fresh: 1.0,
-                shared: 6.0,
-                held: 72.0,
-                ..Ops::default()
-            };
+            let mut o = tc_ops(2 * 16 * 16 * 128, 16 * 128, false);
+            (o.float, o.int, o.loads, o.shared, o.held) = (32.0, 24.0, 4.0, 6.0, 72.0);
             if hc_mix {
                 o.float += 8.0;
             }

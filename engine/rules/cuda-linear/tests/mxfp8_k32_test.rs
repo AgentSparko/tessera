@@ -2,8 +2,7 @@
 
 mod common;
 
-use common::with_knobs;
-use common::{assert_close, cuda_asked, gpu_out, rand_tensor};
+use common::{act_in, assert_close, cuda_asked, gpu_out, rand_tensor, with_knobs};
 use tessera_cuda_linear as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
@@ -12,7 +11,7 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Settings, explain, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text, names,
+    cuda::cuda_runner, cuda::ref_out, cuda::step_entry, cuda::step_text,
 };
 use tessera_run::open;
 use tessera_testkit::{Noise, max_abs_diff};
@@ -31,24 +30,34 @@ fn row_dims(batch: Option<u64>, tail: &[DimExpr]) -> Vec<DimExpr> {
     d
 }
 
-fn f32_port(d: Vec<DimExpr>) -> Port {
+fn port(d: Vec<DimExpr>, dtype: DType) -> Port {
     Port {
         role: Role::Logits,
-        ty: TensorType::new(d, DType::F32),
+        ty: TensorType::new(d, dtype),
     }
 }
+fn f32_port(d: Vec<DimExpr>) -> Port {
+    port(d, DType::F32)
+}
 
-fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
+fn hc_up_graph_batch(
+    hc: u64,
+    h: u64,
+    k: u64,
+    expose_mix_w: bool,
+    batch: Option<u64>,
+    dtype: DType,
+) -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 2048)]);
     let up = Linear::of(m.weight(
         &[PathSeg::Field("up".into())],
-        TensorType::new(vec![(hc * h).into(), k.into()], DType::F32),
+        TensorType::new(vec![(hc * h).into(), k.into()], dtype),
     ));
     let [down, hn] = m.entry(
         EntryKind::Forward,
         [
-            f32_port(row_dims(batch, &[k.into()])),
-            f32_port(row_dims(batch, &[(hc * h).into()])),
+            port(row_dims(batch, &[k.into()]), dtype),
+            port(row_dims(batch, &[(hc * h).into()]), dtype),
         ],
     );
     let mut exposed = None;
@@ -74,6 +83,10 @@ fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) 
     let ports = [("down", &down), ("up", up.stored()), ("x", &hn)];
     let [out] = m.tapped("hc_up_mix", &ports, ["mix"], body);
     m.finish([(Role::Logits, &out)])
+}
+
+fn hc_up_graph(hc: u64, h: u64, k: u64, expose_mix_w: bool, batch: Option<u64>) -> Graph {
+    hc_up_graph_batch(hc, h, k, expose_mix_w, batch, DType::F32)
 }
 
 fn mm_graph(n: u64, k: u64, batch: Option<u64>) -> Graph {
@@ -242,44 +255,36 @@ fn mxfp8_k32_guards() {
 
 #[test]
 fn mxfp8_k32_edges() {
-    let Some(ref settings) = cuda_live() else {
-        return;
-    };
-    let mx8 = named("mxfp8").expect("mxfp8 form");
-    let g = mm_graph(32, 96, None);
+    let Some(ref s) = cuda_live() else { return };
+    let (mx8, g) = (named("mxfp8").expect("mxfp8 form"), mm_graph(32, 96, None));
     let pins = Pins::all(F32_FORM).pin("w", mx8);
-    for &(m, compute) in &[
+    for (m, compute) in [
         (1usize, Compute::Exact),
         (32, Compute::Bf16),
         (129, Compute::Bf16),
     ] {
-        let dev = Device::guess(settings)
+        let dev = Device::guess(s)
             .pinned(pins.clone())
             .with_compute(compute)
             .favoring("cuda_mm_mxfp8_k32");
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower edge");
         assert_eq!(plan.steps[0].rule, "cuda_mm_mxfp8_k32");
-        // Large finite values must not overflow or produce NaN.
         let x_big = Tensor::f32(vec![m, 96], vec![131072.0f32; m * 96]);
         let w_unit = Tensor::f32(vec![32, 96], mx8.roundtrip(&vec![0.5f32; 32 * 96]));
-        let mut runner = open(plan, settings).expect("open edge");
+        let mut runner = open(plan, s).expect("open edge");
         runner.load(0, w_unit.view()).expect("load w");
-        let out_big = runner.run(&[x_big.view()]).expect("run big").remove(0);
+        let out_big = runner.run(&[x_big.view()]).unwrap().remove(0);
         let vals = out_big.floats().unwrap();
-        assert!(vals.iter().all(|v| v.is_finite()), "m={m} non-finite");
         let want = 96.0 * 131072.0 * 0.5;
-        let rel = (vals[0] - want).abs() / want;
-        assert!(rel < 0.05, "m={m} got={} want={want}", vals[0]);
-        // Row 0 NaN must not poison row 1.
+        assert!(vals.iter().all(|v| v.is_finite()) && (vals[0] - want).abs() / want < 0.05);
         let mut x_nan_v = vec![1.0f32; m * 96];
         x_nan_v[7] = f32::NAN;
-        let x_nan = Tensor::f32(vec![m, 96], x_nan_v);
-        let out_nan = runner.run(&[x_nan.view()]).expect("run nan").remove(0);
+        let out_nan = runner
+            .run(&[Tensor::f32(vec![m, 96], x_nan_v).view()])
+            .unwrap()
+            .remove(0);
         let nv = out_nan.floats().unwrap();
-        assert!(nv[0].is_nan(), "m={m} expected NaN in row 0, got {}", nv[0]);
-        if m > 1 {
-            assert!(nv[32].is_finite(), "m={m} row 1 poisoned by row 0 NaN");
-        }
+        assert!(nv[0].is_nan() && (m == 1 || nv[32].is_finite()));
     }
 }
 
@@ -325,49 +330,145 @@ fn hc_up_mxfp8_parity() {
     let rule = ("up", "cuda_hc_up_mix_mxfp8");
     check_k32(&s, &paired, rule, (3, 256, &[320, 256]), c, [0.05, 0.02]);
     check_hc4_tc_rounding(&s);
+    check_hc_bf16_rows(&s);
 }
 
-fn check_hc4_tc_rounding(settings: &Settings) {
+fn run_hc_case(
+    s: &Settings,
+    (h, k, m, bf16): (usize, usize, usize, bool),
+    (w, x, hn): (&[f32], &[f32], &[f32]),
+    want: &str,
+) -> Vec<f32> {
     let mx8 = named("mxfp8").expect("mxfp8 form");
-    let (hc, h, k) = (4u64, 64u64, 32u64);
-    let g = hc_up_graph(hc, h, k, false, None);
-    let pins = Pins::all(BF16_FORM).pin("up", mx8);
-    let dev = Device::guess(settings)
-        .pinned(pins)
+    let (act, dt) = (
+        [F32_FORM, BF16_FORM][bf16 as usize],
+        [DType::F32, DType::Bf16][bf16 as usize],
+    );
+    let g = hc_up_graph_batch(4, h as u64, k as u64, false, None, dt);
+    let dev = Device::guess(s)
+        .pinned(Pins::all(act).pin("up", mx8))
         .with_compute(Compute::Bf16);
-    // Exact MXFP8 inputs isolate BF16 rounding flags.
-    let down_row: Vec<f32> = (0..k as usize)
+    let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower hc");
+    let st = &plan.steps[0];
+    assert_eq!(st.rule, "cuda_hc_up_mix_mxfp8");
+    if !want.is_empty() {
+        assert_eq!(step_entry(st), want, "m={m}");
+        let fl = st.kernel.launches(st)[0]
+            .args
+            .last()
+            .and_then(|a| a.u32())
+            .unwrap();
+        assert_eq!((fl & 1) != 0, bf16, "FLAG_X_BF16");
+    }
+    let mut r = open(plan, s).expect("open hc");
+    r.load(0, Tensor::f32(vec![4 * h, k], mx8.roundtrip(w)).view())
+        .unwrap();
+    let (a, b) = (
+        act_in(vec![m, k], x, bf16),
+        act_in(vec![m, 4 * h], hn, bf16),
+    );
+    r.run(&[a.view(), b.view()]).unwrap()[0]
+        .view()
+        .to_f32()
+        .unwrap()
+}
+
+/// Checks BF16 activations stay unrounded up to 32 rows.
+fn check_hc_bf16_rows(s: &Settings) {
+    let (h, k) = (64usize, 2048usize);
+    let wave =
+        |n, f: f32, a: f32| -> Vec<f32> { (0..n).map(|i| a * (i as f32 * f).sin()).collect() };
+    let (w, down, hn) = (
+        wave(4 * h * k, 0.37, 0.05),
+        wave(k, 1.13, 1.0),
+        wave(4 * h, 0.71, 1.0),
+    );
+    let m33 = if Device::guess(s).name.contains("GB10") {
+        "mk_hc4_tc"
+    } else {
+        "mk_hc4_m64_tc"
+    };
+    let run = |m, b, e| run_hc_case(s, (h, k, m, b), (&w, &down.repeat(m), &hn.repeat(m)), e);
+    for bf16 in [true, false] {
+        let one = run(1, bf16, "mk_hc_m1");
+        assert!(one.iter().all(|v| v.is_finite()));
+        for m in [5usize, 8, 16, 32] {
+            let got = run(m, bf16, "mk_hc4_bf16_tc");
+            let off = got
+                .chunks(h)
+                .map(|r| max_abs_diff(r, &one))
+                .fold(0.0f32, f32::max);
+            assert!(
+                got.iter().all(|v| v.is_finite()) && off <= 1e-5,
+                "bf16={bf16} m={m} off={off:e}"
+            );
+        }
+        let _ = run(33, bf16, m33);
+    }
+    let sig = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let (mut w_max, mut x_max) = (vec![0.0; 64 * 32], vec![0.0; 5 * 32]);
+    (0..64).for_each(|r| w_max[r * 32] = 0.25 * 2.0f32.powi(-126));
+    x_max[0] = f32::MAX;
+    let mut w_can = vec![0.0; 64 * 64];
+    for r in 0..64 {
+        w_can[r * 64..r * 64 + 32].fill(1.0);
+        w_can[r * 64 + 32..r * 64 + 64].fill(-1.0);
+    }
+    let (k_uf, mut w_uf, mut x_uf) = (32768usize, vec![0.0; 64 * 32768], vec![0.0; 5 * 32768]);
+    for b in 0..k_uf / 32 {
+        x_uf[b * 32] = 1.5 * 2.0f32.powi(-126);
+        for r in 0..64 {
+            w_uf[r * k_uf + b * 32] = 2.0f32.powi(111);
+            w_uf[r * k_uf + b * 32 + 1] = 240.0 * 2.0f32.powi(120);
+        }
+    }
+    let dot_uf = (k_uf / 32) as f32 * 1.5 * 2.0f32.powi(-15);
+    let ones = vec![1.0f32; 5 * 64];
+    for (k, bf16, x, w, want, tol, tag) in [
+        (32, false, x_max, w_max, sig(1.0), 1e-2, "f32_max"),
+        (
+            64,
+            false,
+            vec![2.0f32.powi(120); 5 * 64],
+            w_can,
+            0.5,
+            1e-4,
+            "cancel",
+        ),
+        (k_uf, true, x_uf, w_uf, sig(dot_uf), 1e-3, "underflow"),
+    ] {
+        let out = run_hc_case(s, (16, k, 5, bf16), (&w, &x, &ones), "mk_hc4_bf16_tc");
+        assert!(
+            out.iter().all(|v| v.is_finite()) && (out[0] - want).abs() < tol,
+            "{tag}: {}",
+            out[0]
+        );
+    }
+}
+
+fn check_hc4_tc_rounding(s: &Settings) {
+    let (h, k) = (64usize, 32usize);
+    let down: Vec<f32> = (0..k)
         .map(|i| [1.0, -0.5, 0.0078125, 0.25][i % 4])
         .collect();
-    let up_raw: Vec<f32> = (0..(hc * h * k) as usize)
+    let up: Vec<f32> = (0..4 * h * k)
         .map(|i| [1.0, -0.5, 0.25, 0.5, -1.0][(i * 7 + 3) % 5])
         .collect();
-    let hn_row: Vec<f32> = (0..(hc * h) as usize)
-        .map(|i| 8.0 + ((i % 7) as f32) * 1.25)
-        .collect();
-    let up_t = Tensor::f32(vec![(hc * h) as usize, k as usize], up_raw);
-    let run_rows = |m: usize| -> Vec<f32> {
-        let down = down_row.repeat(m);
-        let hn = hn_row.repeat(m);
-        let down_t = Tensor::f32(vec![m, k as usize], BF16_FORM.roundtrip(&down));
-        let hn_t = Tensor::f32(vec![m, (hc * h) as usize], BF16_FORM.roundtrip(&hn));
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower hc4 round");
-        assert_eq!(plan.steps[0].rule, "cuda_hc_up_mix_mxfp8");
-        let mut runner = open(plan, settings).expect("open hc4 round");
-        runner.load(0, up_t.view()).expect("load up");
-        let out = runner.run(&[down_t.view(), hn_t.view()]).unwrap().remove(0);
-        out.floats().unwrap().to_vec()
+    let hn: Vec<f32> = (0..4 * h).map(|i| 8.0 + ((i % 7) as f32) * 1.25).collect();
+    let run = |m| {
+        run_hc_case(
+            s,
+            (h, k, m, true),
+            (&up, &down.repeat(m), &hn.repeat(m)),
+            "",
+        )
     };
-    let ref_m1 = run_rows(1);
+    let ref_m1 = run(1);
     for m in [7usize, 16, 17, 32, 48, 64, 65] {
-        let got = run_rows(m);
+        let got = run(m);
         for row in 0..m {
-            let slice = &got[row * h as usize..(row + 1) * h as usize];
-            let diff = max_abs_diff(&ref_m1, slice);
-            assert!(
-                diff <= 1e-4,
-                "hc4 rounding drift m={m} row={row}: max_abs={diff:e}"
-            );
+            let diff = max_abs_diff(&ref_m1, &got[row * h..(row + 1) * h]);
+            assert!(diff <= 1e-4, "hc4 rounding drift m={m} row={row}: {diff:e}");
         }
     }
 }
@@ -394,18 +495,14 @@ fn mm_mxfp8_k32_parity() {
             (256, 256, 320, Compute::Bf16, true),
             (19, 16, 32, Compute::Exact, false),
         ];
-        for (m, n, k, compute, bf16) in cases {
-            let (rule, c) = (
-                ("w", "cuda_mm_mxfp8_k32"),
-                (compute, bf16, 200 + m as u64 + k),
-            );
-            let dims = (m, n as usize, &[k as usize][..]);
+        for (m, n, k, comp, bf16) in cases {
+            let (g, d) = (mm_graph(n, k, None), (m, n as usize, &[k as usize][..]));
             check_k32(
                 &settings,
-                &mm_graph(n, k, None),
-                rule,
-                dims,
-                c,
+                &g,
+                ("w", "cuda_mm_mxfp8_k32"),
+                d,
+                (comp, bf16, 200 + m as u64 + k),
                 [0.25, 0.05],
             );
         }
@@ -444,9 +541,18 @@ fn mxfp8_k32_knobs_scope() {
     }
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
+        ["mk_hc4_bf16_tc", "mk_hc4_bf16_tc", "mk_hc4_tc"]
+    );
+    let dev_no_a16 = with_knobs(base.clone(), "mxfp8_k32", &["a16_max_m=0"]);
+    assert_eq!(
+        [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_a16))),
         ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_tc"]
     );
-    let dev_no_n16 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=0"]);
+    let dev_no_n16 = with_knobs(
+        base.clone(),
+        "mxfp8_k32",
+        &["a16_max_m=0", "hc4_n16_max_m=0"],
+    );
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
         ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
@@ -495,68 +601,4 @@ fn mxfp8_k32_knobs_scope() {
             [e128, e64]
         );
     }
-}
-
-#[test]
-#[ignore]
-fn bench_qwen38_mxfp8_k32() {
-    let Some(s) = cuda_live() else { return };
-    let mx8 = named("mxfp8").expect("mxfp8 form");
-    let mut rng = Noise(42);
-    let run_one = |g: &Graph, pins: Pins, w: &Tensor, m: usize, ins: &[Tensor]| {
-        let dev = Device::guess(&s).pinned(pins).with_compute(Compute::Bf16);
-        let plan = lower(g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let names = names(&plan);
-        let n = plan.steps.len();
-        let mut r = open(plan, &s).unwrap();
-        r.load(0, w.view()).unwrap();
-        let views: Vec<_> = ins.iter().map(Tensor::view).collect();
-        r.run(&views).unwrap();
-        let iters = if m >= 1024 { 50 } else { 300 };
-        let us: f64 = (0..n).map(|s| r.repeat(s, iters).unwrap() * 1e6).sum();
-        (us, names)
-    };
-    let rand_bf = |rng: &mut Noise, r: usize, c: usize, s: f32| {
-        let v: Vec<f32> = (0..r * c).map(|_| rng.draw() * s).collect();
-        Tensor::f32(vec![r, c], BF16_FORM.roundtrip(&v))
-    };
-    let mut bench = |tag: &str, g: &Graph, key: &str, rows: usize, k: usize, ms: &[usize], hc| {
-        let raw: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.25).collect();
-        let w_mx = Tensor::f32(vec![rows, k], mx8.roundtrip(&raw));
-        let w_bf = Tensor::f32(vec![rows, k], BF16_FORM.roundtrip(&raw));
-        for &m in ms {
-            let mut ins = vec![rand_bf(&mut rng, m, k, 0.5)];
-            if hc {
-                ins.push(rand_bf(&mut rng, m, rows, 0.5));
-            }
-            let (us_mx, nm_mx) = run_one(g, Pins::all(BF16_FORM).pin(key, mx8), &w_mx, m, &ins);
-            let (us_bf, nm_bf) = run_one(g, Pins::all(BF16_FORM), &w_bf, m, &ins);
-            println!(
-                "{tag} M={m:4}: MXFP8={us_mx:7.2} us {nm_mx:?} | BF16={us_bf:7.2} us {nm_bf:?} | {:.2}x",
-                us_bf / us_mx
-            );
-        }
-    };
-    let (g1, g2) = (
-        hc_up_graph(4, 2560, 320, false, None),
-        mm_graph(2560, 320, None),
-    );
-    bench(
-        "hc_up",
-        &g1,
-        "up",
-        10240,
-        320,
-        &[1, 3, 4, 8, 16, 1024],
-        true,
-    );
-    bench(
-        "shared_down",
-        &g2,
-        "w",
-        2560,
-        320,
-        &[1, 3, 4, 8, 16, 1280, 2048],
-        false,
-    );
 }
