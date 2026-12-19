@@ -101,4 +101,5 @@ static inline void tmm_body(
     }
 
 TMM_KERNEL(tmm_bf16_64x128, 64u, 128u)
+TMM_KERNEL(tmm_bf16_64x64, 64u, 64u)
 TMM_KERNEL(tmm_bf16_32x64, 32u, 64u)

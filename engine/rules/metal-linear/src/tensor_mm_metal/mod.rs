@@ -11,10 +11,12 @@ use tessera_lower::{
 };
 
 const BLOCK_64X128: (usize, usize, usize) = (64, 128, 64);
+const BLOCK_64X64: (usize, usize, usize) = (64, 64, 64);
 const BLOCK_32X64: (usize, usize, usize) = (32, 64, 64);
 const THREADS: usize = 128;
-const CAST_THREADS: usize = 256;
-const CAST_ITERS: usize = 16;
+const CAST_THREADS: usize = 128;
+const CAST_MIN_ITERS: usize = 4;
+const CAST_MAX_GROUPS: usize = 256;
 const BAND: usize = 8;
 const MIN_ROWS: usize = 64;
 const MIN_N: usize = 16;
@@ -29,6 +31,7 @@ const SOURCE: &str = concat!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Tile {
     T32x64,
+    T64x64,
     T64x128,
 }
 
@@ -36,9 +39,14 @@ impl Tile {
     fn pick(m: usize, n: usize) -> Self {
         if m >= BLOCK_64X128.0
             && n >= BLOCK_64X128.1
-            && m.div_ceil(BLOCK_64X128.0) * n.div_ceil(BLOCK_64X128.1) >= 64
+            && m.div_ceil(BLOCK_64X128.0) * n.div_ceil(BLOCK_64X128.1) >= 384
         {
             Self::T64x128
+        } else if m >= BLOCK_64X64.0
+            && n >= BLOCK_64X64.1
+            && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
+        {
+            Self::T64x64
         } else {
             Self::T32x64
         }
@@ -47,6 +55,7 @@ impl Tile {
     fn block(self) -> (usize, usize, usize) {
         match self {
             Self::T32x64 => BLOCK_32X64,
+            Self::T64x64 => BLOCK_64X64,
             Self::T64x128 => BLOCK_64X128,
         }
     }
@@ -90,6 +99,7 @@ struct TensorMmMetal {
     source = Source::metal(SOURCE, "tmm_cast_bf16"),
     launches = cast_launches,
     load = cast_load,
+    shared,
 )]
 struct TmmCastBf16 {
     m: usize,
@@ -97,16 +107,20 @@ struct TmmCastBf16 {
 }
 
 fn cast_groups(c: &TmmCastBf16) -> usize {
-    (c.m * c.k).div_ceil(4).div_ceil(CAST_THREADS * CAST_ITERS)
+    (c.m * c.k)
+        .div_ceil(4)
+        .div_ceil(CAST_THREADS * CAST_MIN_ITERS)
+        .clamp(1, CAST_MAX_GROUPS)
 }
 
 fn cast_load(c: &TmmCastBf16, _: usize) -> Option<Load> {
     let total = c.m * c.k;
     let groups = cast_groups(c);
+    let trips = total.div_ceil(4).div_ceil(groups * CAST_THREADS) as f64;
     let mut load = Load {
         threads: groups * CAST_THREADS,
         group: CAST_THREADS,
-        trips: CAST_ITERS as f64,
+        trips,
         reads: vec![(4 * total) as f64],
         written: (2 * total) as f64,
         flight: 512.0,
@@ -174,6 +188,7 @@ pub(crate) fn draft_raw(
 fn source(k: &TensorMmMetal) -> Source {
     let entry = match k.tile {
         Tile::T64x128 => "tmm_bf16_64x128",
+        Tile::T64x64 => "tmm_bf16_64x64",
         Tile::T32x64 => "tmm_bf16_32x64",
     };
     Source::metal(SOURCE, entry)

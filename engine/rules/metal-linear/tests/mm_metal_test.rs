@@ -189,10 +189,10 @@ fn mm_metal_matches() {
             );
         }
         for (fname, m, n, k, want_tmm) in [
-            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x128"),
-            ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x128"),
-            ("fp8", 2048, 512, 1024, "tmm_bf16_64x128"),
-            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x128"),
+            ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x64"),
+            ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("fp8", 2048, 512, 1024, "tmm_bf16_64x64"),
+            ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x64"),
             ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
         ] {
             let g = vocab(m as u64, k as u64, n as u64, 0);
@@ -386,5 +386,74 @@ fn small_tile_select() {
         if m == 64 {
             assert!(p.steps.iter().any(|s| s.rule == "tensor_mm_metal"));
         }
+    }
+}
+
+#[test]
+fn tmm_shared_cast_tiles() {
+    let mut tx_p = m5_max();
+    tx_p.limits.msl_bfloat = true;
+    let dev = Device::guess(&host())
+        .on(tx_p)
+        .pinned(pins("bf16"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    // Sibling BF16 projections sharing `x` reuse one `tmm_cast_bf16` step.
+    let model = Model::new(vec![
+        Dim::bounded(Rows, 2048),
+        Dim::fixed(Hidden, 3072),
+        Dim::fixed(Vocab, 1536),
+    ]);
+    let port = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    };
+    let x = model.entry(EntryKind::Step, [port])[0].clone();
+    let w0 = Linear::declare(
+        &model,
+        &mut vec![PathSeg::Field("w0".into())],
+        &[Hidden.into(), Vocab.into()],
+    );
+    let w1 = Linear::declare(
+        &model,
+        &mut vec![PathSeg::Field("w1".into())],
+        &[Hidden.into(), Vocab.into()],
+    );
+    let out = x.matmul(&w0).add(&x.matmul(&w1));
+    let g = model.finish([(Role::Logits, &out)]);
+    let plan = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
+    let casts: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|s| s.kernel.source().entry() == "tmm_cast_bf16")
+        .collect();
+    assert_eq!(casts.len(), 1);
+    assert_eq!(casts[0].kernel.load(0).unwrap().threads, 256 * 128);
+    let tmms: Vec<_> = plan
+        .steps
+        .iter()
+        .filter(|s| s.rule == "tensor_mm_metal" && s.kernel.source().entry() != "tmm_cast_bf16")
+        .collect();
+    assert_eq!(tmms.len(), 2);
+    assert!(tmms.iter().all(|s| s.reads[0] == casts[0].write));
+    assert!(
+        tmms.iter()
+            .all(|s| s.kernel.source().entry() == "tmm_bf16_64x64")
+    );
+    // Tile selection covers 64x128, 64x64, and 32x64 tiers.
+    for (m, n, k, favor, want) in [
+        (2048u64, 1536u64, 64u64, false, "tmm_bf16_64x128"),
+        (1024, 1024, 256, false, "tmm_bf16_64x64"),
+        (2048, 768, 256, true, "tmm_bf16_64x64"),
+        (512, 1536, 256, true, "tmm_bf16_64x64"),
+        (512, 256, 256, true, "tmm_bf16_32x64"),
+    ] {
+        let g = vocab(m, k, n, 0);
+        let d = if favor {
+            dev.clone().favoring("tensor_mm_metal")
+        } else {
+            dev.clone()
+        };
+        let p = lower(&g, 0, &[(Rows, m)], &d).unwrap();
+        assert_eq!(p.steps[1].kernel.source().entry(), want, "{m}x{n}");
     }
 }

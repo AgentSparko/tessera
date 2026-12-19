@@ -11,6 +11,21 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
+    "tol": {"abs": 0.03, "peak": 0.03}
+  },
+  {
+    "name": "tmm_post0_2048x1536x64",
+    "graph": {"dense": {"k": 64, "n": 1536, "post": 0, "max_rows": 4096}},
+    "sizes": {"Rows": 2048},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17s", "name": "Apple M5 Max", "units": 40, "bandwidth": 614000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "bf16", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "bf16",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
     "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
@@ -27,7 +42,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -76,7 +91,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -92,7 +107,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -124,7 +139,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -140,7 +155,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -205,7 +220,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
@@ -221,7 +236,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x128"}}]},
+    "want": {"all": [{"pick": {"kernel": "tmm_cast_bf16", "entry": "tmm_cast_bf16"}}, {"pick": {"kernel": "tensor_mm_metal_bf16", "entry": "tmm_bf16_64x64"}}]},
     "tol": {"abs": 0.03, "peak": 0.03}
   },
   {
