@@ -2,23 +2,36 @@
 
 mod tensor;
 
-use tensor::{MoeTxShape, tensor_way};
+use tensor::{MoeTxShape, mxfp4_pf_way, tensor_way};
 use tessera_graph::Order;
 use tessera_lower::Backend;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::sites::{Matmul, Picked};
-use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+use tessera_lower::{
+    Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, load_key, plan_target,
+};
 
-const THREADS: usize = 128;
+pub(crate) const THREADS: usize = 128;
 const COLS_PER_TG: usize = 16;
 const BLOCK: usize = 32;
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = concat!(
+pub(crate) const SOURCE: &str = concat!(
     include_str!("../rocmfpx.metal"),
+    include_str!("../mxfp4.metal"),
     include_str!("moe_metal.metal")
 );
 /// Low default guess so Metal prefers coalesced MoE matmul.
 const GUESS: f64 = 1.0e-12;
+
+tessera_lower::knob_table! {
+    kernel "moe_metal" as MoeTune;
+    pf_min_rows = 16, knob 8..=4096;
+    pf_min_rpe_x10 = 10, knob 1..=1000;
+    bm8_max_rpe = 6, knob 1..=64;
+    bm16_max_rpe = 14, knob 1..=128;
+    bm32_max_rpe = 28, knob 1..=256;
+    force_bm, knob 8..=64, unset;
+}
 
 const ENTRIES: &[(&str, &str, bool)] = &[
     ("f32", "pm_f32", false),
@@ -26,6 +39,7 @@ const ENTRIES: &[(&str, &str, bool)] = &[
     ("f16", "pm_f16", false),
     ("fp8", "pm_fp8", false),
     ("mxfp8", "pm_mxfp8", true),
+    ("mxfp4", "pm_mxfp4", true),
     ("q8_0", "pm_q8_0", true),
     ("int4_g32", "pm_int4_g32", true),
     ("q4_0", "pm_q4_0", true),
@@ -54,6 +68,7 @@ fn lookup(form: &str) -> Option<(&'static str, bool)> {
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = moe_launches,
     load = moe_load,
+    load_key = load_key((self.shape, self.form.name(), self.entry)),
 )]
 struct MetalMoe {
     shape: MoeTxShape,
@@ -98,7 +113,11 @@ fn moe_launches(k: &MetalMoe, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let site: Matmul = tree.site(at)?;
+    if tree.node(at).form.name() != "f32" {
+        return None;
+    }
+    let (mat, post, cap) = crate::post::match_relu2(tree, at).unwrap_or((at, 0, 0.0));
+    let site: Matmul = tree.site(mat)?;
     let Picked {
         count,
         stride,
@@ -110,7 +129,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.m == 0 || site.n == 0 || site.k == 0 {
         return None;
     }
-    if tree.node(site.x).form.name() != "f32" || tree.node(at).form.name() != "f32" {
+    if tree.node(site.x).form.name() != "f32" || tree.node(mat).form.name() != "f32" {
         return None;
     }
     let (entry, block) = lookup(site.form.name())?;
@@ -126,6 +145,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         offset,
         repeat,
         first: first.unwrap_or(0),
+        post,
+        cap_bits: cap.to_bits(),
     };
     let kernel = MetalMoe {
         shape,
@@ -133,9 +154,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         entry,
     };
     let reads = site.reads();
+    let tune = MoeTune::at(&tree.knobs, plan_target(tree, site.m / repeat.max(1)));
     let mut drafts = vec![Draft::new(kernel, reads.clone(), site.m * site.n).choice(0)];
-    if site.form.name() == BF16_FORM.name() && tree.compute_at(at) == Compute::Bf16 {
-        drafts.extend(tensor_way(shape, &reads));
+    let compute = tree.compute_at(mat);
+    if site.form.name() == "mxfp4" {
+        drafts.extend(mxfp4_pf_way(shape, site.form, &reads, tune, 1));
+        if compute == Compute::Bf16 {
+            drafts.extend(tensor_way(shape, site.form, &reads, tune, 2));
+        }
+    } else if site.form.name() == BF16_FORM.name() && compute == Compute::Bf16 {
+        drafts.extend(tensor_way(shape, site.form, &reads, tune, 1));
     }
     Some(drafts)
 }

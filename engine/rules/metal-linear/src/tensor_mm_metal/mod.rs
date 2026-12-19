@@ -138,9 +138,16 @@ fn strides_fit(tile: Tile, m: usize, n: usize, k: usize) -> bool {
 }
 
 /// Plain Metal 4 BF16 matmul reading raw BF16 draft bytes.
-pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Option<Draft> {
+pub(crate) fn draft_raw(
+    m: usize,
+    n: usize,
+    k: usize,
+    x: Read,
+    w: Read,
+    post: Post,
+) -> Option<Draft> {
     let tile = Tile::pick(m, n);
-    if !strides_fit(tile, m, n, k) {
+    if !strides_fit(tile, m, n, k) || post.has_other() {
         return None;
     }
     let product = Product {
@@ -157,7 +164,7 @@ pub(crate) fn draft_raw(m: usize, n: usize, k: usize, x: Read, w: Read) -> Optio
     };
     let kernel = TensorMmMetal {
         product,
-        post: Post::NONE,
+        post,
         tile,
         raw_bf16: true,
     };

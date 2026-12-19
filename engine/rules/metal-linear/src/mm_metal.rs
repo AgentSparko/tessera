@@ -12,6 +12,7 @@ const SOURCE: &str = concat!(
     include_str!("dense.metal"),
     "\n",
     include_str!("rocmfpx.metal"),
+    include_str!("mxfp4.metal"),
     include_str!("mm_metal.metal")
 );
 const TX_SOURCE: &str = concat!(
@@ -19,6 +20,7 @@ const TX_SOURCE: &str = concat!(
     include_str!("dense.metal"),
     "\n",
     include_str!("rocmfpx.metal"),
+    include_str!("mxfp4.metal"),
     include_str!("mm_metal.metal")
 );
 /// Low default guess so Metal prefers native prefill matmul.
@@ -29,6 +31,8 @@ const EPI_GELU: u32 = 4;
 const EPI_GELU_TANH: u32 = 8;
 const EPI_SILU: u32 = 16;
 const EPI_BIAS_BF16: u32 = 32;
+const EPI_RELU2: u32 = 64;
+const EPI_CLAMPED_RELU2: u32 = 128;
 const EPI_O_F16: u32 = 256;
 
 /// `(form, bk, min_m, e16_if_block, e32, e64)`.
@@ -52,6 +56,7 @@ const ENTRIES: &[Entry] = mm_entries![
     ("bf16", 16, 32, None),
     ("fp8", 32, 32, None),
     ("mxfp8", 32, 9, Some("mm16_mxfp8")),
+    ("mxfp4", 32, 9, Some("mm16_mxfp4")),
     ("q8_0", 32, 9, Some("mm16_q8_0")),
     ("int4_g32", 32, 9, Some("mm16_int4_g32")),
     ("q4_0", 32, 9, Some("mm16_q4_0")),
@@ -70,6 +75,7 @@ fn tx_entry(form: &str, tier: usize) -> Option<&'static str> {
         "f16",
         "fp8",
         "mxfp8",
+        "mxfp4",
         "q8_0",
         "int4_g32",
         "q4_0",
@@ -137,8 +143,8 @@ fn io_code(name: &str) -> Option<u8> {
     launches = mm_launches,
     load = mm_load,
     load_key = tessera_lower::load_key((
-        self.m, self.n, self.k, self.epi, self.splits, self.x_fmt, self.y_fmt, self.h16,
-        self.form.name(), self.entry,
+        self.m, self.n, self.k, self.epi, self.cap_bits, self.splits, self.x_fmt, self.y_fmt,
+        self.h16, self.form.name(), self.entry,
     )),
 )]
 struct MetalMm {
@@ -149,6 +155,7 @@ struct MetalMm {
     bn: usize,
     bk: usize,
     epi: u32,
+    cap_bits: u32,
     splits: usize,
     tensor: bool,
     x_fmt: u8,
@@ -178,10 +185,17 @@ fn mm_threads(k: &MetalMm) -> usize {
     if k.bm > 32 { 256 } else { 128 }
 }
 
+fn fp8_lut_bytes(form: &str) -> usize {
+    if matches!(form, "mxfp8" | "fp8") {
+        1024
+    } else {
+        0
+    }
+}
+
 fn mm_smem(k: &MetalMm) -> usize {
     if k.tensor {
-        let lut = 1024 * usize::from(matches!(k.form.name(), "mxfp8" | "fp8"));
-        k.bn * (k.bk + 8) * 2 + lut
+        k.bn * (k.bk + 8) * 2 + fp8_lut_bytes(k.form.name())
     } else if k.h16 {
         (k.bm + k.bn) * 40 * 2
     } else {
@@ -222,7 +236,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
         flight: if k.tensor { 512.0 } else { 64.0 },
         ..Load::default()
     };
-    if matches!(k.form.name(), "mxfp8" | "fp8") {
+    if matches!(k.form.name(), "mxfp8" | "fp8" | "mxfp4") {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
             // Mixed F32×BF16 matmul2d runs below native BF16×BF16 tensor rate.
@@ -243,13 +257,14 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
         (k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn), k.splits),
         mm_threads(k),
     );
+    let cap = f32::from_bits(k.cap_bits);
     let mut args = vec![step.read(0), step.read(1), step.out()];
     args.extend([k.m, k.n, k.k].map(Arg::count));
     if k.tensor {
-        args.push(Arg::count(k.splits));
+        args.extend([Arg::count(k.splits), Arg::value(&k.epi), Arg::value(&cap)]);
     } else {
         let other = 2 * usize::from((k.epi & (EPI_BIAS | EPI_ADD)) != 0);
-        args.extend([Arg::value(&k.epi), step.read(other)]);
+        args.extend([Arg::value(&k.epi), step.read(other), Arg::value(&cap)]);
     }
     vec![Launch { args, shape }]
 }
@@ -261,7 +276,11 @@ const DEQ_ITERS: usize = 8;
 #[launch(
     name = "mm_metal_dequant", sizes = [self.n, self.k], work = self.n * self.k,
     guess = GUESS, accepts = form.name() == self.form.name(), emits = form.name() == "f32",
-    needs = Needs { msl_bfloat: true, tensor_ops: true, ..Needs::metal(DEQ_THREADS, 1024) },
+    needs = Needs {
+        msl_bfloat: true,
+        tensor_ops: true,
+        ..Needs::metal(DEQ_THREADS, fp8_lut_bytes(self.form.name()))
+    },
     order = Order::PerConfig, source = tessera_lower::Source::metal(TX_SOURCE, self.entry),
     launches = deq_launches, load = deq_load,
 )]
@@ -294,7 +313,12 @@ fn deq_load(k: &MetalMmDequant, _: usize) -> Option<Load> {
 
 fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     let (items, across) = deq_grid(k);
-    let count = items / if k.form.name() == "mxfp8" { 8 } else { 1 };
+    let count = items
+        / if matches!(k.form.name(), "mxfp8" | "mxfp4") {
+            8
+        } else {
+            1
+        };
     vec![Launch {
         args: vec![step.read(0), step.out(), Arg::count(count)],
         shape: Shape::grid((across, 1), DEQ_THREADS),
@@ -355,10 +379,12 @@ fn tx_kernel(site: &sites::Matmul, base: MetalMm, cfg: MmKnobs<'_>) -> Option<Me
     {
         return None;
     }
+    let splits = tx_splits(site, bm, bn, base.bk, threads, cfg);
     Some(MetalMm {
         bm,
         bn,
-        splits: tx_splits(site, bm, bn, base.bk, threads, cfg),
+        epi: if splits > 1 { 0 } else { base.epi },
+        splits,
         tensor: true,
         h16: false,
         entry,
@@ -366,7 +392,14 @@ fn tx_kernel(site: &sites::Matmul, base: MetalMm, cfg: MmKnobs<'_>) -> Option<Me
     })
 }
 
-fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Option<Vec<Draft>> {
+fn base_site(
+    tree: &Tree,
+    at: T,
+    epi: u32,
+    cap: f32,
+    other: Option<T>,
+    y_fmt: u8,
+) -> Option<Vec<Draft>> {
     let site: sites::Matmul = tree.site(at)?;
     let x_fmt = io_code(tree.node(site.x).form.name())?;
     let mid_fmt = io_code(tree.node(at).form.name())?;
@@ -423,6 +456,7 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
         bn,
         bk,
         epi,
+        cap_bits: cap.to_bits(),
         splits: 1,
         tensor: false,
         x_fmt,
@@ -440,14 +474,21 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
     let mut choice = 0usize;
     let deq_entry = match fname {
         "mxfp8" => Some("mm_dequant_mxfp8_bf16"),
+        "mxfp4" => Some("mm_dequant_mxfp4_bf16"),
         "fp8" => Some("mm_dequant_fp8_bf16"),
         _ => None,
     };
-    if epi == 0 && !f16_io && !bf16_io && compute == Compute::Bf16 && aligned {
+    let tx_epi = epi == 0 || epi == EPI_RELU2 || epi == EPI_CLAMPED_RELU2;
+    let raw_post = match epi {
+        EPI_RELU2 => crate::post::Post::relu2(0.0),
+        EPI_CLAMPED_RELU2 => crate::post::Post::relu2(cap),
+        _ => crate::post::Post::NONE,
+    };
+    if tx_epi && !f16_io && !bf16_io && compute == Compute::Bf16 && aligned {
         if let Some(entry) = deq_entry
             && u32::try_from(n.saturating_mul(k) / 4).is_ok()
             && let Some(tmm) =
-                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Draft(0), Read::Draft(1))
+                crate::tensor_mm_metal::draft_raw(m, n, k, Read::Draft(0), Read::Draft(1), raw_post)
         {
             let deq = MetalMmDequant { n, k, form, entry };
             drafts
@@ -464,8 +505,14 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
             let splits = tx_k.splits;
             drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
             if splits > 1 {
+                let post = match epi {
+                    EPI_RELU2 => 1,
+                    EPI_CLAMPED_RELU2 => 2,
+                    _ => 0,
+                };
                 drafts.push(
-                    crate::block_metal::reduce_draft(m, n, splits, Read::Draft(0)).choice(choice),
+                    crate::block_metal::reduce_post_draft(m, n, splits, Read::Draft(0), post, cap)
+                        .choice(choice),
                 );
             }
             choice += 1;
@@ -475,7 +522,7 @@ fn base_site(tree: &Tree, at: T, epi: u32, other: Option<T>, y_fmt: u8) -> Optio
     Some(drafts)
 }
 
-fn match_add(tree: &Tree, add: T, act: u32, y_fmt: u8) -> Option<Vec<Draft>> {
+fn match_add(tree: &Tree, add: T, act: u32, cap: f32, y_fmt: u8) -> Option<Vec<Draft>> {
     let node = tree.node(add);
     if node.term != Term::Stage(Stage::Add) || io_code(node.form.name()).is_none() {
         return None;
@@ -497,7 +544,7 @@ fn match_add(tree: &Tree, add: T, act: u32, y_fmt: u8) -> Option<Vec<Draft>> {
             ("f16", false, true) => EPI_BIAS | EPI_O_F16,
             _ => continue,
         };
-        if let Some(d) = base_site(tree, mm, act | bits, Some(other), y_fmt) {
+        if let Some(d) = base_site(tree, mm, act | bits, cap, Some(other), y_fmt) {
             return Some(d);
         }
     }
@@ -507,11 +554,20 @@ fn match_add(tree: &Tree, add: T, act: u32, y_fmt: u8) -> Option<Vec<Draft>> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let y_fmt = io_code(node.form.name())?;
-    if let Some(d) = base_site(tree, at, 0, None, y_fmt) {
+    if let Some(d) = base_site(tree, at, 0, 0.0, None, y_fmt) {
         return Some(d);
     }
+    if let Some((inner, post, cap)) = crate::post::match_relu2(tree, at) {
+        let act = if post == 2 {
+            EPI_CLAMPED_RELU2
+        } else {
+            EPI_RELU2
+        };
+        return match_add(tree, inner, act, cap, y_fmt)
+            .or_else(|| base_site(tree, inner, act, cap, None, y_fmt));
+    }
     let act = match node.term {
-        Term::Stage(Stage::Add) => return match_add(tree, at, 0, y_fmt),
+        Term::Stage(Stage::Add) => return match_add(tree, at, 0, 0.0, y_fmt),
         Term::Stage(Stage::Act(Act::Gelu)) => EPI_GELU,
         Term::Stage(Stage::Act(Act::GeluTanh)) => EPI_GELU_TANH,
         Term::Stage(Stage::Act(Act::Silu)) => EPI_SILU,
@@ -519,7 +575,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let inner = *node.args.first()?;
     (!tree.root(inner)).then(|| {
-        match_add(tree, inner, act, y_fmt).or_else(|| base_site(tree, inner, act, None, y_fmt))
+        match_add(tree, inner, act, 0.0, y_fmt)
+            .or_else(|| base_site(tree, inner, act, 0.0, None, y_fmt))
     })?
 }
 

@@ -19,6 +19,7 @@ const SPLIT_K_MAX: usize = 8;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
     include_str!("../rocmfpx.metal"),
+    include_str!("../mxfp4.metal"),
     include_str!("block_metal.metal")
 );
 const GUESS: f64 = 1.0e-13;
@@ -43,6 +44,7 @@ macro_rules! bm_entries {
 
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("mxfp8", bm_entries!("bm_mxfp8"), None),
+    ("mxfp4", bm_entries!("bm_mxfp4"), None),
     ("q8_0", bm_entries!("bm_q8_0"), None),
     (
         "int4_g32",
@@ -173,15 +175,39 @@ struct BlockMetal {
     source = tessera_lower::Source::metal(SOURCE, "bm_reduce"),
     launches = reduce_launches,
     load = reduce_load,
+    load_key = tessera_lower::load_key((self.m, self.n, self.splits, self.post, self.cap_bits)),
 )]
 struct BlockMetalReduce {
     m: usize,
     n: usize,
     splits: usize,
+    post: u32,
+    cap_bits: u32,
 }
 
 pub(crate) fn reduce_draft(m: usize, n: usize, splits: usize, read: Read) -> Draft {
-    Draft::new(BlockMetalReduce { m, n, splits }, [read], m * n)
+    reduce_post_draft(m, n, splits, read, 0, 0.0)
+}
+
+pub(crate) fn reduce_post_draft(
+    m: usize,
+    n: usize,
+    splits: usize,
+    read: Read,
+    post: u32,
+    cap: f32,
+) -> Draft {
+    Draft::new(
+        BlockMetalReduce {
+            m,
+            n,
+            splits,
+            post,
+            cap_bits: cap.to_bits(),
+        },
+        [read],
+        m * n,
+    )
 }
 
 fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
@@ -199,8 +225,10 @@ fn reduce_load(r: &BlockMetalReduce, _: usize) -> Option<Load> {
 
 fn reduce_launches(r: &BlockMetalReduce, step: &Step) -> Vec<Launch> {
     let total = r.m * r.n;
+    let cap = f32::from_bits(r.cap_bits);
     let mut args = vec![step.read(0), step.out()];
     args.extend([total, r.splits].map(Arg::count));
+    args.extend([Arg::value(&r.post), Arg::value(&cap)]);
     let shape = Shape::grid((total.div_ceil(4).div_ceil(THREADS), 1), THREADS);
     vec![Launch { args, shape }]
 }
@@ -231,7 +259,7 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     };
     // Thirty-two lanes read contiguous 256-element stretches.
     l.trip.fresh = 1.0;
-    if b.m > 8 && b.form.name() == "mxfp8" {
+    if b.m > 8 && matches!(b.form.name(), "mxfp8" | "mxfp4") {
         let blks = 256 / block_elems(b.form.name());
         l.reads[1] *= b.n.div_ceil(b.cols) as f64;
         l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;

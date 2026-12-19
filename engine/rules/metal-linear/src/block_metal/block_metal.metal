@@ -13,6 +13,7 @@ enum BmKind : uint {
     BM_ROCMFP4 = 4u,
     BM_ROCMFP4_FAST = 5u,
     BM_ROCMFP2 = 6u,
+    BM_MXFP4 = 7u,
 };
 
 // Packed uint2 E4M3 to half4 decode.
@@ -74,6 +75,8 @@ static inline void bm_decode8(
         rf4_decode8<half4, KIND == BM_ROCMFP4>(b, lane_sub, scale, wa, wb);
     } else if constexpr (KIND == BM_ROCMFP2) {
         rf2_decode8<half4>(b, lane_sub, scale, wa, wb);
+    } else if constexpr (KIND == BM_MXFP4) {
+        mx4_decode8<half4>(b, lane_sub, scale, wa, wb);
     } else {
         // Low nibbles hold elements 0..15, high hold 16..31.
         scale = float(*(device const half *)b);
@@ -106,7 +109,7 @@ template <uint KIND>
 static inline constexpr uint bm_block_bytes() {
     if constexpr (KIND == BM_MXFP8) return 33u;
     else if constexpr (KIND == BM_Q8_0) return 34u;
-    else if constexpr (KIND == BM_ROCMFP4_FAST) return 17u;
+    else if constexpr (KIND == BM_ROCMFP4_FAST || KIND == BM_MXFP4) return 17u;
     else if constexpr (KIND == BM_ROCMFP2) return 10u;
     else return 18u;
 }
@@ -562,6 +565,8 @@ kernel void bm_reduce(
     device float *out [[buffer(1)]],
     constant uint &total [[buffer(2)]],
     constant uint &splits [[buffer(3)]],
+    constant uint &post [[buffer(4)]],
+    constant float &cap [[buffer(5)]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     uint idx = (tg_x * BM_THREADS + tid) * 4u;
@@ -570,6 +575,11 @@ kernel void bm_reduce(
         for (uint s = 1u; s < splits; s++) {
             sum += float4(*(device const packed_float4 *)(partials + ulong(s) * ulong(total) + ulong(idx)));
         }
+        if (post != 0u) {
+            sum = float4(
+                mx4_post(sum.x, post, cap), mx4_post(sum.y, post, cap),
+                mx4_post(sum.z, post, cap), mx4_post(sum.w, post, cap));
+        }
         *(device packed_float4 *)(out + idx) = packed_float4(sum);
     } else {
         for (uint j = 0u; j < 4u && idx + j < total; j++) {
@@ -577,7 +587,7 @@ kernel void bm_reduce(
             for (uint s = 1u; s < splits; s++) {
                 sum += partials[ulong(s) * ulong(total) + ulong(idx + j)];
             }
-            out[idx + j] = sum;
+            out[idx + j] = mx4_post(sum, post, cap);
         }
     }
 }
@@ -619,6 +629,7 @@ BM_FORM(bm_q4_0, BM_Q4_0, 8u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp4, BM_ROCMFP4, 4u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp4_fast, BM_ROCMFP4_FAST, 4u, BM_DEF, BM_DEF_MMA)
 BM_FORM(bm_rocmfp2, BM_ROCMFP2, 4u, BM_DEF, BM_DEF_MMA)
+BM_FORM(bm_mxfp4, BM_MXFP4, 4u, BM_DEF, BM_DEF_MMA)
 
 #define BM_DEF_G128(NAME, MT) \
 kernel void NAME(BM_ARGS) { threadgroup half lut[256]; bm_g128_dec_body<MT>(x, w, out, m, n, k, tg, tid, lut); }

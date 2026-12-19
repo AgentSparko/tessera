@@ -81,6 +81,7 @@ fn check_runs(split: bool, runs: &[Run]) {
 
 const G32: &[&str] = &[
     "mxfp8",
+    "mxfp4",
     "q8_0",
     "int4_g32",
     "q4_0",

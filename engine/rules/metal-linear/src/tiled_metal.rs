@@ -101,6 +101,11 @@ pub(crate) fn tiled_post(product: &Product) -> Option<Post> {
     Post::from_product(product, false).filter(|p| p.code <= Post::TANH_MUL)
 }
 
+/// Tiled post-ops including ReLU^2 and clamped ReLU^2.
+fn dense_post(product: &Product) -> Option<Post> {
+    Post::from_product(product, false).filter(|p| p.code <= Post::TANH_MUL || p.code >= Post::RELU2)
+}
+
 /// `x[m, k]` times bf16 `w[n, k]^T`, optional post-op.
 #[derive(Clone, Debug, Kernel)]
 #[launch(
@@ -658,7 +663,7 @@ fn push_cat_drafts(
     tile: TileKind,
     drafts: &mut Vec<Draft>,
 ) {
-    if post.has_other() || product.n <= BLOCK_32X32.1 {
+    if post.has_other() || post.code == Post::CLAMPED_RELU2 || product.n <= BLOCK_32X32.1 {
         return;
     }
     let Read::Node(x_node) = reads[0] else {
@@ -871,7 +876,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
-    let post = tiled_post(&product)?;
+    let post = dense_post(&product)?;
     let tile = TileKind::pick(product.m, product.n, tune);
     let outputs = product.outputs();
     let mut drafts = vec![

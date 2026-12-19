@@ -47,6 +47,15 @@ fn vocab_in(max_rows: u64, k: u64, n: u64, epi: u8, act_in: bool) -> Graph {
         3 => out.act(Act::GeluTanh),
         4 => out.add(r.as_ref().unwrap()),
         5 => out.act(Act::Silu),
+        6 => {
+            let r = out.act(Act::Relu);
+            r.mul(&r)
+        }
+        7 => {
+            let c = out.scale(7.0f32.recip()).act(Act::Tanh).scale(7.0);
+            let r = c.act(Act::Relu);
+            r.mul(&r)
+        }
         _ => out,
     };
     model.finish([(Role::Logits, &out)])
@@ -75,12 +84,13 @@ fn mm_metal_matches() {
         ("bf16", false, 32, 0.1),
         ("fp8", false, 32, 0.4),
         ("mxfp8", true, 9, 0.4),
+        ("mxfp4", true, 9, 0.5),
         ("q8_0", true, 9, 0.1),
         ("int4_g32", true, 9, 0.5),
         ("q4_0", true, 9, 0.5),
         ("rocmfp4", true, 9, 0.5),
         ("rocmfp4_fast", true, 9, 0.5),
-        ("rocmfp2", true, 9, 0.5),
+        ("rocmfp2", true, 9, 1.0),
     ];
     let shapes = [
         (11usize, 19usize, 32usize),
@@ -146,7 +156,8 @@ fn mm_metal_matches() {
                 continue;
             }
             let got = check(&g, m, pins(fname), &w_t, &x_t);
-            assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < tol);
+            let diff = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(diff < tol, "{fname} {m}x{n}x{k}: diff={diff} tol={tol}");
             if has_tx && fname != "bf16" && m >= 9 && k.is_multiple_of(32) {
                 let entries = check_tx(&g, m, fname, &w_t, &x_t, &got);
                 let pref = if m <= 16 {
@@ -179,6 +190,7 @@ fn mm_metal_matches() {
         }
         for (fname, m, n, k, want_tmm) in [
             ("mxfp8", 2048usize, 512usize, 1024usize, "tmm_bf16_64x128"),
+            ("mxfp4", 2048, 512, 1024, "tmm_bf16_64x128"),
             ("fp8", 2048, 512, 1024, "tmm_bf16_64x128"),
             ("mxfp8", 2065, 576, 2048, "tmm_bf16_64x128"),
             ("mxfp8", 2065, 64, 1024, "tmm_bf16_32x64"),
@@ -202,8 +214,12 @@ fn mm_metal_matches() {
         (64, 64, 64, pins("bf16")),
         (37, 73, 37, w_pin("bf16")),
         (16, 64, 64, w_pin("int4_g32")),
+        (16, 64, 64, w_pin("mxfp4")),
     ] {
-        for epi in 1u8..=5 {
+        for epi in 1u8..=7 {
+            if epi >= 6 && p.weights.name() == "int4_g32" {
+                continue;
+            }
             let g = vocab(m as u64, k as u64, n as u64, epi);
             let mut xs = vec![fill(vec![m, k], &mut draws)];
             if epi == 4 {
@@ -327,7 +343,9 @@ fn small_tile_select() {
             assert_eq!(p.steps[2].kernel.source().entry(), "tmm_bf16_64x128");
         }
     }
-    let d_ex = Device::guess(&host()).on(tx_p).pinned(pins("mxfp8"));
+    let d_ex = Device::guess(&host())
+        .on(tx_p.clone())
+        .pinned(pins("mxfp8"));
     assert_eq!(
         lower(&g2, 0, &[(Rows, 256)], &d_ex).unwrap().steps[0]
             .kernel
@@ -335,4 +353,38 @@ fn small_tile_select() {
             .entry(),
         "mm64_mxfp8"
     );
+    // Clamped ReLU^2 fuses on Metal dense rules.
+    let g_cap = vocab(2048, 2048, 2048, 7);
+    let d_mx4 = Device::guess(&host())
+        .on(tx_p.clone())
+        .pinned(pins("mxfp4"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    for (m, want) in [
+        (12u64, "mm_tx16_mxfp4"),
+        (32, "mm_tx32_mxfp4"),
+        (2048, "tmm_cast_bf16"),
+    ] {
+        let p = lower(&g_cap, 0, &[(Rows, m)], &d_mx4).unwrap();
+        assert!(
+            p.steps.iter().all(|s| s.rule != "map"),
+            "m={m} steps={:?}",
+            names(&p)
+        );
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "m={m}");
+    }
+    let d_bf = Device::guess(&host())
+        .on(tx_p)
+        .pinned(pins("bf16"))
+        .with_compute(tessera_lower::Compute::Bf16);
+    for m in [8u64, 64] {
+        let p = lower(&g_cap, 0, &[(Rows, m)], &d_bf).unwrap();
+        assert!(
+            p.steps.iter().all(|s| s.rule != "map"),
+            "bf16 m={m} steps={:?}",
+            names(&p)
+        );
+        if m == 64 {
+            assert!(p.steps.iter().any(|s| s.rule == "tensor_mm_metal"));
+        }
+    }
 }

@@ -3,7 +3,7 @@ using namespace metal;
 
 // Whether post-op `post` reads the `other` operand.
 static inline bool ml_has_other(uint post) {
-    return post == 3u || post == 4u || post >= 7u;
+    return post == 3u || post == 4u || (post >= 7u && post <= 9u);
 }
 
 // Applies post-op `post` to one float or a float4.
@@ -21,6 +21,14 @@ static inline T ml_post(T v, uint post, float s0, float s1, T ov) {
     if (post == 7u) return (v / (1.0f + exp(-v))) * ov;
     if (post == 8u) return v + ov;
     if (post == 9u) return v * ov;
+    if (post == 10u) {
+        T r = max(v, T(0.0f));
+        return r * r;
+    }
+    if (post == 11u) {
+        T r = max(tanh(clamp(v * s0, T(-10.0f), T(10.0f))) * s1, T(0.0f));
+        return r * r;
+    }
     return v;
 }
 

@@ -14,12 +14,13 @@ use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, cosine_f32, fill, graphs, max_abs_diff, weights};
 use tessera_trace::{Linears, Model, Weights};
 
-const FORMS: [&str; 11] = [
+const FORMS: [&str; 12] = [
     "f32",
     "bf16",
     "f16",
     "fp8",
     "mxfp8",
+    "mxfp4",
     "q8_0",
     "int4_g32",
     "q4_0",
@@ -34,10 +35,17 @@ struct Bank {
     w: Linears,
 }
 
-/// Bare picked matmul, optionally slicing `offset..offset + slice_n`.
-fn bare_picked(experts: u64, k: u64, stride: u64, slice: Option<(u64, u64)>, top_k: u64) -> Graph {
+/// Bare picked matmul with optional slice and ReLU^2 post-op.
+fn bare_picked_post(
+    experts: u64,
+    k: u64,
+    stride: u64,
+    slice: Option<(u64, u64)>,
+    top_k: u64,
+    post: Option<f32>,
+) -> Graph {
     let mut dims = vec![
-        Dim::bounded(Rows, 512),
+        Dim::bounded(Rows, 4096),
         Dim::fixed(Experts, experts),
         Dim::fixed(Hidden, k),
         Dim::fixed(Ffn, stride),
@@ -58,8 +66,22 @@ fn bare_picked(experts: u64, k: u64, stride: u64, slice: Option<(u64, u64)>, top
         Some((off, len)) => m.pick(&bank.w.rows(off, len), &ids),
         None => m.pick(&bank.w, &ids),
     };
-    let out = x.matmul_rows(&picked);
+    let mut out = x.matmul_rows(&picked);
+    if let Some(cap) = post {
+        if cap > 0.0 {
+            out = out
+                .scale(cap.recip())
+                .act(tessera_graph::Act::Tanh)
+                .scale(cap);
+        }
+        let r = out.act(tessera_graph::Act::Relu);
+        out = r.mul(&r);
+    }
     m.finish([(Role::Logits, &out)])
+}
+
+fn bare_picked(experts: u64, k: u64, stride: u64, slice: Option<(u64, u64)>, top_k: u64) -> Graph {
+    bare_picked_post(experts, k, stride, slice, top_k, None)
 }
 
 /// Metal runs only.
@@ -141,6 +163,7 @@ fn edges_match_cpu() {
         ("f16", 3, 20, None, 1),
         ("fp8", 131, 35, Some((3, 17)), 2),
         ("mxfp8", 64, 48, Some((8, 25)), 2),
+        ("mxfp4", 64, 48, Some((8, 25)), 2),
         ("q8_0", 96, 48, Some((4, 33)), 3),
         ("int4_g32", 64, 40, Some((6, 19)), 2),
         ("rocmfp4", 64, 40, Some((6, 19)), 2),
@@ -204,6 +227,82 @@ fn moe_tx_matches_cpu() {
             let (got, want) = outputs(&settings, plan, &g, &kept, &ins);
             let (off, cos) = (scaled_off(&got, &want), cosine_f32(&got, &want));
             assert!(off < 2e-2 && cos > 0.9999, "k={k}: off {off:e} cos {cos}");
+        }
+    }
+}
+
+#[test]
+fn moe_mxfp4_select() {
+    let form = named("mxfp4").unwrap();
+    let g_nano = bare_picked_post(512, 3072, 1024, None, 10, Some(7.0));
+    let mut m5 = m5_max();
+    m5.limits.msl_bfloat = true;
+    let d_m5 = Device::guess(&Settings::default())
+        .on(m5)
+        .pinned(Pins::all(form))
+        .with_compute(Compute::Bf16);
+    assert_eq!(
+        names(&lower(&g_nano, 0, &[(Rows, 1)], &d_m5).unwrap()),
+        ["moe_metal_mxfp4"]
+    );
+    let p_pf = lower(&g_nano, 0, &[(Rows, 256)], &d_m5).unwrap();
+    assert_eq!(names(&p_pf), ["picked_metal_group", "moe_metal_tx_mxfp4"]);
+    assert_eq!(p_pf.steps[1].kernel.source().entry(), "pm_mxfp4_tx8");
+    let p_pf16 = lower(&g_nano, 0, &[(Rows, 512)], &d_m5).unwrap();
+    assert_eq!(p_pf16.steps[1].kernel.source().entry(), "pm_mxfp4_tx16");
+    let d_m4 = Device::guess(&Settings::default())
+        .on(m4_pro(false))
+        .pinned(Pins::all(form));
+    let p_m4 = lower(&g_nano, 0, &[(Rows, 256)], &d_m4).unwrap();
+    assert_eq!(names(&p_m4), ["picked_metal_group", "moe_metal_pf_mxfp4"]);
+    assert_eq!(p_m4.steps[1].kernel.source().entry(), "pm_mxfp4_pf8");
+}
+
+#[test]
+fn moe_mxfp4_relu2() {
+    let form = named("mxfp4").unwrap();
+    let mut rng = Noise(109);
+    let cases = [
+        (4u64, 1u64, 96u64, 64u64, None, 1u64, Some(7.0f32)),
+        (4, 4, 128, 80, Some((7, 53)), 2, Some(7.0)),
+        (8, 8, 64, 72, None, 1, Some(0.0)),
+        (8, 16, 128, 128, Some((5, 99)), 2, Some(7.0)),
+        (8, 64, 128, 128, None, 2, Some(7.0)),
+        (16, 512, 64, 160, Some((12, 140)), 1, Some(7.0)),
+    ];
+    for settings in metal_runs() {
+        let base = Device::guess(&settings).pinned(Pins::all(form));
+        for &(experts, rows, k, stride, slice, top_k, post) in &cases {
+            let g = bare_picked_post(experts, k, stride, slice, top_k, post);
+            let w = kept(&g, form, &mut rng);
+            let ids = (0..(rows * top_k) as usize)
+                .map(|i| match i % 19 {
+                    18 => (experts + 1) as u32,
+                    _ => ((i * 5 + 1) % experts as usize) as u32,
+                })
+                .collect();
+            let ins = picked_inputs(&g, rows, top_k, ids, &mut rng);
+            let modes = if rows >= 16 && base.platform.limits.tensor_ops {
+                vec![Compute::Exact, Compute::Bf16]
+            } else {
+                vec![Compute::Exact]
+            };
+            for compute in modes {
+                let dev = base.clone().with_compute(compute);
+                let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+                assert!(
+                    plan.steps.iter().all(|s| s.rule != "map"),
+                    "rows={rows} unfused {:?}",
+                    names(&plan)
+                );
+                let (got, want) = outputs(&settings, plan, &g, &w, &ins);
+                let (off, cos) = (scaled_off(&got, &want), cosine_f32(&got, &want));
+                let tol = if compute == Compute::Bf16 { 5e-2 } else { 2e-3 };
+                assert!(
+                    off < tol && cos > 0.999,
+                    "rows={rows} {compute:?}: off {off:e} cos {cos}"
+                );
+            }
         }
     }
 }

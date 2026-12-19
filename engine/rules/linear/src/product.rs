@@ -103,8 +103,10 @@ fn may_finish_matmul(tree: &Tree, at: T) -> bool {
         }
         let n = tree.node(cur);
         let commutes = matches!(n.term, Term::Stage(Stage::Add | Stage::Mul));
+        let square =
+            n.term == Term::Stage(Stage::Mul) && n.args.len() == 2 && n.args[0] == n.args[1];
         for (i, &arg) in n.args.iter().enumerate() {
-            if tree.root(arg) {
+            if tree.root(arg) && !(i == 0 && square && tree.joins_square(arg)) {
                 continue;
             }
             let a = tree.node(arg);
