@@ -1,6 +1,8 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
-use crate::trellis_picked_sk::{PickedTrellisMetal, split_k_picked, split_way, why_picked};
+use crate::trellis_picked_sk::{
+    PickedTrellisMetal, fixed_pick, split_k_picked, split_way, why_picked,
+};
 use crate::trellis_tensor::{mma_flops, pick_turn_draft, tensor_way, tier_bm};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
@@ -17,7 +19,8 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("trellis_metal_picked.metal")
 );
-pub(crate) const DEC_SMEM: usize = 4 * 128 * 2;
+pub(crate) const SK_SMEM: usize = 8 * 128 * 2;
+pub(crate) const DEC_SMEM: usize = SK_SMEM + 128 * 4;
 pub(crate) const LUT_SMEM: usize = 1024 * 2;
 pub(crate) fn lut_smem(book: u32) -> usize {
     if matches!(book, 1 | 4) { LUT_SMEM } else { 0 }
@@ -26,7 +29,7 @@ pub(crate) fn lut_smem(book: u32) -> usize {
 const GROUP_BUCKETS: usize = 1025;
 const GROUP_SMEM: usize = (2 * GROUP_BUCKETS + 18) * 4;
 const GRP_BM: usize = 4;
-const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * 4;
+const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * BLOCK * 4 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
 pub(crate) const EPI_BIAS: u32 = 1;
 pub(crate) const EPI_GELU: u32 = 2;
@@ -144,6 +147,11 @@ fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
         _ => 2,
     };
     if p.site.turned {
+        if tier == 0
+            && let Some(entry) = fixed_pick(p.book, p.bits, 2)
+        {
+            return entry;
+        }
         return ROWS[tier][p.book as usize];
     }
     match p.bm {
@@ -236,7 +244,7 @@ fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
 fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     let tiles = max_tiles(p.site.rows, p.site.count, p.bm);
     let nblk = p.site.n / BLOCK;
-    let (across, down) = if p.bm == GRP_BM || p.bm == 64 {
+    let (across, down) = if p.bm == 64 {
         (tiles, nblk)
     } else {
         (nblk, tiles)

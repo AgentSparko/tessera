@@ -172,7 +172,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pickmix_pmcgx_t"}},
+    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pick_pmcgx_k3_t"}},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -188,7 +188,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_t"}}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_k3_t"}}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -236,7 +236,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pickmix_pmcgx_t"}},
+    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pick_pmcgx_k3_t"}},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -252,7 +252,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_t"}}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_k3_t"}}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -268,7 +268,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pickmix_pmcgx_t"}},
+    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pick_pmcgx_k3_t"}},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -284,7 +284,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pickmix_pmcgx_t"}},
+    "want": {"pick": {"kernel": "picked_metal_t_trellis_k3_pmcgx", "entry": "tm_pick_pmcgx_k3_t"}},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {

@@ -281,7 +281,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k2_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -296,7 +296,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k2_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -311,7 +311,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k2_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -326,7 +326,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k2_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -386,7 +386,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -401,7 +401,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -416,7 +416,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -431,7 +431,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -671,7 +671,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k2p5_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -686,7 +686,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k2p5_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -701,7 +701,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k2p5_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -716,7 +716,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k2p5_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -776,7 +776,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2p5_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -791,7 +791,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2p5_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -806,7 +806,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2p5_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -821,7 +821,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2p5_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2p5_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1436,7 +1436,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmcgx", "entry": "tm_pickmix_pmcgx_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmcgx", "entry": "tm_pick_pmcgx_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1451,7 +1451,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmcgx", "entry": "tm_pickmix_pmcgx_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmcgx", "entry": "tm_pick_pmcgx_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1466,7 +1466,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmcgx", "entry": "tm_pickgrp_pmcgx_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmcgx", "entry": "tm_pickgrp_pmcgx_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1481,7 +1481,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmcgx", "entry": "tm_pickgrp_pmcgx_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmcgx", "entry": "tm_pickgrp_pmcgx_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1721,7 +1721,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1736,7 +1736,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1751,7 +1751,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1766,7 +1766,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1781,7 +1781,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1796,7 +1796,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1811,7 +1811,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1826,7 +1826,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmcgx", "entry": "tm_pick_sk_pmcgx_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1916,7 +1916,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1931,7 +1931,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmul1x_f16", "entry": "tm_pickmix_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1946,7 +1946,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -1961,7 +1961,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_t"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k4_pmul1x_f16", "entry": "tm_pickgrp_pmul1xf16_k4_t"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -2021,7 +2021,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -2036,7 +2036,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -2051,7 +2051,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
@@ -2066,7 +2066,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k4_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k4_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {

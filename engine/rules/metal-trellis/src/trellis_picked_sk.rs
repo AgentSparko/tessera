@@ -1,6 +1,6 @@
 //! Picked trellis decode and split-K.
 
-use crate::trellis_metal::{DEC_SMEM, GUESS, PickedTune, fixed, lut_smem};
+use crate::trellis_metal::{DEC_SMEM, GUESS, PickedTune, SK_SMEM, fixed, lut_smem};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_lower::form::Load as Stored;
@@ -11,6 +11,33 @@ use tessera_mem::trellis::{parse_form_half, parse_mix_half};
 const REDUCE_THREADS: usize = 32;
 /// Split-K decode entries for books 0 to 4.
 const SK_ENTRIES: [&str; 5] = book_row!("pick_sk");
+
+/// Direct, split-K, and grouped fixed-width entries.
+macro_rules! fixed_row {
+    ($book:literal, $bits:literal) => {
+        [
+            concat!("tm_pick_", $book, "_", $bits, "_t"),
+            concat!("tm_pick_sk_", $book, "_", $bits, "_t"),
+            concat!("tm_pickgrp_", $book, "_", $bits, "_t"),
+        ]
+    };
+}
+
+/// Fixed-width entry for direct, split-K, or grouped decode.
+pub(crate) fn fixed_pick(book: u32, bits: u32, kind: usize) -> Option<&'static str> {
+    const SET: &[(u32, u32, [&str; 3])] = &[
+        (2, 4, fixed_row!("pmcgx", "k2")),
+        (2, 6, fixed_row!("pmcgx", "k3")),
+        (2, 8, fixed_row!("pmcgx", "k4")),
+        (3, 4, fixed_row!("pmul1xf16", "k2")),
+        (3, 5, fixed_row!("pmul1xf16", "k2p5")),
+        (3, 6, fixed_row!("pmul1xf16", "k3")),
+        (3, 8, fixed_row!("pmul1xf16", "k4")),
+    ];
+    SET.iter()
+        .find(|&&(b, k, _)| b == book && k == bits)
+        .map(|s| s.2[kind])
+}
 
 /// Explains why `picked_trellis_metal` declined a trellis site.
 pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
@@ -88,7 +115,7 @@ pub(crate) struct PickedTrellisMetal {
 
 fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
     if p.site.turned {
-        book_row!("pickmix")[p.book as usize]
+        fixed_pick(p.book, p.bits, 0).unwrap_or(book_row!("pickmix")[p.book as usize])
     } else {
         "tm_picked_gen"
     }
@@ -112,9 +139,9 @@ fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
     guess = GUESS,
     accepts = sk_accepts,
     emits = tessera_linear::f32_only,
-    needs = Needs::metal(THREADS, DEC_SMEM + lut_smem(self.book)),
+    needs = Needs::metal(THREADS, SK_SMEM + lut_smem(self.book)),
     order = Order::PerConfig,
-    source = fixed(SK_ENTRIES[self.book as usize]),
+    source = fixed(fixed_pick(self.book, self.bits, 1).unwrap_or(SK_ENTRIES[self.book as usize])),
     launches = sk_launches,
     load = sk_load,
     load_key = tessera_lower::load_key((

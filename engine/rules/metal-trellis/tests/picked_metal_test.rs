@@ -109,7 +109,11 @@ fn mixed_takes_fast_entry() {
 fn uniform_takes_general_entry() {
     for rotated in [false, true] {
         let plan = plan(&picked(rotated, false), "trellis_k3_pmcgx", apple());
-        let want = if rotated { MIXED } else { GENERAL };
+        let want = if rotated {
+            "tm_pick_pmcgx_k3_t"
+        } else {
+            GENERAL
+        };
         assert_eq!(entries(&plan), [want], "rotated {rotated}");
         let args = plan.steps[0].kernel.launches(&plan.steps[0]).remove(0).args;
         assert_eq!(args[13].u32(), Some(6));
@@ -175,9 +179,15 @@ fn grouped_decode_select() {
         assert_eq!(entries(&p), GRP, "m={m}");
         let grouped = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
         let launch = grouped.kernel.launches(grouped).remove(0);
-        let want = Shape::grid(((m * 8) as usize, OUT / 128), 256);
+        let want = Shape::grid((OUT / 128, (m * 8) as usize), 256);
         assert_eq!(launch.shape, want, "tight max_pick_tiles for m={m}");
     }
+    // Uniform pmul1x_f16 k2 selects fixed-width direct and grouped entries.
+    let wide = picked_graph_experts(512, true, 8, 10);
+    let p1 = plan_rows(&wide, "trellis_k2_pmul1x_f16", 1, apple());
+    assert_eq!(entries(&p1), ["tm_pick_pmul1xf16_k2_t"]);
+    let p4 = plan_rows(&wide, "trellis_k2_pmul1x_f16", 4, apple());
+    assert_eq!(entries(&p4), ["tm_pick_group", "tm_pickgrp_pmul1xf16_k2_t"]);
     // Capped decode posts fuse in grouped, direct, and split-K paths.
     let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
     let dev = Device::guess(&host()).on(apple()).pinned(pins);
@@ -320,13 +330,22 @@ fn metal_picked_matches_cpu() {
             (COUNT, true, true, 1, 1, 5, 0, ONE_MIX),
             (COUNT, true, true, 2, 2, 5, 0, ONE_MIX),
             (COUNT, true, false, 0, 1, 5, 0, ONE_GEN),
-            (COUNT, false, true, 1, 2, 5, 0, ONE_MIX),
+            (COUNT, false, true, 1, 2, 5, 0, &["tm_pick_pmcgx_k3_t"]),
             (COUNT, false, false, 0, 1, 5, 0, ONE_GEN),
             (GRP_COUNT, true, true, 0, 1, 32, 2, GRP),
             (GRP_COUNT, true, true, 1, 1, 32, 2, GRP),
             (GRP_COUNT, true, true, 2, 4, 8, 2, GRP),
             (GRP_COUNT, true, false, 0, 1, 32, 2, GRP_GEN),
-            (GRP_COUNT, false, true, 1, 4, 8, 2, GRP),
+            (
+                GRP_COUNT,
+                false,
+                true,
+                1,
+                4,
+                8,
+                2,
+                &["tm_pick_group", "tm_pickgrp_pmcgx_k3_t"],
+            ),
             (GRP_COUNT, false, false, 0, 1, 32, 2, GRP_GEN),
             (COUNT, true, true, 0, 1, 64, 0, PF16),
             // Skewed counts force short tail tiles.
@@ -441,14 +460,21 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     };
     let tensor_ops = Device::guess(&settings).platform.limits.tensor_ops;
     let mut draws = Noise(seed);
+    let fixed_k = match (book, form.split('_').nth(1)) {
+        ("pmcgx", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        ("pmul1xf16", Some(k @ ("k2" | "k2p5" | "k3" | "k4"))) => Some(k),
+        _ => None,
+    };
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
-    let (direct, split) = (entry("pickmix"), entry("pick_sk"));
-    let (grp, tx16, tx32, tx64) = (
-        entry("pickgrp"),
-        entry("picktx16"),
-        entry("picktx32"),
-        entry("picktx"),
-    );
+    let (direct, split, grp) = match fixed_k {
+        Some(k) => (
+            format!("tm_pick_{book}_{k}_t"),
+            format!("tm_pick_sk_{book}_{k}_t"),
+            format!("tm_pickgrp_{book}_{k}_t"),
+        ),
+        None => (entry("pickmix"), entry("pick_sk"), entry("pickgrp")),
+    };
+    let (tx16, tx32, tx64) = (entry("picktx16"), entry("picktx32"), entry("picktx"));
     let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
         let c = (form, (io, count, rows, repeat, post), want, tensor);
