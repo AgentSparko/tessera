@@ -238,6 +238,385 @@ TESSERA_FN void warp_had4(float& v0, float& v1, float& v2, float& v3, u32 rot, u
     }
 }
 
+TESSERA_FN float load_x(const void* x, u32 idx, u32 x_bf16) {
+    if (x_bf16) {
+        return prim::from_bf16(reinterpret_cast<const u16*>(x)[idx]);
+    }
+    return reinterpret_cast<const float*>(x)[idx];
+}
+
+TESSERA_FN void store_y(void* y, u32 idx, float v, u32 y_bf16) {
+    if (y_bf16) {
+        reinterpret_cast<u16*>(y)[idx] = prim::to_bf16(v);
+    } else {
+        reinterpret_cast<float*>(y)[idx] = v;
+    }
+}
+
+TESSERA_FN float sign_bit(const u32* bits, u32 i) {
+    return ((bits[i >> 5u] >> (i & 31u)) & 1u) ? -1.0f : 1.0f;
+}
+
+TESSERA_FN float block_max(float v, float* red, u32 tid, u32 nt) {
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, shfl_xor(v, off));
+    }
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5u;
+    if (lane == 0u) red[warp] = v;
+    __syncthreads();
+    u32 nw = nt >> 5u;
+    if (warp == 0u) {
+        float out = (lane < nw) ? red[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            out = fmaxf(out, shfl_xor(out, off));
+        }
+        if (lane == 0u) red[0] = out;
+    }
+    __syncthreads();
+    return red[0];
+}
+
+TESSERA_FN int block_sum(int v, float* red, u32 tid, u32 nt) {
+    int* ired = reinterpret_cast<int*>(red);
+    for (int off = 16; off > 0; off >>= 1) {
+        v += shfl_xor(v, off);
+    }
+    u32 lane = tid & 31u;
+    u32 warp = tid >> 5u;
+    if (lane == 0u) ired[warp] = v;
+    __syncthreads();
+    u32 nw = nt >> 5u;
+    if (warp == 0u) {
+        int out = (lane < nw) ? ired[lane] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            out += shfl_xor(out, off);
+        }
+        if (lane == 0u) ired[0] = out;
+    }
+    __syncthreads();
+    return ired[0];
+}
+
+// In-place Walsh-Hadamard transform on `smem[0..n]`, returning max abs.
+template <bool SCALE = true>
+TESSERA_FN float block_hadamard(float* smem, u32 n, u32 tid, u32 nt) {
+    if (n <= 1u) return (tid == 0u) ? fabsf(smem[0]) : 0.0f;
+    __syncthreads();
+    u32 s_start = 0u;
+    float lmax = 0.0f;
+    if (n >= 32u) {
+        u32 warp = tid >> 5u;
+        u32 lane = tid & 31u;
+        u32 nw = nt >> 5u;
+        bool last_here = (n == 32u) && !SCALE;
+        for (u32 c = warp << 5u; c < n; c += nw << 5u) {
+            float v = smem[c + lane];
+            #pragma unroll
+            for (u32 h = 1u; h < 32u; h <<= 1u) {
+                float peer = shfl_xor(v, static_cast<int>(h));
+                v = (lane & h) ? (peer - v) : (v + peer);
+            }
+            smem[c + lane] = v;
+            if (last_here) lmax = fmaxf(lmax, fabsf(v));
+        }
+        __syncthreads();
+        s_start = 5u;
+    }
+    u32 pairs = n >> 1u;
+    u32 s = s_start;
+    for (; (1u << (s + 1u)) < n; s += 2u) {
+        u32 h = 1u << s;
+        u32 mask = h - 1u;
+        u32 quads = n >> 2u;
+        bool is_last = ((1u << (s + 2u)) >= n) && !SCALE;
+        for (u32 q = tid; q < quads; q += nt) {
+            u32 blk = q >> s;
+            u32 off = q & mask;
+            u32 i0 = (blk << (s + 2u)) | off;
+            float x0 = smem[i0];
+            float x1 = smem[i0 + h];
+            float x2 = smem[i0 + (h << 1u)];
+            float x3 = smem[i0 + h + (h << 1u)];
+            float a0 = x0 + x1;
+            float a1 = x0 - x1;
+            float a2 = x2 + x3;
+            float a3 = x2 - x3;
+            float y0 = a0 + a2;
+            float y1 = a1 + a3;
+            float y2 = a0 - a2;
+            float y3 = a1 - a3;
+            smem[i0] = y0;
+            smem[i0 + h] = y1;
+            smem[i0 + (h << 1u)] = y2;
+            smem[i0 + h + (h << 1u)] = y3;
+            if (is_last) {
+                lmax = fmaxf(lmax, fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3))));
+            }
+        }
+        __syncthreads();
+    }
+    if ((1u << s) < n) {
+        u32 h = 1u << s;
+        u32 mask = h - 1u;
+        for (u32 p = tid; p < pairs; p += nt) {
+            u32 blk = p >> s;
+            u32 off = p & mask;
+            u32 i0 = (blk << (s + 1u)) | off;
+            u32 i1 = i0 + h;
+            float a = smem[i0];
+            float b = smem[i1];
+            float y0 = a + b;
+            float y1 = a - b;
+            smem[i0] = y0;
+            smem[i1] = y1;
+            if (!SCALE) lmax = fmaxf(lmax, fmaxf(fabsf(y0), fabsf(y1)));
+        }
+        __syncthreads();
+    }
+    if (SCALE) {
+        float inv = rsqrtf(static_cast<float>(n));
+        for (u32 i = tid; i < n; i += nt) {
+            float v = smem[i] * inv;
+            smem[i] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+        __syncthreads();
+    }
+    return lmax;
+}
+
+// Output Hadamard rotation and sign flip for `m_cnt` rows.
+TESSERA_FN void rot_out_store(
+    float* y_smem,
+    const u32* out_signs,
+    void* y,
+    u32 m_base,
+    u32 m_cnt,
+    u32 n,
+    u32 out_base,
+    u32 ob,
+    u32 rot_out,
+    u32 y_bf16,
+    const u32* slot_list = nullptr
+) {
+    u32 tid = threadIdx.x;
+    __syncthreads();
+    if (ob == 128u && rot_out <= 128u) {
+        u32 warp = tid >> 5u;
+        u32 lane = tid & 31u;
+        u32 nw = blockDim.x >> 5u;
+        float inv = rsqrtf(static_cast<float>(rot_out));
+        u32 r0 = out_base + (lane << 2u);
+        u32 sw = ldg(out_signs + (r0 >> 5u)) >> (r0 & 31u);
+        float s0 = (sw & 1u) ? -inv : inv;
+        float s1 = (sw & 2u) ? -inv : inv;
+        float s2 = (sw & 4u) ? -inv : inv;
+        float s3 = (sw & 8u) ? -inv : inv;
+        for (u32 b = warp; b < m_cnt; b += nw) {
+            float4 fv = reinterpret_cast<const float4*>(y_smem + b * 128u)[lane];
+            float v0 = fv.x;
+            float v1 = fv.y;
+            float v2 = fv.z;
+            float v3 = fv.w;
+            warp_had4(v0, v1, v2, v3, rot_out, lane);
+            u32 dst_row = slot_list ? slot_list[m_base + b] : (m_base + b);
+            u32 base = dst_row * n + r0;
+            float o0 = v0 * s0;
+            float o1 = v1 * s1;
+            float o2 = v2 * s2;
+            float o3 = v3 * s3;
+            if (y_bf16) {
+                u32 p0 = u32(prim::to_bf16(o0)) | (u32(prim::to_bf16(o1)) << 16u);
+                u32 p1 = u32(prim::to_bf16(o2)) | (u32(prim::to_bf16(o3)) << 16u);
+                *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(y) + base) = make_uint2(p0, p1);
+            } else {
+                *reinterpret_cast<float4*>(reinterpret_cast<float*>(y) + base) =
+                    make_float4(o0, o1, o2, o3);
+            }
+        }
+        __syncthreads();
+        return;
+    }
+    for (u32 b = 0u; b < m_cnt; b++) {
+        float* row_s = y_smem + b * ob;
+        for (u32 sub = 0u; sub < ob; sub += rot_out) {
+            block_hadamard(row_s + sub, rot_out, tid, blockDim.x);
+        }
+        if (tid < ob) {
+            u32 r = out_base + tid;
+            float val = row_s[tid] * sign_bit(out_signs, r);
+            u32 dst_row = slot_list ? slot_list[m_base + b] : (m_base + b);
+            store_y(y, dst_row * n + r, val, y_bf16);
+        }
+        __syncthreads();
+    }
+}
+
+// 8-way K-parallel packed block for a `Book` policy.
+template <typename Book, int BM, bool SPLIT = false>
+TESSERA_FN void packed_i8_block(
+    const u8* streams,
+    const u16* s_row,
+    const u8* prep,
+    u64 meta_off,
+    float unit,
+    void* y,
+    float* y_smem,
+    int k_red[2][8][16],
+    int* part_out,
+    u32 kt_start,
+    u32 kt_end,
+    u32 m_base,
+    u32 m_cnt,
+    u32 n,
+    u32 k,
+    u32 out_base,
+    u32 ob,
+    u32 rot_out,
+    u32 y_bf16
+) {
+    u32 tid = threadIdx.x;
+    u32 warp = tid >> 5u;
+    u32 lane = tid & 31u;
+    u32 r_lo = lane >> 2u;
+    u32 r_hi = r_lo + 8u;
+    u32 lane4 = lane & 3u;
+    u32 kt = k >> 4u;
+    u32 tj_s = SPLIT ? kt_start : 0u;
+    u32 tj_e = SPLIT ? kt_end : kt;
+    constexpr u32 TW = Book::TILE_WORDS;
+    typename Book::state_t st_lo = Book::make_state(r_lo, lane4);
+    const u32* sbase = reinterpret_cast<const u32*>(streams);
+    const u8* a_base = prep + static_cast<u64>(m_base) * static_cast<u64>(k);
+    const u8* meta_base = prep + meta_off + static_cast<u64>(m_base) * 8ull;
+
+    u32 buf = 0u;
+    if (BM == 1 && ob >= 32u) {
+        const u32* a0_ptr = reinterpret_cast<const u32*>(a_base);
+        float amax0 = SPLIT ? 0.0f : *reinterpret_cast<const float*>(meta_base);
+        int suma0 = SPLIT ? 0 : *reinterpret_cast<const int*>(meta_base + 4ull);
+        u64 tile_stride = static_cast<u64>(kt) * static_cast<u64>(TW);
+        for (u32 lr0 = 0u; lr0 < ob; lr0 += 32u) {
+            u32 ti = (out_base + lr0) >> 4u;
+            const u32* row0 = sbase + static_cast<u64>(ti) * tile_stride;
+            const u32* row1 = row0 + tile_stride;
+            int a0_lo = 0, a0_hi = 0, a1_lo = 0, a1_hi = 0;
+
+            for (u32 tj = tj_s + warp; tj < tj_e; tj += 8u) {
+                u32 av = ldg(a0_ptr + ((tj << 2u) | lane4));
+                const u32* t0 = row0 + static_cast<u64>(tj) * static_cast<u64>(TW);
+                a0_lo = dp4a<Book::UNSIGNED_W>(av, Book::decode_lo(t0, st_lo), a0_lo);
+                a0_hi = dp4a<Book::UNSIGNED_W>(av, Book::decode_hi(t0, st_lo), a0_hi);
+                const u32* t1 = row1 + static_cast<u64>(tj) * static_cast<u64>(TW);
+                a1_lo = dp4a<Book::UNSIGNED_W>(av, Book::decode_lo(t1, st_lo), a1_lo);
+                a1_hi = dp4a<Book::UNSIGNED_W>(av, Book::decode_hi(t1, st_lo), a1_hi);
+            }
+
+            a0_lo += shfl_xor(a0_lo, 1);
+            a0_lo += shfl_xor(a0_lo, 2);
+            a0_hi += shfl_xor(a0_hi, 1);
+            a0_hi += shfl_xor(a0_hi, 2);
+            a1_lo += shfl_xor(a1_lo, 1);
+            a1_lo += shfl_xor(a1_lo, 2);
+            a1_hi += shfl_xor(a1_hi, 1);
+            a1_hi += shfl_xor(a1_hi, 2);
+            if (lane4 == 0u) {
+                k_red[0][warp][r_lo] = a0_lo;
+                k_red[0][warp][r_hi] = a0_hi;
+                k_red[1][warp][r_lo] = a1_lo;
+                k_red[1][warp][r_hi] = a1_hi;
+            }
+            __syncthreads();
+            if (tid < 32u) {
+                u32 which = tid >> 4u;
+                u32 tr = tid & 15u;
+                int sum = k_red[which][0][tr] + k_red[which][1][tr]
+                        + k_red[which][2][tr] + k_red[which][3][tr]
+                        + k_red[which][4][tr] + k_red[which][5][tr]
+                        + k_red[which][6][tr] + k_red[which][7][tr];
+                u32 r = out_base + lr0 + tid;
+                if (SPLIT) {
+                    part_out[r] = sum;
+                } else {
+                    float sr = mma::f16_to_f32(u32(s_row[r]));
+                    float y_tilde = Book::epilogue(sum, suma0, amax0, unit, sr);
+                    if (rot_out > 1u) {
+                        y_smem[lr0 + tid] = y_tilde;
+                    } else {
+                        store_y(y, m_base * n + r, y_tilde, y_bf16);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    for (u32 lr0 = 0u; lr0 < ob; lr0 += 16u) {
+        u32 ti = (out_base + lr0) >> 4u;
+        const u32* tile_row = sbase + static_cast<u64>(ti) * static_cast<u64>(kt) * static_cast<u64>(TW);
+        int acc_lo[BM];
+        int acc_hi[BM];
+        #pragma unroll
+        for (int b = 0; b < BM; b++) {
+            acc_lo[b] = 0;
+            acc_hi[b] = 0;
+        }
+
+        for (u32 tj = tj_s + warp; tj < tj_e; tj += 8u) {
+            const u32* tptr = tile_row + static_cast<u64>(tj) * static_cast<u64>(TW);
+            u32 q_lo = Book::decode_lo(tptr, st_lo);
+            u32 q_hi = Book::decode_hi(tptr, st_lo);
+            u32 col4 = (tj << 2u) | lane4;
+            #pragma unroll
+            for (int b = 0; b < BM; b++) {
+                u32 bb = (static_cast<u32>(b) < m_cnt) ? static_cast<u32>(b) : (m_cnt - 1u);
+                const u32* ap = reinterpret_cast<const u32*>(a_base + static_cast<u64>(bb) * static_cast<u64>(k));
+                u32 av = ldg(ap + col4);
+                acc_lo[b] = dp4a<Book::UNSIGNED_W>(av, q_lo, acc_lo[b]);
+                acc_hi[b] = dp4a<Book::UNSIGNED_W>(av, q_hi, acc_hi[b]);
+            }
+        }
+
+        #pragma unroll
+        for (int b = 0; b < BM; b++) {
+            int v_lo = acc_lo[b];
+            int v_hi = acc_hi[b];
+            v_lo += shfl_xor(v_lo, 1);
+            v_lo += shfl_xor(v_lo, 2);
+            v_hi += shfl_xor(v_hi, 1);
+            v_hi += shfl_xor(v_hi, 2);
+            if (lane4 == 0u) {
+                k_red[buf][warp][r_lo] = v_lo;
+                k_red[buf][warp][r_hi] = v_hi;
+            }
+            __syncthreads();
+            if (tid < 16u) {
+                int sum = k_red[buf][0][tid] + k_red[buf][1][tid]
+                        + k_red[buf][2][tid] + k_red[buf][3][tid]
+                        + k_red[buf][4][tid] + k_red[buf][5][tid]
+                        + k_red[buf][6][tid] + k_red[buf][7][tid];
+                u32 r = out_base + lr0 + tid;
+                if (SPLIT) {
+                    part_out[r] = sum;
+                } else if (static_cast<u32>(b) < m_cnt) {
+                    float am = *reinterpret_cast<const float*>(meta_base + static_cast<u64>(b) * 8ull);
+                    int sa = *reinterpret_cast<const int*>(meta_base + static_cast<u64>(b) * 8ull + 4ull);
+                    float sr = mma::f16_to_f32(u32(s_row[r]));
+                    float y_tilde = Book::epilogue(sum, sa, am, unit, sr);
+                    if (rot_out > 1u) {
+                        y_smem[b * ob + lr0 + tid] = y_tilde;
+                    } else {
+                        store_y(y, (m_base + static_cast<u32>(b)) * n + r, y_tilde, y_bf16);
+                    }
+                }
+            }
+            buf ^= 1u;
+        }
+    }
+}
+
 }  // namespace trellis
 }  // namespace tessera
 
