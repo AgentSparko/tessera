@@ -8,4 +8,5 @@ mod grouped_mx4;
 mod grouped_mx4_prep;
 mod picked_mx4;
 mod relu2;
+mod shared_relu2;
 mod trellis_relu2;

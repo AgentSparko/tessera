@@ -2,18 +2,15 @@
 #![allow(dead_code)]
 
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::{Asked, Platform};
+use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
-use tessera_graph::{
-    Composite, DType, Dim, Graph, NodeId, Op, PathSeg, Region, Row, Stage, TensorType,
-};
+use tessera_graph::{Composite, DType, Dim, Graph, NodeId, Op, PathSeg, Region, TensorType};
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::{Compute, Device, Limits, Pins, Plan, Recipe, Scoped, Settings, Step};
+use tessera_lower::{Compute, Device, Pins, Plan, Recipe, Scoped, Settings};
 use tessera_run::open;
-use tessera_testkit::graphs::push_node;
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::{Act, EntryKind, Linear, Model, Port, Role};
 
@@ -66,34 +63,8 @@ pub fn lin_graph(bound: u64, n: u64, k: u64, dt: DType, epi: Epi) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
-/// Pushes `relu(x)^2` as two row nodes of type `ty`.
-pub fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
-    let relu = Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)]));
-    let r = push_node(g, relu, vec![x], ty.clone());
-    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
-}
-
 pub fn cuda_gb10(arch: &str) -> Platform {
     cuda_host(arch, "NVIDIA GB10", 99 * 1024, true, Some(true))
-}
-
-pub fn cuda_asked(arch: &str, name: &str, group_bytes: usize, bw: f64, intg: bool) -> Platform {
-    let limits = Limits {
-        lanes: 32,
-        group_bytes,
-        ..Limits::assumed()
-    };
-    Platform::new(Asked {
-        backend: "cuda",
-        arch: arch.into(),
-        name: name.into(),
-        driver: String::new(),
-        limits,
-        units: 48,
-        bandwidth: bw,
-        integrated: intg,
-        memory: 128 << 30,
-    })
 }
 
 pub fn cuda_settings_strict() -> Option<Settings> {
@@ -114,10 +85,6 @@ pub fn avoids(plan: &Plan, prefix: &str) -> bool {
     plan.steps
         .iter()
         .all(|s| !s.kernel.name().starts_with(prefix))
-}
-
-pub fn rule_steps<'a>(plan: &'a Plan, rule: &str) -> Vec<&'a Step> {
-    plan.steps.iter().filter(|s| s.rule == rule).collect()
 }
 
 /// Wraps the first matmul in a `layer.0` region.

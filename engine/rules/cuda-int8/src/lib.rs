@@ -1,4 +1,6 @@
-//! CUDA decode and Tensor-Core matmul for int8 group weights.
+//! CUDA decode and matmul for int8 and fp8 group weights.
+
+mod fp8_g128;
 
 use tessera_cuda_linear::{match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};

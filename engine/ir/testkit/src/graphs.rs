@@ -720,6 +720,13 @@ pub fn push_node(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> No
     id
 }
 
+/// Pushes `relu(x)^2` as two row nodes of type `ty`.
+pub fn push_relu2(g: &mut Graph, x: NodeId, ty: TensorType) -> NodeId {
+    let relu = Op::Row(Row(vec![Stage::Act(tessera_graph::Act::Relu)]));
+    let r = push_node(g, relu, vec![x], ty.clone());
+    push_node(g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty)
+}
+
 /// `layers` scale-then-residual-add pairs on `Rows x 8`.
 pub fn scale_add_chain(layers: usize) -> Graph {
     let mut g = Graph::new(vec![Dim::bounded(Rows, 16)]);

@@ -435,22 +435,11 @@ fn dm_source(k: &CudaMxfp8DecodeMulti) -> Source {
 }
 
 fn dm_launches(k: &CudaMxfp8DecodeMulti, step: &Step) -> Vec<Launch> {
-    let c3 = k.count == 3;
-    let w2 = if c3 { step.read(3) } else { step.read(2) };
-    let y2 = if c3 { step.out_at(2) } else { step.out_at(1) };
-    let args = vec![
-        step.read(0),
-        step.read(1),
-        step.read(2),
-        w2,
-        step.out_at(0),
-        step.out_at(1),
-        y2,
-        Arg::count(k.ns[0]),
-        Arg::count(k.ns[1]),
-        Arg::count(k.ns[2]),
-        Arg::count(k.k),
-    ];
+    let c = k.count as usize;
+    let mut args = vec![step.read(0)];
+    args.extend((1..=3).map(|i| step.read(i.min(c))));
+    args.extend((0..3).map(|i| step.out_at(i.min(c - 1))));
+    args.extend([k.ns[0], k.ns[1], k.ns[2], k.k].map(Arg::count));
     vec![Launch {
         args,
         shape: k.shape().expect("a grid"),

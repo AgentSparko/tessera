@@ -1,6 +1,6 @@
 //! Streaming CUDA decode matmul for `fp8_g128` weights.
 
-use crate::{flag, match_matmul};
+use tessera_cuda_linear::{flag, match_matmul};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
@@ -19,7 +19,7 @@ tessera_device::device_module!(
     cuda_source_with = Cuda("fp8_g128.kernel", SRC, &[])
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "fp8_g128_mv" as Tune;
     warps = 4, knob 1..=8;
     warps = 6, rows 3..=16, chip "sm_121";

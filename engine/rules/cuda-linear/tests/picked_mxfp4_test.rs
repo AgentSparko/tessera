@@ -2,8 +2,8 @@
 
 mod common;
 
+use common::rand_tensor;
 use common::{act_in, assert_close, cuda_settings_strict, gpu_out};
-use common::{push_relu2, rand_tensor};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -18,7 +18,7 @@ use tessera_rule_cases::testing::{
     cuda::step_text,
 };
 use tessera_run::{Run, open};
-use tessera_testkit::graphs::{push_node, push_picked_entry};
+use tessera_testkit::graphs::{push_node, push_picked_entry, push_relu2};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 const WIDE: &str = "cuda_picked_mxfp4_dec_wide";

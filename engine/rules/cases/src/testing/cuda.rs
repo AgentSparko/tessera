@@ -47,6 +47,29 @@ pub fn cuda_sized(arch: &str, name: &str, units: usize, bw: f64, mx8: Option<boo
     p
 }
 
+pub fn cuda_asked(arch: &str, name: &str, group_bytes: usize, bw: f64, intg: bool) -> Platform {
+    let limits = Limits {
+        lanes: 32,
+        group_bytes,
+        ..Limits::assumed()
+    };
+    Platform::new(Asked {
+        backend: "cuda",
+        arch: arch.into(),
+        name: name.into(),
+        driver: String::new(),
+        limits,
+        units: 48,
+        bandwidth: bw,
+        integrated: intg,
+        memory: 128 << 30,
+    })
+}
+
+pub fn rule_steps<'a>(plan: &'a Plan, rule: &str) -> Vec<&'a Step> {
+    plan.steps.iter().filter(|s| s.rule == rule).collect()
+}
+
 pub fn step_entry(step: &Step) -> &'static str {
     match step.kernel.source() {
         Source::Fixed { entry, .. } => entry,

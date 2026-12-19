@@ -2,15 +2,14 @@
 
 mod common;
 
-use common::{
-    act_in, assert_close, cuda_gb10, cuda_settings_strict, gpu_out, rule_steps, with_knobs,
-};
+use common::{act_in, assert_close, cuda_gb10, cuda_settings_strict, gpu_out, with_knobs};
 use tessera_cuda_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, DimExpr, Graph, TensorType};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Device, Knobs, Pins, Settings, Source, lower};
+use tessera_rule_cases::testing::cuda::rule_steps;
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Port, Role};
 

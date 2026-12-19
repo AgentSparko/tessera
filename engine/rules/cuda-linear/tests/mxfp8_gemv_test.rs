@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{act_in, gpu_out, push_relu2};
+use common::{act_in, gpu_out};
 use tessera_cuda_linear as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -14,7 +14,7 @@ use tessera_rule_cases::testing::{
     cuda::cuda_settings, cuda::cuda_sized, cuda::opt_bf16_x, cuda::ref_out, cuda::step_entry,
     cuda::step_text,
 };
-use tessera_testkit::graphs::linear;
+use tessera_testkit::graphs::{linear, push_relu2};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 
 fn spark_dev(pins: Pins) -> Device {

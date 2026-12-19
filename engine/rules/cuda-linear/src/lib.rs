@@ -4,7 +4,6 @@ mod batched;
 mod bf16_n256;
 #[cfg(test)]
 mod bounds_test;
-mod fp8_g128;
 mod gemv_mxfp8;
 mod mxfp8_decode;
 mod mxfp8_k32;
@@ -12,7 +11,6 @@ mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod nvfp4;
 mod picked_mxfp4;
-mod shared_relu2;
 
 pub use tessera_device::form_bf16 as plain_bf16;
 use tessera_device::module_text as kernel_text;

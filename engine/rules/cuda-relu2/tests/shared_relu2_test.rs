@@ -1,8 +1,5 @@
-mod common;
-
-use common::rule_steps;
-use common::{cuda_asked, push_relu2};
 use tessera_cuda_linear as _;
+use tessera_cuda_relu2 as _;
 use tessera_cuda_rocm_trellis as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -12,15 +9,17 @@ use tessera_graph::{
     shard_mode,
 };
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, ZoneKind, lower};
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::{
-    cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::step_entry,
-    cuda::without_prefix, names,
+    cuda::cuda_asked, cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::rule_steps,
+    cuda::step_entry, cuda::without_prefix, names,
 };
 use tessera_run::open;
-use tessera_testkit::graphs::{linear, moe_routed, push_node};
+use tessera_testkit::graphs::{linear, moe_routed, push_node, push_relu2};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 
 fn plat(arch: &str, gb: usize) -> Platform {

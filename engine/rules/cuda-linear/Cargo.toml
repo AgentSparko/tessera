@@ -9,13 +9,11 @@ description = "CUDA MXFP8 and linear lowering rules and kernels"
 [dependencies]
 tessera-composites = { workspace = true }
 tessera-cuda-kernels = { workspace = true }
-tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-kernel-registry = { workspace = true }
-tessera-mem = { workspace = true }
 
 [dev-dependencies]
 tessera-device-linear = { workspace = true }
