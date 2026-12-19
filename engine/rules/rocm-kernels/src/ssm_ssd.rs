@@ -1,8 +1,10 @@
 //! Native RDNA 3/3.5/4 BF16 WMMA chunkwise Mamba-2 SSD prefill rule.
 
-use crate::ssm::{match_ssm_site, ssm_accepts_form, ssm_launch};
 use tessera_device::{ROCM_LACKS, f32_only};
 use tessera_graph::{DimName, Order};
+use tessera_kernels::ssm::{
+    accepts_form as ssm_accepts_form, launch_with as ssm_launch, match_site as match_ssm_site,
+};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{

@@ -23,6 +23,7 @@ pub mod rope;
 pub mod route;
 mod softmax;
 mod softmax_lanes;
+pub mod ssm;
 mod take;
 mod view;
 
