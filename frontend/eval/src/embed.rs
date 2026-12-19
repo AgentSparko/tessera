@@ -8,7 +8,6 @@ use std::time::Instant;
 use tessera_engine::Lower;
 use tessera_tasks::Embedder;
 use tessera_tasks::api::{EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Image};
-use tessera_tasks::png;
 
 #[derive(Serialize)]
 pub struct Speed {
@@ -110,11 +109,12 @@ fn synthetic_mm(batch: usize, side: usize) -> Vec<EmbedInput> {
         for px in rgb.pixels.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
-        let png_bytes = png::encode(&Image {
+        let image = Image {
             width: side,
             height: side,
             rgba,
-        });
+        };
+        let png_bytes = image.png().expect("a synthetic picture encodes");
         out.push(EmbedInput::Messages {
             messages: vec![EmbedMessage {
                 role: "user".into(),

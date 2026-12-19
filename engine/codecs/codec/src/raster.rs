@@ -63,6 +63,21 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbImage, Error> {
     })
 }
 
+/// An 8-bit RGBA PNG of `rgba`, `width` by `height` pixels.
+pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, Error> {
+    use image::ImageEncoder;
+    let (w, h) = (u32::try_from(width)?, u32::try_from(height)?);
+    if Some(rgba.len()) != width.checked_mul(height).and_then(|n| n.checked_mul(4)) {
+        let n = rgba.len();
+        return Err(format!("{n} RGBA bytes for a {width}x{height} png").into());
+    }
+    let mut out = Vec::new();
+    let png = image::codecs::png::PngEncoder::new(&mut out);
+    png.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("failed to encode png: {e}"))?;
+    Ok(out)
+}
+
 /// Deterministic synthetic RGB image for benchmarks and tests.
 pub fn synthetic_rgb(width: usize, height: usize, seed: usize) -> RgbImage {
     let mut pixels = vec![0u8; width * height * 3];

@@ -9,7 +9,6 @@ use tessera_images::klein::{Klein, noise};
 use tessera_recipe::Recipe;
 use tessera_recipe::progress::{Log, Progress};
 use tessera_tasks::Error;
-use tessera_tasks::png;
 
 /// Times each step and the inner hook inside the step.
 struct Timed {
@@ -125,7 +124,7 @@ fn main() -> Result<(), Error> {
             "painted {}x{} in {elapsed:?}",
             picture.width, picture.height
         );
-        std::fs::write(out, png::encode(&picture))?;
+        std::fs::write(out, picture.png()?)?;
     }
     Ok(())
 }

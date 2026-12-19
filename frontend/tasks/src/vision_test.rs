@@ -1,6 +1,5 @@
 use super::api::{EmbedMessage, EmbedPart, Image};
 use super::embed::format_chat;
-use super::png;
 use super::vision::tower::expand_prompt;
 use super::vision::{decode_image, decode_uri};
 use tessera_http::base64;
@@ -12,7 +11,7 @@ fn decode_and_format() {
         height: 32,
         rgba: vec![128u8; 32 * 32 * 4],
     };
-    let png_bytes = png::encode(&rgba);
+    let png_bytes = rgba.png().unwrap();
     let raw = decode_uri(&format!("data:image/png;base64,{}", base64(&png_bytes))).unwrap();
     assert_eq!(raw, png_bytes);
     let rgb = decode_image(&raw).unwrap();

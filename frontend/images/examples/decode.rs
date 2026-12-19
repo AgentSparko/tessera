@@ -3,7 +3,6 @@
 use std::time::Instant;
 use tessera_checkpoint::File;
 use tessera_images::pictures::Pictures;
-use tessera_tasks::png;
 
 fn main() -> Result<(), tessera_tasks::Error> {
     let args: Vec<String> = std::env::args().collect();
@@ -30,6 +29,6 @@ fn main() -> Result<(), tessera_tasks::Error> {
         picture.height,
         started.elapsed()
     );
-    std::fs::write(out, png::encode(&picture))?;
+    std::fs::write(out, picture.png()?)?;
     Ok(())
 }

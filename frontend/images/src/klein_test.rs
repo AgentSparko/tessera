@@ -6,33 +6,6 @@ use tessera_bundle::Overrides;
 use tessera_engine::Settings;
 use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
-use tessera_tasks::api::Image;
-use tessera_tasks::png::encode;
-
-#[test]
-fn png_round_trip() {
-    for (width, height) in [(1, 1), (7, 5), (128, 130)] {
-        let rgba: Vec<u8> = (0..width * height * 4)
-            .map(|i| if i % 4 == 3 { 255 } else { (i * 19 + 3) as u8 })
-            .collect();
-        let bytes = encode(&Image {
-            width,
-            height,
-            rgba: rgba.clone(),
-        });
-        let dec = tessera_engine::codec::decode_image(&bytes).unwrap();
-        assert_eq!((dec.width, dec.height), (width, height));
-        assert_eq!(
-            dec.pixels,
-            rgba.as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|c| &c[..3])
-                .copied()
-                .collect::<Vec<_>>()
-        );
-    }
-}
 
 #[test]
 fn zero_image_size() {

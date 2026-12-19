@@ -3,9 +3,8 @@
 use crate::http::Response;
 use crate::wire::{self, Images, Refusal, bad, refuse};
 use crate::{Slot, reply};
-use serde_json::{Value, json};
+use serde_json::json;
 use tessera_tasks::api::{Sizes, fresh};
-use tessera_tasks::png;
 
 /// The most pictures one request may ask for.
 const MOST: usize = 10;
@@ -69,9 +68,11 @@ pub(crate) fn generations(slot: &Slot, body: &[u8]) -> Response {
                     Some(why) => bad(why.0.clone(), why.1),
                     None => refuse(500, e.to_string(), None),
                 })?;
-        let data: Vec<Value> = (images.iter())
-            .map(|i| json!({"b64_json": base64(&png::encode(i))}))
-            .collect();
+        let mut data = Vec::with_capacity(images.len());
+        for image in &images {
+            let png = image.png().map_err(|e| refuse(500, e.to_string(), None))?;
+            data.push(json!({"b64_json": base64(&png)}));
+        }
         Ok(json!({"created": wire::now(), "data": data}))
     })
 }

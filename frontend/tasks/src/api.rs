@@ -454,6 +454,11 @@ pub struct Image {
 }
 
 impl Image {
+    /// The picture as an 8-bit RGBA PNG.
+    pub fn png(&self) -> Result<Vec<u8>, Error> {
+        tessera_engine::codec::encode_png(self.width, self.height, &self.rgba)
+    }
+
     /// Each pixel as a `k` by `k` block.
     pub fn scaled(&self, k: usize) -> Image {
         let width = self.width * k;
