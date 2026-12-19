@@ -14,10 +14,9 @@ use std::sync::LazyLock;
 use std::time::Instant;
 use tessera_engine_hooks::Error;
 use tessera_graph::{DType, DimName, Graph, Role};
-use tessera_host::ops::{dot_f32 as simd_dot_f32, mix_f32};
 use tessera_interp::Tensor;
 use tessera_lower::KeptInfo;
-use tessera_run::{KvBulkOp, Run};
+use tessera_run::{KvBulkOp, Run, dot_f32 as simd_dot_f32, mix_f32};
 
 /// Exact integer `ln(w)` lookup table for `w in 1..256`.
 static LN_INT_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {

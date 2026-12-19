@@ -30,6 +30,7 @@ pub use overrides::{set_flattener, text as kernel_text};
 pub use rank::{
     AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
 };
+pub use tessera_jit::ops::{dot_f32, mix_f32};
 pub use tessera_profile::{kernels, marks, overrides};
 
 /// Epilogue-direct staging slots inside the RDMA send region.

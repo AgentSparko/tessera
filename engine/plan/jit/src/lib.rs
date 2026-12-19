@@ -28,6 +28,7 @@ use tessera_codegen::ir::{Body, Param};
 use tessera_codegen::{Dialect, hash};
 
 pub use runtime::{Arg, Buf, Ctx, Entry, failure};
+pub use tessera_host::{exec, lockstep::THREADS, ops};
 
 /// A helper's parameter or return type.
 #[derive(Clone, Copy)]

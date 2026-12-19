@@ -10,7 +10,6 @@ description = "Runs forward graphs and individual graph steps"
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-host = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-run = { workspace = true }

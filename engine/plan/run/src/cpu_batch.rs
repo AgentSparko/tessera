@@ -3,7 +3,7 @@
 use crate::Error;
 use crate::cpu::{Runner, decode_launch, jit_arg};
 use std::collections::HashMap;
-use tessera_host::lockstep::THREADS;
+use tessera_jit::THREADS;
 use tessera_jit::batch::{BatchLaunch, BatchPlan, BatchSrc, BatchStep, exec_many, pool};
 use tessera_lower::{Loaded, Plan, Shape, Slot, Source};
 use tessera_mem::{DType, Tensor};
