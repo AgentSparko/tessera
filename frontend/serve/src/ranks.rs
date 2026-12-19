@@ -23,7 +23,7 @@ use tessera_frontend_settings::MentatEnv;
 /// The flags for `Ranks::flag`.
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
 [--verbs <dev>[:<gid>],... | --ring <prev>,.../<next>,...] [--sums auto|host|grid|arx|p2p|whole] \
-[--sum-wire f32|bf16|f16|fp8] [--moe ep|ep+<n>|tp|tp<n>] \
+[--sum-wire f32|bf16|f16|fp8] [--tclass <0-255>] [--moe ep|ep+<n>|tp|tp<n>] \
 [--mentat <addr> [--group <name>] [--ranks <n>] [--head <ip|host>] \
 [--mentat-shape mesh|ring] [--peer-port <port>] [--join-timeout <secs>]]]";
 
@@ -51,6 +51,8 @@ pub struct Ranks {
     parts: Vec<u32>,
     /// RDMA ports for the sums, after the ranks meet.
     fabric: Option<Fabric>,
+    /// The traffic class RDMA queue pairs send with.
+    tclass: u8,
     /// How sums run across ranks.
     sums: Sums,
     /// The dtype unpinned sums' parts cross as. `None`: the transport's.
@@ -99,6 +101,7 @@ impl Ranks {
                 };
             }
             "--verbs" => self.fabric = Some(Fabric::Mesh(ports(value).ok()?)),
+            "--tclass" => self.tclass = value.parse().ok()?,
             "--ring" => {
                 let (prev, next) = value.split_once('/')?;
                 let (prev, next) = (ports(prev).ok()?, ports(next).ok()?);
@@ -319,13 +322,12 @@ impl Ranks {
             return Err("--sums grid, arx or whole needs --verbs or --ring".into());
         }
         let mut met = self.met(wait)?;
-        let agreed;
-        let fabric = if let Some(session) = &self.session {
-            agreed = session.agree_fabric(&mut *met, self.fabric.as_ref())?;
-            agreed.as_ref()
-        } else {
-            self.fabric.as_ref()
+        let fabric = match &self.session {
+            Some(session) => session.agree_fabric(&mut *met, self.fabric.as_ref())?,
+            None => self.fabric.clone(),
         };
+        let fabric = fabric.map(|f| f.classed(self.tclass));
+        let fabric = fabric.as_ref();
         if (self.whole || matches!(self.sums, Sums::Grid | Sums::Arx)) && fabric.is_none() {
             return Err("--sums grid, arx or whole needs --verbs or --ring".into());
         }

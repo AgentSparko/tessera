@@ -1,6 +1,7 @@
-use crate::roce::gids;
+use crate::roce::{describe, gids};
 use crate::{port, ports};
 use std::net::Ipv4Addr;
+use tessera_engine::comm::Fabric;
 
 #[test]
 fn gid_specs() {
@@ -10,6 +11,16 @@ fn gid_specs() {
     assert_eq!(two, [1, 2]);
     assert!(port("a:x").is_err());
     assert!(port("no-such-device").is_err());
+}
+
+#[test]
+fn classed_ports() {
+    let ring = |class| {
+        let (prev, next) = (ports("a:1").unwrap(), ports("b:2").unwrap());
+        describe(&Fabric::Ring { prev, next }.classed(class))
+    };
+    assert_eq!(ring(0), "a:1, b:2");
+    assert_eq!(ring(106), "a:1 tclass 106, b:2 tclass 106");
 }
 
 #[test]

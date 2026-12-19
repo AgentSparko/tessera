@@ -5,6 +5,7 @@ fn ports(names: &[&str]) -> Vec<Port> {
     let port = |n: &&str| Port {
         device: n.to_string(),
         gid: 5,
+        tclass: 0,
     };
     names.iter().map(port).collect()
 }

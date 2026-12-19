@@ -22,6 +22,7 @@ pub fn port(spec: &str) -> Result<Port, Error> {
     Ok(Port {
         device: device.to_string(),
         gid,
+        tclass: 0,
     })
 }
 
@@ -66,6 +67,7 @@ pub(crate) fn roce_ports_in(root: &Path) -> BTreeMap<Ipv4Addr, (Port, usize)> {
                     Port {
                         device: dev.clone(),
                         gid,
+                        tclass: 0,
                     },
                     dom.clone(),
                 ));
@@ -141,15 +143,19 @@ pub(crate) fn parse_rate(text: &str) -> Option<f64> {
     Some(value * scale)
 }
 
-/// Each port as `device:gid address`, for the log.
+/// Each port as `device:gid address`, with any traffic class.
 pub fn describe(fabric: &Fabric) -> String {
     let mut out = Vec::new();
     for p in fabric.ports() {
         let path = Path::new(SYSFS).join(&p.device).join("ports/1/gids");
         let addr = fs::read_to_string(path.join(p.gid.to_string())).ok();
+        let class = match p.tclass {
+            0 => String::new(),
+            class => format!(" tclass {class}"),
+        };
         match addr.as_deref().and_then(ipv4) {
-            Some(addr) => out.push(format!("{}:{} {addr}", p.device, p.gid)),
-            None => out.push(format!("{}:{}", p.device, p.gid)),
+            Some(addr) => out.push(format!("{}:{} {addr}{class}", p.device, p.gid)),
+            None => out.push(format!("{}:{}{class}", p.device, p.gid)),
         }
     }
     out.join(", ")

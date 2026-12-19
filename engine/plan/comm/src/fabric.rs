@@ -10,6 +10,8 @@ pub(crate) const HEADER: usize = 16;
 pub struct Port {
     pub device: String,
     pub gid: u32,
+    /// The traffic class its queue pairs send with.
+    pub tclass: u8,
 }
 
 /// How the ranks are cabled, one lane per port.
@@ -55,6 +57,18 @@ impl Fabric {
             Fabric::Mesh(ports) => ports.len(),
             Fabric::Ring { prev, .. } => prev.len(),
         }
+    }
+
+    /// The same ports, each sending with `tclass`.
+    pub fn classed(mut self, tclass: u8) -> Self {
+        let (ports, more) = match &mut self {
+            Fabric::Mesh(ports) => (ports, None),
+            Fabric::Ring { prev, next } => (prev, Some(next)),
+        };
+        for port in ports.iter_mut().chain(more.into_iter().flatten()) {
+            port.tclass = tclass;
+        }
+        self
     }
 
     /// The wiring of `rank` among `ranks`.

@@ -450,6 +450,7 @@ fn rails_and_probes() {
             Port {
                 device: "rocep1".into(),
                 gid: 2,
+                tclass: 0,
             },
             0,
         ),
@@ -463,27 +464,14 @@ fn rails_and_probes() {
 
 #[test]
 fn ring_and_claims() {
+    let port_of = |device: &str, gid: u32| Port {
+        device: device.into(),
+        gid,
+        tclass: 0,
+    };
     let mut local_ports = BTreeMap::new();
-    local_ports.insert(
-        Ipv4Addr::new(10, 1, 0, 1),
-        (
-            Port {
-                device: "rocep1".into(),
-                gid: 2,
-            },
-            0,
-        ),
-    );
-    local_ports.insert(
-        Ipv4Addr::new(10, 2, 0, 1),
-        (
-            Port {
-                device: "roceP2".into(),
-                gid: 3,
-            },
-            1,
-        ),
-    );
+    local_ports.insert(Ipv4Addr::new(10, 1, 0, 1), (port_of("rocep1", 2), 0));
+    local_ports.insert(Ipv4Addr::new(10, 2, 0, 1), (port_of("roceP2", 3), 1));
     let roots_txt = format_roots(&local_ports);
     assert_eq!(roots_txt, "10.1.0.1=0,10.2.0.1=1");
     assert_eq!(parse_roots(&roots_txt)["10.2.0.1"], 1);

@@ -10,10 +10,12 @@ fn split_wiring_eligibility() {
         Port {
             device: "rocep1s0f0".into(),
             gid: 3,
+            tclass: 0,
         },
         Port {
             device: "roceP2p1s0f0".into(),
             gid: 3,
+            tclass: 0,
         },
     ];
     let mesh = Fabric::Mesh(two_ports.clone());

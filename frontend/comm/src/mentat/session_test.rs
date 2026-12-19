@@ -160,27 +160,14 @@ fn session_lifecycles() {
             ]}
         }),
     });
+    let port_of = |device: &str| Port {
+        device: device.into(),
+        gid: 3,
+        tclass: 0,
+    };
     let mut ports = PortMap::new();
-    ports.insert(
-        Ipv4Addr::new(10, 1, 0, 1),
-        (
-            Port {
-                device: "mlx5_0".into(),
-                gid: 3,
-            },
-            0,
-        ),
-    );
-    ports.insert(
-        Ipv4Addr::new(10, 2, 0, 1),
-        (
-            Port {
-                device: "mlx5_1".into(),
-                gid: 3,
-            },
-            0,
-        ),
-    );
+    ports.insert(Ipv4Addr::new(10, 1, 0, 1), (port_of("mlx5_0"), 0));
+    ports.insert(Ipv4Addr::new(10, 2, 0, 1), (port_of("mlx5_1"), 0));
     let rcfg = MentatConfig {
         addr: Some(format!("127.0.0.1:{}", rfake.daemon.port())),
         group: Some("rg".into()),

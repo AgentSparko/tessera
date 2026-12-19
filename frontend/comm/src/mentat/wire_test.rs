@@ -641,7 +641,8 @@ fn roce_ipv4_roots() {
         (
             Port {
                 device: "rocep1".into(),
-                gid: 2
+                gid: 2,
+                tclass: 0
             },
             0
         )
@@ -651,7 +652,8 @@ fn roce_ipv4_roots() {
         (
             Port {
                 device: "roceP2".into(),
-                gid: 3
+                gid: 3,
+                tclass: 0
             },
             1
         )

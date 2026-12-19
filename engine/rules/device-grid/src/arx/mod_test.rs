@@ -330,6 +330,7 @@ fn single_lane_balance() {
             .map(|(d, gid)| Port {
                 device: d.into(),
                 gid,
+                tclass: 0,
             })
             .to_vec(),
     );

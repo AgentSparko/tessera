@@ -134,6 +134,7 @@ fn mentat_flags() {
     use crate::start::Options;
     use tessera_frontend_settings::MentatEnv;
     let mut o = Options::default();
+    assert!(o.ranks.flag("--tclass", "256").is_none() && o.ranks.flag("--tclass", "106").is_some());
     assert!(o.flag("--mentat", "localhost:6379".into()).is_some());
     assert!(o.ranks.alone() && o.ranks.count() == 1);
     assert!(o.flag("--ranks", "0".into()).is_none() && o.flag("--peer-port", "0".into()).is_none());

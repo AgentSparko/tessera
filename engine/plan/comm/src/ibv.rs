@@ -167,7 +167,7 @@ pub(crate) struct GlobalRoute {
     flow_label: u32,
     pub(crate) sgid_index: u8,
     pub(crate) hop_limit: u8,
-    traffic_class: u8,
+    pub(crate) traffic_class: u8,
 }
 
 #[repr(C)]

@@ -101,6 +101,7 @@ pub(crate) struct Opened {
     gid: Gid,
     mtu: u32,
     sgid: u32,
+    tclass: u8,
 }
 
 pub(crate) struct Link {
@@ -163,7 +164,7 @@ fn close_opened(lib: &Lib, opened: Opened) {
 }
 
 impl Engine {
-    fn open(&self, device: &str, sgid: u32) -> Result<Opened, OpenError> {
+    fn open(&self, device: &str, sgid: u32, tclass: u8) -> Result<Opened, OpenError> {
         let lib = self.lib;
         let ctx = lib
             .device(device)
@@ -214,6 +215,7 @@ impl Engine {
                     gid,
                     mtu: 0,
                     sgid,
+                    tclass,
                 },
             );
             return Err(OpenError::Other(err));
@@ -231,6 +233,7 @@ impl Engine {
                     gid,
                     mtu: 0,
                     sgid,
+                    tclass,
                 },
             );
             return Err(OpenError::Other(err));
@@ -243,12 +246,13 @@ impl Engine {
             gid,
             mtu: port.active_mtu,
             sgid,
+            tclass,
         })
     }
 
     fn open_ports(&mut self, fabric: &Fabric) -> Result<(), OpenError> {
         for port in fabric.ports() {
-            match self.open(&port.device, port.gid) {
+            match self.open(&port.device, port.gid, port.tclass) {
                 Ok(opened) => self.opened.push(opened),
                 Err(err) => {
                     for prev in self.opened.drain(..) {
@@ -369,6 +373,9 @@ impl Engine {
         attr.ah_attr.grh.hop_limit = 1;
         attr.ah_attr.grh.sgid_index = opened.sgid as u8;
         attr.ah_attr.grh.dgid = Gid(far.gid);
+        attr.ah_attr.grh.traffic_class = opened.tclass;
+        // The priority the default DSCP map gives.
+        attr.ah_attr.sl = opened.tclass >> 5;
         let bits = mask::STATE
             | mask::AV
             | mask::PATH_MTU

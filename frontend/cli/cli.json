@@ -419,6 +419,10 @@
           "takes": true
         },
         {
+          "flag": "--tclass",
+          "takes": true
+        },
+        {
           "flag": "--moe",
           "takes": true
         },
@@ -850,6 +854,10 @@
         },
         {
           "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--tclass",
           "takes": true
         },
         {
@@ -1363,6 +1371,10 @@
           "takes": true
         },
         {
+          "flag": "--tclass",
+          "takes": true
+        },
+        {
           "flag": "--moe",
           "takes": true
         },
@@ -1868,6 +1880,10 @@
         },
         {
           "flag": "--sum-wire",
+          "takes": true
+        },
+        {
+          "flag": "--tclass",
           "takes": true
         },
         {
@@ -2556,6 +2572,10 @@
             },
             {
               "flag": "--sum-wire",
+              "takes": true
+            },
+            {
+              "flag": "--tclass",
               "takes": true
             },
             {

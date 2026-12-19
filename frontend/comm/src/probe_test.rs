@@ -51,6 +51,7 @@ fn auto_links() {
     let fabric = Fabric::Mesh(vec![Port {
         device: "mlx5_0".into(),
         gid: 0,
+        tclass: 0,
     }]);
     let arx_link = static_link(Sums::Arx, &rdma_two, Some(&fabric)).unwrap();
     assert_eq!((arx_link.rate, arx_link.tag), (2.5e10, Tag::Inferred));
@@ -89,6 +90,7 @@ fn measured_link_agrees() {
     let mk = |d: &str| Port {
         device: d.into(),
         gid: 0,
+        tclass: 0,
     };
     let mesh = Fabric::Mesh(vec![mk("r0"), mk("r0")]);
     assert_eq!(fabric_rate_in(&root, &mesh), Some(5.0e10));
