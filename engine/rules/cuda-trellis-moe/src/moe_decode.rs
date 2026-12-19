@@ -697,6 +697,10 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
+    let local_rows = m
+        .total_rows
+        .saturating_mul(m.down.count)
+        .div_ceil(ex.max(1));
     let knob_sk = eff_split_k(tree, tgt, &tune, (m.gate.n / BLOCK) * 2 * max_slots);
     let u = any_knob_set(
         tree,
@@ -705,7 +709,7 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         &tgt,
     );
     let sk = batched_sk_cap(
-        [m.gate.n, m.total_rows, ex, max_slots, 2],
+        [m.gate.n, local_rows, m.down.count, max_slots, 2],
         [is_batched(tree), u],
         knob_sk,
         [tune.batch_sk_lo(), tune.batch_sk_hi()],
