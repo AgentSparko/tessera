@@ -2,7 +2,7 @@
 
 use super::{Admitted, BatchMtp, PrefillPhase, PrefillSeq, SeqMode, notify_kept};
 use crate::batch_dual::grow_admit_pool;
-use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, Error, pick_waiting};
+use tessera_engine_hooks::{CoalesceCfg, CoalesceLeader, Error, Kept, pick_waiting};
 pub(crate) use tessera_speculate_core::admit::{Admit, Ask, Headroom};
 use tessera_speculate_core::follow::{replay_mtp_admit, sync_adopt};
 use tessera_speculate_core::mode::Mode;
@@ -13,6 +13,7 @@ impl BatchMtp<'_> {
         if self.active.iter().any(|s| s.seq.cancelled) || self.has_paused() || self.has_sliced() {
             return Ok(Vec::new());
         }
+        self.draft.evicted.clear();
         let mut out: Vec<Admitted> = Vec::new();
         let (reuse, exact) = (self.can_reuse(), self.exact());
         let t = &*self.core.target;
@@ -63,6 +64,11 @@ impl BatchMtp<'_> {
                 }
                 break;
             };
+            if self.draft.marks.is_some()
+                && let Some(ev) = self.core.kept.as_mut().and_then(Kept::take_evicted)
+            {
+                self.draft.evicted.push(ev);
+            }
             self.draft.coalesce_cuts[ad.slot as usize].clear();
             out.push(self.core.pop_admitted(idx, ad.slot, ad));
             (start, pregrow) = (idx, true);
@@ -86,6 +92,7 @@ impl BatchMtp<'_> {
             && !self.can_batch_dflash()
             && self.draft.mode.solo(self.flight(), admitted.len());
         let (can_reuse, exact) = (self.can_reuse(), self.exact());
+        let mut evicted = std::mem::take(&mut self.draft.evicted);
         let mut pending = admitted.into_iter();
         // Early answers retire after every restore reads its source.
         let mut done = Vec::new();
@@ -111,7 +118,12 @@ impl BatchMtp<'_> {
                             item.adopt = r;
                         }
                         owned = true;
-                        let (t, ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
+                        let (t, mut ad) = (&item.request.tokens, std::mem::take(&mut item.adopt));
+                        let ev = evicted
+                            .iter()
+                            .position(|(s, _)| *s == item.slot)
+                            .map(|i| evicted.swap_remove(i));
+                        self.load_mark(item.slot, t, reuse, ev, &mut ad)?;
                         let s = self.restore_store_mtp(item.slot, t, ad.skip, reuse)?;
                         let r = (self.draft.snaps).adopt(self.core.target, item.slot, ad, &t[..s]);
                         sync_adopt(self.core.target, r).map(|()| s)
@@ -168,6 +180,7 @@ impl BatchMtp<'_> {
             } else {
                 skip
             };
+            let marks = self.plan_marks(item.slot, &item.request.tokens, skip, &item.request);
             let mut seq = PrefillSeq::fresh(
                 item.slot,
                 item.request,
@@ -179,6 +192,7 @@ impl BatchMtp<'_> {
                     PrefillPhase::Fresh
                 },
             );
+            seq.d.marks = marks;
             seq.d.sampler = guided.is_some().then_some(sampler);
             seq.d.guided = guided;
             seq.d.emitted = emitted;

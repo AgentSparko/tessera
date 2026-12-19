@@ -94,4 +94,41 @@ impl MtpDrafter {
             .as_ref()
             .map(|d| d.prefix_local(tokens, skip, true))
     }
+
+    /// Whether one rank holds dense drafter state.
+    pub fn marks_fit(&self) -> bool {
+        let one = self.core.lanes.is_none() && self.core.device.ranks() == 1;
+        let dense = self.core.device.kept.name() == "dense";
+        one && dense && self.mark_size(1).is_some()
+    }
+
+    /// Bytes of one slot's drafter kept state before `upto`.
+    pub fn mark_size(&self, upto: usize) -> Option<usize> {
+        tessera_engine_hooks::marks::mark_size(
+            &*self.core.runner,
+            &self.core.graph,
+            &self.core.device,
+            None,
+            upto,
+        )
+    }
+
+    /// Saves (`save`) or restores `slot`'s drafter state before `upto`.
+    pub fn copy_mark(
+        &mut self,
+        slot: u32,
+        upto: usize,
+        bytes: &mut [u8],
+        save: bool,
+    ) -> Result<bool, Error> {
+        tessera_engine_hooks::marks::copy_mark(
+            &mut *self.core.runner,
+            &self.core.graph,
+            &self.core.device,
+            None,
+            (slot, upto),
+            bytes,
+            save,
+        )
+    }
 }

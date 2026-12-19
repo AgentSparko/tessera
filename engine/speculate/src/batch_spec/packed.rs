@@ -60,7 +60,7 @@ impl BatchMtp<'_> {
         let fresh = (self.prefilling.iter()).all(|s| {
             let plain = matches!(s.d.phase, PrefillPhase::Fresh | PrefillPhase::SoloDual)
                 && s.d.guided.is_none();
-            plain && cuts[s.slot as usize].is_empty()
+            plain && cuts[s.slot as usize].is_empty() && s.d.marks.is_empty()
         });
         self.core.pack && alone && fits && fresh && self.prefilling.len() > 1
     }

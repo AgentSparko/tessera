@@ -432,3 +432,170 @@ fn qwen4_mtp_packs_reuse() {
 fn mtp_draft_mode_off() {
     tessera_speculate_cases::testing::guided::mtp_draft_off();
 }
+
+/// Opens a Mistral 5 target and MTP drafter.
+fn mistral5_pair(
+    seqs: u64,
+    ctx: u64,
+    seed: u64,
+    shape: &str,
+) -> impl Fn() -> (tessera_engine::Engine, tessera_engine::MtpDrafter) + use<> {
+    use tessera_models::mistral5::{self, Moe};
+    let mut c = mistral5::Config::mistral5_small();
+    (c.stack.max_seqs, c.stack.max_context) = (seqs, ctx);
+    c.stack.taps = vec![mistral5::mtp_tap_layer(&c)];
+    let tg = mistral5::stepper::<Moe>(&c);
+    let mg = mistral5::mtp_stepper::<Moe>(&mistral5::mtp_config(&c));
+    let (tw, mw) = (
+        weights(&tg, &mut Noise(seed)),
+        weights(&mg, &mut Noise(seed + 17)),
+    );
+    let mut recipe = tessera_engine::Recipe::default();
+    if !shape.is_empty() {
+        recipe.shape.parse(shape).unwrap();
+    }
+    move || {
+        let hs = host_settings();
+        let t = tessera_engine::testing::open_engine(&tg, &tw, ctx as usize, &recipe, &hs);
+        let d = open_mtp(&mg, &mw, ctx as usize, &hs);
+        (t, d)
+    }
+}
+
+/// Fresh unmarked MTP answer for `prompt`.
+fn fresh_mtp(
+    open: &impl Fn() -> (tessera_engine::Engine, tessera_engine::MtpDrafter),
+    prompt: &[u32],
+    max: usize,
+) -> Vec<u32> {
+    let (mut t, mut d) = open();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    collect_ids(&run_all(&mut b, vec![req(prompt, max)]).remove(0))
+}
+
+/// Mistral 5 MTP saves and restores cross-slot prefixes and tails.
+#[test]
+fn mistral5_mtp_prefix_marks() {
+    let open = mistral5_pair(3, 32, 43, "marks:grain=4");
+    let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
+    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
+    let (mut t, mut d) = open();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    assert!(b.reuse() && b.mark_prefixes(1 << 30));
+    let _ = run_all(&mut b, vec![req(&ask([4, 9, 2]), 4)]);
+    let (tx, rx) = sink();
+    b.submit(req(&ask([5, 1, 7]), 4), tx);
+    // Second answer still decodes while the third restores the mark.
+    while !rx.try_iter().any(|e| matches!(e, Event::Token(_))) {
+        assert!(b.step().unwrap());
+    }
+    let third = ask([8, 3, 6]);
+    let ev = run_all(&mut b, vec![req(&third, 4)]).remove(0);
+    assert_eq!(kept_count(&ev), 7);
+    assert_eq!(collect_ids(&ev), fresh_mtp(&open, &third, 4));
+    let short = [&head[..4], &[40, 41, 42][..]].concat();
+    let ev = run_all(&mut b, vec![req(&short, 4)]).remove(0);
+    assert_eq!(kept_count(&ev), 3);
+    assert_eq!(collect_ids(&ev), fresh_mtp(&open, &short, 4));
+    // Tight budget restores a mark before saving its displaced tail.
+    let solo = mistral5_pair(1, 32, 61, "");
+    let talk = |k: u32| -> Vec<u32> { (0..8).map(|i| (i * 5 + k * 11) % 50 + 1).collect() };
+    let room = {
+        let (mut t, mut d) = solo();
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+        assert!(b.reuse() && b.mark_prefixes(1 << 30));
+        let _ = run_all(&mut b, vec![req(&talk(0), 4)]);
+        let _ = run_all(&mut b, vec![req(&talk(1), 4)]);
+        b.marks_held()
+    };
+    assert!(room > 0);
+    let (mut t, mut d) = solo();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    assert!(b.reuse() && b.mark_prefixes(room));
+    let first = collect_ids(&run_all(&mut b, vec![req(&talk(0), 4)]).remove(0));
+    let _ = run_all(&mut b, vec![req(&talk(1), 4)]);
+    let more = [&talk(0)[..], &first[..], &[9]].concat();
+    let ev = run_all(&mut b, vec![req(&more, 4)]).remove(0);
+    assert_eq!(kept_count(&ev), 8 + first.len() - 1);
+    assert_eq!(collect_ids(&ev), fresh_mtp(&solo, &more, 4));
+    assert_eq!(b.marks_held(), room);
+}
+
+/// Qwen 3.5 MTP covers simultaneous eviction, max_tokens=1, images and rejection.
+#[test]
+fn qwen35_mtp_marks_edges() {
+    use tessera_engine::qwen35;
+    let open = |seqs: u64, shape: &str| {
+        let mut c = qwen35::small();
+        (c.stack.max_seqs, c.stack.max_context) = (seqs, 32);
+        c.stack.taps = vec![qwen35::mtp_tap_layer(&c)];
+        let tg = qwen35::stepper(&c);
+        let mg = qwen35::mtp_stepper(&qwen35::mtp_config(&c));
+        let (mut tw, mut mw) = (weights(&tg, &mut Noise(71)), weights(&mg, &mut Noise(79)));
+        zero_last(&mut tw);
+        zero_last(&mut mw);
+        let mut recipe = tessera_engine::Recipe::default();
+        if !shape.is_empty() {
+            recipe.shape.parse(shape).unwrap();
+        }
+        move || {
+            let hs = host_settings();
+            let t = tessera_engine::testing::open_engine(&tg, &tw, 32, &recipe, &hs);
+            let d = open_mtp(&mg, &mw, 32, &hs);
+            (t, d)
+        }
+    };
+    let talk = |k: u32| -> Vec<u32> { (0..8).map(|i| (i * 5 + k * 11) % 24 + 1).collect() };
+    // Two simultaneous misses evict both slots without dropping either tail.
+    let p2 = open(2, "");
+    let (mut t, mut d) = p2();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    assert!(b.reuse() && b.mark_prefixes(1 << 30));
+    let f0 = collect_ids(&run_all(&mut b, vec![req(&talk(0), 3)]).remove(0));
+    let f1 = collect_ids(&run_all(&mut b, vec![req(&talk(1), 3)]).remove(0));
+    let _ = run_all(&mut b, vec![req(&talk(2), 3), req(&talk(3), 3)]);
+    for (k, first) in [(0u32, &f0), (1, &f1)] {
+        let more = [&talk(k)[..], &first[..], &[9]].concat();
+        let ev = run_all(&mut b, vec![req(&more, 3)]).remove(0);
+        assert_eq!(kept_count(&ev), 8 + first.len() - 1);
+        assert_eq!(collect_ids(&ev), fresh_mtp(&p2, &more, 3));
+    }
+    // Prompt-end boundary saves even when max_tokens == 1.
+    let p_end = open(2, "marks:grain=8");
+    let head: Vec<u32> = (0..8).map(|i| (i * 3 + 5) % 24 + 1).collect();
+    let longer = [&head[..], &[1]].concat();
+    let held = |most| {
+        let (mut t, mut d) = p_end();
+        let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+        assert!(b.reuse() && b.mark_prefixes(1 << 30));
+        let _ = run_all(&mut b, vec![req(&longer, 1)]);
+        let _ = run_all(&mut b, vec![req(&head, most)]);
+        b.marks_held()
+    };
+    let (h1, h3) = (held(1), held(3));
+    assert!(h1 > 0 && h1 == h3, "h1={h1} h3={h3}");
+    // Image prompt marks stop before the first visual span.
+    let p_vis = open(1, "marks:grain=4");
+    let hidden = qwen35::small().stack.hidden as usize;
+    let img = || tessera_engine::testing::image(4, [1, 2], vec![0.1; 2 * hidden]);
+    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
+    let (mut t, mut d) = p_vis();
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    assert!(b.reuse() && b.mark_prefixes(1 << 30));
+    for tail in [[4, 9, 2], [5, 1, 7]] {
+        let mut r = req(&ask(tail), 3);
+        r.visual = Some(img());
+        assert!(!collect_ids(&run_all(&mut b, vec![r]).remove(0)).is_empty());
+    }
+    let text = ask([8, 3, 6]);
+    let ev = run_all(&mut b, vec![req(&text, 3)]).remove(0);
+    assert_eq!(kept_count(&ev), 3);
+    assert_eq!(collect_ids(&ev), fresh_mtp(&p_vis, &text, 3));
+    // Non-stateful MLA target refuses prefix marks cleanly.
+    let (g, m, tw, mw) = toy80((101, 103));
+    let hs = host_settings();
+    let (mut t, mut d) = (open_target(&g, &tw, 16, &hs), open_mtp(&m, &mw, 16, &hs));
+    let mut b = BatchMtp::new(&mut t, &mut d, 2).unwrap();
+    b.reuse();
+    assert!(!b.mark_prefixes(1 << 20));
+}

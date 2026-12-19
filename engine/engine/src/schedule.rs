@@ -20,8 +20,6 @@ use tessera_lower::{PEEK, Wants};
 mod budget;
 mod live;
 mod marks;
-#[cfg(test)]
-mod marks_test;
 mod runtime;
 mod warm;
 
@@ -32,7 +30,7 @@ use tessera_engine_forward::probe::sample_at;
 pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
 use tessera_engine_settings::metrics::{
-    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT, REQUESTS,
+    LoadGauge, MADE, PREEMPTIONS, PROMPT, PROMPT_CACHED, QUEUE_WAIT,
 };
 use warm::{HeadCheck, WarmEntry};
 

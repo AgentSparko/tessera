@@ -419,6 +419,25 @@ impl Hooks for Engine {
     fn snap_room(&self, n: usize) -> bool {
         Engine::snap_room(self, n)
     }
+    fn marks_fit(&mut self) -> bool {
+        Engine::marks_fit(self)
+    }
+    fn marks_grain(&self) -> usize {
+        Engine::marks_grain(self)
+    }
+    fn mark_size(&mut self, upto: usize) -> Option<usize> {
+        Engine::mark_size(self, upto)
+    }
+    fn copy_mark(
+        &mut self,
+        slot: u32,
+        upto: usize,
+        bytes: &mut [u8],
+        save: bool,
+    ) -> Result<bool, Error> {
+        self.require_synced()?;
+        Engine::copy_mark(self, slot, upto, bytes, save)
+    }
     fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.seed_ple_at(slot, prefix, false),

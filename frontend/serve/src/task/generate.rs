@@ -63,7 +63,9 @@ pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
         return KvConfig::parse_all(&o.kv_stores, o.kv_keep)
             .is_ok_and(|c| !c.disabled && !c.tiers.is_empty());
     }
-    settings.gpu().is_some() && !tessera_engine::sizer::platform(settings).integrated
+    super::mtp::prefix_marks(o) == 0
+        && settings.gpu().is_some()
+        && !tessera_engine::sizer::platform(settings).integrated
 }
 
 /// Whether sparse MLA models should enable the host tier.
@@ -123,7 +125,7 @@ pub(super) fn resolve_kv(
         }
         cfg
     } else {
-        if s.gpu().is_none() || e.integrated() {
+        if super::mtp::prefix_marks(o) > 0 || s.gpu().is_none() || e.integrated() {
             return Ok(None);
         }
         let [total, avail] = tessera_engine::sizer::host();
@@ -605,7 +607,7 @@ impl Source<'_> {
             ready_ranks(o, &mut engine, progress)?;
         }
         let reuse = o.given.contains_key("--reuse-prefix") || kv_on;
-        if o.given.contains_key("--prefix-marks") && !(reuse && engine.marks_fit()) {
+        if super::mtp::prefix_marks(o) > 0 && !(reuse && engine.marks_fit()) {
             *saved = engine.take_host_kv();
             return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
         }

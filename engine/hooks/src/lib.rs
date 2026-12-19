@@ -17,6 +17,7 @@ pub mod kept;
 #[cfg(test)]
 mod kept_test;
 pub mod lanes;
+pub mod marks;
 mod place;
 pub mod ple;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use guide::{Allowed, Edit, Guide, Rules};
 pub use gumbel::GumbelKey;
 pub use kept::{EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, ExactAdopt, Kept, SnapTrack};
 pub use lanes::Lanes;
+pub use marks::{Marks, mark_len};
 pub use place::{
     Place, open_rank, own_unshard_elems, resolve_activations, resolve_engine, stored_device,
 };
@@ -536,6 +538,28 @@ pub trait Hooks {
     /// Whether host memory has room for `n` more state snapshots.
     fn snap_room(&self, _n: usize) -> bool {
         true
+    }
+    /// Whether one rank holds every slot's state in dense rows.
+    fn marks_fit(&mut self) -> bool {
+        false
+    }
+    /// Configured prompt-token spacing between prefix marks.
+    fn marks_grain(&self) -> usize {
+        1024
+    }
+    /// Bytes of one slot's kept state before `upto`, if copyable.
+    fn mark_size(&mut self, _upto: usize) -> Option<usize> {
+        None
+    }
+    /// Saves (`save`) or restores `slot`'s kept state before `upto`.
+    fn copy_mark(
+        &mut self,
+        _slot: u32,
+        _upto: usize,
+        _bytes: &mut [u8],
+        _save: bool,
+    ) -> Result<bool, Error> {
+        Ok(false)
     }
     /// Seeds `slot`'s PLE token history after prefix adoption.
     fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}

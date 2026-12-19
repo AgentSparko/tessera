@@ -1,7 +1,10 @@
 //! Tests for prefix mark saving and restoration.
 
-use crate::testing::{batch_events, collect_ids, float_weights, host_settings, kept_k, req};
-use crate::{Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Graph, Recipe};
+use tessera_engine::testing::{
+    batch_events, collect_ids, float_weights, host_settings, kept_k, req,
+};
+use tessera_engine::{Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Graph, Recipe};
+use tessera_rules as _;
 
 fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
@@ -76,7 +79,7 @@ fn marks_save_last() {
 fn marks_skip_images() {
     let open = small_inkling(1, 32, 59, "marks:grain=4");
     let hidden = tessera_models::inkling2::Config::small().stack.hidden as usize;
-    let image = || crate::testing::image(4, [1, 2], vec![0.1; 2 * hidden]);
+    let image = || tessera_engine::testing::image(4, [1, 2], vec![0.1; 2 * hidden]);
     let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
     let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
     let mut engine = open();
@@ -167,14 +170,14 @@ fn talk(k: u32) -> Vec<u32> {
 #[test]
 fn snap_floor_waits() {
     use tessera_models::qwen4_exp::{Config as Q4, Moe, stepper as q4};
-    let open = |g: &crate::Graph, w: &[crate::Tensor], floor: u32| {
+    let open = |g: &Graph, w: &[tessera_interp::Tensor], floor: u32| {
         let mut shape = tessera_lower::Knobs::default();
         shape.parse(&format!("kv:snap_floor_mib={floor}")).unwrap();
         let recipe = Recipe {
             shape,
             ..Recipe::default()
         };
-        crate::testing::open_engine(g, w, 16, &recipe, &host_settings())
+        tessera_engine::testing::open_engine(g, w, 16, &recipe, &host_settings())
     };
     let g = q4::<Moe>(&Q4::tiny());
     let w = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(3));
@@ -188,7 +191,7 @@ fn snap_floor_waits() {
         assert_eq!(got.map(Result::unwrap), [saved, saved, true]);
     }
     // Zero-byte snapshots pass under any floor.
-    let (g, w) = crate::testing::toy_decoder(4, 64, 5);
+    let (g, w) = tessera_engine::testing::toy_decoder(4, 64, 5);
     assert!(open(&g, &w, u32::MAX).copy_state(0, 4, true).unwrap());
 }
 

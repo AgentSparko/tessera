@@ -88,6 +88,7 @@ impl PrefillSeq {
             sampler: None,
             emitted: 0,
             cancelled: false,
+            marks: Vec::new(),
         };
         Self {
             slot,
@@ -370,7 +371,8 @@ impl BatchMtp<'_> {
         seq.pos = end;
         let (exact, wait) = (self.exact(), !self.core.waiting.is_empty());
         let cuts = &mut self.draft.coalesce_cuts[slot as usize];
-        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)
+        (self.draft.snaps).save_cut(exact, self.core.target, slot, (end, n), cuts, wait)?;
+        self.save_mark(seq)
     }
 
     /// Retires an unseated prefill slot after a non-retryable error.

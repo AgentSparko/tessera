@@ -216,7 +216,7 @@ pub(super) fn guided_steps(
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
-    flags: (bool, bool),
+    flags: (bool, bool, bool),
 ) -> Result<Begin<'a>, String> {
     if super::bounded::config(load.options)?.is_some() {
         return Err("--bounded-kv does not combine with --mtp".into());
@@ -227,10 +227,10 @@ pub(super) fn begin<'a>(
 fn begin_inner<'a>(
     load: &'a Load,
     settings: &Settings,
-    (refuse_guided, dual_arx): (bool, bool),
+    (refuse_guided, dual_arx, allow_marks): (bool, bool, bool),
 ) -> Result<Begin<'a>, String> {
-    if load.on("--prefix-marks") {
-        return Err("--prefix-marks does not combine with --draft or --mtp".into());
+    if !allow_marks && super::mtp::prefix_marks(load.options) > 0 {
+        return Err("--prefix-marks only combines with native --mtp, not --draft".into());
     }
     let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
@@ -597,7 +597,7 @@ pub(super) fn open_dflash(
         && tree_budget <= 1
         && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let bounded = super::bounded::draft_config(load, tree_budget)?;
-    let b = begin_inner(load, &settings, (false, dual_arx))?;
+    let b = begin_inner(load, &settings, (false, dual_arx, false))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);

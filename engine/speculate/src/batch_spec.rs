@@ -10,8 +10,9 @@ use crate::suffix::{SuffixCfg, SuffixState};
 use std::collections::VecDeque;
 use tessera_engine_hooks::sample::{Sampler, commit_tokens};
 use tessera_engine_hooks::{
-    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Pick, Reason, Request, Row, Sink,
-    SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, prompt_tail_split, split_len,
+    EXACT_TAIL_SPLIT, Error, Event, ExactAdopt, Hooks, Kept, Marks, Pick, Reason, Request, Row,
+    Sink, SlotSnaps, TapsBuf, TapsIn, TokenLogprob, coalesce_len, mark_len, prompt_tail_split,
+    split_len,
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
@@ -24,6 +25,7 @@ use tessera_speculate_draft::MtpDrafter;
 pub(crate) mod admit;
 mod depth;
 pub(crate) mod guided;
+mod marks;
 
 /// Default maximum rows per prefill chunk.
 pub(crate) const DEFAULT_CHUNK: usize = tessera_engine_settings::FAST_MAX_ROWS;
@@ -334,6 +336,7 @@ pub struct MtpPre {
     pub(crate) sampler: Option<Sampler>,
     pub(crate) emitted: usize,
     pub(crate) cancelled: bool,
+    pub(crate) marks: Vec<usize>,
 }
 
 pub(crate) type PrefillSeq = Prefill<MtpPre>;
@@ -366,6 +369,8 @@ pub struct Mtp<'a> {
     pub(crate) coalesce_cuts: tessera_engine_hooks::CoalesceCuts,
     /// Highest row written per slot for exact-tail retirement.
     pub(crate) peak: Vec<usize>,
+    pub(crate) marks: Option<Marks>,
+    pub(crate) evicted: Vec<(u32, Vec<u32>)>,
     pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
 }
@@ -419,6 +424,8 @@ impl<'a> Mtp<'a> {
             snaps: SlotSnaps::new(slots),
             coalesce_cuts: tessera_engine_hooks::CoalesceCuts::new(slots, |_, _| None),
             peak: vec![0; slots],
+            marks: None,
+            evicted: Vec::new(),
         };
         Ok((core, cfg, draft))
     }
@@ -645,6 +652,7 @@ impl BatchMtp<'_> {
         let len = prefill_len(n, pos0, chunk, fast);
         let len = split_len(n, pos0, len, split);
         let len = coalesce_len(&self.draft.coalesce_cuts[seq.slot as usize], pos0, len);
+        let len = mark_len(&seq.d.marks, pos0, len);
         let dual_widths = self.draft.dual.as_ref().map(|p| (p.d_width, p.m_width));
         let mut rows = Vec::with_capacity(len);
         span(

@@ -297,6 +297,18 @@ crate::declare_metric!(
     "Running answers paused to free KV pages."
 );
 crate::declare_metric!(
+    pub MARK_HITS in REQUESTS = Counter "tessera:prefix_mark_hits_total",
+    "Prompts that started on a saved prefix."
+);
+crate::declare_metric!(
+    pub MARK_SAVES in REQUESTS = Counter "tessera:prefix_mark_saves_total",
+    "Prompt prefixes saved."
+);
+crate::declare_metric!(
+    pub MARK_BYTES in REQUESTS = Gauge "tessera:prefix_mark_bytes",
+    "Host bytes the saved prefixes hold."
+);
+crate::declare_metric!(
     pub QUEUE_WAIT = "tessera:request_queue_wait_seconds",
     "Seconds requests waited before slot admission.",
     1_000_000,

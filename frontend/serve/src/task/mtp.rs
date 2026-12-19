@@ -245,7 +245,7 @@ impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
     let o = load.options;
-    let b = begin(load, &settings, (o.slots > 1, false))?;
+    let b = begin(load, &settings, (o.slots > 1, false, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -337,12 +337,39 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
     Ok(())
 }
 
+/// Prefix mark host budget in bytes, or zero when unset.
+pub(super) fn prefix_marks(o: &Options) -> usize {
+    o.given
+        .get("--prefix-marks")
+        .and_then(|v| v.last())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .saturating_mul(1 << 20)
+}
+
+/// Checks that `--prefix-marks` has reuse and dense one-rank state.
+pub(super) fn check_mtp_marks(
+    o: &Options,
+    engine: &mut Engine,
+    drafter: &mut MtpDrafter,
+) -> Result<(), String> {
+    let reuse = o.given.contains_key("--reuse-prefix");
+    if prefix_marks(o) > 0 && !(reuse && engine.marks_fit() && drafter.marks_fit()) {
+        return Err("--prefix-marks needs --reuse-prefix and dense one-rank state".into());
+    }
+    Ok(())
+}
+
 fn batch_options<'a>(load: &Load, mut batch: BatchMtp<'a>) -> BatchMtp<'a> {
     if let Some(rows) = load.options.max_batch_rows {
         batch = batch.with_prefill_chunk(rows);
     }
     if load.on("--reuse-prefix") {
         batch.reuse();
+    }
+    let marks = prefix_marks(load.options);
+    if marks > 0 {
+        batch.mark_prefixes(marks);
     }
     batch
 }
@@ -399,7 +426,10 @@ fn serve_mtp(
     (depth, max_mtp): (usize, usize),
     mut kept: Option<Kept<'_>>,
 ) -> Result<(), String> {
-    let (o, batched) = (load.options, load.options.slots > 1);
+    let (o, batched) = (
+        load.options,
+        load.options.slots > 1 || prefix_marks(load.options) > 0,
+    );
     let cap = if batched {
         load.count("--spec-len", depth).min(depth)
     } else {
@@ -411,7 +441,13 @@ fn serve_mtp(
         CostModel::mtp()
     };
     // Batched rounds pick depth from round times instead.
-    let sl = fine_conf(spec_len(load, cap, cost, true, !batched && mtp_auto(load)));
+    let sl = fine_conf(spec_len(
+        load,
+        cap,
+        cost,
+        true,
+        o.slots == 1 && mtp_auto(load),
+    ));
     if o.ranks.follows() {
         load.ready();
         let followed = match batched {
@@ -461,6 +497,9 @@ fn serve_mtp(
             drop(drafter);
             let open_d = |r: &Recipe| {
                 let mut d = open_mtp_at(o, None, kept.layer, r, settings)?;
+                if prefix_marks(o) > 0 && !d.marks_fit() {
+                    return Err("--prefix-marks needs dense one-rank state".into());
+                }
                 if let Some(cfg) = &kept.mtp_kv {
                     attach_mtp_kv(&engine, &mut d, cfg)?;
                 }
@@ -509,6 +548,7 @@ fn serve_mtp(
             let mtp_kv = engine.with_host_kv(&mut saved, |e| {
                 ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
             })?;
+            check_mtp_marks(o, &mut engine, &mut drafter)?;
             warm_mtp(o, &mut drafter, max_mtp)?;
             Ok((engine, drafter, dr, mtp_kv))
         };
@@ -632,7 +672,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return (b.open)(load, settings, cap);
     }
     super::reject_draft_head(o, "native MTP drafter is headless")?;
-    let b = begin(load, &settings, (false, false))?;
+    let b = begin(load, &settings, (false, false, true))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -648,6 +688,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (mut engine, mut target, recipe) =
         open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
+    check_mtp_marks(o, &mut engine, &mut drafter)?;
     let secs = b.start.elapsed().as_secs_f64();
     let (dev, lyr, slots) = (engine.device(), layer.layer, o.slots);
     note!(
@@ -659,7 +700,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let max_decode = warm_spec_cap(o, &engine, depth, own);
     check_lowering(o, &mut engine, Some(max_decode))?;
     warm_mtp(o, &mut drafter, max_mtp)?;
-    let (batched, tuned) = (slots > 1, load.on("--tune") && !o.ranks.follows());
+    let (batched, tuned) = (
+        slots > 1 || prefix_marks(o) > 0,
+        load.on("--tune") && !o.ranks.follows(),
+    );
     let graph = tuned.then(|| target.graph.clone());
     let draft_init = tuned.then(|| (Probe::for_draft(drafter.probe_parts()), &draft_recipe));
     let draft_custom = o.draft_lower.is_some() || !o.draft_shapes.is_empty();
@@ -713,7 +757,7 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
-    let b = begin(load, &settings, (o.slots > 1, false))?;
+    let b = begin(load, &settings, (o.slots > 1, false, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);

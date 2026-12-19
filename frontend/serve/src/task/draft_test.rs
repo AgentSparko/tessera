@@ -62,6 +62,20 @@ fn mtp_recipe_paged() {
     assert!(d(&o).kept.page().is_none());
     o.kv_stores.push("ram:,size=1M".into());
     assert!(d(&o).kept.page().is_some());
+    let mut c = tessera_engine::qwen35::small();
+    (c.stack.max_seqs, c.stack.max_context) = (1, 16);
+    c.stack.taps = vec![tessera_engine::qwen35::mtp_tap_layer(&c)];
+    let tg = tessera_engine::qwen35::stepper(&c);
+    let mg = tessera_engine::qwen35::mtp_stepper(&tessera_engine::qwen35::mtp_config(&c));
+    let mut e = Engine::open(tg, 16, &Recipe::default(), &s).unwrap();
+    let mut dr = tessera_engine::MtpDrafter::open(mg, 16, &Recipe::default(), &s).unwrap();
+    let mut mo = crate::start::Options::default();
+    mo.given.insert("--prefix-marks", vec!["0".into()]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_ok());
+    mo.given.insert("--prefix-marks", vec!["64".into()]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_err());
+    mo.given.insert("--reuse-prefix", vec![]);
+    assert!(super::mtp::check_mtp_marks(&mo, &mut e, &mut dr).is_ok());
 }
 #[test]
 fn retune_target_paths() {
