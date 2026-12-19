@@ -1,14 +1,15 @@
 //! QSA block-key harness: graphs, plans, CPU model, parity.
 
 use tessera_attention as _;
-use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimName, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Device, Limits, Pins, Plan, Platform, Settings, Shape, Source, lower};
+use tessera_lower::{
+    Backend, Device, Limits, Pins, Plan, Platform, Settings, Shape, Source, lower,
+};
 use tessera_testkit::{Noise, fill};
 use tessera_trace::{Model, QsaMrope};
 

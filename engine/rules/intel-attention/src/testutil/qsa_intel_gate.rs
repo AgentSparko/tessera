@@ -2,15 +2,13 @@
 
 use std::path::Path;
 use std::process::Command;
-use tessera_gpukit::backend::Backend;
-use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{
     Act, DType, Dim, DimName, EntryKind, Graph, PathSeg, Port, Qsa, Role, TensorType,
 };
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::kept;
-use tessera_lower::{Device, Pins, Plan, Source, lower};
+use tessera_lower::{Backend, Device, Pins, Plan, Platform, Source, lower};
 use tessera_trace::Model;
 
 fn port(role: Role, ty: TensorType) -> Port {

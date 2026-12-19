@@ -3,13 +3,12 @@
 use super::qsa_keys_harness::{
     EXLR8, assert_keys, entries, plan_sizes, ragged_at_rows, sample, whole_at,
 };
-use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, Rows, Seqs};
 use tessera_graph::Graph;
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kept::{self, Layout};
-use tessera_lower::{Pick, Plan, Settings};
+use tessera_lower::{Backend, Pick, Plan, Settings};
 use tessera_run::open;
 
 fn check_indices(got: &Tensor, want: &Tensor, max_miss_pct: usize, tag: &str) {
