@@ -57,6 +57,7 @@ tessera_lower::knob_table! {
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
     small_wave_ctas = 384, chip "sm_120";
+    small_wave_ctas = 564, rows 2..=16, chip "sm_120";
     small_max_splits = 4, knob 1..=16;
     small_max_splits = 8, chip "sm_120";
     small_blk = 1, knob 1..=8;
