@@ -215,10 +215,13 @@ impl Painter {
     }
 }
 
+/// The largest PNG side, `2^31 - 1` by the PNG spec.
+const PNG_SIDE: usize = i32::MAX as usize;
+
 /// Sprites are painted 16 a side, then enlarged.
 const SIZES: Sizes = Sizes {
     step: GRID,
-    largest: 1024,
+    largest: PNG_SIDE - PNG_SIDE % GRID,
     default: 256,
     rectangular: false,
 };
@@ -263,7 +266,7 @@ impl GenerateImage for Painting<Painter> {
             };
             let sprites = p.paint(&prompt, n, &options)?;
             let scaled = |t: &Vec<u32>| p.image(t).scaled(width / GRID);
-            Ok(sprites.iter().map(scaled).collect())
+            sprites.iter().map(scaled).collect()
         })?
     }
 }

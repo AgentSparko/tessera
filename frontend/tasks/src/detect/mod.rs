@@ -630,7 +630,7 @@ impl Detector {
         };
         let open = crate::worker::scoped(open);
         let (info, mode) = spawn_ready("tessera-detect", open, move |(ctx, first)| {
-            let (mut first, mut sized) = (first, Lru::new(usize::MAX));
+            let (mut first, mut sized) = (first, Lru::new());
             worker_loop(rx, (&mut first, &mut sized), &worker_pool, &ctx);
         })
         .map_err(|e| e.to_string())?;

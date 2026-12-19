@@ -132,7 +132,7 @@ fn end2end_topk() {
     assert_eq!(rc(&["person, bus"]), Ok(Some(vec![0, 5])));
     assert!(rc(&["not_a_class"]).is_err() && rc(&["99, 100"]).is_err());
 
-    let (mut cache, mut encoded) = (EmbedCache::new(3), Vec::<String>::new());
+    let (mut cache, mut encoded) = (EmbedCache::new(|| 0), Vec::<String>::new());
     let mut enc = |refs: &[&str]| {
         encoded.extend(refs.iter().map(|s| (*s).to_string()));
         Ok(refs.iter().map(|s| vec![s.as_bytes()[0] as f32]).collect())

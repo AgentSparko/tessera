@@ -431,15 +431,13 @@ pub(crate) fn check_classes(n: usize) -> Result<(), String> {
 
 /// A map that drops its oldest-used entry at `cap`.
 pub(crate) struct Lru<K, V> {
-    cap: usize,
     map: HashMap<K, V>,
     order: VecDeque<K>,
 }
 
 impl<K: Hash + Eq + Clone, V> Lru<K, V> {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            cap,
             map: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -465,12 +463,17 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.map.get(key)
     }
 
-    /// Drops the oldest entry when full. Gives its key.
-    pub(crate) fn make_room(&mut self) -> Option<K> {
-        if self.map.len() < self.cap {
-            return None;
+    /// Drops old entries outside `keep` while `free()` is below `need`.
+    pub(crate) fn make_room(&mut self, need: u64, keep: &[K], free: impl Fn() -> u64) {
+        let mut at = 0;
+        while at < self.order.len() && free() < need {
+            if keep.contains(&self.order[at]) {
+                at += 1;
+                continue;
+            }
+            let old = self.order.remove(at).expect("index is in range");
+            self.map.remove(&old);
         }
-        self.pop_oldest()
     }
 
     /// Drops the oldest entry. Gives its key.
@@ -480,11 +483,8 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         Some(old)
     }
 
-    /// Adds `key` as newest. A new key makes room.
+    /// Adds `key` as newest.
     pub(crate) fn insert(&mut self, key: K, value: V) {
-        if !self.map.contains_key(&key) {
-            self.make_room();
-        }
         self.touch(&key);
         self.map.insert(key, value);
     }
@@ -504,12 +504,27 @@ pub(crate) fn clean_labels(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// Bounded LRU cache for encoded prompt embeddings.
-pub(crate) struct EmbedCache(Lru<String, Vec<f32>>);
+/// Host bytes of `vecs`.
+fn bytes<'a>(vecs: impl IntoIterator<Item = &'a Vec<f32>>) -> u64 {
+    let mut total = 0;
+    for v in vecs {
+        total += (v.len() * size_of::<f32>()) as u64;
+    }
+    total
+}
+
+/// Prompt embeddings, kept while `free` host bytes hold more.
+pub(crate) struct EmbedCache {
+    lru: Lru<String, Vec<f32>>,
+    free: fn() -> u64,
+}
 
 impl EmbedCache {
-    pub(crate) fn new(cap: usize) -> Self {
-        Self(Lru::new(cap))
+    pub(crate) fn new(free: fn() -> u64) -> Self {
+        Self {
+            lru: Lru::new(),
+            free,
+        }
     }
 
     pub(crate) fn get_or_encode(
@@ -519,7 +534,7 @@ impl EmbedCache {
     ) -> Result<Vec<Vec<f32>>, String> {
         let mut missing: Vec<String> = Vec::new();
         for label in labels {
-            if self.0.get(label).is_none() && !missing.contains(label) {
+            if self.lru.get(label).is_none() && !missing.contains(label) {
                 missing.push(label.clone());
             }
         }
@@ -533,14 +548,15 @@ impl EmbedCache {
                     missing.len()
                 ));
             }
+            self.lru.make_room(bytes(&raw), labels, self.free);
             for (label, vec) in missing.into_iter().zip(raw) {
-                self.0.insert(label, vec);
+                self.lru.insert(label, vec);
             }
         }
         let mut out = Vec::with_capacity(labels.len());
         for label in labels {
             let vec = self
-                .0
+                .lru
                 .peek(label)
                 .ok_or_else(|| format!("missing cached embedding for {label:?}"))?;
             out.push(vec.clone());
@@ -656,9 +672,6 @@ pub(crate) fn decode_full(
     Ok(out)
 }
 
-const EMBED_CACHE_CAP: usize = 512;
-const FUSED_CACHE_CAP: usize = 32;
-
 pub(super) type FusedLevels = [(Vec<f32>, Vec<f32>); 3];
 pub(super) type ResolvedPrompts = (FusedLevels, Vec<String>, Option<Vec<usize>>);
 pub(super) type SharedBank = Rc<RefCell<PromptBank>>;
@@ -699,8 +712,8 @@ impl PromptBank {
             clip,
             default_labels: default_labels.clone(),
             default_fused: Default::default(),
-            embeds: EmbedCache::new(EMBED_CACHE_CAP),
-            fused: Lru::new(FUSED_CACHE_CAP),
+            embeds: EmbedCache::new(tessera_engine::sizer::host_headroom),
+            fused: Lru::new(),
         };
         if !tessera_engine::sizer::counting() {
             let tpes = bank.encode_labels(&default_labels)?;
@@ -739,6 +752,9 @@ impl PromptBank {
         }
         let tpes = self.encode_labels(labels)?;
         let fused = self.head.fuse_prompts(&tpes).map_err(|e| e.to_string())?;
+        let need = bytes(fused.iter().flat_map(|(w, b)| [w, b]));
+        let free = tessera_engine::sizer::host_headroom;
+        self.fused.make_room(need, &[], free);
         self.fused.insert(key, fused.clone());
         Ok(fused)
     }

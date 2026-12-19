@@ -460,20 +460,24 @@ impl Image {
     }
 
     /// Each pixel as a `k` by `k` block.
-    pub fn scaled(&self, k: usize) -> Image {
-        let width = self.width * k;
-        let mut rgba = Vec::with_capacity(self.rgba.len() * k * k);
+    pub fn scaled(&self, k: usize) -> Result<Image, Error> {
+        let too_big = || format!("{k}x enlarged picture does not fit host memory");
+        let width = self.width.checked_mul(k).ok_or_else(too_big)?;
+        let len = (self.rgba.len().checked_mul(k)).and_then(|n| n.checked_mul(k));
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(len.ok_or_else(too_big)?)
+            .map_err(|_| too_big())?;
         for y in 0..self.height * k {
             for x in 0..width {
                 let at = ((y / k) * self.width + x / k) * 4;
                 rgba.extend_from_slice(&self.rgba[at..at + 4]);
             }
         }
-        Image {
+        Ok(Image {
             width,
             height: self.height * k,
             rgba,
-        }
+        })
     }
 }
 

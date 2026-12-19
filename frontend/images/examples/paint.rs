@@ -60,7 +60,7 @@ fn main() -> Result<(), tessera_tasks::Error> {
     let images: Vec<Image> = sprites
         .iter()
         .map(|t| painter.image(t).scaled(SCALE))
-        .collect();
+        .collect::<Result<_, _>>()?;
     std::fs::write(out, strip(&images).png()?)?;
     Ok(())
 }
