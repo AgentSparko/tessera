@@ -570,13 +570,24 @@ fn plan_rows_scoping() {
 fn sm121_mla_wave_splits() {
     let mut g = ring_graph(16, 1, MLA_WIDTH as u64, true);
     g.dims[1] = Dim::bounded(Rows, 256);
-    let (mut sm121, mut sm120) = (kept_dev(BF16_FORM), kept_dev(BF16_FORM));
-    (sm121.platform.arch, sm120.platform.arch) = ("sm_121".into(), "sm_120".into());
+    let (mut sm121, mut sm120, mut sm90) = (
+        kept_dev(BF16_FORM),
+        kept_dev(BF16_FORM),
+        kept_dev(BF16_FORM),
+    );
+    sm121.platform.arch = "sm_121".into();
+    sm120.platform.arch = "sm_120".into();
+    sm90.platform.arch = "sm_90".into();
     let sp = |d, r| draft_out(&ring_tree(&g, d, r), check_mla)[0].kernel.sizes()[5];
     let rs = [1, 2, 4, 8, 16, 64, 256];
-    let (w1, w0) = ([24, 12, 6, 4, 3, 3, 1], [16, 16, 16, 16, 8, 4, 1]);
+    let w1 = [24, 12, 6, 4, 3, 3, 1];
+    let w0 = [32, 32, 32, 16, 8, 4, 2];
+    let w9 = [16, 16, 16, 16, 8, 4, 1];
     for i in 0..rs.len() {
-        assert_eq!((sp(&sm121, rs[i]), sp(&sm120, rs[i])), (w1[i], w0[i]));
+        assert_eq!(
+            (sp(&sm121, rs[i]), sp(&sm120, rs[i]), sp(&sm90, rs[i])),
+            (w1[i], w0[i], w9[i])
+        );
     }
     let gs = [1, 2, 4, 8, 16, 32, 48, 64, 128, 256, 2, 4];
     let ws = [24, 16, 12, 12, 6, 3, 2, 3, 3, 1, 24, 24];
