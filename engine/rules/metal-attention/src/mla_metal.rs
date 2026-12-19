@@ -2,9 +2,9 @@
 
 use crate::attn_metal::lead_args;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
-use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read, plain, writable};
+use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };

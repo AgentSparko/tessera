@@ -58,17 +58,17 @@ fn group(input: &syn::DeriveInput) -> Res {
             return Err(Error::new(ident.span(), "x, y, z and w are vector lanes"));
         }
         params.push(param(
-            &quote!(tessera_codegen::inline::member(name, #field)),
+            &quote!(codegen_rt::inline::member(name, #field)),
             &f.ty,
             None,
         )?);
     }
     let ty = &input.ident;
     Ok(quote! {
-        impl tessera_codegen::inline::Group for #ty {
-            fn params(name: &str) -> Vec<tessera_codegen::ir::Param> {
+        impl codegen_rt::inline::Group for #ty {
+            fn params(name: &str) -> Vec<codegen_rt::ir::Param> {
                 #[allow(unused_imports)]
-                use tessera_codegen::ir::{Param, Ty};
+                use codegen_rt::ir::{Param, Ty};
                 vec![#(#params),*]
             }
         }
@@ -156,18 +156,16 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
                 let (ident, ty) = (&ident.ident, &p.ty);
                 build.push(quote!(#ident: #ty));
                 ctx.build.push(name);
-                takes.push(quote!(#taken: impl tessera_codegen::inline::Pass<#ty>));
+                takes.push(quote!(#taken: impl codegen_rt::inline::Pass<#ty>));
                 binds.push(quote!(let #ident = #taken.pass();));
                 passes.push(quote!(#ident));
             }
             false => {
-                takes.push(
-                    quote!(#taken: impl tessera_codegen::inline::Pass<tessera_codegen::ir::Expr>),
-                );
+                takes.push(quote!(#taken: impl codegen_rt::inline::Pass<codegen_rt::ir::Expr>));
                 if let Some(g) = group_ty(&p.ty) {
-                    params.push(quote!(<#g as tessera_codegen::inline::Group>::params(#name)));
+                    params.push(quote!(<#g as codegen_rt::inline::Group>::params(#name)));
                     binds.push(
-                        quote!(args.extend(tessera_codegen::inline::fields::<#g>(#taken.pass()));),
+                        quote!(args.extend(codegen_rt::inline::fields::<#g>(#taken.pass()));),
                     );
                 } else {
                     let one = param(&quote!(#name), &p.ty, form)?;
@@ -185,7 +183,7 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
         {
             let (rest, built) = (
                 block(rest, &ctx)?,
-                build_group(&quote!(tessera_codegen::inline::BUILT), lit, &ctx)?,
+                build_group(&quote!(codegen_rt::inline::BUILT), lit, &ctx)?,
             );
             (
                 quote!({ let mut b = #rest; b.extend(#built); b }),
@@ -226,35 +224,35 @@ fn tree(f: &mut ItemFn, helper: Option<Tokens>) -> Res {
         }
     };
     let (item, built, callee) = match helper {
-        None => (quote!(tessera_codegen::ir::Body), body, quote!(Kernel)),
+        None => (quote!(codegen_rt::ir::Body), body, quote!(Kernel)),
         Some(name) => {
             let ReturnType::Type(_, ty) = &f.sig.output else {
                 return Err(Error::new(f.sig.span(), "a helper has a value"));
             };
             let ret = value_ty(ty)?;
-            let built = quote!(tessera_codegen::ir::Helper { name: #name, ret: #ret, body: #body });
-            (quote!(tessera_codegen::ir::Helper), built, quote!(Helper))
+            let built = quote!(codegen_rt::ir::Helper { name: #name, ret: #ret, body: #body });
+            (quote!(codegen_rt::ir::Helper), built, quote!(Helper))
         }
     };
     Ok(quote! {
         #[allow(clippy::all, unused_mut, unused_parens)]
         #vis fn #ir_name #impl_generics (#(#build),*) -> #item #where_clause {
             #[allow(unused_imports)]
-            use tessera_codegen::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};
-            let mut inl = tessera_codegen::inline::Inliner::default();
+            use codegen_rt::ir::{BinOp, Body, Expr, Intrinsic, Param, Stmt, Ty};
+            let mut inl = codegen_rt::inline::Inliner::default();
             let mut stmts: Vec<Stmt> = #stmts;
             let ret: Option<Expr> = #ret;
             #built
         }
 
         #[allow(clippy::too_many_arguments, unused_mut)]
-        #vis fn #inline_name #impl_generics (#(#takes),*) -> tessera_codegen::inline::Inline #where_clause {
+        #vis fn #inline_name #impl_generics (#(#takes),*) -> codegen_rt::inline::Inline #where_clause {
             #[allow(unused_imports)]
-            use tessera_codegen::inline::Pass;
-            let mut args: Vec<tessera_codegen::ir::Expr> = Vec::new();
+            use codegen_rt::inline::Pass;
+            let mut args: Vec<codegen_rt::ir::Expr> = Vec::new();
             #(#binds)*
-            tessera_codegen::inline::Inline {
-                callee: tessera_codegen::inline::Callee::#callee(#ir_name #turbofish (#(#passes),*)),
+            codegen_rt::inline::Inline {
+                callee: codegen_rt::inline::Callee::#callee(#ir_name #turbofish (#(#passes),*)),
                 args,
             }
         }
@@ -338,7 +336,7 @@ fn param(name: &Tokens, ty: &Type, picked: Option<Ident>) -> Res {
     let form = |args: &PathArguments| match (&picked, args) {
         (Some(f), _) => Ok(quote!(#f)),
         (None, PathArguments::AngleBracketed(a)) => match first_ty(args) {
-            Some(t) => Ok(quote!(<#t as tessera_codegen::prelude::Form>::FORM)),
+            Some(t) => Ok(quote!(<#t as codegen_rt::prelude::Form>::FORM)),
             None => Err(Error::new(a.span(), "a form, like `F32` or `F`")),
         },
         _ => Err(Error::new(last.span(), "`Buf<F>` names its form")),
@@ -525,7 +523,7 @@ fn is_const(e: &Expr, ctx: &Ctx) -> bool {
 fn expr(e: &Expr, ctx: &Ctx) -> Res {
     // A build value: `Pass` picks the literal from its type.
     if is_const(e, ctx) && !matches!(e, Expr::Lit(_)) {
-        return Ok(quote!(tessera_codegen::inline::Pass::<Expr>::pass(#e)));
+        return Ok(quote!(codegen_rt::inline::Pass::<Expr>::pass(#e)));
     }
     let sub = |e: &Expr| expr(e, ctx);
     match e {

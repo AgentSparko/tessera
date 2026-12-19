@@ -4,10 +4,10 @@ use crate::format_attrs;
 use crate::overrides::{Outcome, Overrides, Reload};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::{Device, KernelAttrs};
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
+use tessera_lower::Dialect;
 use tessera_lower::{Plan, Shape, Source, Step};
 
 /// A fixed kernel's text for `backend`, and its entry.

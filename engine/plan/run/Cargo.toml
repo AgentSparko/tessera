@@ -14,7 +14,6 @@ rocm = ["tessera-gpukit/rocm"]
 intel = ["tessera-gpukit/intel"]
 
 [dependencies]
-tessera-codegen = { workspace = true }
 tessera-host = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-settings = { workspace = true }

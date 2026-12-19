@@ -63,7 +63,7 @@ fn scatter_wide_parity() {
             let want = run(&g, &[], 0, &ins).unwrap();
             let pins = Pins::all(act).activations(act).outputs(kf).kept(kf);
             let mut dev = Device::guess(&host()).pinned(pins);
-            dev.kept = tessera_codegen::kept::named(lay).unwrap();
+            dev.kept = tessera_lower::kept::named(lay).unwrap();
             let plan = lower(&g, 0, &sizes, &dev).unwrap();
             let step = plan.steps.iter().find(|s| s.kernel.name() == "scatter");
             if let Source::Made(body) = step.unwrap().kernel.source() {

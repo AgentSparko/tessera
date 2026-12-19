@@ -10,9 +10,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
-use tessera_codegen::Dialect;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::launch::THREADS_PER_BLOCK;
+use tessera_lower::Dialect;
 use tessera_lower::{Shape, Source, Step};
 
 /// Flattens a raw recipe kernel with `<tessera/...>` imports.

@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Metal matmul, stacked and MoE kernels, registered as lowering rules"
 
 [dependencies]
-tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }

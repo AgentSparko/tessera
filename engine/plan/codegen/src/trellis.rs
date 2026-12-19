@@ -1,10 +1,9 @@
 //! The exlr8 trellis form in kernel text: tiles and codebook.
 
-use crate as tessera_codegen;
 use crate::form::{Load, form, kernel_fns, named};
 use crate::inline::{Inline, Pass};
 use crate::ir::{Expr, Helper};
-use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, round_e4m3, round_f16};
+use crate::prelude::{Bits, Buf, F32x4, U8, codegen_rt, device, helper, round_e4m3, round_f16};
 use tessera_mem::trellis::*;
 
 pub use tessera_mem::trellis::{INPUT_SIDE, alloc_mixed, packed};

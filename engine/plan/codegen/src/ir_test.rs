@@ -1,4 +1,3 @@
-use crate as tessera_codegen;
 use crate::Dialect;
 use crate::prelude::*;
 

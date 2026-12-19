@@ -257,7 +257,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let Some(files) = &self.overrides else {
             return;
         };
-        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) == tessera_codegen::Dialect::Cuda;
+        let can_mark = tessera_lower::Dialect::of(D::BACKEND) == tessera_lower::Dialect::Cuda;
         for (i, kernel) in self.kernels.iter_mut().enumerate() {
             let entry = &self.entries[self.uses[i]].0;
             let overridden = files.kernel(entry);
@@ -736,7 +736,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .iter()
             .map(|s| s.kernel.resident().is_some())
             .collect();
-        let can_mark = tessera_codegen::Dialect::of(D::BACKEND) == tessera_codegen::Dialect::Cuda;
+        let can_mark = tessera_lower::Dialect::of(D::BACKEND) == tessera_lower::Dialect::Cuda;
         let n = plan.steps.len();
         let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));

@@ -7,11 +7,11 @@ use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::{ops::Range, path::PathBuf};
-use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Reads, progress::Progress};
 use tessera_gpukit::Platform;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
+use tessera_lower::Precision;
 use tessera_lower::{Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Shape, Slot, Weight};
 use tessera_mem::{DType, Tensor, View, copy};
 use tessera_profile::Profile;

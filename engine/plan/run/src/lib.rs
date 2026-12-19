@@ -93,10 +93,10 @@ impl SavedKv {
     }
 }
 pub use sample::{DeviceSampler, Drawn, NO_DRAFT, SampleRow, VerifyRow};
-pub use tessera_codegen::Precision;
 pub use tessera_gpukit::Error as GpuError;
 pub use tessera_gpukit::Platform;
 pub use tessera_gpukit::device::KernelAttrs;
+pub use tessera_lower::Precision;
 pub use tessera_profile::{Marks, Profile, Ranks, Spent};
 /// On-device KV shift and delta-RoPE descriptor.
 pub type KvShiftOp<'a> = (
@@ -221,9 +221,9 @@ impl Error {
 }
 
 use std::sync::Arc;
-use tessera_codegen::ir::Param;
 use tessera_engine_comm::{Error as CommError, Pinned, Pinning};
 use tessera_engine_settings::{Backend, Settings};
+use tessera_lower::ir::Param;
 use tessera_lower::{Arg, Plan};
 
 /// This build's GPU, when it can run kernels here.

@@ -6,14 +6,14 @@ use crate::run::{Base, Run, line};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Instant;
-use tessera_codegen::Precision;
-use tessera_codegen::ir::{Body, Param, Ty};
 use tessera_engine_settings::Memory;
 use tessera_gpukit::{Limits, Platform};
 use tessera_host::exec::{self, ArgVal, Grid};
 use tessera_host::lockstep::THREADS;
 use tessera_jit::batch::run_groups;
 use tessera_jit::{Buf, Ctx, Entry};
+use tessera_lower::Precision;
+use tessera_lower::ir::{Body, Param, Ty};
 use tessera_lower::{Arg, Extent, Launch, Plan, Shape, Source};
 use tessera_mem::{Buffer, Host};
 

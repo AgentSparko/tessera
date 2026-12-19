@@ -6,11 +6,11 @@ use tessera_metal_attention as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal_bf16, rows, sink_logits};
 use tessera_rule_cases::testing::{m4_pro, names as kernels, tuned};
 
-use tessera_codegen::kept;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, Graph, PathSeg, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
+use tessera_lower::kept;
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, lower};
 use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32};

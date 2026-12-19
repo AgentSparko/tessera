@@ -1,9 +1,9 @@
 //! Native Metal simdgroup_matrix Lightning Indexer scoring kernel.
 
 use tessera_attention::indexer::{Sizes, find_site};
-use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::Layout;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Tree};
 
 const THREADS: usize = 128;

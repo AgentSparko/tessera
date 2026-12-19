@@ -8,7 +8,6 @@ description = "Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, a
 
 [dependencies]
 tessera-attention = { workspace = true }
-tessera-codegen = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

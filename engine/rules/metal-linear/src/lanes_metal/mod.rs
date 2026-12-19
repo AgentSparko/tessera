@@ -2,12 +2,12 @@
 
 mod native;
 
-use tessera_codegen::ir::{BinOp, Body, Expr, Stmt, Ty};
-use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_linear::{Product, Variant};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::ir::{BinOp, Body, Expr, Stmt, Ty};
 use tessera_lower::kernels::finish;
+use tessera_lower::prelude::*;
 use tessera_lower::{
     Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Step, T, Tree, plan_target,
 };

@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ops::{Add, Range};
 use std::sync::{Arc, Mutex};
-use tessera_codegen::Precision;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::platform::{host_available, host_headroom as platform_headroom, host_memory};
 use tessera_gpukit::{Limits, Platform};
+use tessera_lower::Precision;
 use tessera_lower::{Plan, Slot, Tensor, Weight};
 use tessera_mem::View;
 

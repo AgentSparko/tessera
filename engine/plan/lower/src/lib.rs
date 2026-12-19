@@ -32,8 +32,7 @@ pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
 pub use schedule::{peak, schedule, schedule_waves};
 pub use select::report_to;
 pub use select::{Home, Op, Report, Selected, Val, Value, select};
-pub use tessera_codegen::kept;
-pub use tessera_codegen::{Dialect, Terms, hip_tiles, terms};
+pub use tessera_codegen::{Dialect, Precision, Terms, hip_tiles, ir, kept, prelude, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
 pub use tessera_kernel_registry::{

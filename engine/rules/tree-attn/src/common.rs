@@ -1,8 +1,8 @@
 //! Shared pattern matchers and kept-layout helpers for tree-attention rules.
 
-use tessera_codegen::kept::{DENSE, Layout};
 use tessera_graph::{DType, Mask, Op, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::kept::{DENSE, Layout};
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Draft, Extent, Kernel, Load, Ops, Read, T, Term, Tree};
 

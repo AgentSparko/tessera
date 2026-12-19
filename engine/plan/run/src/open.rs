@@ -2,9 +2,9 @@
 
 use crate::rank::RankRun;
 use crate::{Error, Run};
-use tessera_codegen::Precision;
 use tessera_engine_settings::Settings;
 use tessera_lower::Plan;
+use tessera_lower::Precision;
 use tessera_lower::rule::{adopt, scatter};
 
 /// A runner, or the plan back when declined.

@@ -4,9 +4,9 @@ use tessera_attention::flash::sunk::{
     FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits,
 };
 use tessera_attention::listed::Sizes;
-use tessera_codegen::kept::Layout;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::kept::Layout;
 use tessera_lower::module::LANES;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Needs, Read, Shape, Source, Step, T, Tree, sites};
 

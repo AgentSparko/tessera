@@ -9,12 +9,12 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tessera_codegen::Dialect;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
+use tessera_lower::Dialect;
 use tessera_lower::{Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_profile::Marks;
@@ -837,8 +837,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.ctx.platform()
     }
 
-    fn precision(&self) -> tessera_codegen::Precision {
-        tessera_codegen::Precision::of(D::BACKEND)
+    fn precision(&self) -> tessera_lower::Precision {
+        tessera_lower::Precision::of(D::BACKEND)
     }
 
     fn can_sample_rows(&self) -> bool {

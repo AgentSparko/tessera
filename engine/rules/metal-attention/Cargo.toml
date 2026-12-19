@@ -8,7 +8,6 @@ description = "Metal attention and indexer kernels, registered as lowering rules
 
 [dependencies]
 tessera-attention = { workspace = true }
-tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 

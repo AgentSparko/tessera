@@ -1,7 +1,7 @@
 //! Portable CPU and GPU tree-KDA and conv rules.
 
 use crate::{match_conv, match_kda};
-use tessera_codegen::prelude::*;
+use tessera_lower::prelude::*;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Shape, Step, T, Tree, ZoneKind,
     small, source,
@@ -384,7 +384,7 @@ impl CpuTreeKda {
         self.rows.most() * self.heads * self.width
     }
 
-    fn body(&self) -> tessera_codegen::ir::Body {
+    fn body(&self) -> tessera_lower::ir::Body {
         let (ds, st) = if self.vector_decay {
             (self.key_width as u32, 1u32)
         } else {

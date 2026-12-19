@@ -7,7 +7,6 @@ publish.workspace = true
 description = "CPU and CUDA tree-topology KDA and conv verification kernels"
 
 [dependencies]
-tessera-codegen = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

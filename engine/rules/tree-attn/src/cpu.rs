@@ -3,10 +3,10 @@
 use crate::common::{
     CompactSpec, TreeAttendSite, compact_drafts, match_compact, match_tree_attend,
 };
-use tessera_codegen::kept::{self, Layout};
-use tessera_codegen::prelude::*;
 use tessera_graph::Stage;
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain};
+use tessera_lower::kept::{self, Layout};
+use tessera_lower::prelude::*;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Tree, sites,
     small, source,

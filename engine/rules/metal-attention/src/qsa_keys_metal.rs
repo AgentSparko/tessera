@@ -1,9 +1,9 @@
 //! Native Metal parallel incremental QSA block-key update.
 
 use crate::indexer_metal::kept_params;
-use tessera_codegen::kept::Layout;
 use tessera_graph::{DType, Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };

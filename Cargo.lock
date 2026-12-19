@@ -3422,7 +3422,6 @@ name = "tessera-metal-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3470,7 +3469,6 @@ dependencies = [
 name = "tessera-metal-linear"
 version = "0.1.0"
 dependencies = [
- "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3696,7 +3694,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
- "tessera-codegen",
  "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
@@ -3952,7 +3949,6 @@ name = "tessera-run"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "tessera-codegen",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -3976,7 +3972,6 @@ name = "tessera-run-device"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "tessera-codegen",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -4252,7 +4247,6 @@ name = "tessera-tree-attn"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-codegen",
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
@@ -4269,7 +4263,6 @@ dependencies = [
 name = "tessera-tree-kda"
 version = "0.1.0"
 dependencies = [
- "tessera-codegen",
  "tessera-device",
  "tessera-graph",
  "tessera-interp",

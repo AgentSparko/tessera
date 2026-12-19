@@ -1,9 +1,9 @@
 //! Native Metal GQA split-K decode and FlashAttention-2 prefill.
 
-use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };

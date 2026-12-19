@@ -56,8 +56,8 @@ impl Run for MockDev {
     fn platform(&self) -> Platform {
         self.platform.clone()
     }
-    fn precision(&self) -> tessera_codegen::Precision {
-        tessera_codegen::Precision::EXACT
+    fn precision(&self) -> tessera_lower::Precision {
+        tessera_lower::Precision::EXACT
     }
 }
 

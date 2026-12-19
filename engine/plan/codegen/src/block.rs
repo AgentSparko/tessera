@@ -1,10 +1,9 @@
 //! Block forms in kernel text: helpers that decode a block.
 
-use crate as tessera_codegen;
 use crate::form::{Load, form, kernel_fns};
 use crate::inline::{Inline, Pass};
 use crate::ir::{Expr, Helper};
-use crate::prelude::{Bits, Buf, F32x4, U8, device, helper, kernel};
+use crate::prelude::{Bits, Buf, F32x4, U8, codegen_rt, device, helper, kernel};
 use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;

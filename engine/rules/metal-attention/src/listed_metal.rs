@@ -3,9 +3,9 @@
 use crate::attn_metal::MetalAttnCombine;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
 use tessera_attention::listed;
-use tessera_codegen::kept::Layout;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
 };

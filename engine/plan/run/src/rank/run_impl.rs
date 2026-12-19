@@ -2,10 +2,10 @@
 use super::{Inner, Rank, carried, gathered, gathered_rows, summed, summed_slice, wire};
 use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::{ops::Range, sync::Arc, time::Instant};
-use tessera_codegen::Precision;
 use tessera_engine_comm::Transport;
 use tessera_gpukit::Platform;
 use tessera_kv::Move;
+use tessera_lower::Precision;
 use tessera_lower::{
     Launching, Plan, Step,
     kernels::{AllGather, GatherRows, ReduceScatter},

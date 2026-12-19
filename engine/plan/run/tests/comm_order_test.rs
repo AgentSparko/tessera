@@ -482,7 +482,7 @@ impl Run for FailRun {
     fwd_fail!(mut repeat(s: usize, t: usize) -> Result<f64, RunError>);
     fwd_fail!(ref device() -> String);
     fwd_fail!(ref platform() -> tessera_gpukit::Platform);
-    fwd_fail!(ref precision() -> tessera_codegen::Precision);
+    fwd_fail!(ref precision() -> tessera_lower::Precision);
     fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
         if self.flags[0] {
             Err(RunError::NoGrids)

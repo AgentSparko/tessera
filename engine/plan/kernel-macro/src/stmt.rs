@@ -100,7 +100,7 @@ pub(super) fn build_group(name: &Tokens, lit: &syn::ExprStruct, ctx: &Ctx) -> Re
     for f in &lit.fields {
         let member = &f.member;
         let field = quote!(#member).to_string();
-        let named = quote!(tessera_codegen::inline::member(#name, #field));
+        let named = quote!(codegen_rt::inline::member(#name, #field));
         lets.push(declare(&named, &f.expr, None, ctx)?);
     }
     Ok(quote!(vec![#(#lets),*]))
