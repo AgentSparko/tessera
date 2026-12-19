@@ -11,7 +11,6 @@ const BN: usize = 128;
 const BK: usize = 64;
 const STRIDE: usize = 72;
 const THREADS: usize = 128;
-const MAX_EXPERTS: usize = 1024;
 const SMEM: usize = BM * STRIDE * 2 + BM * 4;
 const GUESS: f64 = 1.0e-12;
 
@@ -99,7 +98,6 @@ fn tx_launches(k: &MetalMoeTx, step: &Step) -> Vec<Launch> {
 /// Grouped `MetalPickGroup` + Metal 4 `matmul2d` drafts for BF16 MoE prefill.
 pub(crate) fn tensor_way(s: MoeTxShape, reads: &[Read]) -> Vec<Draft> {
     if s.count == 0
-        || s.count > MAX_EXPERTS
         || s.rows < BM
         || s.rows < s.count
         || s.k < BK

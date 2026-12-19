@@ -20,7 +20,8 @@ constant float TM_INV_SQRT128 = 0.08838834764831844f;
 constant uint TM_XS_STRIDE = 132u;
 constant uint TM_WS_STRIDE = 20u;
 constant uint TM_PF_WS_STRIDE = 18u;
-constant uint TM_MAX_GROUP_EXPERTS = 1024u;
+// Expert buckets that fit in threadgroup memory.
+constant uint TM_GROUP_BUCKETS = 1025u;
 
 enum TmBook : uint {
     TM_BOOK_MCG = 0u,

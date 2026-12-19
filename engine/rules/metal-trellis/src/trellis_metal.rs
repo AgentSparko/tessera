@@ -10,7 +10,7 @@ use crate::trellis_tensor::{
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
-use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, elem, max_tiles};
+use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, elem, max_tiles, meta_len};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
@@ -29,8 +29,9 @@ pub(crate) const LUT_SMEM: usize = 1024 * 2;
 pub(crate) fn lut_smem(book: u32) -> usize {
     if matches!(book, 1 | 4) { LUT_SMEM } else { 0 }
 }
-const MAX_GROUP_EXPERTS: usize = 1024;
-const GROUP_SMEM: usize = (2 * (MAX_GROUP_EXPERTS + 1) + 18) * 4;
+/// Expert buckets that fit in threadgroup memory, as `TM_GROUP_BUCKETS`.
+const GROUP_BUCKETS: usize = 1025;
+const GROUP_SMEM: usize = (2 * GROUP_BUCKETS + 18) * 4;
 const GRP_BM: usize = 4;
 const GRP_SMEM: usize = 8 * BLOCK * 2 + GRP_BM * 4;
 pub(crate) const GUESS: f64 = 2.0e-11;
@@ -683,7 +684,7 @@ impl PickGroupBackend for MetalGroupBackend {
 /// Grouping draft over the routed ids at `ids`.
 pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
     let group = PickGroup::<MetalGroupBackend>::new(rows, count, first, bm);
-    Draft::new(group, [ids], 1 + 3 * max_tiles(rows, count, bm) + rows)
+    Draft::new(group, [ids], meta_len(rows, count, bm))
 }
 
 /// Grouped decode (`bm = 4`) and MMA prefill on Metal.
@@ -873,7 +874,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     let per = |n: usize| site.count.saturating_mul(n);
     let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
-    let grouped = site.count <= MAX_GROUP_EXPERTS && site.rows >= tune.group_min_rows();
+    let grouped = site.rows >= tune.group_min_rows();
     // Capped decode posts go to split-K below.
     if grouped && (prefill || !capped) {
         let fast_pf = prefill && site.turned;

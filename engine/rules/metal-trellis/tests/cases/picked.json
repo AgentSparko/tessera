@@ -43,6 +43,21 @@
     "tol": {"abs": 0.001, "peak": 0.02}
   },
   {
+    "name": "picked_k3_grouped_2048_experts",
+    "graph": {"trellis_pick": {"experts": 2048, "top_k": 8, "k": 256, "n": 256, "max_rows": 256, "turned": true, "post": "plain"}},
+    "sizes": {"Rows": 8},
+    "platform": {"mock": {"backend": "metal", "arch": "apple9", "name": "apple9", "units": 0, "bandwidth": 0.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k3_pmcgx"]]},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"all": [{"pick": {"kernel": "picked_metal_group", "entry": "tm_pick_group"}}, {"pick": {"kernel": "picked_metal_grp_t_trellis_k3_pmcgx", "entry": "tm_pickgrp_pmcgx_t"}}]},
+    "tol": {"abs": 0.001, "peak": 0.02}
+  },
+  {
     "name": "picked_k3_plain_grouped",
     "graph": {"trellis_pick": {"experts": 128, "top_k": 8, "k": 256, "n": 256, "max_rows": 256, "turned": false, "post": "plain"}},
     "sizes": {"Rows": 8},
