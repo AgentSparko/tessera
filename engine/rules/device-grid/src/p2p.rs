@@ -15,10 +15,12 @@ mod fused;
 #[cfg(test)]
 mod fused_test;
 
+pub use fused::sum_plan;
 use fused::{FUSED_MAX_WIDTH, Peers};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    ack_offset, area_bytes, intel_sched, intel_source, resident_payload, resident_ranges, source,
+    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, intel_sched, intel_source, resident_payload,
+    resident_ranges, source,
 };
 
 const ENTRY: &str = "tessera_p2p_sum";
@@ -85,6 +87,7 @@ tessera_lower::knob_table! {
     scatter_crossover = CROSS[1], knob 0..=MAX_BYTES as u64;
     intel_spins = INTEL_SPINS, knob 1..=usize::MAX as u64;
     one_shot_max_bytes = ONE_SHOT_MAX, knob 0..=MAX_BYTES as u64;
+    one_shot_max_bytes = VERIFY_ONE_SHOT_MAX, chip "0xe223";
     resident = 1, knob 0..=1;
     sum_add_norm = 1, knob 0..=1;
     hc_post_sum = 1, knob 0..=1;
@@ -106,7 +109,7 @@ pub(crate) struct P2pKnobs {
     pub fused_max_width: usize,
 }
 
-/// Resolves local launch knobs by `chip`, protocol thresholds group-wide.
+/// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
 pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
     let scoped = crate::chip_knobs(knobs, arch);
     let local = Tune::of(&scoped);
@@ -118,7 +121,7 @@ pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
         min_blocks: local.min_blocks(),
         cross: [group.crossover(), group.scatter_crossover()],
         intel_spins: local.intel_spins(),
-        one_shot_max: group.one_shot_max_bytes(),
+        one_shot_max: local.one_shot_max_bytes(),
         resident: local.resident() != 0,
         // Fusion changes the wire protocol, so it stays group-wide.
         sum_add_norm: group.sum_add_norm() != 0,
@@ -573,7 +576,7 @@ where
             pick(bytes, scatter_bytes, self.ranks, self.schedule, self.cross);
         if D::BACKEND == Gpu::Intel {
             let auto = self.schedule == Schedule::Auto;
-            sched = intel_sched(auto, sched, grid, self.ranks, bytes, self.one_shot_max);
+            (sched, grid) = intel_sched(auto, sched, grid, self.ranks, bytes, self.one_shot_max);
         }
         if grid > 1 {
             grid = large_grid.unwrap_or(grid);

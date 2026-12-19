@@ -297,8 +297,8 @@ fn intel_one_shot_dispatch() {
     let ack = p.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
     assert!(ack.unwrap() < p.find("write_slice(").unwrap());
     let c = crate::p2p::ONE_SHOT_MAX;
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), 4);
-    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), 4);
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), (4, 1));
+    assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), (4, 1));
     // Verify Xe2 LSC coherence ISA when `ocloc` is installed.
     let run = |s: &str| Command::new("ocloc").args(s.split_whitespace()).output();
     if run("--version").is_err() {

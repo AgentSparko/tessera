@@ -12,9 +12,20 @@ const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 const THREADS: usize = 128;
 const GROUPS: usize = 8;
 const GUESS: f64 = 1.0e-12;
+const MIN_M_KILL: &str = "TESSERA_DISABLE_NARROW_MIN_M";
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runtime kill switch for the narrow row floor"
+)]
+fn min_m_enabled() -> bool {
+    std::env::var_os(MIN_M_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+}
 
 tessera_lower::knob_table! {
     kernel "intel_mm_bf16_narrow";
+    min_m = 1, knob 1..=64;
+    min_m = 17, chip "0xe223";
     small_m = 32, knob 2..=256;
     max_n = 16, knob 1..=16;
     min_k = 64, knob 8..=4096;
@@ -376,8 +387,8 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         chip: &tree.chip,
     };
     let tune = Tune::at(&tree.knobs, target);
-    // Keep n=1 on Coop GEMV for row invariance.
-    if n < 2 || n > tune.max_n() || k < tune.min_k() {
+    // Rows below `min_m` ride `intel_gemv` on one K order.
+    if (m < tune.min_m() && min_m_enabled()) || n < 2 || n > tune.max_n() || k < tune.min_k() {
         return None;
     }
     let tile = if m <= tune.small_m() {

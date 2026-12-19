@@ -524,6 +524,8 @@ pub fn narrow_bf16_checks() {
         .on(plat.clone())
         .pinned(Pins::all(bf16).activations(bf16).outputs(bf16))
         .favoring("intel_mm_bf16_narrow");
+    let mut dev_off = dev_bb.clone();
+    dev_off.knobs.parse("intel_mm_bf16_narrow:min_m=1").unwrap();
     for &(m, n, k, tile) in &[
         (4u64, 4usize, 2048usize, "elem"),
         (16, 16, 2560, "elem"),
@@ -531,15 +533,27 @@ pub fn narrow_bf16_checks() {
         (64, 16, 2048, "row16"),
     ] {
         let g = with_bf16_x(linear(&rows, k as u64, n as u64));
-        let (name, text) = narrow_name(&g, m, &dev_bb);
+        let (name, text) = narrow_name(&g, m, &dev_off);
         assert!(name.contains(tile) && name.ends_with("bf16_bf16"), "{name}");
         check_ze_limits(&text, &format!("narrow_{tile}_m{m}"));
     }
+    let g4 = with_bf16_x(linear(&rows, 10240, 4));
+    for m in [1u64, 2, 4, 8, 16] {
+        let p = lower(&g4, 0, &[(Rows, m)], &dev_bb).unwrap();
+        assert!(narrow_step(&p).is_none(), "m={m} stays on GEMV");
+        let step = p.steps.iter().find(|s| s.rule == "intel_gemv").unwrap();
+        assert_eq!(step.kernel.entry().as_ref(), "intel_gemv_bf16_a_coop");
+    }
+    assert!(narrow_name(&g4, 17, &dev_bb).0.contains("_elem_bf16_bf16"));
+    unsafe { std::env::set_var("TESSERA_DISABLE_NARROW_MIN_M", "1") };
+    let kill = narrow_step(&lower(&g4, 0, &[(Rows, 2)], &dev_bb).unwrap()).is_some();
+    unsafe { std::env::remove_var("TESSERA_DISABLE_NARROW_MIN_M") };
+    assert!(kill, "kill switch keeps narrow");
     let dev_ff = Device::default()
         .on(plat.clone())
         .pinned(Pins::all(bf16))
         .favoring("intel_mm_bf16_narrow");
-    let (name_f, _) = narrow_name(&linear(&rows, 2048, 8), 16, &dev_ff);
+    let (name_f, _) = narrow_name(&linear(&rows, 2048, 8), 24, &dev_ff);
     assert!(name_f.contains("elem") && name_f.ends_with("f32_f32"));
     let (name_bf, _) = narrow_name(&with_bf16_x(linear(&rows, 2560, 16)), 64, &dev_ff);
     assert!(name_bf.contains("row16") && name_bf.ends_with("bf16_f32"));
@@ -549,7 +563,7 @@ pub fn narrow_bf16_checks() {
     let dev_silu = Device::default()
         .on(plat.clone())
         .pinned(Pins::all(bf16).activations(bf16).outputs(bf16));
-    let (nsilu, _) = narrow_name(&g_silu, 16, &dev_silu);
+    let (nsilu, _) = narrow_name(&g_silu, 24, &dev_silu);
     assert!(nsilu.contains("_elem_bf16_bf16"), "{nsilu}");
     let g_n1 = with_bf16_x(linear(&rows, 2048, 1));
     let plan_n1 = lower(&g_n1, 0, &[(Rows, 4)], &dev_bb).unwrap();

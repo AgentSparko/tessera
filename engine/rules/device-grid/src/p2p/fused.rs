@@ -1,9 +1,11 @@
 //! Intel fused all-reduce consumers and the residency they lean on.
 
 use super::{
-    AddNorm, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES, P2p, SCHED_IO_BF16,
-    SLOT_BYTES,
+    AddNorm, COLLECT_GRID_BYTES, DType, Device, Error, HcPostSum, KernelArgs, Launch, MAX_BYTES,
+    P2p, SCHED_IO_BF16, SLOT_BYTES, Schedule, pick, resolve_knobs, resolved_grids, wire_bytes,
 };
+use tessera_gpukit::backend::Backend as Gpu;
+use tessera_lower::Knobs;
 
 const KERNEL: &str = include_str!("p2p.kernel");
 const OPS: &str = include_str!("ops.kernel");
@@ -31,6 +33,8 @@ pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 
 /// Payload bytes where Intel Auto picks a one-shot push sum.
 pub(crate) const ONE_SHOT_MAX: usize = 16 << 10;
+/// 16 rows of 6144 f32 columns.
+pub(crate) const VERIFY_ONE_SHOT_MAX: usize = 16 * 6144 * 4;
 
 /// Widest row the fused-norm path serves.
 pub(crate) const FUSED_MAX_WIDTH: usize = 3072;
@@ -105,6 +109,35 @@ pub(crate) fn resident_ranges(nr: u32, bytes: usize, page: usize) -> Vec<(usize,
         .collect()
 }
 
+/// Rank 0 Auto sum plan, for host checks.
+pub fn sum_plan(
+    knobs: &Knobs,
+    arch: &str,
+    backend: Gpu,
+    ranks: u32,
+    len: usize,
+    wire: DType,
+    bf16: bool,
+) -> (u32, u32) {
+    let resolved = resolve_knobs(knobs, arch);
+    let (large_grid, collect_grid) = resolved_grids(&resolved, ranks);
+    let bytes = len * if bf16 { 2 } else { 4 };
+    let wbytes = wire_bytes(len, wire);
+    let grid_hint = if ranks >= 3 && ranks != 4 && wbytes >= COLLECT_GRID_BYTES {
+        collect_grid
+    } else {
+        large_grid
+    };
+    let (mut sched, mut grid) = pick(bytes, wbytes, ranks, Schedule::Auto, resolved.cross);
+    if backend == Gpu::Intel {
+        (sched, grid) = intel_sched(true, sched, grid, ranks, bytes, resolved.one_shot_max);
+    }
+    if grid > 1 {
+        grid = grid_hint;
+    }
+    (sched, grid)
+}
+
 /// Intel Auto picks one-shot for small sums, butterfly for large.
 pub(crate) const fn intel_sched(
     auto: bool,
@@ -113,15 +146,14 @@ pub(crate) const fn intel_sched(
     ranks: u32,
     bytes: usize,
     cap: usize,
-) -> u32 {
-    if !auto || sched != 0 || ranks < 4 || !ranks.is_power_of_two() {
-        return sched;
+) -> (u32, u32) {
+    if !auto || ranks < 4 || !ranks.is_power_of_two() {
+        return (sched, grid);
     }
-    if ranks == 4 && grid == 1 && bytes <= cap && cap != 0 {
-        4
-    } else {
-        2
+    if ranks == 4 && cap != 0 && bytes <= cap {
+        return (4, 1);
     }
+    if sched == 0 { (2, grid) } else { (sched, grid) }
 }
 
 /// Peer IPC mappings, closed on drop.

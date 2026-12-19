@@ -2,8 +2,8 @@
 
 use super::fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    ack_offset, area_bytes, fused_by_wire, hc_post_fusable, intel_sched, intel_source,
-    resident_payload, resident_ranges, source, touched_ranges,
+    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fused_by_wire, hc_post_fusable, intel_sched,
+    intel_source, resident_payload, resident_ranges, source, touched_ranges,
 };
 use super::{LARGE_GRID, MAX_BYTES, resolve_knobs};
 use tessera_lower::Knobs;
@@ -149,12 +149,20 @@ fn resident_ranges_align() {
 #[test]
 fn one_shot_select() {
     let c = ONE_SHOT_MAX;
-    assert_eq!(intel_sched(true, 0, 1, 4, c, c), 4);
-    assert_eq!(intel_sched(true, 0, 1, 4, c + 1, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 4, 5120, 0), 2);
-    assert_eq!(intel_sched(true, 0, LARGE_GRID, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 2, 1, 4, 5120, c), 2);
-    assert_eq!(intel_sched(true, 0, 1, 8, 5120, c), 2);
-    assert_eq!(intel_sched(false, 0, 1, 4, 5120, c), 0);
+    assert_eq!(intel_sched(true, 0, 1, 4, c, c), (4, 1));
+    assert_eq!(intel_sched(true, 0, 1, 4, c + 1, c), (2, 1));
+    assert_eq!(intel_sched(true, 0, 1, 4, 5120, 0), (2, 1));
+    assert_eq!(intel_sched(true, 0, LARGE_GRID, 4, 5120, c), (4, 1));
+    assert_eq!(intel_sched(true, 2, 1, 4, 5120, c), (4, 1));
+    assert_eq!(intel_sched(true, 2, 1, 4, c + 1, c), (2, 1));
+    assert_eq!(intel_sched(true, 0, 1, 8, 5120, c), (2, 1));
+    assert_eq!(intel_sched(false, 0, 1, 4, 5120, c), (0, 1));
     assert_eq!(resolve_knobs(&Knobs::default(), "sm_121").one_shot_max, c);
+    assert_eq!(
+        resolve_knobs(&Knobs::default(), "0xe223").one_shot_max,
+        VERIFY_ONE_SHOT_MAX
+    );
+    let mut k = Knobs::default();
+    k.parse("p2p_sum:one_shot_max_bytes=16384").unwrap();
+    assert_eq!(resolve_knobs(&k, "0xe223").one_shot_max, c);
 }
