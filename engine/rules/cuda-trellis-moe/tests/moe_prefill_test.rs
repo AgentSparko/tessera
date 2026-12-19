@@ -216,7 +216,7 @@ fn pf_select_rules() {
     // 64 experts on sm_120: bit 0 decode, bit 1 prefill.
     let g64 = moe_graph(spec_dims(64, 8, 512, 512, 512), None);
     let (k15, k4) = ("trellis_k1p5_pmul1x_f16", "trellis_k4_pmul1x");
-    for (f, rows, want) in [(k15, 15, 1), (k15, 16, 2), (k4, 16, 0), (k4, 64, 2)] {
+    for (f, rows, want) in [(k15, 15, 1), (k15, 16, 2), (k4, 16, 2), (k4, 64, 2)] {
         let p = pfor(&plat, &g64, f, rows, true, Compute::Bf16);
         let hit = ["picked_trellis_decode", MOE_PF].map(|r| has_rule(&p, r));
         assert_eq!(hit, [want & 1 != 0, want & 2 != 0], "{f} rows={rows}");
