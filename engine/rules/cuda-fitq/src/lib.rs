@@ -5,8 +5,9 @@ mod dense;
 mod fitq_test;
 mod moe;
 
+use tessera_device::{Backend, cuda_prefixed, cuda_source_with};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Load, Ops};
+use tessera_lower::{Load, Ops, Source};
 
 pub(crate) const DECODE_HDR: &[(&str, &str)] = &[
     ("fitq_decode.cuh", include_str!("fitq_decode.cuh")),
@@ -18,6 +19,24 @@ pub(crate) const PREP_THREADS: usize = 256;
 pub(crate) const GEMM_THREADS: usize = 256;
 pub(crate) const REDUCE_THREADS: usize = 128;
 pub(crate) const TILE_SMEM: usize = 1024;
+
+pub(crate) fn fitq_backend(rocm: bool) -> Backend {
+    if rocm { Backend::Rocm } else { Backend::Cuda }
+}
+
+pub(crate) fn fitq_source<'a>(
+    rocm: bool,
+    cuda_text: &'static str,
+    rocm_text: &'static str,
+    entry: &'static str,
+    defs: impl IntoIterator<Item = (&'a str, usize)>,
+) -> Source {
+    if rocm {
+        Source::rocm(cuda_prefixed(rocm_text, defs), entry)
+    } else {
+        cuda_source_with(cuda_text, entry, defs)
+    }
+}
 
 pub(crate) fn prep_threads(k: usize) -> usize {
     if k >= 2048 { 512 } else { PREP_THREADS }

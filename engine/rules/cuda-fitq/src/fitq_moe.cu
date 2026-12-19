@@ -280,6 +280,7 @@ extern "C" __global__ void fitq_moe_bin(
     }
 }
 
+#if defined(TESSERA_CUDA)
 #ifndef FITQ_MOE_NT
 #define FITQ_MOE_NT 4
 #endif
@@ -335,3 +336,4 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MOE_MIN_BLOCKS) 
         default: fitq_mma_block<7, FITQ_MOE_NT, true>(w, prep, y, smem, rows, 0u, slot_cnt, n, k, out_base, y_bf16, b, tile_slots); break;
     }
 }
+#endif

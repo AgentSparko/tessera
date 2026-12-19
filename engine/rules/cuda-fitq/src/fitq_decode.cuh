@@ -1,11 +1,13 @@
 // Shared FITQ 1.0 CUDA decode, Hadamard, and GEMM helpers.
 using namespace tessera;
+#if defined(TESSERA_CUDA)
 using uint8_t = u8;
 using uint16_t = u16;
 using uint32_t = u32;
 using uint64_t = u64;
 using int8_t = signed char;
 using int32_t = int;
+#endif
 
 #define FITQ_FLAG_X_BF16 (1u << 0)
 #define FITQ_FLAG_Y_BF16 (1u << 1)
@@ -32,15 +34,51 @@ TESSERA_FN void fitq_store_y(void* y, u32 idx, float v, u32 y_bf16) {
 }
 
 TESSERA_FN float fitq_f16(u16 h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
+    return mma::f16_to_f32(u32(h));
+}
+
+template <typename T>
+TESSERA_FN T fitq_ldg(const T* p) {
+#if defined(TESSERA_CUDA)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+template <typename T>
+TESSERA_FN T fitq_shfl_xor(T v, int off) {
+#if defined(TESSERA_CUDA)
+    return __shfl_xor_sync(0xFFFFFFFFu, v, off);
+#else
+    return __shfl_xor(v, off, 32);
+#endif
+}
+
+TESSERA_FN int32_t fitq_f2i(float v) {
+#if defined(TESSERA_CUDA)
+    return __float2int_rn(v);
+#else
+    return (int32_t)rintf(v);
+#endif
 }
 
 TESSERA_FN int32_t fitq_dp4a_su(u32 a_s8, u32 b_u8, int32_t c) {
+#if defined(TESSERA_CUDA)
     int32_t d;
     asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a_s8), "r"(b_u8), "r"(c));
     return d;
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1150__) \
+    || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_sudot4(true, (int32_t)a_s8, false, (int32_t)b_u8, c, false);
+#else
+    int32_t d = c;
+    d += (int32_t)(int8_t)(a_s8 & 0xFFu) * (int32_t)(b_u8 & 0xFFu);
+    d += (int32_t)(int8_t)((a_s8 >> 8u) & 0xFFu) * (int32_t)((b_u8 >> 8u) & 0xFFu);
+    d += (int32_t)(int8_t)((a_s8 >> 16u) & 0xFFu) * (int32_t)((b_u8 >> 16u) & 0xFFu);
+    d += (int32_t)(int8_t)((a_s8 >> 24u) & 0xFFu) * (int32_t)((b_u8 >> 24u) & 0xFFu);
+    return d;
+#endif
 }
 
 __device__ __forceinline__ float fitq_sign(const uint32_t* bits, uint32_t i) {
@@ -63,7 +101,7 @@ __device__ __forceinline__ float fitq_hadamard(float* smem, uint32_t n, uint32_t
             float v = smem[c + lane];
             #pragma unroll
             for (uint32_t h = 1u; h < 32u; h <<= 1) {
-                float peer = __shfl_xor_sync(0xFFFFFFFFu, v, h);
+                float peer = fitq_shfl_xor(v, h);
                 v = (lane & h) ? (peer - v) : (v + peer);
             }
             smem[c + lane] = v;
@@ -137,7 +175,7 @@ __device__ __forceinline__ float fitq_hadamard(float* smem, uint32_t n, uint32_t
 
 __device__ __forceinline__ float fitq_block_max(float v, float* red, uint32_t tid, uint32_t nt) {
     for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        v = fmaxf(v, fitq_shfl_xor(v, off));
     }
     uint32_t lane = tid & 31u;
     uint32_t warp = tid >> 5;
@@ -148,7 +186,7 @@ __device__ __forceinline__ float fitq_block_max(float v, float* red, uint32_t ti
     if (warp == 0u) {
         out = (lane < nw) ? red[lane] : 0.0f;
         for (int off = 16; off > 0; off >>= 1) {
-            out = fmaxf(out, __shfl_xor_sync(0xFFFFFFFFu, out, off));
+            out = fmaxf(out, fitq_shfl_xor(out, off));
         }
         if (lane == 0u) red[0] = out;
     }
@@ -159,7 +197,7 @@ __device__ __forceinline__ float fitq_block_max(float v, float* red, uint32_t ti
 __device__ __forceinline__ int32_t fitq_block_sum(int32_t v, float* red, uint32_t tid, uint32_t nt) {
     int32_t* ired = reinterpret_cast<int32_t*>(red);
     for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        v += fitq_shfl_xor(v, off);
     }
     uint32_t lane = tid & 31u;
     uint32_t warp = tid >> 5;
@@ -170,7 +208,7 @@ __device__ __forceinline__ int32_t fitq_block_sum(int32_t v, float* red, uint32_
     if (warp == 0u) {
         out = (lane < nw) ? ired[lane] : 0;
         for (int off = 16; off > 0; off >>= 1) {
-            out += __shfl_xor_sync(0xFFFFFFFFu, out, off);
+            out += fitq_shfl_xor(out, off);
         }
         if (lane == 0u) ired[0] = out;
     }
@@ -194,14 +232,14 @@ TESSERA_FN float fitq_load_had_block(
         );
         uint32_t n4 = rot_in >> 2;
         for (uint32_t j = tid; j < n4; j += nt) {
-            uint2 pack = __ldg(x4 + j);
+            uint2 pack = fitq_ldg(x4 + j);
             uint32_t i = j << 2;
             float v0 = prim::from_bf16((u16)(pack.x & 0xFFFFu));
             float v1 = prim::from_bf16((u16)(pack.x >> 16));
             float v2 = prim::from_bf16((u16)(pack.y & 0xFFFFu));
             float v3 = prim::from_bf16((u16)(pack.y >> 16));
             if (rot_in > 1u) {
-                uint32_t sw = __ldg(sign_in + ((base + i) >> 5)) >> ((base + i) & 31u);
+                uint32_t sw = fitq_ldg(sign_in + ((base + i) >> 5)) >> ((base + i) & 31u);
                 if (sw & 1u) v0 = -v0;
                 if (sw & 2u) v1 = -v1;
                 if (sw & 4u) v2 = -v2;
@@ -220,7 +258,7 @@ TESSERA_FN float fitq_load_had_block(
 }
 
 TESSERA_FN int32_t fitq_clamp127(float v) {
-    int32_t q = __float2int_rn(v);
+    int32_t q = fitq_f2i(v);
     return (q < -127) ? -127 : ((q > 127) ? 127 : q);
 }
 
@@ -254,10 +292,10 @@ TESSERA_FN void fitq_warp_had4(
         #pragma unroll
         for (uint32_t h = 1u; h < 32u; h <<= 1u) {
             if ((h << 2u) < rot) {
-                float p0 = __shfl_xor_sync(0xFFFFFFFFu, v0, h);
-                float p1 = __shfl_xor_sync(0xFFFFFFFFu, v1, h);
-                float p2 = __shfl_xor_sync(0xFFFFFFFFu, v2, h);
-                float p3 = __shfl_xor_sync(0xFFFFFFFFu, v3, h);
+                float p0 = fitq_shfl_xor(v0, h);
+                float p1 = fitq_shfl_xor(v1, h);
+                float p2 = fitq_shfl_xor(v2, h);
+                float p3 = fitq_shfl_xor(v3, h);
                 bool hi = (lane & h) != 0u;
                 v0 = hi ? (p0 - v0) : (v0 + p0);
                 v1 = hi ? (p1 - v1) : (v1 + p1);
@@ -313,17 +351,17 @@ TESSERA_FN void fitq_load_x4(
 ) {
     uint32_t idx = j << 2u;
     if (x_bf16) {
-        uint2 pack = __ldg(reinterpret_cast<const uint2*>(x_row) + j);
+        uint2 pack = fitq_ldg(reinterpret_cast<const uint2*>(x_row) + j);
         v0 = prim::from_bf16((u16)(pack.x & 0xFFFFu));
         v1 = prim::from_bf16((u16)(pack.x >> 16u));
         v2 = prim::from_bf16((u16)(pack.y & 0xFFFFu));
         v3 = prim::from_bf16((u16)(pack.y >> 16u));
     } else {
-        float4 fv = __ldg(reinterpret_cast<const float4*>(x_row) + j);
+        float4 fv = fitq_ldg(reinterpret_cast<const float4*>(x_row) + j);
         v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
     }
     if (rot_in > 1u) {
-        uint32_t sw = __ldg(sign_in + (idx >> 5u)) >> (idx & 31u);
+        uint32_t sw = fitq_ldg(sign_in + (idx >> 5u)) >> (idx & 31u);
         if (sw & 1u) v0 = -v0;
         if (sw & 2u) v1 = -v1;
         if (sw & 4u) v2 = -v2;
@@ -475,27 +513,27 @@ __device__ __forceinline__ void fitq_plain8_block(
             const uint4* w0 = reinterpret_cast<const uint4*>(streams + (uint64_t)r0 * (uint64_t)k);
             int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
             for (uint32_t j = j_start + lane; j < j_end; j += 32u) {
-                uint4 av = __ldg(a4 + j);
+                uint4 av = fitq_ldg(a4 + j);
                 const uint4* wp = w0 + j;
-                uint4 wv = __ldg(wp);
+                uint4 wv = fitq_ldg(wp);
                 a0 = fitq_dp4a_su(av.x, wv.x, a0);
                 a0 = fitq_dp4a_su(av.y, wv.y, a0);
                 a0 = fitq_dp4a_su(av.z, wv.z, a0);
                 a0 = fitq_dp4a_su(av.w, wv.w, a0);
                 wp += 8ull * row_u4;
-                wv = __ldg(wp);
+                wv = fitq_ldg(wp);
                 a1 = fitq_dp4a_su(av.x, wv.x, a1);
                 a1 = fitq_dp4a_su(av.y, wv.y, a1);
                 a1 = fitq_dp4a_su(av.z, wv.z, a1);
                 a1 = fitq_dp4a_su(av.w, wv.w, a1);
                 wp += 8ull * row_u4;
-                wv = __ldg(wp);
+                wv = fitq_ldg(wp);
                 a2 = fitq_dp4a_su(av.x, wv.x, a2);
                 a2 = fitq_dp4a_su(av.y, wv.y, a2);
                 a2 = fitq_dp4a_su(av.z, wv.z, a2);
                 a2 = fitq_dp4a_su(av.w, wv.w, a2);
                 wp += 8ull * row_u4;
-                wv = __ldg(wp);
+                wv = fitq_ldg(wp);
                 a3 = fitq_dp4a_su(av.x, wv.x, a3);
                 a3 = fitq_dp4a_su(av.y, wv.y, a3);
                 a3 = fitq_dp4a_su(av.z, wv.z, a3);
@@ -503,10 +541,10 @@ __device__ __forceinline__ void fitq_plain8_block(
             }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, off);
-                a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, off);
-                a2 += __shfl_xor_sync(0xFFFFFFFFu, a2, off);
-                a3 += __shfl_xor_sync(0xFFFFFFFFu, a3, off);
+                a0 += fitq_shfl_xor(a0, off);
+                a1 += fitq_shfl_xor(a1, off);
+                a2 += fitq_shfl_xor(a2, off);
+                a3 += fitq_shfl_xor(a3, off);
             }
             if (lane == 0u) {
                 if (SPLIT) {
@@ -548,13 +586,13 @@ __device__ __forceinline__ void fitq_plain8_block(
             acc1[b] = 0;
         }
         for (uint32_t j = j_start + lane; j < j_end; j += 32u) {
-            uint4 wv0 = __ldg(w0 + j);
-            uint4 wv1 = __ldg(w1 + j);
+            uint4 wv0 = fitq_ldg(w0 + j);
+            uint4 wv1 = fitq_ldg(w1 + j);
             #pragma unroll
             for (int b = 0; b < BM; b++) {
                 uint32_t bb = ((uint32_t)b < m_cnt) ? (uint32_t)b : (m_cnt - 1u);
                 const uint4* a4 = reinterpret_cast<const uint4*>(a_base + (uint64_t)bb * (uint64_t)k);
-                uint4 av = __ldg(a4 + j);
+                uint4 av = fitq_ldg(a4 + j);
                 acc0[b] = fitq_dp4a_su(av.x, wv0.x, acc0[b]);
                 acc0[b] = fitq_dp4a_su(av.y, wv0.y, acc0[b]);
                 acc0[b] = fitq_dp4a_su(av.z, wv0.z, acc0[b]);
@@ -573,8 +611,8 @@ __device__ __forceinline__ void fitq_plain8_block(
             int32_t v1 = acc1[b];
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, off);
-                v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, off);
+                v0 += fitq_shfl_xor(v0, off);
+                v1 += fitq_shfl_xor(v1, off);
             }
             if (lane == 0u) {
                 if (SPLIT) {
@@ -660,7 +698,7 @@ __device__ __forceinline__ void fitq_packed_block(
             int32_t a0_lo = 0, a0_hi = 0, a1_lo = 0, a1_hi = 0;
 
             for (uint32_t tj = tj_s + warp; tj < tj_e; tj += 8u) {
-                uint32_t av = __ldg(a0_ptr + ((tj << 2) | lane4));
+                uint32_t av = fitq_ldg(a0_ptr + ((tj << 2) | lane4));
                 const uint32_t* t0 = row0 + (uint64_t)tj * (uint64_t)TW;
                 a0_lo = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE>(t0, st_lo), a0_lo);
                 a0_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t0, st_lo), a0_hi);
@@ -669,14 +707,14 @@ __device__ __forceinline__ void fitq_packed_block(
                 a1_hi = fitq_dp4a_su(av, trellis::fitq::decode_step<CODE, true>(t1, st_lo), a1_hi);
             }
 
-            a0_lo += __shfl_xor_sync(0xFFFFFFFFu, a0_lo, 1);
-            a0_lo += __shfl_xor_sync(0xFFFFFFFFu, a0_lo, 2);
-            a0_hi += __shfl_xor_sync(0xFFFFFFFFu, a0_hi, 1);
-            a0_hi += __shfl_xor_sync(0xFFFFFFFFu, a0_hi, 2);
-            a1_lo += __shfl_xor_sync(0xFFFFFFFFu, a1_lo, 1);
-            a1_lo += __shfl_xor_sync(0xFFFFFFFFu, a1_lo, 2);
-            a1_hi += __shfl_xor_sync(0xFFFFFFFFu, a1_hi, 1);
-            a1_hi += __shfl_xor_sync(0xFFFFFFFFu, a1_hi, 2);
+            a0_lo += fitq_shfl_xor(a0_lo, 1);
+            a0_lo += fitq_shfl_xor(a0_lo, 2);
+            a0_hi += fitq_shfl_xor(a0_hi, 1);
+            a0_hi += fitq_shfl_xor(a0_hi, 2);
+            a1_lo += fitq_shfl_xor(a1_lo, 1);
+            a1_lo += fitq_shfl_xor(a1_lo, 2);
+            a1_hi += fitq_shfl_xor(a1_hi, 1);
+            a1_hi += fitq_shfl_xor(a1_hi, 2);
             if (lane4 == 0u) {
                 k_red[0][warp][r_lo] = a0_lo;
                 k_red[0][warp][r_hi] = a0_hi;
@@ -729,7 +767,7 @@ __device__ __forceinline__ void fitq_packed_block(
             for (int b = 0; b < BM; b++) {
                 uint32_t bb = ((uint32_t)b < m_cnt) ? (uint32_t)b : (m_cnt - 1u);
                 const uint32_t* ap = reinterpret_cast<const uint32_t*>(a_base + (uint64_t)bb * (uint64_t)k);
-                uint32_t av = __ldg(ap + col4);
+                uint32_t av = fitq_ldg(ap + col4);
                 acc_lo[b] = fitq_dp4a_su(av, q_lo, acc_lo[b]);
                 acc_hi[b] = fitq_dp4a_su(av, q_hi, acc_hi[b]);
             }
@@ -739,10 +777,10 @@ __device__ __forceinline__ void fitq_packed_block(
         for (int b = 0; b < BM; b++) {
             int32_t v_lo = acc_lo[b];
             int32_t v_hi = acc_hi[b];
-            v_lo += __shfl_xor_sync(0xFFFFFFFFu, v_lo, 1);
-            v_lo += __shfl_xor_sync(0xFFFFFFFFu, v_lo, 2);
-            v_hi += __shfl_xor_sync(0xFFFFFFFFu, v_hi, 1);
-            v_hi += __shfl_xor_sync(0xFFFFFFFFu, v_hi, 2);
+            v_lo += fitq_shfl_xor(v_lo, 1);
+            v_lo += fitq_shfl_xor(v_lo, 2);
+            v_hi += fitq_shfl_xor(v_hi, 1);
+            v_hi += fitq_shfl_xor(v_hi, 2);
             if (lane4 == 0u) {
                 k_red[buf][warp][r_lo] = v_lo;
                 k_red[buf][warp][r_hi] = v_hi;
@@ -795,7 +833,7 @@ __device__ __forceinline__ void fitq_rot_out_store(
         uint32_t nw = blockDim.x >> 5u;
         float inv = rsqrtf((float)rot_out);
         uint32_t r0 = out_base + (lane << 2u);
-        uint32_t sw = __ldg(out_signs + (r0 >> 5u)) >> (r0 & 31u);
+        uint32_t sw = fitq_ldg(out_signs + (r0 >> 5u)) >> (r0 & 31u);
         float s0 = (sw & 1u) ? -inv : inv;
         float s1 = (sw & 2u) ? -inv : inv;
         float s2 = (sw & 4u) ? -inv : inv;

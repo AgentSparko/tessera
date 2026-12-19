@@ -160,6 +160,7 @@ extern "C" __global__ void fitq_dense_reduce(
     );
 }
 
+#if defined(TESSERA_CUDA)
 #ifndef FITQ_MMA_NT
 #define FITQ_MMA_NT 8
 #endif
@@ -199,3 +200,4 @@ extern "C" __global__ __launch_bounds__(FITQ_GEMM_THREADS, FITQ_MMA_MIN_BLOCKS) 
         flags & FITQ_FLAG_Y_BF16
     );
 }
+#endif

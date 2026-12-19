@@ -1,5 +1,5 @@
 // Shared FITQ 1.0 Tensor-Core m16n8k32 u8*s8 MMA block.
-#pragma once
+#if defined(TESSERA_CUDA)
 
 template <u32 NT>
 union alignas(16) FitqMmaSmem {
@@ -197,3 +197,4 @@ __device__ __forceinline__ void fitq_mma_block(
         }
     }
 }
+#endif
