@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tessera_engine_settings::Reads;
 use tessera_graph::{Graph, PathSeg};
+use tessera_mem::Reads;
 use tessera_mem::Tensor;
 
 use tessera_codegen::form::{

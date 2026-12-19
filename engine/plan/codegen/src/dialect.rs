@@ -1,7 +1,7 @@
 //! Source text for generated kernels, in each backend's dialect.
 
 use crate::ir::Intrinsic;
-use tessera_engine_settings::Backend;
+use tessera_mem::Backend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {

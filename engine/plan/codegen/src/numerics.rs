@@ -2,7 +2,7 @@
 
 use crate::ir::{BinOp, Body, Expr, Intrinsic, Stmt};
 use std::collections::HashMap;
-use tessera_engine_settings::Backend;
+use tessera_mem::Backend;
 
 /// How the tile keeps a float operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

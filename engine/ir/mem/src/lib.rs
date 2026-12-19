@@ -5,6 +5,7 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
+mod backend;
 pub mod block;
 mod buffer;
 pub mod ec_mxfp8;
@@ -30,6 +31,7 @@ pub mod trellis;
 mod view;
 mod words;
 
+pub use backend::{Backend, ByBackend, Reads};
 pub use buffer::{Backing, Buffer, Host};
 pub use layout::Layout;
 pub use tensor::Tensor;

@@ -1,14 +1,19 @@
 //! GPU backends, and the facts each layer reads per backend.
 
 /// A GPU that runs kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum Backend {
     Metal,
     Cuda,
     Rocm,
     Intel,
+}
+
+impl std::fmt::Display for Backend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// One value per backend, indexed by it.
@@ -138,4 +143,16 @@ impl Backend {
             None => &[],
         }
     }
+}
+
+/// How weight files are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reads {
+    /// Through the file cache.
+    #[default]
+    Cached,
+    /// Past the file cache, where the file system can.
+    Direct,
+    /// Memory-mapped, prefaulted and evicted per window.
+    Mmap,
 }

@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tessera_codegen::hash;
 use tessera_codegen::ir::{Body, Param};
-use tessera_engine_settings::{Backend, ByBackend};
 use tessera_graph::DimName;
+use tessera_mem::{Backend, ByBackend};
 
 /// One kernel argument, in the order its source declares.
 #[derive(Clone, Debug, PartialEq)]

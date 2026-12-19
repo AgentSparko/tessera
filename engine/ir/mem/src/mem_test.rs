@@ -129,3 +129,14 @@ fn e4m3_names_fp8() {
         assert_eq!(form.keys[0], form.name());
     }
 }
+
+#[test]
+fn only_fills_one_backend() {
+    use crate::{Backend, ByBackend};
+    for &backend in Backend::ALL {
+        let text = ByBackend::only(backend, "text");
+        for &other in Backend::ALL {
+            assert_eq!(text[other] == "text", other == backend);
+        }
+    }
+}

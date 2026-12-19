@@ -1,7 +1,7 @@
 //! Which lines of kernel text one backend can compile.
 
 use std::path::Path;
-use tessera_engine_settings::Backend;
+use tessera_mem::Backend;
 
 /// A condition's value, from the backend alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

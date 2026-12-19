@@ -1,6 +1,5 @@
 //! Knobs the front end sets once and the engine reads.
 
-mod backend;
 #[cfg(test)]
 mod lib_test;
 pub mod metrics;
@@ -10,11 +9,11 @@ pub mod progress;
 #[cfg(test)]
 mod progress_test;
 
-pub use backend::{Backend, ByBackend};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+pub use tessera_mem::{Backend, ByBackend, Reads};
 
 /// Default prefill step rows, and the end of fine buckets.
 pub const FAST_MAX_ROWS: usize = 2048;
@@ -49,18 +48,6 @@ pub enum Memory {
     Bytes(u64),
     /// No check.
     Off,
-}
-
-/// How weight files are read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Reads {
-    /// Through the file cache.
-    #[default]
-    Cached,
-    /// Past the file cache, where the file system can.
-    Direct,
-    /// Memory-mapped, prefaulted and evicted per window.
-    Mmap,
 }
 
 type WakeFn = Arc<dyn Fn() + Send + Sync>;

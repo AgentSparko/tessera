@@ -239,15 +239,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
-name = "convert_case"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
-dependencies = [
- "unicode-segmentation",
-]
-
-[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,7 +573,6 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
- "convert_case",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -2422,7 +2412,6 @@ dependencies = [
 name = "tessera-codegen"
 version = "0.1.0"
 dependencies = [
- "tessera-engine-settings",
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
@@ -2964,9 +2953,8 @@ dependencies = [
 name = "tessera-engine-settings"
 version = "0.1.0"
 dependencies = [
- "derive_more",
  "scattered-collect",
- "serde",
+ "tessera-mem",
 ]
 
 [[package]]
@@ -3310,7 +3298,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tessera-codegen",
- "tessera-engine-settings",
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",
@@ -3408,6 +3395,7 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "sha2",
  "tessera-graph",
  "tessera-registry",
@@ -4146,7 +4134,6 @@ version = "0.1.0"
 dependencies = [
  "derive_more",
  "tessera-codegen",
- "tessera-engine-settings",
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",

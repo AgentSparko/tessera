@@ -9,7 +9,6 @@ description = "A plan of kernel launches, with its slots and hazards"
 [dependencies]
 derive_more = { version = "2.1", features = ["from", "eq"] }
 tessera-codegen = { workspace = true }
-tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-platform = { workspace = true }

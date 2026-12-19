@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Generates kernel text for every dialect, and counts what it costs"
 
 [dependencies]
-tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernel-macro = { workspace = true }
 tessera-mem = { workspace = true }
