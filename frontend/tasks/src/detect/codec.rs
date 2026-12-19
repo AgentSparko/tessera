@@ -557,18 +557,22 @@ pub(crate) fn decode_full(
     filter: Option<&[usize]>,
     agnostic: bool,
     kpts: Option<ExtraKpts<'_>>,
-) -> Vec<Detection> {
-    if nc == 0 || max_det == 0 || !boxes.len().is_multiple_of(4) {
-        return Vec::new();
-    }
+) -> Result<Vec<Detection>, String> {
     let anchors = boxes.len() / 4;
-    if scores.len() != anchors * nc {
-        return Vec::new();
+    if !boxes.len().is_multiple_of(4) || scores.len() != anchors * nc {
+        let (b, s) = (boxes.len(), scores.len());
+        return Err(format!("{b} box and {s} score values for {nc} classes"));
     }
     if let Some(ref ek) = kpts
         && (ek.kpts == 0 || ek.kpt_dim < 2 || ek.raw.len() != anchors * ek.kpts * ek.kpt_dim)
     {
-        return Vec::new();
+        let (n, k, d) = (ek.raw.len(), ek.kpts, ek.kpt_dim);
+        return Err(format!(
+            "{n} keypoint values for {anchors} anchors of {k}x{d}"
+        ));
+    }
+    if nc == 0 || max_det == 0 {
+        return Ok(Vec::new());
     }
     let k = max_det.min(anchors);
 
@@ -644,7 +648,7 @@ pub(crate) fn decode_full(
             keypoints,
         });
     }
-    out
+    Ok(out)
 }
 
 const EMBED_CACHE_CAP: usize = 512;

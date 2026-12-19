@@ -5,6 +5,7 @@ use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
 use crate::pictures::Pictures;
 use crate::stages::{Repo, Source, Stages, rows};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::Settings;
@@ -12,7 +13,7 @@ use tessera_engine::flux_host::{Kind, Pipeline, shifted, sigmas};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes, Tokens};
-use tessera_tasks::worker::{Words, Worker};
+use tessera_tasks::worker::Worker;
 use tessera_tokenize::hf::Hf;
 
 /// Channels per latent token.
@@ -136,7 +137,7 @@ impl Source for Repo<(Pipeline, Vec<LoraSpec>)> {
 /// The models, loaded once or per stage on small devices.
 pub struct Klein {
     stages: Stages<Repo<(Pipeline, Vec<LoraSpec>)>>,
-    tokenizer: Hf,
+    tokenizer: Arc<Hf>,
     /// Pixels a side per latent token.
     patch: usize,
     pub steps: usize,
@@ -179,7 +180,7 @@ impl Klein {
         let repo = Repo::new((dir, settings), (config, lower), largest, (pipeline, loras));
         Ok(Self {
             stages: Stages::open(repo, offload, largest, progress)?,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             patch,
             steps,
             hook: None,
@@ -230,33 +231,54 @@ impl Painting<Klein> {
         script: Option<PathBuf>,
         progress: Progress,
     ) -> Result<Self, Error> {
-        Worker::spawn(move || {
+        let open = move || {
             // The script runtime is not `Send`, so it opens here.
             let hook = script.as_deref().map(Scripted::open).transpose()?;
             let mut klein = Klein::open(dir, settings, largest, (config, lower), loras, &progress)?;
             klein.hook = hook.map(|h| Box::new(h) as Box<dyn Hook>);
             progress.note("klein loaded");
             Ok(klein)
-        })
-        .map(Painting)
+        };
+        Painting::spawn(open, sizes)
     }
 }
 
-/// A picture model on its own thread.
-pub struct Painting<T>(pub(crate) Worker<T>);
+/// A picture model on its own thread, and its tokenizer.
+pub struct Painting<T> {
+    pub(crate) worker: Worker<T>,
+    words: Arc<Hf>,
+    sizes: Sizes,
+}
 
-impl<T: Words> Tokens for Painting<T> {
+impl<T: 'static> Painting<T> {
+    /// Runs `open` on a new thread, then asks `sizes`.
+    pub(crate) fn spawn(
+        open: impl FnOnce() -> Result<T, Error> + Send + 'static,
+        sizes: fn(&T) -> (Arc<Hf>, Sizes),
+    ) -> Result<Self, Error> {
+        let worker = Worker::spawn(open)?;
+        let (words, sizes) = worker.run(move |model| sizes(model))?;
+        Ok(Self {
+            worker,
+            words,
+            sizes,
+        })
+    }
+}
+
+impl<T> Tokens for Painting<T> {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.0.encode(text)
+        self.words.encode_special(text)
     }
 
     fn decode(&self, ids: &[u32]) -> String {
-        self.0.decode(ids)
+        self.words.decode(ids)
     }
 }
 
 /// A pipeline that paints pictures from prompts.
-pub(crate) trait Paint: Words {
+pub(crate) trait Paint: 'static {
+    fn words(&self) -> Arc<Hf>;
     /// Pixels a token, most tokens a side, default size.
     fn extent(&self) -> [usize; 3];
     /// Tokens a side per size step.
@@ -268,13 +290,11 @@ pub(crate) trait Paint: Words {
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error>;
 }
 
-impl Words for Klein {
-    fn words(&self) -> &Hf {
-        &self.tokenizer
-    }
-}
-
 impl Paint for Klein {
+    fn words(&self) -> Arc<Hf> {
+        self.tokenizer.clone()
+    }
+
     const STEP: usize = 1;
     const WIDTH: usize = LATENT;
     const RECTANGULAR: bool = true;
@@ -288,16 +308,22 @@ impl Paint for Klein {
     }
 }
 
+/// The tokenizer and the sizes of a pipeline.
+pub(crate) fn sizes<T: Paint>(p: &T) -> (Arc<Hf>, Sizes) {
+    let [patch, largest, size] = p.extent();
+    let largest = largest * patch;
+    let sizes = Sizes {
+        step: patch * T::STEP,
+        largest,
+        default: largest.min(size),
+        rectangular: T::RECTANGULAR,
+    };
+    (p.words(), sizes)
+}
+
 impl<T: Paint> GenerateImage for Painting<T> {
     fn sizes(&self) -> Sizes {
-        let [patch, largest, size] = self.0.run(|p| p.extent()).unwrap_or([1; 3]);
-        let largest = largest * patch;
-        Sizes {
-            step: patch * T::STEP,
-            largest,
-            default: largest.min(size),
-            rectangular: T::RECTANGULAR,
-        }
+        self.sizes
     }
 
     fn generate(
@@ -308,7 +334,7 @@ impl<T: Paint> GenerateImage for Painting<T> {
         [width, height]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.0.run(move |p| {
+        self.worker.run(move |p| {
             let patch = p.extent()[0];
             let grid = [height / patch, width / patch];
             let rows = grid[0] * grid[1];

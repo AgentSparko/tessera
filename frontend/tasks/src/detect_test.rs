@@ -97,6 +97,22 @@ fn end2end_topk() {
     (scores[a * 80 + 5], scores[a * 80]) = (0.92, 0.70);
 
     let dec = |f, ag, ek| decode_full(&boxes, &scores, 80, &meta, 0.25, 10, &labels, f, ag, ek);
+    assert!(
+        decode_full(
+            &boxes,
+            &scores[1..],
+            80,
+            &meta,
+            0.25,
+            10,
+            &labels,
+            None,
+            false,
+            None
+        )
+        .is_err()
+    );
+    let dec = |f, ag, ek| dec(f, ag, ek).unwrap();
     let dets = dec(None, false, None);
     assert_eq!(
         (dets.len(), &*dets[0].label, dets[0].class_id),

@@ -1,10 +1,8 @@
 //! A model on its own thread. Its runner cannot move.
 
 use crate::Error;
-use crate::api::Tokens;
 use std::sync::{Mutex, mpsc};
 use tessera_engine::metrics::{QueuedGuard, enter_request};
-use tessera_tokenize::hf::Hf;
 
 type Work<T> = Box<dyn FnOnce(&mut T) + Send>;
 
@@ -75,23 +73,5 @@ impl<T: 'static> Worker<T> {
         .map_err(|_| "the model stopped")?;
         drop(work);
         Ok(answered.recv().map_err(|_| "the model stopped")?)
-    }
-}
-
-/// A model that holds its own tokenizer.
-pub trait Words: 'static {
-    fn words(&self) -> &Hf;
-}
-
-impl<T: Words> Tokens for Worker<T> {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.run(move |p| p.words().encode_special(&text))?
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.run(move |p| p.words().decode(&ids))
-            .unwrap_or_default()
     }
 }

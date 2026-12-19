@@ -9,7 +9,6 @@ use tessera_engine::wasm::Module;
 use tessera_engine::{Model, Recipe, Settings, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes};
-use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 const GRID: usize = 16;
@@ -59,7 +58,7 @@ impl Rng {
 
 pub struct Painter {
     clip: Model,
-    tokenizer: Hf,
+    tokenizer: Arc<Hf>,
     denoiser: Model,
     /// RGB per palette id. Id 0 is transparent.
     pub palette: Vec<[u8; 3]>,
@@ -100,7 +99,7 @@ impl Painter {
         denoiser.load(&d.weights)?;
         Ok(Self {
             clip,
-            tokenizer: c.tokenizer,
+            tokenizer: Arc::new(c.tokenizer),
             denoiser,
             palette: d.palette,
             most,
@@ -216,6 +215,14 @@ impl Painter {
     }
 }
 
+/// Sprites are painted 16 a side, then enlarged.
+const SIZES: Sizes = Sizes {
+    step: GRID,
+    largest: 1024,
+    default: 256,
+    rectangular: false,
+};
+
 impl Painting<Painter> {
     /// Opens the painter in `dir` on a new thread.
     pub fn open(
@@ -226,25 +233,19 @@ impl Painting<Painter> {
         most: usize,
         config: Overrides,
     ) -> Result<Self, Error> {
-        Worker::spawn(move || {
+        let open = move || {
             let module = module.as_deref();
             let painter = Painter::open(&dir, clip.as_deref(), module, &settings, most, &config)?;
             eprintln!("{}: painter loaded", painter.device());
             Ok(painter)
-        })
-        .map(Painting)
+        };
+        Painting::spawn(open, |p| (p.tokenizer.clone(), SIZES))
     }
 }
 
 impl GenerateImage for Painting<Painter> {
-    /// Sprites are painted 16 a side, then enlarged.
     fn sizes(&self) -> Sizes {
-        Sizes {
-            step: GRID,
-            largest: 1024,
-            default: 256,
-            rectangular: false,
-        }
+        SIZES
     }
 
     fn generate(
@@ -255,7 +256,7 @@ impl GenerateImage for Painting<Painter> {
         [width, _]: [usize; 2],
     ) -> Result<Vec<Image>, Error> {
         let prompt = prompt.to_string();
-        self.0.run(move |p| {
+        self.worker.run(move |p| {
             let options = Options {
                 seed,
                 ..Options::default()
@@ -264,12 +265,6 @@ impl GenerateImage for Painting<Painter> {
             let scaled = |t: &Vec<u32>| p.image(t).scaled(width / GRID);
             Ok(sprites.iter().map(scaled).collect())
         })?
-    }
-}
-
-impl Words for Painter {
-    fn words(&self) -> &Hf {
-        &self.tokenizer
     }
 }
 

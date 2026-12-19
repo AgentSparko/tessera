@@ -410,7 +410,7 @@ impl YoloRunner {
         self.input = img;
         let out = out_res?.into_iter().next().ok_or("missing batch output")?;
         let t_post = Instant::now();
-        let detections = decode_variant(mode, &out, &meta, req, &self.labels, filter.as_deref());
+        let detections = decode_variant(mode, &out, &meta, req, &self.labels, filter.as_deref())?;
         let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
         Ok(DetectResult {
             width,
@@ -457,7 +457,7 @@ fn decode_variant(
     req: &DetectRequest,
     default_labels: &[String],
     filter: Option<&[usize]>,
-) -> Vec<Detection> {
+) -> Result<Vec<Detection>, String> {
     let (nc, labels, filter, agnostic, extra) = match mode.variant {
         Yolo26Variant::Detect => (mode.nc, default_labels, filter, false, None),
         Yolo26Variant::Pose { kpts, kpt_dim } => {
@@ -792,7 +792,7 @@ impl Detect for Detector {
             req,
             &self.info.classes,
             filter.as_deref(),
-        );
+        )?;
         let post_ms = t_post.elapsed().as_secs_f64() * 1000.0;
 
         Ok(DetectResult {

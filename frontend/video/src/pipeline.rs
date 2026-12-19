@@ -1,6 +1,7 @@
 //! MiniMax-H3: a prompt to video frames and a stereo soundtrack.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::{minimax_h3, minimax_h3_audio, minimax_h3_vae};
 use tessera_bundle::taps::tapped;
@@ -65,7 +66,7 @@ struct Pipeline {
     lower: Lower,
     progress: Progress,
     knobs: Knobs,
-    tokenizer: Hf,
+    tokenizer: Arc<Hf>,
     vae: Vae,
     sound: Sound,
 }
@@ -151,7 +152,7 @@ impl Pipeline {
             lower,
             progress,
             knobs,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             vae,
             sound,
         };
@@ -465,7 +466,7 @@ impl Pipeline {
 }
 
 /// A pipeline on its own thread.
-pub struct Clips(Worker<Pipeline>);
+pub struct Clips(Worker<Pipeline>, Arc<Hf>);
 
 /// Opens the repository in `dir` on a new thread.
 pub fn open(
@@ -474,7 +475,9 @@ pub fn open(
     (config, lower): (Overrides, Lower),
     progress: Progress,
 ) -> Result<Clips, Error> {
-    Worker::spawn(move || Pipeline::open(dir, settings, (config, lower), progress)).map(Clips)
+    let worker = Worker::spawn(move || Pipeline::open(dir, settings, (config, lower), progress))?;
+    let words = worker.run(|p| p.tokenizer.clone())?;
+    Ok(Clips(worker, words))
 }
 
 impl GenerateVideo for Clips {
@@ -486,14 +489,10 @@ impl GenerateVideo for Clips {
 
 impl Tokens for Clips {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        let text = text.to_string();
-        self.0.run(move |p| p.tokenizer.encode_special(&text))?
+        self.1.encode_special(text)
     }
 
     fn decode(&self, ids: &[u32]) -> String {
-        let ids = ids.to_vec();
-        self.0
-            .run(move |p| p.tokenizer.decode(&ids))
-            .unwrap_or_default()
+        self.1.decode(ids)
     }
 }

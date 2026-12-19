@@ -1,10 +1,11 @@
 //! Qwen-Image 2.1: a prompt to a picture.
 
 use crate::flow::{Lower, euler, guide, load_with};
-use crate::klein::{Paint, Painting};
+use crate::klein::{Paint, Painting, sizes};
 use crate::pictures::{Pictures, open_bf16_vae};
 use crate::stages::{Repo, Source, Stages, rows};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
 use tessera_bundle::family::qwen_image_vae::{config as vae_config, decoder as vae_decoder};
@@ -18,7 +19,6 @@ use tessera_engine::qwen_image::{LATENT, TIME};
 use tessera_engine::{Model, Settings, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::Image;
-use tessera_tasks::worker::{Words, Worker};
 use tessera_tokenize::hf::Hf;
 
 /// Text encoder, tokenizer, dropped system rows, max prompt rows.
@@ -133,7 +133,7 @@ impl Source for Repo<Pipeline> {
 pub struct QwenImage {
     stages: Stages<Repo<Pipeline>>,
     schedule: Schedule,
-    tokenizer: Hf,
+    tokenizer: Arc<Hf>,
     patch: usize,
 }
 
@@ -163,7 +163,7 @@ impl QwenImage {
         Ok(Self {
             stages: Stages::open(repo, offload, largest, progress)?,
             schedule,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             patch,
         })
     }
@@ -212,18 +212,12 @@ impl Painting<QwenImage> {
         (config, lower): (Overrides, Lower),
         progress: Progress,
     ) -> Result<Self, Error> {
-        Worker::spawn(move || {
+        let open = move || {
             let qwen = QwenImage::open(dir, settings, largest, (config, lower), &progress)?;
             progress.note("qwen image loaded");
             Ok(qwen)
-        })
-        .map(Painting)
-    }
-}
-
-impl Words for QwenImage {
-    fn words(&self) -> &Hf {
-        &self.tokenizer
+        };
+        Painting::spawn(open, sizes)
     }
 }
 
@@ -232,6 +226,10 @@ impl Paint for QwenImage {
     const STEP: usize = 2;
     const WIDTH: usize = LATENT as usize;
     const RECTANGULAR: bool = true;
+
+    fn words(&self) -> Arc<Hf> {
+        self.tokenizer.clone()
+    }
 
     fn extent(&self) -> [usize; 3] {
         [self.patch, self.stages.source.largest, 1024]
