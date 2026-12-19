@@ -34,11 +34,25 @@ ds41_mx4_guq_bn96p(
             u64 exp_off = u64(tile.e) * u64(stride) * (q_rb + s_rb);
             const u8 *wg_q = wg + exp_off, *wg_s = wg_q + q_exp;
             const u8 *wu_q = wu + exp_off, *wu_s = wu_q + q_exp;
-            u32 wr0 = tid >> 2u, wc0 = tid & 3u, wr1 = wr0 + 96u;
+            u32 wr0 = tid >> 2u, wc0 = tid & 3u, wr1 = wr0 + 96u, wsw = mx4_swiz16(wr0, wc0);
             const u8* wp0 = wg_q + u64(tile.n0 + wr0) * q_rb + (wc0 << 4u);
             const u8* wp1 = wu_q + u64(tile.n0 + wr0) * q_rb + (wc0 << 4u);
-            const u8* wsp = (tid < 96u) ? (wg_s + u64(tile.n0 + tid) * s_rb)
-                : ((tid < 192u) ? (wu_s + u64(tile.n0 + tid - 96u) * s_rb) : nullptr);
+            const u8* sp = nullptr;
+            if (tid < 96u) {
+                sp = wg_s + u64(tile.n0 + tid) * s_rb;
+            } else if (tid < 192u) {
+                sp = wu_s + u64(tile.n0 + tid - 96u) * s_rb;
+            } else if (tid < 320u) {
+                u32 xr = tid - 192u, sr = sm.rows[xr];
+                if (sr != 0xFFFFFFFFu) {
+                    sp = x_s + u64(sr) * s_rb;
+                } else {
+                    for (u32 s = 0u; s < 3u; s++) sm.a_s[s][xr] = 0x7F7F7F7Fu;
+                }
+            }
+            uint4 s_cur = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
+            uint4 s_nxt = s_cur;
+            if (k_steps > 0u && sp) s_cur = __ldg(reinterpret_cast<const uint4*>(sp));
             const u8* ap[3] = {};
             u32 akh[3] = {}, ar[3] = {}, asw[3] = {};
 #pragma unroll
@@ -55,31 +69,26 @@ ds41_mx4_guq_bn96p(
                     }
                 }
             }
-            const u8* xsp = (tid < 128u && sm.rows[tid] != 0xFFFFFFFFu)
-                ? (x_s + u64(sm.rows[tid]) * s_rb) : nullptr;
-            if (tid < 128u && !xsp) for (u32 s = 0u; s < 3u; s++) sm.a_s[s][tid] = 0x7F7F7F7Fu;
-            uint4 ws_buf = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
-            uint4 xs_buf = make_uint4(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu);
 
             auto issue = [&](u32 st, u32 ks) {
                 u32 qoff = ks << 6u, aoff = ks << 7u;
-                matmul::cp16(&sm.w_q[st][wr0][wc0 << 2u], wp0 + qoff, true);
-                matmul::cp16(&sm.w_q[st][wr1][wc0 << 2u], wp1 + qoff, true);
+                matmul::cp16(&sm.w_q[st][wr0][wsw], wp0 + qoff, true);
+                matmul::cp16(&sm.w_q[st][wr1][wsw], wp1 + qoff, true);
 #pragma unroll
                 for (u32 j = 0u; j < 3u; j++) {
                     if (ap[j]) matmul::cp16(&sm.a_q[st][akh[j]][ar[j]][asw[j]], ap[j] + aoff, true);
                 }
                 matmul::cp_commit();
-                u32 sub = ks & 3u;
-                if (wsp) {
-                    if (sub == 0u) ws_buf = __ldg(reinterpret_cast<const uint4*>(wsp + (ks << 2u)));
-                    sm.w_s[st][tid] = (sub == 0u) ? ws_buf.x
-                        : ((sub == 1u) ? ws_buf.y : ((sub == 2u) ? ws_buf.z : ws_buf.w));
-                }
-                if (xsp) {
-                    if (sub == 0u) xs_buf = __ldg(reinterpret_cast<const uint4*>(xsp + (ks << 2u)));
-                    sm.a_s[st][tid] = (sub == 0u) ? xs_buf.x
-                        : ((sub == 1u) ? xs_buf.y : ((sub == 2u) ? xs_buf.z : xs_buf.w));
+                if (sp) {
+                    u32 sub = ks & 3u;
+                    u32 sv = (sub == 0u) ? s_cur.x
+                        : ((sub == 1u) ? s_cur.y : ((sub == 2u) ? s_cur.z : s_cur.w));
+                    if (tid < 192u) sm.w_s[st][tid] = sv;
+                    else sm.a_s[st][tid - 192u] = sv;
+                    if (sub == 0u && ks + 4u < k_steps) {
+                        s_nxt = __ldg(reinterpret_cast<const uint4*>(sp + ((ks + 4u) << 2u)));
+                    }
+                    if (sub == 3u) s_cur = s_nxt;
                 }
             };
             auto comp = [&](u32 st) {
@@ -94,7 +103,7 @@ ds41_mx4_guq_bn96p(
                 }
 #pragma unroll
                 for (u32 sb = 0u; sb < 4u; sb++) {
-                    u32 kh = sb >> 1u, cb = (sb & 1u) << 1u, qb = (sb << 2u) + t_word, bsh = sb << 3u;
+                    u32 kh = sb >> 1u, cb = (sb & 1u) << 1u, qb = mx4_swiz16(g, sb) + t_word, bsh = sb << 3u;
                     u32 bw[4][2], sb_w[4];
 #pragma unroll
                     for (u32 ni = 0u; ni < 4u; ni++) {
