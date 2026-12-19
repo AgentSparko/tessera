@@ -917,6 +917,7 @@ impl BatchMtp<'_> {
             sync_adopt(self.core.target, c)?;
         }
         let verify_ms = mark.0.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = self.core.target.runner().cold_events() != mark.2;
         if has_spec && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -952,15 +953,23 @@ impl BatchMtp<'_> {
             let pr = self.promote_solo(job, &m_all);
             sync_adopt(self.core.target, pr)?;
         } else if !jobs.is_empty() {
+            let d_cold0 = (
+                self.draft.drafter.cold_events(),
+                self.core.target.runner().cold_events(),
+            );
             let ds = self.draft_surviving(&jobs, &mut raw_taps, rows, survivors, &depths, hold);
             let (dms, exec_d, kept) = sync_adopt(self.core.target, ds)?;
-            draft_ms = Some(dms);
+            let d_cold = (
+                self.draft.drafter.cold_events(),
+                self.core.target.runner().cold_events(),
+            ) != d_cold0;
+            draft_ms = (!d_cold).then_some(dms);
             drafted_depths = exec_d;
             kept_any = kept;
         }
         self.time_split_round(
             mark,
-            (verify_ms, rows, streams, peek),
+            (verify_ms, rows, streams, peek, verify_cold),
             &drafted_depths,
             kept_any,
             draft_ms,

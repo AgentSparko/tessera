@@ -649,6 +649,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         );
         let bounded = self.core.target.bounded_c_max().is_some();
         let peek = self.exact_reuse() || ((self.core.target.stateful() || bounded) && any_spec);
+        let cold0 = self.core.target.runner().cold_events();
         let t0 = Instant::now();
         let mut run = run_guided_head(self.core.target, &batch, head, peek)?;
         agree_taps(self.core.target, &mut run.raw_taps, self.cfg.tap_width)?;
@@ -720,6 +721,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.core.target.commit_rows(&keep)?;
         }
         let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = self.core.target.runner().cold_events() != cold0;
         if any_spec && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -727,6 +729,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             rows: batch.rows.len(),
             started: t0,
             verify_ms,
+            verify_cold,
             jobs,
             taps: &mut run.raw_taps,
             host: cached_host,

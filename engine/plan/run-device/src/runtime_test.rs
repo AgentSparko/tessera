@@ -792,3 +792,48 @@ fn metal_kept_shrink() {
         "expected ~32 MiB freed on Metal kept shrink: before={free_big} after={free_small}"
     );
 }
+
+#[test]
+fn cold_events_track_phases() {
+    let (_g, ctx) = lock_ctx();
+    let p1 = ranked_plan(vec![256, 64], "cold_k1");
+    let mut p2 = ranked_plan(vec![512, 64], "cold_k2");
+    p2.id = 2;
+    let (mut rank, _, _) = open_rank(ctx, p1.clone(), None);
+    let c0 = rank.cold_events();
+    assert!(
+        c0 > 0,
+        "initial alloc and compile must increment cold_events"
+    );
+    // First submit captures the graph even when profiling is off.
+    rank.submit(0..1).unwrap();
+    let c1 = rank.cold_events();
+    assert!(c1 > c0, "cold graph capture must increment cold_events");
+    // Warm graph replay keeps cold_events constant.
+    rank.submit(0..1).unwrap();
+    assert_eq!(rank.cold_events(), c1);
+    // Replan to a new plan compiles and allocates.
+    rank.replan(&p2).unwrap();
+    let c2 = rank.cold_events();
+    assert!(c2 > c1, "cold replan must increment cold_events");
+    rank.submit(0..1).unwrap();
+    let c3 = rank.cold_events();
+    assert!(c3 > c2, "first submit on new plan must capture");
+    rank.submit(0..1).unwrap();
+    assert_eq!(rank.cold_events(), c3);
+    // Buffer growth keeps cached plan but forces graph recapture.
+    rank.replan(&p1).unwrap();
+    assert_eq!(rank.cold_events(), c3);
+    rank.submit(0..1).unwrap();
+    let c4 = rank.cold_events();
+    assert!(c4 > c3, "new buffer pointers must recapture graph");
+    // Switching with stable pointers stays completely warm.
+    rank.replan(&p2).unwrap();
+    rank.submit(0..1).unwrap();
+    rank.replan(&p1).unwrap();
+    rank.submit(0..1).unwrap();
+    assert_eq!(rank.cold_events(), c4);
+    // Explicit note_cold_event forwards through Rank.
+    rank.note_cold_event();
+    assert_eq!(rank.cold_events(), c4 + 1);
+}

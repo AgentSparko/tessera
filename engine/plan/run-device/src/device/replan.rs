@@ -695,14 +695,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
             }
         }
-        if (allocated || retired_count > 0)
-            && let Some(t0) = alloc_start
-        {
-            self.note_cold(
-                "plan: alloc",
-                t0,
-                format_args!("plan={} retired={retired_count}", plan.id),
-            );
+        if allocated || retired_count > 0 {
+            tessera_run::Run::note_cold_event(self);
+            if let Some(t0) = alloc_start {
+                self.note_cold(
+                    "plan: alloc",
+                    t0,
+                    format_args!("plan={} retired={retired_count}", plan.id),
+                );
+            }
         }
         self.ptrs = self.bound_ptrs();
         self.kv.bind(plan);
@@ -785,6 +786,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             None => self.base.adopt(plan),
         }
         self.dirty = false;
+        tessera_run::Run::note_cold_event(self);
         if let Some(t0) = compile_start {
             self.note_cold(
                 "plan: compile",

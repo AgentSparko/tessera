@@ -766,9 +766,14 @@ impl DraftCore {
         sizes: &[(DimName, u64)],
         wants: Wants,
     ) -> Result<SharedPlan, Error> {
-        Ok(self
-            .plans
-            .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?)
+        let hits0 = self.plans.hits;
+        let out =
+            self.plans
+                .wanting_shared(&self.graph, entry, wants, sizes, &VARY, &self.device)?;
+        if self.plans.hits == hits0 {
+            self.runner.note_cold_event();
+        }
+        Ok(out)
     }
 
     fn load_entry(
@@ -893,6 +898,11 @@ impl DraftCore {
 }
 
 impl crate::Drafter {
+    /// Monotonic count of cold plan, compile, alloc, and capture events.
+    pub fn cold_events(&self) -> u64 {
+        self.core.runner.cold_events()
+    }
+
     /// Agrees solo target cap, unmanaged layout, and post-open settings.
     pub fn agree_solo_cfg(
         &mut self,

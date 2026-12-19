@@ -732,6 +732,9 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
     fn on_taps(draft: &mut Self, addr: u64) -> Res<()> {
         draft.drafter.queue_ctx_pre(addr)
     }
+    fn draft_cold(r: &Round<'a, Self>) -> u64 {
+        r.draft.drafter.cold_events()
+    }
     fn trim(r: &mut Round<'a, Self>) -> bool {
         r.trim_suffix_drafts()
     }
@@ -900,6 +903,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let RoundEnd {
             rows,
             verify_ms,
+            verify_cold,
             jobs,
             taps,
             host,
@@ -913,14 +917,34 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             jobs.iter().map(|j| j.d_new - j.d_old).max().unwrap_or(0),
         );
         let steady_all = jobs.len() == s_count && !any_fin && max_f <= block * r.draft.chain_cfg[0];
+        let d_cold0 = (
+            r.draft.drafter.cold_events(),
+            r.core.target.runner().cold_events(),
+        );
         let draft_ms = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
+        let draft_cold = (
+            r.draft.drafter.cold_events(),
+            r.core.target.runner().cold_events(),
+        ) != d_cold0;
         if (adaptive || r.core.suffix.on()) && !any_fin && crate::is_lead(&*r.core.target) {
             r.cfg.pending_timing = if s_count == 1 {
-                Some(StepTiming::pack_single(
-                    any_draft, rows, max_f, block, verify_ms, draft_ms,
-                ))
+                if !verify_cold {
+                    Some(StepTiming::pack_single(
+                        any_draft && !draft_cold,
+                        rows,
+                        max_f,
+                        block,
+                        verify_ms,
+                        draft_ms,
+                    ))
+                } else if any_draft && !draft_cold && max_f <= block {
+                    StepTiming::pack_draft(draft_ms)
+                } else {
+                    None
+                }
             } else if adaptive {
-                steady_all.then_some((rows as u32, verify_ms + draft_ms))
+                (steady_all && !verify_cold && !draft_cold)
+                    .then_some((rows as u32, verify_ms + draft_ms))
             } else {
                 None
             };

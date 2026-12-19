@@ -6,8 +6,8 @@ use crate::spec_len::SpecStats;
 use std::time::Instant;
 use tessera_speculate_core::spec_len::{ProbeHold, StepTiming, batch_cap, is_single_timing_tag};
 
-/// A round's start and its paused sequence count.
-pub(crate) type Mark = (Instant, usize);
+/// A round's start, paused count, and target cold-event count.
+pub(crate) type Mark = (Instant, usize, u64);
 
 impl BatchMtp<'_> {
     pub(crate) fn batch_cap(&self, streams: usize) -> usize {
@@ -33,7 +33,11 @@ impl BatchMtp<'_> {
     /// Marks the start of a verify round.
     pub(crate) fn mark(&self) -> Mark {
         let paused = self.draft.paused_active.len() + self.draft.paused_prefill.len();
-        (Instant::now(), paused)
+        (
+            Instant::now(),
+            paused,
+            self.core.target.runner().cold_events(),
+        )
     }
 
     /// Per-slot draft caps for `jobs`, bounded by each slot's room.
@@ -56,8 +60,8 @@ impl BatchMtp<'_> {
     /// Times split verify and draft phases for rank broadcast.
     pub(crate) fn time_split_round(
         &mut self,
-        (_, paused): Mark,
-        (verify_ms, verify_rows, streams, peek): (f64, usize, usize, bool),
+        (_, paused, _): Mark,
+        (verify_ms, verify_rows, streams, peek, verify_cold): (f64, usize, usize, bool, bool),
         depths: &[usize],
         kept_any: bool,
         draft_ms: Option<f64>,
@@ -68,19 +72,26 @@ impl BatchMtp<'_> {
             if self.mark().1 == paused && crate::is_lead(&*self.core.target) {
                 let steps = depths.first().copied().unwrap_or(0);
                 let norm = clean.map_or(0.0, |dms| self.cfg.spec_len.norm_draft_ms(steps, dms));
-                self.cfg.pending_timing = Some(StepTiming::pack_single(
-                    steps > 0 && clean.is_some(),
-                    verify_rows,
-                    0,
-                    1,
-                    verify_ms,
-                    norm,
-                ));
+                self.cfg.pending_timing = if !verify_cold {
+                    Some(StepTiming::pack_single(
+                        steps > 0 && clean.is_some(),
+                        verify_rows,
+                        0,
+                        1,
+                        verify_ms,
+                        norm,
+                    ))
+                } else if steps > 0 && clean.is_some() {
+                    StepTiming::pack_draft(norm)
+                } else {
+                    None
+                };
             }
             return;
         }
         if self.mark().1 == paused
             && streams > 0
+            && !verify_cold
             && let Some(load) = self.draft.load.as_mut().filter(|l| l.on())
         {
             load.time_split(streams, verify_rows, verify_ms, depths, clean);
@@ -159,7 +170,7 @@ impl BatchMtp<'_> {
         if let Some((tag, ms)) = timing
             && self.draft.dual.is_none()
             && self.cfg.spec_len.is_adaptive()
-            && is_single_timing_tag(tag)
+            && (is_single_timing_tag(tag) || StepTiming::is_draft_tag(tag))
         {
             let (changed, _) = self.draft.single_timing.apply_tagged(tag, ms);
             if changed {

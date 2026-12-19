@@ -239,6 +239,17 @@ impl BatchMtp<'_> {
         )
     }
 
+    fn drop_dual_rem(
+        &mut self,
+        slot: u32,
+        iter: impl Iterator<Item = super::PackedSlice<PrefillSeq>>,
+    ) {
+        self.drop_prefill_slot(slot);
+        for rem in iter {
+            self.drop_prefill_slot(rem.seq.slot);
+        }
+    }
+
     /// Packed multi-slot prefill when `dflash.slots() > 1`.
     pub(crate) fn dual_prefill_step(&mut self) -> Result<(), Error> {
         if self.prefilling.iter().any(is_sampled_final) {
@@ -319,9 +330,7 @@ impl BatchMtp<'_> {
         let (d_w, m_w, block, draft_ctx) = (p.d_width, p.m_width, p.block, p.draft_ctx);
         let total = d_w + m_w;
         let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
-        let mut pick_i = 0usize;
-        let mut jobs = Vec::new();
-        let mut iter = packed.into_iter();
+        let (mut pick_i, mut jobs, mut iter) = (0usize, Vec::new(), packed.into_iter());
         while let Some(mut s) = iter.next() {
             let n = s.seq.request.tokens.len();
             let end = s.pos0 + s.len;
@@ -336,10 +345,7 @@ impl BatchMtp<'_> {
                     (d_w, m_w),
                 );
                 if let Err(e) = sync_adopt(self.core.target, mtp) {
-                    self.drop_prefill_slot(s.seq.slot);
-                    for rem in iter {
-                        self.drop_prefill_slot(rem.seq.slot);
-                    }
+                    self.drop_dual_rem(s.seq.slot, iter);
                     return Err(e);
                 }
                 s.seq.d.mtp_valid = end;
@@ -364,10 +370,7 @@ impl BatchMtp<'_> {
                         taps_in,
                     );
                     if let Err(e) = sync_adopt(self.core.target, ing) {
-                        self.drop_prefill_slot(s.seq.slot);
-                        for rem in iter {
-                            self.drop_prefill_slot(rem.seq.slot);
-                        }
+                        self.drop_dual_rem(s.seq.slot, iter);
                         return Err(e);
                     }
                     s.seq.d.d_ctx_pos = end - s.seq.d.drop_before;
@@ -378,10 +381,7 @@ impl BatchMtp<'_> {
                 let anchor = ids[pick_i];
                 pick_i += 1;
                 if let Err(e) = agree_sums_u32s(self.core.target, &[anchor]) {
-                    self.drop_prefill_slot(s.seq.slot);
-                    for rem in iter {
-                        self.drop_prefill_slot(rem.seq.slot);
-                    }
+                    self.drop_dual_rem(s.seq.slot, iter);
                     return Err(e);
                 }
                 if s.len > 1 {
@@ -395,10 +395,7 @@ impl BatchMtp<'_> {
                         (d_w, m_w),
                     );
                     if let Err(e) = sync_adopt(self.core.target, mtp) {
-                        self.drop_prefill_slot(s.seq.slot);
-                        for rem in iter {
-                            self.drop_prefill_slot(rem.seq.slot);
-                        }
+                        self.drop_dual_rem(s.seq.slot, iter);
                         return Err(e);
                     }
                     s.seq.d.mtp_valid = n - 1;
@@ -415,10 +412,7 @@ impl BatchMtp<'_> {
                 let last_m = match sync_adopt(self.core.target, cols) {
                     Ok(m) => m,
                     Err(e) => {
-                        self.drop_prefill_slot(s.seq.slot);
-                        for rem in iter {
-                            self.drop_prefill_slot(rem.seq.slot);
-                        }
+                        self.drop_dual_rem(s.seq.slot, iter);
                         return Err(e);
                     }
                 };
@@ -488,18 +482,17 @@ impl BatchMtp<'_> {
         let (d_w, m_w) = (self.draft.peer().d_width, self.draft.peer().m_width);
         let total = d_w + m_w;
         let host_d = host_d_taps(&raw_taps, rows.len(), d_w, total);
-        let mut jobs = Vec::with_capacity(ready.len());
-        let mut iter = ready.into_iter().enumerate();
+        let (mut jobs, mut iter) = (
+            Vec::with_capacity(ready.len()),
+            ready.into_iter().enumerate(),
+        );
         while let Some((i, seq)) = iter.next() {
-            let pos0 = seq.pos;
-            let mut sampler = Sampler::of(&seq.request);
-            let top_n = seq.request.logprobs;
+            let (pos0, mut sampler, top_n) =
+                (seq.pos, Sampler::of(&seq.request), seq.request.logprobs);
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             if let Err(e) = agree_sums_u32s(self.core.target, &[anchor.0]) {
                 self.drop_prefill_slot(seq.slot);
-                for (_, rem) in iter {
-                    self.drop_prefill_slot(rem.slot);
-                }
+                iter.for_each(|(_, r)| self.drop_prefill_slot(r.slot));
                 return Err(e);
             }
             let cols = read_cols_at(self.core.target.runner(), &raw_taps, i, 1, total, d_w, m_w);
@@ -507,9 +500,7 @@ impl BatchMtp<'_> {
                 Ok(m) => m,
                 Err(e) => {
                     self.drop_prefill_slot(seq.slot);
-                    for (_, rem) in iter {
-                        self.drop_prefill_slot(rem.slot);
-                    }
+                    iter.for_each(|(_, r)| self.drop_prefill_slot(r.slot));
                     return Err(e);
                 }
             };
@@ -586,6 +577,14 @@ impl BatchMtp<'_> {
         })
     }
 
+    fn dual_cold(&self) -> (u64, u64, u64) {
+        (
+            self.core.target.runner().cold_events(),
+            self.draft.peer().dflash.cold_events(),
+            self.draft.drafter.cold_events(),
+        )
+    }
+
     /// Multi-slot verify and batched DFlash drafting with adaptive allocation.
     pub(crate) fn dual_verify_and_draft(&mut self) -> Result<(), Error> {
         agree_slot_drafts(
@@ -604,8 +603,7 @@ impl BatchMtp<'_> {
                 Err(e) => return Err(e),
             }
         };
-        let s_count = self.active.len();
-        let t0 = Instant::now();
+        let (s_count, cold0, t0) = (self.active.len(), self.dual_cold(), Instant::now());
         let step = self.core.target.step_verify_rows(&rows, &picks);
         let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
         let lead = crate::is_lead(&*self.core.target);
@@ -786,8 +784,8 @@ impl BatchMtp<'_> {
         if let Some(raw) = df_raw {
             self.assign_dual_df_drafts(&df_jobs, raw, Some(&finished));
         }
-        let adaptive_on = self.draft.peer().selector.dflash.is_adaptive();
-        let steady = adaptive_on
+        let steady = self.draft.peer().selector.dflash.is_adaptive()
+            && self.dual_cold() == cold0
             && !any_switched
             && !df_jobs.is_empty()
             && df_jobs.len() + mtp_jobs.len() == s_count

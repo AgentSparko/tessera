@@ -252,6 +252,11 @@ impl MtpDrafter {
         self.core.plans.hits
     }
 
+    /// Monotonic count of cold plan, compile, alloc, and capture events.
+    pub fn cold_events(&self) -> u64 {
+        self.core.runner.cold_events()
+    }
+
     /// Whether the active plan runs a step on `lane`.
     pub fn has_lane(&self, lane: u8) -> bool {
         self.core.runner.plan().steps.iter().any(|s| s.lane == lane)

@@ -667,3 +667,72 @@ fn dflash_prompt_lp_matches() {
         assert!((g - w).abs() < 1e-4, "got {g} want {w}");
     }
 }
+
+#[test]
+fn cold_timing_guard() {
+    use tessera_speculate_core::spec_len::{StepTiming, is_single_timing_tag};
+
+    assert_eq!(StepTiming::pack_draft(0.0), None);
+    assert_eq!(StepTiming::pack_draft(f64::NAN), None);
+    let (dtag, dms) = StepTiming::pack_draft(3.5).unwrap();
+    assert!(StepTiming::is_draft_tag(dtag));
+    assert!(!is_single_timing_tag(dtag));
+    assert!(!StepTiming::is_draft_tag(dtag | (1 << 16)));
+    let mut st = StepTiming::default();
+    assert_eq!(st.apply_tagged(dtag, dms), (false, None));
+    assert_eq!(st.apply_tagged(dtag, dms), (true, None));
+    assert_eq!((st.draft_ms(), st.verify_ms(1)), (Some(3.5), None));
+
+    let toy = Toy::new(toy_pair(2, 64, None), 64, (83, 89));
+    // Single-slot cold verify skips verify timing while warm rounds learn.
+    let (mut te, mut dr) = (toy.engine(&paged_recipe(true)), toy.drafter());
+    let mut b = BatchDFlash::new(&mut te, &mut dr)
+        .unwrap()
+        .with_spec_len(adp_spec(3));
+    let (tx, _rx) = sink();
+    b.submit(req(&[2, 5, 1, 7, 3, 4, 6], 20), tx);
+    let (mut cold_v, mut warm_v) = (0usize, 0usize);
+    while {
+        let had = !b.active.is_empty();
+        let c0 = b.core.target.runner().cold_events();
+        let more = b.step().unwrap();
+        if had {
+            let cold = b.core.target.runner().cold_events() != c0;
+            if cold {
+                cold_v += 1;
+                if let Some((tag, _)) = b.cfg.pending_timing {
+                    assert!(StepTiming::is_draft_tag(tag), "cold verify tag={tag:#x}");
+                }
+            } else {
+                warm_v += 1;
+            }
+        }
+        more
+    } {}
+    assert!(cold_v > 0 && warm_v > 0, "cold={cold_v} warm={warm_v}");
+    assert!(b.cfg.spec_len.timing().has_measurements());
+
+    // Multi-slot cold rounds skip StepCost while warm rounds calibrate.
+    let (mut te2, mut dr2) = (toy.target(), toy.drafter());
+    let mut b2 = BatchDFlash::new(&mut te2, &mut dr2)
+        .unwrap()
+        .with_spec_len(adp_spec(3));
+    let mut _rxs = Vec::new();
+    for p in [&[2u32, 5][..], &[3, 4][..]] {
+        let (tx, rx) = sink();
+        _rxs.push(rx);
+        b2.submit(req(p, 20), tx);
+    }
+    let mut multi_cold = 0usize;
+    while {
+        let c0 = b2.core.target.runner().cold_events();
+        let more = b2.step().unwrap();
+        if b2.active.len() > 1 && b2.core.target.runner().cold_events() != c0 {
+            multi_cold += 1;
+            assert_eq!(b2.cfg.pending_timing, None);
+        }
+        more
+    } {}
+    assert!(multi_cold > 0);
+    assert!(b2.cfg.adaptive.cost_observations() > 0);
+}

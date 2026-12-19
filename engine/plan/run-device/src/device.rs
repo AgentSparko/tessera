@@ -501,6 +501,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             .get_mut(&key)
             .is_some_and(|s| s.ptrs == self.ptrs && s.ranges.contains_key(&range));
         if !hit {
+            self.note_cold_event();
             self.io_stage.borrow_mut().drain()?;
             let cap_start = profiled.then(Instant::now);
             if let Some(grid) = sums.as_deref_mut() {

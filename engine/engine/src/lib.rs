@@ -829,11 +829,14 @@ impl Engine {
             ple.warm_rows_inv(rows, ple_own, inv);
         }
         Self::maybe_trim_pressure(&mut self.pressure_steps, &mut self.plans, &mut *self.runner)?;
-        let (start, v) = (Instant::now(), &[Context, Segments]);
+        let (start, v, hits0) = (Instant::now(), &[Context, Segments], self.plans.hits);
         let p = self
             .plans
             .wanting_shared(graph, s.entry, wants, &s.sizes, v, &self.device);
         let (plan, bound) = self.agree_prep(p.map_err(Error::from))?;
+        if self.plans.hits == hits0 {
+            self.runner.note_cold_event();
+        }
         let (lowered, outputs, tables) = (
             Instant::now(),
             plan.outputs.iter().map(|o| o.slot).collect::<Vec<_>>(),

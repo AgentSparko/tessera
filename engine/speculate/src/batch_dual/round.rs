@@ -60,6 +60,7 @@ pub struct RoundEnd<'r, J> {
     pub rows: usize,
     pub started: Instant,
     pub verify_ms: f64,
+    pub verify_cold: bool,
     pub jobs: Vec<J>,
     pub taps: &'r mut TapsBuf,
     pub host: Host,
@@ -193,6 +194,10 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
     /// Queues overlapped side-lane work once target taps complete.
     fn on_taps(_draft: &mut Self, _addr: u64) -> Res<()> {
         Ok(())
+    }
+    /// Monotonic count of cold events on the drafter runner.
+    fn draft_cold(_r: &Round<'a, Self>) -> u64 {
+        0
     }
     /// Cuts suffix drafts. True on any cut.
     fn trim(_r: &mut Round<'a, Self>) -> bool {
@@ -584,6 +589,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             }
         };
         let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
+        let cold0 = (self.core.target.runner().cold_events(), D::draft_cold(self));
         let started = Instant::now();
         let step = if armed {
             let draft = &mut self.draft;
@@ -634,6 +640,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
         let committed = self.core.target.commit_rows(&keep);
         tessera_speculate_core::follow::sync_adopt(self.core.target, committed)?;
         let verify_ms = started.elapsed().as_secs_f64() * 1e3;
+        let verify_cold = (self.core.target.runner().cold_events(), D::draft_cold(self)) != cold0;
         if spans.iter().any(|&(_, k)| k > 0) && crate::is_lead(&*self.core.target) {
             SpecStats::record_verify_ms(verify_ms);
         }
@@ -648,6 +655,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             rows: rows.len(),
             started,
             verify_ms,
+            verify_cold,
             jobs,
             taps: &mut raw_taps,
             host,

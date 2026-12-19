@@ -488,6 +488,16 @@ impl StepTiming {
         (rows as u32, verify_ms + draft_ms)
     }
 
+    /// Packs a draft-only single-slot timing sample for rank broadcast.
+    pub fn pack_draft(draft_ms: f64) -> Option<(u32, f64)> {
+        (draft_ms.is_finite() && draft_ms > 0.0).then_some((DRAFT_TAG, draft_ms))
+    }
+
+    /// Whether `tag` is a draft-only single-slot timing sample.
+    pub fn is_draft_tag(tag: u32) -> bool {
+        tag == DRAFT_TAG
+    }
+
     /// Applies one broadcast timing sample, returning `(changed, batch_step)`.
     pub fn apply_tagged(&mut self, tag: u32, ms: f64) -> (bool, Option<(usize, f64)>) {
         match split_tag(tag) {

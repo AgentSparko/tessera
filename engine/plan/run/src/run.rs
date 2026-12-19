@@ -50,6 +50,8 @@ pub struct Base {
     pub state_snaps: Vec<[Vec<u8>; STATE_SNAPS]>,
     /// Sparse host-backed landmark snapshots keyed by `(slot, snap_id)`.
     pub host_snaps: HashMap<(u32, u32), Vec<u8>>,
+    /// Count of cold lower, alloc, compile, and capture events.
+    pub cold_events: u64,
 }
 /// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
 pub const STATE_SNAPS: usize = 4;
@@ -650,6 +652,15 @@ pub trait Run {
         if let Some(p) = base.profile.as_mut() {
             p.step(&base.plan.steps[i], seconds);
         }
+    }
+    /// Monotonic count of cold lower, alloc, compile, and capture events.
+    fn cold_events(&self) -> u64 {
+        self.base().cold_events
+    }
+    /// Records one cold lower, alloc, compile, or capture event.
+    fn note_cold_event(&mut self) {
+        let c = &mut self.base_mut().cold_events;
+        *c = c.wrapping_add(1);
     }
     /// Runs one step `times` over. Returns seconds per run.
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error>;
