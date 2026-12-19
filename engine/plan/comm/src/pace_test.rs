@@ -20,6 +20,9 @@ fn spinning_naps_quiet() {
     assert_eq!(pace.idle(false), Step::Spin);
     std::thread::sleep(Duration::from_millis(1));
     assert_eq!(pace.idle(false), Step::Nap(pace.nap));
+    assert_eq!(pace.idle(false), Step::Nap(pace.nap), "still quiet");
+    assert_eq!(pace.idle(true), Step::Poll, "pending work ends the quiet");
+    assert_eq!(pace.idle(false), Step::Spin);
 }
 
 #[test]

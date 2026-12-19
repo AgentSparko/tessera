@@ -28,6 +28,8 @@ pub(crate) struct Spinning {
     pub nap: Duration,
     spins: u32,
     busy: Instant,
+    /// Napping until work or pending work arrives.
+    quiet: bool,
 }
 
 impl Default for Spinning {
@@ -38,6 +40,7 @@ impl Default for Spinning {
             nap: Duration::from_micros(200),
             spins: 0,
             busy: Instant::now(),
+            quiet: false,
         }
     }
 }
@@ -97,16 +100,27 @@ impl Pace for Spinning {
     fn worked(&mut self) {
         self.busy = Instant::now();
         self.spins = 0;
+        self.quiet = false;
     }
 
     fn idle(&mut self, pending: bool) -> Step {
         self.spins = self.spins.wrapping_add(1);
+        if self.quiet {
+            if pending {
+                self.quiet = false;
+                self.busy = Instant::now();
+                self.spins = 0;
+                return Step::Poll;
+            }
+            return Step::Nap(self.nap);
+        }
         if !self.spins.is_multiple_of(self.every) {
             return Step::Spin;
         }
         if pending {
             self.busy = Instant::now();
         } else if self.busy.elapsed() > self.awake {
+            self.quiet = true;
             return Step::Nap(self.nap);
         }
         Step::Poll
