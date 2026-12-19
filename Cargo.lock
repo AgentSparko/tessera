@@ -2956,9 +2956,9 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
- "tessera-models",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
  "thiserror",
 ]
 

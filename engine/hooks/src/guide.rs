@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 /// The most ids a sparse pick reads.
-pub const FEW: usize = tessera_models::FEW as usize;
+pub const FEW: usize = tessera_trace::FEW as usize;
 
 /// The tokens one pick may choose from.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -14,8 +14,8 @@ tessera-interp = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-models = { workspace = true }
 tessera-run = { workspace = true }
+tessera-trace = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 sha2 = "0.11"
