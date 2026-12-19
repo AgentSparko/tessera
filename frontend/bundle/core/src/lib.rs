@@ -22,7 +22,6 @@ pub mod testing;
 pub use arch::architectures;
 pub use overlay::{apply_overlays, overlays_touch_embed};
 pub use repack::{prepare_bundle, repack_head, repack_hidden};
-use stream::RawData;
 pub use stream::{Loaded, Pager, streamed};
 pub use tessera_overlay::{LoraSpec, OverlayConfig};
 
@@ -535,14 +534,14 @@ fn load_claim(
         .is_none_or(|d| !d.is_empty() && slice.shape.first() == d.first());
     let data = match (packed, c.rows) {
         _ if !c.parts.is_empty() => {
-            parts::stacked_raw(offer, by_name, slice.stored, &c.parts, shape, share)?
+            parts::stacked_raw(offer, by_name, slice.stored, form, &c.parts, shape, share)?
         }
         (true, Some((base, len))) => {
             let rows = match share {
                 Some(s) if s.axis == 0 && s.outer.is_none() => (base + s.first, s.count),
                 _ => (base, len),
             };
-            RawData::Packed(offer.packed_rows(&c.name, rows)?)
+            Weight::Packed(form, offer.packed_rows(&c.name, rows)?)
         }
         (true, None) => match (share, offer.filed(&c.name)) {
             (Some(s), Some(file))
@@ -552,23 +551,28 @@ fn load_claim(
                     && matches!(slice.stored, Stored::Form(src) if matches!(src.name(), "bf16" | "f16")) =>
             {
                 match offer.packed_rows(&c.name, (s.first, s.count)) {
-                    Ok(bytes) => RawData::Packed(bytes),
-                    Err(tessera_checkpoint::Error::DType(_)) => RawData::Filed(file),
+                    Ok(bytes) => Weight::Packed(form, bytes),
+                    Err(tessera_checkpoint::Error::DType(_)) => Weight::Filed(form, file),
                     Err(e) => return Err(e.into()),
                 }
             }
             (Some(s), None) if same_shape || (s.axis == 0 && s.outer.is_none() && same_axis0) => {
-                RawData::Packed(match s.outer {
-                    Some(outer) => offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?,
-                    None => offer.packed_axis(&c.name, s.axis, (s.first, s.count))?,
-                })
+                Weight::Packed(
+                    form,
+                    match s.outer {
+                        Some(outer) => {
+                            offer.packed_axes(&c.name, outer, (s.axis, s.first, s.count))?
+                        }
+                        None => offer.packed_axis(&c.name, s.axis, (s.first, s.count))?,
+                    },
+                )
             }
-            (_, Some(file)) => RawData::Filed(file),
-            (_, None) => RawData::Packed(offer.packed(&c.name)?),
+            (_, Some(file)) => Weight::Filed(form, file),
+            (_, None) => Weight::Packed(form, offer.packed(&c.name)?),
         },
         (false, _) => parts::floats_raw(offer, slice, c.rows, shape, share, same_axis0)?,
     };
-    Ok(Loaded { form, data })
+    Ok(Loaded(data))
 }
 
 /// Runs `f` over `0..count`, fanning out past `min`.
@@ -622,7 +626,7 @@ pub fn pull_raw(
     let loaded = parallel_map(claims.len(), 8, |at| {
         load_claim(graph, offer, &by_name, &claims[at], at, wanted[at])
     })?;
-    let forms: Vec<_> = loaded.iter().map(|l| l.form).collect();
+    let forms: Vec<_> = loaded.iter().map(Loaded::form).collect();
     let pins = attach_mixed(names::pins(graph, &forms, layers), graph, offer, &claims);
     Ok((loaded, pins))
 }
@@ -730,7 +734,7 @@ pub fn each(
         workers,
         |at| load_claim(graph, offer, &by_name, &claims[at], at, wanted[at]),
         |_, item| {
-            let f = item.form;
+            let f = item.form();
             take(item.into_weight(), f)
         },
     )

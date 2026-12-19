@@ -313,10 +313,11 @@ pub(crate) fn stacked_raw(
     offer: &dyn tessera_checkpoint::Offer,
     by_name: &std::collections::HashMap<&str, &tessera_checkpoint::Slice>,
     stored: tessera_checkpoint::Stored,
+    form: &'static dyn tessera_engine::form::Load,
     parts: &[String],
     shape: Option<Vec<usize>>,
     share: Option<tessera_engine::WeightShare>,
-) -> Result<crate::stream::RawData> {
+) -> Result<crate::stream::RawWeight> {
     let outer = shape.as_deref().and_then(|d| d.first()) == Some(&parts.len());
     let member = shape.as_deref().map(|d| &d[1..]);
     let can_inner = |slice: &[String]| {
@@ -355,7 +356,7 @@ pub(crate) fn stacked_raw(
             each.iter().for_each(|c| all.extend_from_slice(c));
             all
         };
-        return Ok(crate::stream::RawData::Packed(bytes));
+        return Ok(Weight::Packed(form, bytes));
     }
     let (read, cut) = if inner.is_none() && sub.len() != parts.len() {
         (sub, true)
@@ -370,7 +371,7 @@ pub(crate) fn stacked_raw(
     if cut && !dims.is_empty() {
         dims[0] = read.len();
     }
-    Ok(crate::stream::RawData::Floats(dims, floats))
+    Ok(Weight::Floats((dims, floats)))
 }
 
 /// Reads a slice's floats, optionally cut to rows or share.
@@ -381,7 +382,7 @@ pub(crate) fn floats_raw(
     mut shape: Option<Vec<usize>>,
     share: Option<tessera_engine::WeightShare>,
     same_axis0: bool,
-) -> std::result::Result<crate::stream::RawData, tessera_checkpoint::Error> {
+) -> std::result::Result<crate::stream::RawWeight, tessera_checkpoint::Error> {
     let axis0 = share.filter(|s| s.axis == 0 && s.outer.is_none());
     let (want, cut_share) = match (rows, axis0) {
         (Some((base, _)), Some(s)) => (Some((base + s.first, s.count)), true),
@@ -412,5 +413,5 @@ pub(crate) fn floats_raw(
         dims[0] = count;
     }
     let shape = shape.unwrap_or_else(|| vec![v.len()]);
-    Ok(crate::stream::RawData::Floats(shape, v))
+    Ok(Weight::Floats((shape, v)))
 }

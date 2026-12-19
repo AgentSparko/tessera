@@ -13,8 +13,8 @@ use tessera_codegen::form::{
 };
 
 /// A weight in a file's layout.
-pub enum Weight {
-    Floats(Tensor),
+pub enum Weight<T = Tensor> {
+    Floats(T),
     /// One form's bytes, in `Form::pack` layout.
     Packed(&'static dyn Load, Vec<u8>),
     /// One form's bytes, read from their file when loaded.
@@ -28,9 +28,9 @@ pub trait Filed: Send + Sync {
     fn read(&self, into: &mut [u8], reads: Reads) -> std::io::Result<()>;
 }
 
-impl Weight {
+impl<T> Weight<T> {
     /// This weight with a filed one's bytes read in.
-    pub fn held(&self, reads: Reads) -> std::io::Result<Option<Weight>> {
+    pub fn held(&self, reads: Reads) -> std::io::Result<Option<Weight<T>>> {
         let Weight::Filed(form, file) = self else {
             return Ok(None);
         };

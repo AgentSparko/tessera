@@ -9,7 +9,7 @@ use tessera_checkpoint::Offer;
 use tessera_engine::Graph;
 use tessera_engine::form::{F32_FORM, Load};
 use tessera_engine::progress::{self, Progress, Step, Unit};
-use tessera_engine::{Batch, Engine, Filed, Reads, Tensor, Weight, WeightShare};
+use tessera_engine::{Batch, Engine, Reads, Tensor, Weight, WeightShare};
 
 /// Host RAM budget for prefetched weights in parallel streaming.
 const PREFETCH_BYTES: usize = 256 << 20;
@@ -17,50 +17,44 @@ const PREFETCH_BYTES: usize = 256 << 20;
 /// Channel depth between background pager and serve upload loop.
 const PAGE_QUEUE: usize = 4;
 
-/// Send-safe loaded weight before wrapping in a `Tensor`.
-pub struct Loaded {
-    pub(crate) form: &'static dyn Load,
-    pub(crate) data: RawData,
-}
+/// Send-safe weight payload before wrapping floats in a `Tensor`.
+pub(crate) type RawWeight = Weight<(Vec<usize>, Vec<f32>)>;
 
-pub(crate) enum RawData {
-    Floats(Vec<usize>, Vec<f32>),
-    Packed(Vec<u8>),
-    Filed(Arc<dyn Filed>),
-}
+/// Send-safe loaded weight before wrapping in a `Tensor`.
+pub struct Loaded(pub(crate) RawWeight);
 
 impl Loaded {
     /// Converts a `Weight` into a send-safe `Loaded` value.
     pub fn from_weight(w: Weight) -> Self {
-        match w {
-            Weight::Floats(t) => Self {
-                form: F32_FORM,
-                data: RawData::Floats(t.shape.clone(), t.floats().unwrap_or_default().to_vec()),
-            },
-            Weight::Packed(form, bytes) => Self {
-                form,
-                data: RawData::Packed(bytes),
-            },
-            Weight::Filed(form, file) => Self {
-                form,
-                data: RawData::Filed(file),
-            },
+        Self(match w {
+            Weight::Floats(t) => {
+                Weight::Floats((t.shape.clone(), t.floats().unwrap_or_default().to_vec()))
+            }
+            Weight::Packed(form, bytes) => Weight::Packed(form, bytes),
+            Weight::Filed(form, file) => Weight::Filed(form, file),
+        })
+    }
+
+    pub(crate) fn form(&self) -> &'static dyn Load {
+        match &self.0 {
+            Weight::Floats(_) => F32_FORM,
+            Weight::Packed(form, _) | Weight::Filed(form, _) => *form,
         }
     }
 
     pub(crate) fn host_bytes(&self) -> usize {
-        match &self.data {
-            RawData::Floats(_, v) => v.len() * 4,
-            RawData::Packed(b) => b.len(),
-            RawData::Filed(_) => 0,
+        match &self.0 {
+            Weight::Floats((_, v)) => v.len() * 4,
+            Weight::Packed(_, b) => b.len(),
+            Weight::Filed(_, _) => 0,
         }
     }
 
     pub fn into_weight(self) -> Weight {
-        match self.data {
-            RawData::Floats(shape, v) => Weight::Floats(Tensor::f32(shape, v)),
-            RawData::Packed(b) => Weight::Packed(self.form, b),
-            RawData::Filed(file) => Weight::Filed(self.form, file),
+        match self.0 {
+            Weight::Floats((shape, v)) => Weight::Floats(Tensor::f32(shape, v)),
+            Weight::Packed(form, b) => Weight::Packed(form, b),
+            Weight::Filed(form, file) => Weight::Filed(form, file),
         }
     }
 }
