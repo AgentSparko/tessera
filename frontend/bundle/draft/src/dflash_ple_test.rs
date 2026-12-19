@@ -1,5 +1,37 @@
 use crate::dflash_ple::resolve_target_vocab as resolve;
+use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::dflash::TargetVocab;
+
+struct Mem(Vec<(Slice, Vec<u8>)>);
+
+impl Mem {
+    fn get(&self, n: &str) -> &(Slice, Vec<u8>) {
+        self.0.iter().find(|(s, _)| s.name == n).unwrap()
+    }
+}
+
+impl Offer for Mem {
+    fn slices(&self) -> Vec<Slice> {
+        self.0.iter().map(|(s, _)| s.clone()).collect()
+    }
+    fn floats(&self, n: &str) -> Result<Vec<f32>, Error> {
+        Ok(self.get(n).1.iter().map(|&b| b as f32).collect())
+    }
+    fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
+        unreachable!()
+    }
+    fn packed(&self, n: &str) -> Result<Vec<u8>, Error> {
+        Ok(self.get(n).1.clone())
+    }
+    fn packed_axis(&self, n: &str, ax: u32, (s, c): (usize, usize)) -> Result<Vec<u8>, Error> {
+        let (sl, b) = self.get(n);
+        assert_eq!(ax, 1);
+        let cols = sl.shape[1];
+        Ok((0..sl.shape[0])
+            .flat_map(|r| b[r * cols + s..r * cols + s + c].iter().copied())
+            .collect())
+    }
+}
 
 #[test]
 fn target_vocab_resolution() {
@@ -45,23 +77,7 @@ fn target_vocab_resolution() {
 #[test]
 fn read_d2t_checks() {
     use crate::dflash_ple::read_d2t;
-    use tessera_checkpoint::{Error, Offer, Slice};
-    struct E;
-    impl Offer for E {
-        fn slices(&self) -> Vec<Slice> {
-            Vec::new()
-        }
-        fn floats(&self, _: &str) -> Result<Vec<f32>, Error> {
-            unreachable!()
-        }
-        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
-            unreachable!()
-        }
-        fn packed(&self, _: &str) -> Result<Vec<u8>, Error> {
-            unreachable!()
-        }
-    }
-    let d = tessera_testkit::Scratch::new("d2t");
+    let (d, empty) = (tessera_testkit::Scratch::new("d2t"), Mem(Vec::new()));
     let put = |dt: &str, raw: &[u8]| {
         let s = format!(
             r#"{{"d2t":{{"dtype":"{dt}","shape":[3],"data_offsets":[0,{}]}}}}"#,
@@ -85,44 +101,15 @@ fn read_d2t_checks() {
         ("I64", l(&[0, 7, 14]), Some(vec![0, 7, 14])),
     ] {
         put(dt, &raw);
-        assert_eq!(read_d2t(&d, &E, 3, 16).ok(), ok);
+        assert_eq!(read_d2t(&d, &empty, 3, 16).ok(), ok);
     }
     put("U32", &b(&[2, 9, 15]));
-    assert!(read_d2t(&d, &E, 3, 15).is_err() && read_d2t(&d, &E, 4, 16).is_err());
+    assert!(read_d2t(&d, &empty, 3, 15).is_err() && read_d2t(&d, &empty, 4, 16).is_err());
 }
 
 #[test]
 fn overlay_d2t_head() {
     use crate::dflash::Overlay;
-    use tessera_checkpoint::{Error, Offer, Slice, Stored};
-    struct Mem(Vec<(Slice, Vec<u8>)>);
-    impl Mem {
-        fn get(&self, n: &str) -> &(Slice, Vec<u8>) {
-            self.0.iter().find(|(s, _)| s.name == n).unwrap()
-        }
-    }
-    impl Offer for Mem {
-        fn slices(&self) -> Vec<Slice> {
-            self.0.iter().map(|(s, _)| s.clone()).collect()
-        }
-        fn floats(&self, n: &str) -> Result<Vec<f32>, Error> {
-            Ok(self.get(n).1.iter().map(|&b| b as f32).collect())
-        }
-        fn float_rows(&self, _: &str, _: (usize, usize)) -> Result<Vec<f32>, Error> {
-            unreachable!()
-        }
-        fn packed(&self, n: &str) -> Result<Vec<u8>, Error> {
-            Ok(self.get(n).1.clone())
-        }
-        fn packed_axis(&self, n: &str, ax: u32, (s, c): (usize, usize)) -> Result<Vec<u8>, Error> {
-            let (sl, b) = self.get(n);
-            assert_eq!(ax, 1);
-            let cols = sl.shape[1];
-            Ok((0..sl.shape[0])
-                .flat_map(|r| b[r * cols + s..r * cols + s + c].iter().copied())
-                .collect())
-        }
-    }
     let mk = |n: &str, r: usize, c: usize, k: u8| {
         let sl = Slice {
             name: n.into(),
@@ -132,8 +119,10 @@ fn overlay_d2t_head() {
         (sl, (0..r * c).map(|i| k + i as u8).collect())
     };
     let (h, e) = ("lm_head.weight", "embed_tokens.weight");
-    let tgt = Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]);
-    let drf = Mem(vec![mk("norm.weight", 1, 4, 50)]);
+    let (tgt, drf) = (
+        Mem(vec![mk(e, 6, 4, 100), mk(h, 6, 4, 0)]),
+        Mem(vec![mk("norm.weight", 1, 4, 50)]),
+    );
     let ov = Overlay::with_d2t(&drf, &tgt, Some(&[5, 1, 3]));
     let sh = |n: &str| ov.slices().into_iter().find(|s| s.name == n).unwrap().shape;
     assert_eq!((sh(h), sh(e)), (vec![3, 4], vec![6, 4]));
@@ -169,4 +158,28 @@ fn overlay_d2t_head() {
             .unwrap()[0],
         90
     );
+}
+
+#[test]
+fn mistral5_target_spec() {
+    use tessera_bundle_core::{Overrides, testing::slice};
+    let dir = tessera_testkit::Scratch::new("dflash-mistral5-spec");
+    let params = r#"{"dim":3072,"vocab_size":262144,"n_heads":16,"n_kv_heads":1,"head_dim":256,"hidden_dim":12288,"norm_eps":1e-5,"hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-","gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64},"dsa":{"n_heads":4,"head_dim":128,"topk":2048},"moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768},"residual":{"wide_residual":{"num_residuals":3}}}"#;
+    std::fs::write(dir.join("params.json"), params).unwrap();
+    let spec = crate::dflash_ple::target_spec(&dir, &Overrides::default()).unwrap();
+    assert_eq!(
+        (spec.vocab, spec.hidden, spec.layers, spec.tied),
+        (262_144, 3072, 40, false)
+    );
+    assert!(!crate::dflash_ple::target_mixes(&dir, &Overrides::default()).unwrap());
+    let rules = crate::dflash_ple::shared_rules(&[
+        slice(
+            "mm_embeddings.tok_embeddings.weight",
+            [262_144, 3072],
+            Stored::BF16,
+        ),
+        slice("output.weight", [262_144, 3072], Stored::BF16),
+    ]);
+    assert!(rules.contains(&("embed".into(), "mm_embeddings.tok_embeddings".into())));
+    assert!(rules.contains(&("head".into(), "output".into())));
 }

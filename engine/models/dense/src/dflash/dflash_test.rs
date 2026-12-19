@@ -209,3 +209,64 @@ fn d2t_stepper_runs() {
     assert_eq!(cands.len(), 12);
     assert!(cands.iter().all(|&id| id < 16));
 }
+
+#[test]
+fn mixed_swa_runs() {
+    let spec = TargetSpec {
+        vocab: 32,
+        hidden: 16,
+        layers: 2,
+        tied: false,
+    };
+    let taps: Vec<f32> = (0..128).map(|i| (i as f32 * 0.03).sin()).collect();
+    for causal in [false, true] {
+        let mut cfg = Config::toy(&spec, 4, 31, 1, 32);
+        (cfg.stack.layers, cfg.sliding_window, cfg.causal) = (2, Some(4), causal);
+        (cfg.layer_sliding, cfg.no_rope_layers) = (vec![true, false], vec![1]);
+        let g = stepper::<Norm>(&cfg);
+        assert!(tessera_graph::verify(&g).is_ok());
+        let ropes = g.nodes.iter().filter(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.iter().any(|s| matches!(s, tessera_graph::Stage::Rope { .. })))).count();
+        assert_eq!(ropes, if causal { 5 } else { 2 });
+        let ws = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(11));
+        let att = if causal {
+            Tensor::u32(vec![4], (4..8).collect())
+        } else {
+            Tensor::u32(vec![4, 3], [0u32, 0xFF, 0].repeat(4))
+        };
+        let feeds = vec![
+            Tensor::u32(vec![4], vec![5, 31, 31, 31]),
+            Tensor::u32(vec![4], (4..8).collect()),
+            Tensor::u32(vec![4], vec![0; 4]),
+            att,
+            Tensor::f32(vec![4, 32], taps.clone()),
+            Tensor::u32(vec![8], (0..8).collect()),
+            Tensor::u32(vec![8], vec![0; 8]),
+        ];
+        assert_eq!(
+            run_kept(&g, &ws, &mut Store::default(), 0, &feeds).unwrap()[0]
+                .bytes()
+                .len(),
+            12
+        );
+    }
+    let run_theta = |no_rope: bool, theta: f32| {
+        let mut c = Config::toy(&spec, 4, 31, 1, 32);
+        (c.rope_theta, c.no_rope_layers) = (theta, if no_rope { vec![0] } else { vec![] });
+        let g = stepper::<Norm>(&c);
+        let ws = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(13));
+        let feeds = vec![
+            Tensor::u32(vec![4], vec![5, 31, 31, 31]),
+            Tensor::u32(vec![4], (4..8).collect()),
+            Tensor::u32(vec![4], vec![0; 4]),
+            Tensor::u32(vec![4], vec![7; 4]),
+            Tensor::f32(vec![4, 32], taps.clone()),
+            Tensor::u32(vec![8], (0..8).collect()),
+            Tensor::u32(vec![8], vec![0; 8]),
+        ];
+        run_kept(&g, &ws, &mut Store::default(), 0, &feeds).unwrap()[1]
+            .bytes()
+            .to_vec()
+    };
+    assert_eq!(run_theta(true, 10.0), run_theta(true, 1e6));
+    assert_ne!(run_theta(false, 10.0), run_theta(false, 1e6));
+}

@@ -4,7 +4,6 @@ use crate::dflash::Overlay;
 use std::borrow::Cow;
 use std::error::Error;
 use std::path::Path;
-use tessera_bundle_core::arch::spot;
 use tessera_bundle_core::family::read_kfly_sidecar;
 use tessera_bundle_core::names::{Rule, embed_slice};
 use tessera_bundle_core::repack;
@@ -455,7 +454,9 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
             head = true;
         } else if !embed
             && is_embed(&s.name)
-            && (stem.ends_with(".embed") || stem == "tok_embeddings")
+            && (stem.ends_with(".embed")
+                || stem == "tok_embeddings"
+                || stem.ends_with(".tok_embeddings"))
         {
             rules.push(("embed".into(), stem.into()));
             embed = true;
@@ -467,8 +468,19 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
     rules
 }
 
-/// Reads the target's shared dimensions from `dir/config.json`.
+/// Reads the target's shared dimensions from `dir/config.json` or `params.json`.
 pub(crate) fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpec> {
+    if let Ok((json, arch)) = tessera_bundle_core::arch::read(dir, overrides)
+        && arch.name == "mistral5"
+    {
+        let cfg = tessera_bundle_moe::family::mistral5::parse_config(&json, [1, 1])?;
+        return Ok(TargetSpec {
+            vocab: cfg.stack.vocab,
+            hidden: cfg.stack.hidden,
+            layers: cfg.stack.layers,
+            tied: false,
+        });
+    }
     let at = At::top_or_text();
     overrides.config(dir, |k| TargetSpec {
         vocab: k.read(&at, VOCAB),
@@ -480,8 +492,10 @@ pub(crate) fn target_spec(dir: &Path, overrides: &Overrides) -> Result<TargetSpe
 
 /// Whether the target exports next-layer mix taps, as Qwen4 does.
 pub(crate) fn target_mixes(dir: &Path, overrides: &Overrides) -> Result<bool> {
-    let json = overrides.merged("config.json", &dir.join("config.json"))?;
-    Ok(matches!(spot(&json).map(|a| a.name), Ok("qwen4_exp")))
+    Ok(matches!(
+        tessera_bundle_core::arch::read(dir, overrides).map(|(_, a)| a.name),
+        Ok("qwen4_exp")
+    ))
 }
 
 /// Whether a Qwen4 target's KFly sidecar melds any of `layers`.

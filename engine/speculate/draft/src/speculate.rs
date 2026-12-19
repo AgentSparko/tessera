@@ -427,15 +427,22 @@ impl Drafter {
             .find(|d| d.name == Embedding)
             .map(|d| d.size.max() as usize)
             .ok_or(Error::Taps)?;
-        let sliding_window = graph.nodes.iter().find_map(|n| {
-            let tessera_graph::Op::Attend(a) = &n.op else {
-                return None;
-            };
-            let tessera_graph::Mask::Back(w) = a.mask else {
-                return None;
-            };
-            Some(w as usize + 1)
-        });
+        let mut sliding_window: Option<usize> = None;
+        let mut has_full_attn = false;
+        for n in &graph.nodes {
+            if let tessera_graph::Op::Attend(a) = &n.op {
+                match a.mask {
+                    tessera_graph::Mask::Back(w) => {
+                        let win = w as usize + 1;
+                        sliding_window = Some(sliding_window.map_or(win, |cur| cur.max(win)));
+                    }
+                    _ => has_full_attn = true,
+                }
+            }
+        }
+        if has_full_attn {
+            sliding_window = None;
+        }
         let has_markov = has_conf
             || graph.weights.iter().any(|w| {
                 w.path

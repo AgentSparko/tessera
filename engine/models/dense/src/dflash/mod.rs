@@ -118,7 +118,7 @@ struct Ports {
 }
 
 fn noncausal_swa(c: &Config) -> bool {
-    !c.causal && c.sliding_window.is_some()
+    !c.causal && c.has_sliding_window()
 }
 
 fn entry_ports(
@@ -185,7 +185,7 @@ fn entry_ports(
 fn attention<N: HeadNorm, D: Dense>(
     m: &Model,
     c: &Config,
-    l: &Layer<N, Swiglu<D>, D>,
+    (layer, l): (usize, &Layer<N, Swiglu<D>, D>),
     ctx: Option<&Tensor>,
     h: &Tensor,
     p: &Ports,
@@ -196,49 +196,51 @@ fn attention<N: HeadNorm, D: Dense>(
         Some(ctx) => (Rows + Picks * c.block_size, join_rows(ctx, h), &p.kv_pos),
         None => (blk.clone(), h.clone(), &p.block_pos),
     };
+    let no_rope = c.layer_no_rope(layer);
     let q =
         l.q.apply(h)
             .reshape(vec![blk.clone(), Heads.into(), HeadDim.into()]);
-    let q = l
-        .q_norm
-        .apply(q, c.eps)
-        .rope(&p.block_pos, c.rope_theta, Pairs::Halves);
+    let q = l.q_norm.apply(q, c.eps);
+    let q = if no_rope {
+        q
+    } else {
+        q.rope(&p.block_pos, c.rope_theta, Pairs::Halves)
+    };
     let k =
         l.k.apply(&kv_in)
             .reshape(vec![kv_rows.clone(), KvHeads.into(), HeadDim.into()]);
-    let k = l
-        .k_norm
-        .apply(k, c.eps)
-        .rope(k_rope_pos, c.rope_theta, Pairs::Halves);
+    let k = l.k_norm.apply(k, c.eps);
+    let k = if no_rope {
+        k
+    } else {
+        k.rope(k_rope_pos, c.rope_theta, Pairs::Halves)
+    };
     let v =
         l.v.apply(&kv_in)
             .reshape(vec![kv_rows, KvHeads.into(), HeadDim.into()]);
     let by = [&p.kv_slots, &p.kv_pos];
     let (k, v) = (k.append(keys, by), v.append(values, by));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-    let attn = match (c.sliding_window, c.causal) {
-        (Some(w), false) => m.attend_tree_rows(
-            Mask::Back(w - 1),
+    let mask = c
+        .layer_window(layer)
+        .map_or(Mask::Causal, |w| Mask::Back(w - 1));
+    let attn = if noncausal_swa(c) {
+        m.attend_tree_rows(
+            mask,
             scale,
             [&q, &k, &v],
             [&p.block_slots, &p.block_pos],
             [None, None],
             &p.attend_pos,
-        ),
-        (Some(w), true) => m.attend_rows(
-            Mask::Back(w - 1),
+        )
+    } else {
+        m.attend_rows(
+            mask,
             scale,
             [&q, &k, &v],
             [&p.block_slots, &p.attend_pos],
             None,
-        ),
-        (None, _) => m.attend_rows(
-            Mask::Causal,
-            scale,
-            [&q, &k, &v],
-            [&p.block_slots, &p.attend_pos],
-            None,
-        ),
+        )
     };
     l.o.apply(&attn.reshape(vec![blk, Heads * HeadDim]))
 }
@@ -811,12 +813,12 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
                     (Some(cv), Some(cs)) => {
                         let (hc, k_attn) = cs[i][0].prepare(&h, c.block_size, c.stack.hidden, cv);
                         let [a] = m.composite(Composite::Attention, || {
-                            [attention(&m, c, l, ctx, &hc, p, &kept[i])]
+                            [attention(&m, c, (i, l), ctx, &hc, p, &kept[i])]
                         });
                         cs[i][0].finish(&a, &k_attn, c.block_size, c.stack.hidden, cv)
                     }
                     _ => m.composite(Composite::Attention, || {
-                        [attention(&m, c, l, ctx, &h, p, &kept[i])]
+                        [attention(&m, c, (i, l), ctx, &h, p, &kept[i])]
                     })[0]
                         .clone(),
                 };
@@ -944,10 +946,12 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         let k =
             l.k.apply(&pre_ctx)
                 .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
-        let k = l
-            .k_norm
-            .apply(k, c.eps)
-            .rope(&ctx_pos, c.rope_theta, Pairs::Halves);
+        let k = l.k_norm.apply(k, c.eps);
+        let k = if c.layer_no_rope(i) {
+            k
+        } else {
+            k.rope(&ctx_pos, c.rope_theta, Pairs::Halves)
+        };
         let v =
             l.v.apply(&pre_ctx)
                 .reshape(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);

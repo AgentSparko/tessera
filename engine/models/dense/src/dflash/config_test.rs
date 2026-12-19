@@ -124,11 +124,38 @@ fn speculators_dspark() {
                 "\"is_causal\":true,\"use_sliding_window\":true",
             ),
         KIMI_DSPARK.replace("\"sliding_window\":2048", "\"sliding_window\":1"),
-        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"full_attention\"", 1),
         KIMI_DSPARK.replace("\"target_hidden_size\":null", "\"target_hidden_size\":4096"),
+        KIMI_DSPARK.replacen("\"sliding_attention\"", "\"linear_attention\"", 1),
+        KIMI_DSPARK.replace(
+            "\"block_size\":7,",
+            "\"block_size\":7,\"no_rope_layers\":[5],",
+        ),
+        KIMI_DSPARK.replace(
+            "\"block_size\":7,",
+            "\"block_size\":7,\"tap_mode\":\"bad\",",
+        ),
     ] {
         assert!(parse(&bad, &kimi).is_err(), "{bad}");
     }
+    let mixed = parse(
+        &KIMI_DSPARK
+            .replacen("\"sliding_attention\"", "\"full_attention\"", 1)
+            .replace(
+                "\"block_size\":7,",
+                "\"block_size\":7,\"no_rope_layers\":[0],",
+            ),
+        &kimi,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            mixed.layer_window(0),
+            mixed.layer_window(1),
+            mixed.all_sliding_window()
+        ),
+        (None, Some(2048), None)
+    );
+    assert!(mixed.has_sliding_window() && mixed.layer_no_rope(0) && !mixed.layer_no_rope(1));
 
     assert_eq!(cfg.active_shortlist(), Some(256));
 

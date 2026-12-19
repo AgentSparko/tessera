@@ -254,6 +254,10 @@ pub struct Config {
     pub target_layers: Vec<u64>,
     /// Sliding attention window, when enabled by the checkpoint.
     pub sliding_window: Option<u64>,
+    /// Per-layer sliding-window flags when `layer_types` mixes sliding and full layers.
+    pub layer_sliding: Vec<bool>,
+    /// 0-based draft layer indices that omit RoPE.
+    pub no_rope_layers: Vec<u64>,
     /// Whether draft queries attend causally within the block.
     pub causal: bool,
     /// Optional per-layer grouped dynamic causal convolutions (DFlash2).
@@ -414,13 +418,28 @@ impl Config {
             );
         }
         let layer_types: Vec<String> = k.read_or(&layer, LAYER_TYPES, Vec::new());
+        if !layer_types.is_empty() && layer_types.len() != layers as usize {
+            k.misfit(
+                "layer_types",
+                format!(
+                    "layer_types len {} != num_hidden_layers {layers}",
+                    layer_types.len()
+                ),
+            );
+        }
+        for t in &layer_types {
+            if t != "sliding_attention" && t != "full_attention" {
+                k.misfit("layer_types", format!("unsupported layer type `{t}`"));
+            }
+        }
         let has_swa = layer_types.iter().any(|t| t == "sliding_attention");
         let all_swa =
             !layer_types.is_empty() && layer_types.iter().all(|t| t == "sliding_attention");
-        if has_swa && !all_swa {
-            k.misfit("layer_types", "mixed sliding and full layers unsupported");
-        }
-        let use_window = k.read_or(&layer, USE_SLIDING_WINDOW, all_swa);
+        let use_window = if !layer_types.is_empty() && !has_swa {
+            false
+        } else {
+            k.read_or(&layer, USE_SLIDING_WINDOW, has_swa)
+        };
         let raw_window: Option<u64> = use_window
             .then(|| k.or(&layer.paths(SLIDING_WINDOW.name), None))
             .flatten();
@@ -430,6 +449,43 @@ impl Config {
             k.misfit("sliding_window", "sliding_window must exceed 1");
         }
         let sliding_window = raw_window.filter(|&w| w > 1);
+        if has_swa && use_window && raw_window.is_none() {
+            k.misfit(
+                "sliding_window",
+                "sliding_attention requires sliding_window",
+            );
+        }
+        let layer_sliding: Vec<bool> = if has_swa && !all_swa && sliding_window.is_some() {
+            layer_types
+                .iter()
+                .map(|t| t == "sliding_attention")
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let no_rope_layers: Vec<u64> = k.prefer(
+            &[
+                "no_rope_layers",
+                "dflash_config.no_rope_layers",
+                "transformer_layer_config.no_rope_layers",
+            ],
+            Vec::new(),
+        );
+        for &l in &no_rope_layers {
+            if l >= layers {
+                k.misfit(
+                    "no_rope_layers",
+                    format!("no_rope layer {l} past {layers} layers"),
+                );
+            }
+        }
+        if let Some(mode) = k
+            .or::<Option<String>>(&["dflash_config.tap_mode", "tap_mode"], None)
+            .as_deref()
+            && !matches!(mode, "block_readout" | "hidden" | "hidden_states")
+        {
+            k.misfit("tap_mode", format!("unsupported tap_mode `{mode}`"));
+        }
         let explicit_causal = k.prefer::<Option<bool>>(
             &[
                 "dflash_config.causal",
@@ -584,6 +640,8 @@ impl Config {
             target_hidden: target.hidden,
             target_layers,
             sliding_window,
+            layer_sliding,
+            no_rope_layers,
             causal,
             conv,
             selector,
@@ -644,6 +702,37 @@ impl Config {
         } else {
             self.block_size - 1
         }
+    }
+
+    /// Sliding window for `layer`, or `None` for full attention.
+    pub fn layer_window(&self, layer: usize) -> Option<u64> {
+        let w = self.sliding_window?;
+        if self.layer_sliding.is_empty() {
+            Some(w)
+        } else {
+            self.layer_sliding
+                .get(layer)
+                .copied()
+                .unwrap_or(false)
+                .then_some(w)
+        }
+    }
+
+    /// True if any draft layer uses a sliding attention window.
+    pub fn has_sliding_window(&self) -> bool {
+        self.sliding_window.is_some()
+            && (self.layer_sliding.is_empty() || self.layer_sliding.iter().any(|&s| s))
+    }
+
+    /// Sliding window when every draft layer is bounded by it.
+    pub fn all_sliding_window(&self) -> Option<u64> {
+        let w = self.sliding_window?;
+        (self.layer_sliding.is_empty() || self.layer_sliding.iter().all(|&s| s)).then_some(w)
+    }
+
+    /// True if draft layer `layer` omits RoPE.
+    pub fn layer_no_rope(&self, layer: usize) -> bool {
+        self.no_rope_layers.contains(&(layer as u64))
     }
 
     /// Active Markov shortlist width when smaller than vocab.

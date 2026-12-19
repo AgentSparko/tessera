@@ -885,7 +885,7 @@ pub fn load(
         }
         None => None,
     };
-    let draft_ctx = draft_context(context, config.sliding_window);
+    let draft_ctx = draft_context(context, config.all_sliding_window());
     config.stack.max_context = draft_ctx;
     let (draft_exlr8, draft_offer): (bool, Box<dyn Offer>) = match (df2p, melded) {
         (Some(pack), _) => (false, Box::new(pack)),
