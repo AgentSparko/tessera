@@ -163,6 +163,44 @@ impl Weights for Embed {
     }
 }
 
+/// Field `name` under `path`, declared with `shape`.
+pub fn part<T: Weights>(m: &Model, path: &mut Vec<PathSeg>, name: &str, shape: &[DimExpr]) -> T {
+    path.push(PathSeg::Field(name.into()));
+    let value = T::declare(m, path, shape);
+    path.pop();
+    value
+}
+
+/// A matrix between two rotations.
+pub struct Rotated {
+    pub w: Linear,
+    pub suh: Vector,
+    pub svh: Vector,
+}
+
+impl Rotated {
+    /// Declares root `suh`, `w`, and `svh` in that weight order.
+    pub fn declare_turned(m: &Model, inp: impl Into<DimExpr>, out: impl Into<DimExpr>) -> Self {
+        let (inp, out) = (inp.into(), out.into());
+        let mut path = Vec::new();
+        Self {
+            suh: part(m, &mut path, "suh", std::slice::from_ref(&inp)),
+            w: part(m, &mut path, "w", &[inp, out.clone()]),
+            svh: part(m, &mut path, "svh", &[out]),
+        }
+    }
+}
+
+impl Weights for Rotated {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        Self {
+            w: part(m, path, "w", shape),
+            suh: part(m, path, "suh", &shape[..1]),
+            svh: part(m, path, "svh", &shape[1..]),
+        }
+    }
+}
+
 /// The first `#[shape]` entry is a fixed count, like `Layers`.
 impl<T: Weights> Weights for Vec<T> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {

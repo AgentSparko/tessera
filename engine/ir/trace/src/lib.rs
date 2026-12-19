@@ -21,7 +21,9 @@ pub use tessera_graph::{
     SparseIndex, TensorType,
 };
 pub use tessera_trace_derive::Weights;
-pub use weights::{Embed, Linear, Linears, Norm, Scalar, Taps, Vector, Weights, declare, each};
+pub use weights::{
+    Embed, Linear, Linears, Norm, Rotated, Scalar, Taps, Vector, Weights, declare, each, part,
+};
 
 #[cfg(test)]
 mod trace_test;

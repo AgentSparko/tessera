@@ -11,17 +11,7 @@ use tessera_rule_cases::testing::trellis::{
     fill_f32, first_out, live_cuda, low, pack_form, pinned,
 };
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
-use tessera_trace::{Linear, Model, Vector, Weights, declare};
-
-#[derive(Weights)]
-struct TurnedW {
-    #[shape(Hidden)]
-    suh: Vector,
-    #[shape(Hidden, Ffn)]
-    w: Linear,
-    #[shape(Ffn)]
-    svh: Vector,
-}
+use tessera_trace::{Model, Rotated};
 
 /// Builds `svh * WHT(WHT(suh * (gelu_tanh(gate) * up)) @ w)`.
 fn geglu_graph(m_max: u64, k: u64, n: u64) -> Graph {
@@ -30,7 +20,7 @@ fn geglu_graph(m_max: u64, k: u64, n: u64) -> Graph {
         Dim::fixed(Hidden, k),
         Dim::fixed(Ffn, n),
     ]);
-    let w: TurnedW = declare(&m);
+    let w = Rotated::declare_turned(&m, Hidden, Ffn);
     let ty = TensorType::new(vec![Rows.into(), Hidden.into()], DType::F32);
     let [gate, up] = m.entry(
         EntryKind::Forward,
