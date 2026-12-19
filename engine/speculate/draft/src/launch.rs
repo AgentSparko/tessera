@@ -234,7 +234,7 @@ pub(crate) fn pack_tap_jobs_at(
 
 /// Records or clears TTT jobs for the launched output mask.
 pub(crate) fn ttt_note_launch(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut tessera_speculate_core::dflash_ttt::TttState,
     graph: &Graph,
     wants: tessera_lower::Wants,
     jobs: &[(u32, u32)],
@@ -253,7 +253,7 @@ pub(crate) fn ttt_note_launch(
 
 /// Reads top-K outputs and reranks via `ttt`.
 pub(crate) fn ttt_read_batch(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut tessera_speculate_core::dflash_ttt::TttState,
     runner: &mut dyn Run,
     outputs: &[Slot],
     (n, count): (usize, usize),

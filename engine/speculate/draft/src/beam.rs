@@ -8,7 +8,7 @@ use tessera_graph::Role;
 use tessera_interp::Tensor;
 use tessera_kv::PageCopy;
 use tessera_lower::{Slot, Wants};
-use tessera_models::dflash_beam::{
+use tessera_speculate_core::dflash_beam::{
     BatchGeom, BeamFork, BeamTree, build_tree, cached_sizes, decode_draft, decode_forks,
     encode_draft, encode_forks, pack_cached_inputs, plan_batch_pages, plan_pass2,
 };

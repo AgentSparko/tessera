@@ -4,10 +4,61 @@ use crate::launch::sync_prep;
 use crate::speculate::{DraftCore, draft_methods};
 use tessera_engine_comm::Transport;
 use tessera_engine_hooks::{Error, Hooks, Lanes, Place, open_rank};
-use tessera_graph::{Graph, Role};
+use tessera_graph::{DimName, Graph, Role};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
+use tessera_models::hy4::dfly;
 use tessera_run::{Run, open};
-use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch, prepare_graph};
+use tessera_speculate_core::dfly::{DflyBatchArgs, DflySeq, pack_step_batch};
+
+const BLOCK_DIM: DimName = DimName::named("Block");
+const CTX_KV_DIM: DimName = DimName::named("CtxKv");
+
+/// Validated DFly2 graph dimensions extracted at open time.
+struct DflyDims {
+    draft_k: usize,
+    kv_width: usize,
+    hidden: usize,
+}
+
+/// Shards (when placed) and validates DFly2 stepper dimensions.
+fn prepare_graph(
+    graph: Graph,
+    context: usize,
+    recipe: &Recipe,
+    place: Option<&Place>,
+) -> Result<(Graph, DflyDims), Error> {
+    if context < 2 {
+        return Err(Error::Rows);
+    }
+    let graph = match place {
+        Some(place) => {
+            let shares = recipe.pins.shares(&graph);
+            let sharded = dfly::shard(&graph, &place.parts, &shares, place.moe)?;
+            place.log_whole(&graph, "dfly ", &sharded.whole);
+            place.resolve(sharded.graph, &recipe.sums)
+        }
+        None => graph,
+    };
+    let dim = |name| {
+        graph
+            .dims
+            .iter()
+            .find(|d| d.name == name)
+            .map_or(0, |d| d.size.max() as usize)
+    };
+    let block = dim(BLOCK_DIM);
+    let kv_width = dim(CTX_KV_DIM);
+    let hidden = dim(DimName::Hidden);
+    if block < 2 || kv_width == 0 || hidden == 0 {
+        return Err(Error::Rows);
+    }
+    let dims = DflyDims {
+        draft_k: block - 1,
+        kv_width,
+        hidden,
+    };
+    Ok((graph, dims))
+}
 
 /// Runs Hy4-flash's 5-layer DFly2 drafter with kept KV.
 pub struct DflyDrafter {

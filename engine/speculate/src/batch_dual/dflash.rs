@@ -17,7 +17,7 @@ use tessera_engine_hooks::{
     EXACT_TAIL_SPLIT, Error, GumbelKey, Hooks, Request, Row, SlotSnaps, TapsBuf, VerifyOut,
     VerifyRows,
 };
-use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_draft::Drafter;

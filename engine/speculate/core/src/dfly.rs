@@ -1,22 +1,10 @@
 //! Hy4-flash DFly2 graph preparation and step tensor packing.
 
-use tessera_engine_hooks::{Error, Place, TapsIn, context_bucket, copy_pad_rows, row_bucket};
-use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Seqs};
-use tessera_graph::{DimName, Graph};
+use tessera_engine_hooks::{Error, TapsIn, context_bucket, copy_pad_rows, row_bucket};
+use tessera_graph::DimName::{self, Context, Picks, Rows, Seqs};
 use tessera_interp::Tensor;
-use tessera_lower::{Recipe, Slot};
-use tessera_models::hy4::dfly;
+use tessera_lower::Slot;
 use tessera_run::Run;
-
-const BLOCK_DIM: DimName = DimName::named("Block");
-const CTX_KV_DIM: DimName = DimName::named("CtxKv");
-
-/// Validated DFly2 graph dimensions extracted at open time.
-pub struct DflyDims {
-    pub draft_k: usize,
-    pub kv_width: usize,
-    pub hidden: usize,
-}
 
 /// One device-to-device slice copy for a DFly2 tap input.
 #[derive(Clone, Copy)]
@@ -63,46 +51,6 @@ pub struct DflyBatchArgs<'a> {
     pub kv_width: usize,
     pub hidden: usize,
     pub seqs: &'a [DflySeq<'a>],
-}
-
-/// Shards (when placed) and validates DFly2 stepper dimensions.
-pub fn prepare_graph(
-    graph: Graph,
-    context: usize,
-    recipe: &Recipe,
-    place: Option<&Place>,
-) -> Result<(Graph, DflyDims), Error> {
-    if context < 2 {
-        return Err(Error::Rows);
-    }
-    let graph = match place {
-        Some(place) => {
-            let shares = recipe.pins.shares(&graph);
-            let sharded = dfly::shard(&graph, &place.parts, &shares, place.moe)?;
-            place.log_whole(&graph, "dfly ", &sharded.whole);
-            place.resolve(sharded.graph, &recipe.sums)
-        }
-        None => graph,
-    };
-    let dim = |name| {
-        graph
-            .dims
-            .iter()
-            .find(|d| d.name == name)
-            .map_or(0, |d| d.size.max() as usize)
-    };
-    let block = dim(BLOCK_DIM);
-    let kv_width = dim(CTX_KV_DIM);
-    let hidden = dim(Hidden);
-    if block < 2 || kv_width == 0 || hidden == 0 {
-        return Err(Error::Rows);
-    }
-    let dims = DflyDims {
-        draft_k: block - 1,
-        kv_width,
-        hidden,
-    };
-    Ok((graph, dims))
 }
 
 /// Packs feeds, copies, and sizes for batched DFly2 steps.

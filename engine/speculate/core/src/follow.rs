@@ -925,7 +925,7 @@ pub fn visual_delta(req: &Request) -> i32 {
 
 /// Observes one solo verify round and broadcasts rank-0 delta.
 pub fn ttt_observe_solo(
-    ttt: &mut tessera_models::dflash_ttt::TttState,
+    ttt: &mut crate::dflash_ttt::TttState,
     t: &mut dyn Hooks,
     slot: u32,
     anchor: Option<u32>,

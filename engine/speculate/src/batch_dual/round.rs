@@ -16,8 +16,8 @@ use tessera_engine_hooks::{
     Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
     split_len,
 };
-use tessera_models::dflash_ttt::TttState;
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
+use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, agree_taps, sync_adopt};
 use tessera_speculate_core::spec_len::LoadDepth;
 

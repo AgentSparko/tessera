@@ -15,7 +15,7 @@ use tessera_engine_hooks::{
 };
 use tessera_engine_settings::metrics::LoadGauge;
 use tessera_lower::Wants;
-use tessera_models::dflash_ttt::TttState;
+use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_core::spec_len::LoadDepth;

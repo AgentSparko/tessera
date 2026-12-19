@@ -3,6 +3,10 @@
 pub mod adaptive;
 pub mod admit;
 pub use admit::mode;
+pub mod dflash_beam;
+#[cfg(test)]
+mod dflash_beam_test;
+pub mod dflash_ttt;
 pub mod dfly;
 pub mod draft_vocab;
 pub mod dual_selector;

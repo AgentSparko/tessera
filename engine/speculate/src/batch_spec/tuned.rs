@@ -5,11 +5,11 @@ use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
 use crate::batch_dual::round::{Round, SlotDraft};
 use crate::suffix::SuffixCfg;
-use tessera_models::dflash_beam::{
+use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
 };
-use tessera_models::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
+use tessera_speculate_core::dflash_ttt::DEFAULT_EVERY as TTT_EVERY;
 use tessera_speculate_core::spec_len::LoadDepth;
 pub use tessera_speculate_core::spec_len::is_live_spec;
 

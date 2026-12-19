@@ -16,13 +16,13 @@ tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
-tessera-models = { workspace = true }
 tessera-run = { workspace = true }
 
 [dev-dependencies]
 tessera-speculate-cases = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-models = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

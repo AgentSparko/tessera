@@ -106,7 +106,7 @@ pub fn run_beam_checks() {
     let p1_plan = tessera_lower::lower(
         &d1_graph,
         1,
-        &tessera_models::dflash_beam::cached_sizes(1, 16, 1),
+        &tessera_speculate_core::dflash_beam::cached_sizes(1, 16, 1),
         &cuda_dev,
     )
     .unwrap();

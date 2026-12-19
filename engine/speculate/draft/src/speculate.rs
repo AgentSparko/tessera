@@ -13,10 +13,12 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-use tessera_models::dflash_beam::{BeamCfg, BeamState, attach_beam_outputs, has_cached_entry};
-use tessera_models::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_run::SharedSum;
 use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_speculate_core::dflash_beam::{
+    BeamCfg, BeamState, attach_beam_outputs, has_cached_entry,
+};
+use tessera_speculate_core::dflash_ttt::{TttCfg, TttState, attach_outputs, draft_outputs};
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
 
