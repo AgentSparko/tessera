@@ -182,7 +182,7 @@ fn scoped_trellis_knobs() {
     assert_eq!(eval(&miss_chip), miss_want);
     let gm = |t: &Tree| PickedTune::at(&t.knobs, plan_target(t, 512)).group_min_rows();
     for (chip, sm, md, qa, o, dks, gmr) in [
-        ("sm_120", 128, 128, 6, 2, (8, 16), 32),
+        ("sm_120", 128, 128, 8, 4, (8, 16), 32),
         ("sm_121", 64, 128, 1, 1, (1, 8), 12),
         ("sm_90", 64, 64, 1, 1, (8, 16), 32),
     ] {

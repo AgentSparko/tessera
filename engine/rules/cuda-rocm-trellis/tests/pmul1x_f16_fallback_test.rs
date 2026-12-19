@@ -422,7 +422,10 @@ fn mul1_f16_cuda() {
             );
         }
         let got = fixed(&g_big, 2048);
-        let (_, _, text) = got.iter().find(|(_, e, _)| *e == "dtr_pre_m1f_16").unwrap();
+        let (_, _, text) = got
+            .iter()
+            .find(|(_, e, _)| e.starts_with("dtr_pre_m1f_16"))
+            .unwrap();
         let k2_def = format!("#define PRE_ONLY_K2 {k2}");
         assert!(
             text.contains(FORCE_FP16) && text.contains(&k2_def),

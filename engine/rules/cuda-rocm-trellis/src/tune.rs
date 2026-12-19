@@ -109,9 +109,9 @@ tessera_lower::knob_table! {
     cap_small = 8, knob 1..=16;
     cap_t128 = 4, knob 1..=16;
     cap = 6, knob 1..=16;
-    max_base = 256, chip "sm_120";
+    max_base = 512, chip "sm_120";
     mid_base = 64, chip "sm_120";
-    target = 384, chip "sm_120";
+    target = 752, chip "sm_120";
     cap_t128 = 6, chip "sm_120";
     max_base = 48, chip "sm_121";
     mid_base = 8, chip "sm_121";
