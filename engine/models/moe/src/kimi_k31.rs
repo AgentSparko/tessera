@@ -287,7 +287,7 @@ pub struct MoeOf<E: Weights, S: Weights = Swiglu> {
     #[shape(Hidden, ROUTED_HIDDEN)]
     pub down_proj: Linear,
     #[flatten]
-    #[shape(ROUTED_HIDDEN)]
+    #[shape(S0)]
     pub experts: E,
     #[shape(ROUTED_HIDDEN)]
     pub routed_norm: Norm,
@@ -393,7 +393,7 @@ impl<R: Routed> KimiK31<R> {
                 let shape = [Hidden.into(), DENSE_FFN.into()];
                 FfnBlock::Dense(Box::new(part(m, &mut path, "dense", &shape)))
             } else {
-                FfnBlock::Moe(Box::new(part(m, &mut path, "moe", &[])))
+                FfnBlock::Moe(Box::new(part(m, &mut path, "moe", &[ROUTED_HIDDEN.into()])))
             };
             layers.push(Layer {
                 attn_res,

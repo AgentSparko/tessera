@@ -74,24 +74,12 @@ fn rules_cover_graphs() {
     assert!(has("layers.2.moe.router", "layers.3.gate"));
     assert!(has("layers.2.moe.up", "layers.3.experts.{}.w1"));
 
-    let mtp_nano = parse_mtp_config(
-        &NANO_JSON.replace(
-            "\"residual\":",
-            "\"mtp\":{\"n_layers\":1,\"shortcut_moe\":true,\"dsa\":{\"n_heads\":4,\"head_dim\":128,\"topk\":2048}},\"residual\":",
-        ),
-        [1, 64],
-    )
-    .unwrap();
-    assert!(mtp_nano.shortcut_moe);
-    let mtp_flash = parse_mtp_config(
-        &FLASH_JSON.replace(
-            "\"residual\":",
-            "\"mtp\":{\"n_layers\":1,\"shortcut_moe\":false,\"dsa\":{\"n_heads\":8,\"head_dim\":128,\"topk\":2048}},\"residual\":",
-        ),
-        [1, 64],
-    )
-    .unwrap();
-    assert!(!mtp_flash.shortcut_moe);
+    for (json, shortcut) in [(NANO_JSON, true), (FLASH_JSON, false)] {
+        let mut p: serde_json::Value = serde_json::from_str(json).unwrap();
+        p["mtp"] = serde_json::json!({"n_layers":1,"shortcut_moe":shortcut,"dsa":p["dsa"]});
+        let mc = parse_mtp_config(&p.to_string(), [1, 64]).unwrap();
+        assert_eq!(mc.shortcut_moe, shortcut);
+    }
     for (shortcut_moe, rotated, host_emb) in [
         (true, false, false),
         (true, true, true),
@@ -160,4 +148,31 @@ fn resolve_mistral_tensors() {
     let (loaded, _) =
         tessera_bundle_core::pull_shared(&g, &offer, c.stack.layers, &[&rules], &|_| None).unwrap();
     assert_eq!(loaded.len(), g.weights.len());
+}
+
+#[test]
+fn pruned_flash() {
+    let mut p: serde_json::Value = serde_json::from_str(FLASH_JSON).unwrap();
+    p["mxfp4_pruned_experts"] = serde_json::json!({
+        "format":"ml5_mxfp4_pruned_v1","blocks":{"3":[[512,2560]],"9":[[512,1792]]}
+    });
+    let json = p.to_string();
+    let c = parse_config(&json, [1, 64]).unwrap();
+    assert_eq!(mtp_config(&c).blocks[0].routed_ffn, None);
+    let g = stepper::<RotatedMoe>(&c);
+    let rules = rules_with(&c, false, "tok_embeddings", &HashSet::new());
+    for (id, layer, width) in [(3, 5, 2560), (9, 16, 1792), (24, 42, 7168)] {
+        let up = format!("layers.{id}.moe.up");
+        assert!(rules.contains(&(up.clone(), format!("layers.{layer}.experts.{{}}.w1"))));
+        let w = g
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == up)
+            .unwrap();
+        assert_eq!(shape_of(&g, &w.ty.shape), [512, width, 1536]);
+    }
+    for bad in ["[256,128],[256,256]", "[511,1792]", "[512,1793]", "[512,0]"] {
+        assert!(parse_config(&json.replace("[512,1792]", bad), [1, 64]).is_err());
+    }
+    assert!(parse_config(&json.replace("pruned_v1", "pruned_v2"), [1, 64]).is_err());
 }

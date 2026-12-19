@@ -13,7 +13,11 @@ const TOK: &str = r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1
 const MAN: &str = r#"{"dense":{"0":{"attention.wq":3},"1":{"ffn.ffn.w1":4,"ffn.ffn.w2":4},"2":{"shared_experts.w1":4,"shared_experts.w2":4}}}"#;
 
 fn run(nat_dir: &Path, ov_dir: &Path, extra: &str, ov: &Overrides, head: Option<&str>, hw: &str) {
-    std::fs::write(nat_dir.join("params.json"), JSON).unwrap();
+    let mut params: serde_json::Value = serde_json::from_str(JSON).unwrap();
+    params["mxfp4_pruned_experts"] = serde_json::json!({
+        "format":"ml5_mxfp4_pruned_v1", "blocks":{"1":[[4,128]]}
+    });
+    std::fs::write(nat_dir.join("params.json"), params.to_string()).unwrap();
     std::fs::write(nat_dir.join("tokenizer.json"), TOK).unwrap();
     std::fs::write(nat_dir.join("tokenizer_config.json"), "{}").unwrap();
     let mut nat = St::default();
@@ -28,11 +32,12 @@ fn run(nat_dir: &Path, ov_dir: &Path, extra: &str, ov: &Overrides, head: Option<
             nat.raw(p[0], "BF16", &sh, &b);
         }
     }
-    let (ew, es) = (vec![0x11; 32768], vec![127; 2048]);
+    let (ew, es) = (vec![0x11; 16384], vec![127; 1024]);
     for (e, w) in (0..4).flat_map(|e| ["w1", "w2"].map(|w| (e, w))) {
         let k = format!("layers.2.experts.{e}.{w}");
-        nat.raw(&format!("{k}.weight"), "U8", &[256, 128], &ew);
-        nat.raw(&format!("{k}.weight_scale"), "U8", &[256, 8], &es);
+        let (out, input) = if w == "w1" { (128, 256) } else { (256, 128) };
+        nat.raw(&format!("{k}.weight"), "U8", &[out, input / 2], &ew);
+        nat.raw(&format!("{k}.weight_scale"), "U8", &[out, input / 32], &es);
     }
     nat.write(&nat_dir.join("consolidated-00001-of-00001.safetensors"));
     for item in format!("{extra}{OV_BODY}").split_whitespace() {

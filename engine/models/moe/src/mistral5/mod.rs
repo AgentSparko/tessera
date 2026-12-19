@@ -68,6 +68,7 @@ pub struct BlockSpec {
     pub ffn: FfnKind,
     pub has_indexer: bool,
     pub mixer_sub: usize,
+    pub routed_ffn: Option<u64>,
     pub ffn_sub: Option<usize>,
 }
 
@@ -103,6 +104,7 @@ pub fn parse_pattern(pattern: &str, sharing: Option<&str>) -> Result<Vec<BlockSp
                     has_indexer,
                     mixer_sub: idx,
                     ffn_sub: None,
+                    routed_ffn: None,
                 });
             }
             '-' | 'E' => {

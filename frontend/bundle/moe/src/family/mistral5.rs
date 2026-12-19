@@ -249,7 +249,14 @@ struct ParamsMtp {
 }
 
 #[derive(Deserialize)]
+struct PrunedExperts {
+    format: String,
+    blocks: std::collections::BTreeMap<usize, [[u64; 2]; 1]>,
+}
+
+#[derive(Deserialize)]
 struct Params {
+    mxfp4_pruned_experts: Option<PrunedExperts>,
     dim: u64,
     vocab_size: u64,
     n_heads: u64,
@@ -295,7 +302,29 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         )
         .into());
     }
-    let blocks = parse_pattern(&p.hybrid_layer_pattern, p.dsa.sharing.as_deref())?;
+    let mut blocks = parse_pattern(&p.hybrid_layer_pattern, p.dsa.sharing.as_deref())?;
+    if let Some(pruned) = p.mxfp4_pruned_experts {
+        if pruned.format != "ml5_mxfp4_pruned_v1" {
+            return Err(format!("unsupported pruned expert format {}", pruned.format).into());
+        }
+        for (id, [[count, width]]) in pruned.blocks {
+            let block = blocks
+                .get_mut(id)
+                .filter(|b| b.ffn == FfnKind::Moe)
+                .ok_or_else(|| format!("pruned block {id} is not a trunk MoE block"))?;
+            if count != p.moe.num_experts
+                || width == 0
+                || width > p.moe.expert_hidden_dim
+                || !width.is_multiple_of(128)
+            {
+                return Err(format!(
+                    "invalid pruned expert bucket [{count}, {width}] at block {id}"
+                )
+                .into());
+            }
+            block.routed_ffn = Some(width);
+        }
+    }
     let bias_space = match p.moe.router_bias_space.as_str() {
         "score" => BiasSpace::Score,
         "logit" => BiasSpace::Logit,

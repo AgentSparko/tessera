@@ -95,12 +95,15 @@ fn pairs_quant_forms() {
     let fp8_codes: Vec<u8> = (0..4 * 4).map(|i| E4M3::from((i as f32) - 7.5).0).collect();
     let scales = [0.5f32, 2.0, 1.5, 0.25];
     let fp8_scales = floats(&scales);
+    let ones = vec![E4M3::from(1.0f32).0; 64];
     let norm = bf16_bytes(&[1.0, 2.0, 3.0, 4.0]);
     let cfg = r#"{"quantization_config":{"quant_method":"compressed-tensors"}}"#;
     let dir = stage_dir(
         "mixed",
         Some(cfg),
         &[
+            spec("wq.weight", "F8_E4M3", &[1, 64], ones),
+            spec("wq.qscale_weight", "F32", &[1, 2], floats(&[0.5, 2.0])),
             spec("l0.q_proj.weight", "F8_E4M3", &[4, 64], mx8_c),
             spec("l0.q_proj.weight_scale", "U8", &[4, 2], mx8_s),
             spec("l0.k_proj_blocks", "U8", &[4, 2, 16], mx4_c),
@@ -119,7 +122,11 @@ fn pairs_quant_forms() {
     let offer = crate::open(&dir, None).unwrap();
     let slices = offer.slices();
     let find = |n: &str| slices.iter().find(|s| s.name == n).unwrap().clone();
-    assert_eq!(slices.len(), 6);
+    assert_eq!(slices.len(), 7);
+    assert_eq!(
+        offer.floats("wq.weight").unwrap(),
+        [vec![0.5; 32], vec![2.0; 32]].concat()
+    );
     assert_eq!(find("l0.q_proj.weight").stored, Stored::Form(&block::MXFP8));
     assert_eq!(find("l0.k_proj.weight").stored, Stored::Form(&block::MXFP4));
     assert_eq!(find("l0.v_proj.weight").stored, Stored::Form(&block::NVFP4));

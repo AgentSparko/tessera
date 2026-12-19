@@ -138,9 +138,9 @@ pub trait MistralExperts: Weights {
 /// Unrotated 2-projection routed experts in latent space.
 #[derive(Weights)]
 pub struct PlainExperts {
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
+    #[shape(Experts, ROUTED_HIDDEN, S0)]
     pub up: Linears,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
+    #[shape(Experts, S0, ROUTED_HIDDEN)]
     pub down: Linears,
 }
 
@@ -160,15 +160,15 @@ pub struct CodedExperts {
     pub signs_in: Vector,
     #[shape(ROUTED_HIDDEN)]
     pub signs_out: Vector,
-    #[shape(Experts, ROUTED_HIDDEN, Ffn)]
+    #[shape(Experts, ROUTED_HIDDEN, S0)]
     pub up: Linears,
     #[shape(Experts, ROUTED_HIDDEN)]
     pub up_su: Embed,
-    #[shape(Experts, Ffn)]
+    #[shape(Experts, S0)]
     pub up_sv: Embed,
-    #[shape(Experts, Ffn, ROUTED_HIDDEN)]
+    #[shape(Experts, S0, ROUTED_HIDDEN)]
     pub down: Linears,
-    #[shape(Experts, Ffn)]
+    #[shape(Experts, S0)]
     pub down_su: Embed,
     #[shape(Experts, ROUTED_HIDDEN)]
     pub down_sv: Embed,
@@ -228,6 +228,7 @@ pub struct MoeOf<E: MistralExperts> {
     #[shape(Hidden)]
     pub shortcut_norm: Norm,
     #[flatten]
+    #[shape(S0)]
     pub core: LatentMoe<E>,
 }
 
@@ -552,7 +553,12 @@ pub(super) fn declare_block<R: Routed>(
         super::FfnKind::Moe => FfnBlock::Moe {
             conn: part(m, path, "ffn_conn", &[]),
             norm: part(m, path, "ffn_norm", &[Hidden.into()]),
-            moe: Box::new(part(m, path, "moe", &[])),
+            moe: Box::new(part(
+                m,
+                path,
+                "moe",
+                &[spec.routed_ffn.map_or_else(|| Ffn.into(), DimExpr::from)],
+            )),
         },
     };
     Block {

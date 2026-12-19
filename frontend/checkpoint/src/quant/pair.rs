@@ -139,7 +139,7 @@ fn find_suffix(stem: &str, suffixes: &[&str], pred: impl Fn(&str) -> bool) -> Op
 /// Finds float scale name for FP8 weights.
 fn find_fp8_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String> {
     const BARE: &[&str] = &["_scale_inv", "_scale", "_weight_scale", ".weight_scale"];
-    const FULL: &[&str] = &[".weight_scale_inv", ".weight_scale"];
+    const FULL: &[&str] = &[".weight_scale_inv", ".weight_scale", ".qscale_weight"];
     find_suffix(stem, if bare { BARE } else { FULL }, |n| {
         idx.dtype(n).is_some_and(is_float_dtype)
     })
@@ -148,7 +148,7 @@ fn find_fp8_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String> 
 /// Finds block scale name for MXFP8/NVFP4/MXFP4 weights.
 fn find_block_scale(idx: &RawIndex<'_>, stem: &str, bare: bool) -> Option<String> {
     const BARE: &[&str] = &["_scale", "_weight_scale", ".weight_scale"];
-    const FULL: &[&str] = &[".weight_scale", ".scales", ".scale"];
+    const FULL: &[&str] = &[".weight_scale", ".scales", ".scale", ".qscale_weight"];
     find_suffix(stem, if bare { BARE } else { FULL }, |n| idx.has(n))
 }
 

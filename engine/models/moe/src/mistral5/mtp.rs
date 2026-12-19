@@ -21,6 +21,7 @@ pub fn mtp_config(target: &Config) -> Config {
         has_indexer: true,
         mixer_sub: 0,
         ffn_sub: Some(0),
+        routed_ffn: None,
     }];
     c
 }
@@ -63,7 +64,7 @@ impl<E: MistralExperts> MtpBody<E> {
         let has_indexer = c.blocks.first().is_none_or(|b| b.has_indexer);
         let indexer = has_indexer.then(|| part(m, &mut root, "indexer", &[]));
         let ffn_norm = part(m, &mut root, "ffn_norm", &[Hidden.into()]);
-        let moe = part(m, &mut root, "moe", &[]);
+        let moe = part(m, &mut root, "moe", &[Ffn.into()]);
         let norm = part(m, &mut root, "norm", &[Hidden.into()]);
         Self {
             enorm,
