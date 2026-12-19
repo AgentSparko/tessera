@@ -569,19 +569,24 @@ static __device__ __forceinline__ void smx8_quant_x128(
         if (sub4 == 0u) sxs_st[rl] = (e & 0xFFu) | ((e_hi & 0xFFu) << 8u);
     };
 #if defined(X_BF16)
-#pragma unroll 1
-    for (u32 p = 0u; p < 2u; p++) {
-        bool ok = (r0 + r_base + (p << 6u)) < rows;
-        uint4 h0 = make_uint4(0u, 0u, 0u, 0u), h1 = h0, q;
-        if (ok) {
-            const u16* bp = reinterpret_cast<const u16*>(p0 + (p ? (u64(x_rs) << 6u) : 0ull));
-            h0 = *reinterpret_cast<const uint4*>(bp);
-            h1 = *reinterpret_cast<const uint4*>(bp + 8u);
-        }
-        u32 e;
-        smx8_cvt_bf16(h0, h1, ok, q, e);
-        st(r_base + (p << 6u), q, e);
+    bool ok0 = (r0 + r_base) < rows, ok1 = (r0 + r_base + 64u) < rows;
+    bool evict_x = (blockIdx.x + 1u) == gridDim.x;
+    uint4 h00 = make_uint4(0u, 0u, 0u, 0u), h01 = h00, h10 = h00, h11 = h00, q;
+    if (ok0) {
+        const u16* bp0 = reinterpret_cast<const u16*>(p0);
+        h00 = evict_x ? smx8_ld_cs4(bp0) : *reinterpret_cast<const uint4*>(bp0);
+        h01 = evict_x ? smx8_ld_cs4(bp0 + 8u) : *reinterpret_cast<const uint4*>(bp0 + 8u);
     }
+    if (ok1) {
+        const u16* bp1 = reinterpret_cast<const u16*>(p0 + (u64(x_rs) << 6u));
+        h10 = evict_x ? smx8_ld_cs4(bp1) : *reinterpret_cast<const uint4*>(bp1);
+        h11 = evict_x ? smx8_ld_cs4(bp1 + 8u) : *reinterpret_cast<const uint4*>(bp1 + 8u);
+    }
+    u32 e;
+    smx8_cvt_bf16(h00, h01, ok0, q, e);
+    st(r_base, q, e);
+    smx8_cvt_bf16(h10, h11, ok1, q, e);
+    st(r_base + 64u, q, e);
 #else
 #pragma unroll 1
     for (u32 p = 0u; p < 2u; p++) {
@@ -626,17 +631,22 @@ static __device__ __forceinline__ void smx8_cp_w128_one(
     }
     matmul::cp16(dst, src, true);
 }
+static __device__ __forceinline__ u32 smx8_pack_wrc128(u32 tid) {
+    u32 wr0 = tid / 5u, wc0 = tid - wr0 * 5u;
+    u32 i1 = tid + 256u, wr1 = i1 / 5u, wc1 = i1 - wr1 * 5u;
+    u32 i2 = tid + 512u;
+    u32 wr2 = (tid < 128u) ? (i2 / 5u) : 0u;
+    u32 wc2 = (tid < 128u) ? (i2 - wr2 * 5u) : 0u;
+    return wr0 | (wc0 << 7u) | (wr1 << 10u) | (wc1 << 17u) | (wr2 << 20u) | (wc2 << 27u);
+}
 template <bool LAST>
 static __device__ __forceinline__ void smx8_cp_w128(
-    u32 (*sw_st)[20], const u8* wb, u32 step, u32 tid, u32 s) {
+    u32 (*sw_st)[20], const u8* wb, u32 step, u32 tid, u32 wrc, u32 s) {
     u64 s_off = u64(s) * 66ull;
-    u32 wr0 = tid / 5u, wc0 = tid - wr0 * 5u;
-    smx8_cp_w128_one<LAST>(sw_st, wb, step, wr0, wc0, s_off);
-    u32 i1 = tid + 256u, wr1 = i1 / 5u, wc1 = i1 - wr1 * 5u;
-    smx8_cp_w128_one<LAST>(sw_st, wb, step, wr1, wc1, s_off);
+    smx8_cp_w128_one<LAST>(sw_st, wb, step, wrc & 127u, (wrc >> 7u) & 7u, s_off);
+    smx8_cp_w128_one<LAST>(sw_st, wb, step, (wrc >> 10u) & 127u, (wrc >> 17u) & 7u, s_off);
     if (tid < 128u) {
-        u32 i2 = tid + 512u, wr2 = i2 / 5u, wc2 = i2 - wr2 * 5u;
-        smx8_cp_w128_one<LAST>(sw_st, wb, step, wr2, wc2, s_off);
+        smx8_cp_w128_one<LAST>(sw_st, wb, step, (wrc >> 20u) & 127u, (wrc >> 27u) & 7u, s_off);
     }
     matmul::cp_commit();
 }
@@ -735,10 +745,11 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     }
     prim::block_sync();
     const volatile Smx128Epi* ep = &epi;
+    u32 wrc = smx8_pack_wrc128(tid);
     float acc[2][8][4] = {};
-    smx8_cp_w128<false>(sm.k.sw[0], ep->wb, ep->step, tid, 0u);
+    smx8_cp_w128<false>(sm.k.sw[0], ep->wb, ep->step, tid, wrc, 0u);
     smx8_quant_x128(sm.k.sx[0], sm.k.sxs[0], ep->xb, ep->r0, ep->rows, ep->x_rs, 0u);
-    smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, 1u);
+    smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, wrc, 1u);
     matmul::cp_wait1(); prim::block_sync();
 #pragma unroll 1
     for (u32 s = 0u; s < ep->s_end; s += 2u) {
@@ -747,14 +758,14 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
         matmul::cp_wait0(); prim::block_sync();
         bool has_nxt = (s + 2u) < ep->s_end;
         if (has_nxt) {
-            smx8_cp_w128<false>(sm.k.sw[0], ep->wb, ep->step, tid, s + 2u);
+            smx8_cp_w128<false>(sm.k.sw[0], ep->wb, ep->step, tid, wrc, s + 2u);
             smx8_quant_x128(sm.k.sx[0], sm.k.sxs[0], ep->xb, ep->r0, ep->rows, ep->x_rs, s + 2u);
         }
         smx8_mma_k64<1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], s + 1u, ep->w_rem, ep->step, acc);
         if (has_nxt) {
             matmul::cp_wait0(); prim::block_sync();
-            if (s + 4u == ep->s_end) smx8_cp_w128<true>(sm.k.sw[1], ep->wb, ep->step, tid, s + 3u);
-            else smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, s + 3u);
+            if (s + 4u == ep->s_end) smx8_cp_w128<true>(sm.k.sw[1], ep->wb, ep->step, tid, wrc, s + 3u);
+            else smx8_cp_w128<false>(sm.k.sw[1], ep->wb, ep->step, tid, wrc, s + 3u);
         }
     }
     mma::y_t* ob = ep->ob;
