@@ -76,6 +76,10 @@ impl Slice {
 /// A checkpoint: slices listed up front, bytes read on demand.
 pub trait Offer: Send + Sync {
     fn slices(&self) -> Vec<Slice>;
+    /// Calibrated NVFP4 activation scale for this weight.
+    fn input_scale(&self, _name: &str) -> Option<f32> {
+        None
+    }
     /// Per-expert widths of a mixed trellis tensor.
     fn mixed_widths(&self, _name: &str) -> Option<Vec<u32>> {
         None
@@ -350,6 +354,7 @@ impl Offer for OfferOverlay {
         out
     }
     fwd_pick! {
+        input_scale() -> Option<f32>;
         mixed_widths() -> Option<Vec<u32>>;
         is_decoded_float() -> bool;
         floats() -> Result<Vec<f32>, Error>;

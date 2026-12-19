@@ -1,5 +1,6 @@
 //! Composable `quantization_config` tensor-pairing adapter over `Shards`.
 
+mod modelopt;
 mod pair;
 #[cfg(test)]
 mod quant_test;
@@ -7,6 +8,7 @@ mod quant_test;
 use crate::file::{Error, File, Shards};
 use crate::offer::{Offer, Slice, Stored, e4m3_lut, for_row_strips, narrow, widen_floats};
 use pair::{RawIndex, add_split, bare_expert, match_pair};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -74,7 +76,19 @@ fn parse_algo(obj: &serde_json::Map<String, serde_json::Value>) -> Scheme {
     }
 }
 
-impl Scheme {
+struct Layout {
+    scheme: Scheme,
+    modelopt: Option<Value>,
+}
+
+impl Layout {
+    fn mixed() -> Self {
+        Self {
+            scheme: Scheme::Mixed,
+            modelopt: None,
+        }
+    }
+
     /// Parses `quantization_config` from a Hugging Face `config.json` string.
     pub fn parse(config_json: &str) -> Option<Self> {
         let root: serde_json::Value = serde_json::from_str(config_json).ok()?;
@@ -84,7 +98,7 @@ impl Scheme {
         })?;
         let obj = qcfg.as_object()?;
         let method = obj.get("quant_method")?.as_str()?.to_ascii_lowercase();
-        match method.as_str() {
+        let scheme = match method.as_str() {
             "fp8" => {
                 let block = parse_block(obj.get("weight_block_size"));
                 let ue8m0 = obj
@@ -96,18 +110,22 @@ impl Scheme {
                     .and_then(|v| v.as_str())
                     .is_some_and(|s| s.eq_ignore_ascii_case("fp4"));
                 Some(if ue8m0 || fp4 {
-                    Self::MixedFp8 { block }
+                    Scheme::MixedFp8 { block }
                 } else {
-                    Self::Fp8 { block }
+                    Scheme::Fp8 { block }
                 })
             }
-            "mxfp8" => Some(Self::MxFp8),
-            "mxfp4" => Some(Self::MxFp4),
-            "nvfp4" => Some(Self::NvFp4),
+            "mxfp8" => Some(Scheme::MxFp8),
+            "mxfp4" => Some(Scheme::MxFp4),
+            "nvfp4" => Some(Scheme::NvFp4),
             "modelopt" => Some(parse_algo(obj)),
-            "compressed-tensors" => Some(Self::Mixed),
+            "compressed-tensors" => Some(Scheme::Mixed),
             _ => None,
-        }
+        }?;
+        Some(Self {
+            scheme,
+            modelopt: (method == "modelopt").then(|| qcfg.clone()),
+        })
     }
 
     /// Parses ModelOpt `hf_quant_config.json`.
@@ -120,9 +138,14 @@ impl Scheme {
         if !obj.contains_key("quant_algo") && !obj.contains_key("quantized_layers") {
             return None;
         }
-        Some(parse_algo(obj))
+        Some(Self {
+            scheme: parse_algo(obj),
+            modelopt: Some(Value::Object(obj.clone())),
+        })
     }
+}
 
+impl Scheme {
     pub(crate) fn allows_fp8(&self) -> bool {
         matches!(
             self,
@@ -238,24 +261,29 @@ pub(crate) struct Quant {
     shards: Shards,
     slices: Vec<Slice>,
     recipes: HashMap<String, Recipe>,
+    inputs: HashMap<String, f32>,
 }
 
-fn dir_scheme(dir: &Path) -> Scheme {
+fn dir_layout(dir: &Path) -> Layout {
     if let Ok(text) = std::fs::read_to_string(dir.join("config.json"))
-        && let Some(scheme) = Scheme::parse(&text)
+        && let Some(layout) = Layout::parse(&text)
     {
-        return scheme;
+        return layout;
     }
     if let Ok(text) = std::fs::read_to_string(dir.join("hf_quant_config.json"))
-        && let Some(scheme) = Scheme::parse_hf_quant(&text)
+        && let Some(layout) = Layout::parse_hf_quant(&text)
     {
-        return scheme;
+        return layout;
     }
-    Scheme::Mixed
+    Layout::mixed()
 }
 
-fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
-    let q = Quant::new(shards, scheme);
+fn wrap_with(shards: Shards, dir: Option<&Path>, partial: bool) -> Result<Box<dyn Offer>, Error> {
+    let Layout { scheme, modelopt } = dir.map_or_else(Layout::mixed, dir_layout);
+    let mut q = Quant::new(shards, scheme);
+    if let Some(config) = modelopt {
+        q.inputs = modelopt::inputs(&q.shards, &config, partial)?;
+    }
     if q.recipes.is_empty() {
         return Ok(Box::new(q.shards));
     }
@@ -264,19 +292,18 @@ fn wrap_with(shards: Shards, scheme: Scheme) -> Result<Box<dyn Offer>, Error> {
 
 /// Wraps `shards` in `Quant` when quantized or fused tensors exist.
 pub fn wrap(dir: &Path, shards: Shards) -> Result<Box<dyn Offer>, Error> {
-    wrap_with(shards, dir_scheme(dir))
+    wrap_with(shards, Some(dir), false)
 }
 
 /// Builds a virtual-only `Quant` overlay and hidden raw names.
 pub fn overlay(dir: &Path, shards: Shards) -> Option<(Box<dyn Offer>, HashSet<String>)> {
-    let (q, hidden) = Quant::build(shards, dir_scheme(dir), true);
+    let (q, hidden) = Quant::build(shards, dir_layout(dir).scheme, true);
     (!q.recipes.is_empty()).then(|| (Box::new(q) as _, hidden))
 }
 
 /// Wraps one safetensors `file` when quantized or fused tensors exist.
 pub(crate) fn wrap_file(path: &Path, file: File) -> Result<Box<dyn Offer>, Error> {
-    let scheme = path.parent().map_or(Scheme::Mixed, dir_scheme);
-    wrap_with(Shards::from_files(vec![file]), scheme)
+    wrap_with(Shards::from_files(vec![file]), path.parent(), true)
 }
 
 /// Checks `(first, count)` rows against `dim0` and returns `(first, count)`.
@@ -365,6 +392,7 @@ impl Quant {
                 shards,
                 slices,
                 recipes,
+                inputs: HashMap::new(),
             },
             consumed,
         )
@@ -660,6 +688,13 @@ impl Offer for Quant {
         self.slices.clone()
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        let Recipe::Block { codes, .. } = self.recipes.get(name)? else {
+            return None;
+        };
+        self.inputs.get(codes).copied()
+    }
+
     fn is_decoded_float(&self, name: &str) -> bool {
         matches!(self.recipes.get(name), Some(Recipe::Fp8 { .. }))
     }
@@ -679,10 +714,13 @@ impl Offer for Quant {
     }
 
     fn float_rows(&self, name: &str, rows: (usize, usize)) -> Result<Vec<f32>, Error> {
-        if self.recipes.contains_key(name) {
-            return Err(Error::DType(format!("{name} cannot be read in float rows")));
+        match self.recipes.get(name) {
+            Some(recipe @ Recipe::Block { form, .. }) => {
+                Ok(form.unpack_all(&self.assemble_block(recipe, Some(rows))?))
+            }
+            Some(_) => Err(Error::DType(format!("{name} cannot be read in float rows"))),
+            None => self.shards.float_rows(name, rows),
         }
-        self.shards.float_rows(name, rows)
     }
 
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {

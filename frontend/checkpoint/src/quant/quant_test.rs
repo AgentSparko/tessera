@@ -1,9 +1,13 @@
-use crate::quant::{Quant, Scheme};
+use crate::quant::{Layout, Quant, Scheme};
 use crate::testing::{Entry, Tensor, bf16_bytes, floats, refs, write as write_st};
 use crate::{File, Offer, Shards, Stored};
 use tessera_engine::storage::Form;
 use tessera_engine::{E4M3, block};
 use tessera_testkit::Scratch;
+
+fn scheme(text: &str) -> Option<Scheme> {
+    Layout::parse(text).map(|q| q.scheme)
+}
 
 fn spec<'a>(name: &'a str, dtype: &'a str, shape: &[usize], data: Vec<u8>) -> Tensor<'a> {
     (name, dtype, shape.to_vec(), data)
@@ -49,7 +53,7 @@ fn verify_block_pair(offer: &dyn Offer, name: &str, want: &[u8], row_bytes: usiz
 
 #[test]
 fn parses_quant_schemes() {
-    let q = |body: &str| Scheme::parse(&format!(r#"{{"quantization_config":{{{body}}}}}"#));
+    let q = |body: &str| scheme(&format!(r#"{{"quantization_config":{{{body}}}}}"#));
     let fp8 = Scheme::Fp8 {
         block: Some([128, 128]),
     };
@@ -58,20 +62,22 @@ fn parses_quant_schemes() {
         Some(fp8)
     );
     let nested = r#"{"text_config":{"quantization_config":{"quant_method":"mxfp4"}}}"#;
-    assert_eq!(Scheme::parse(nested), Some(Scheme::MxFp4));
+    assert_eq!(scheme(nested), Some(Scheme::MxFp4));
     let nv = q(r#""quant_method":"modelopt","quant_algo":"NVFP4""#);
     assert_eq!(nv, Some(Scheme::NvFp4));
     assert_eq!(
         q(r#""quant_method":"compressed-tensors""#),
         Some(Scheme::Mixed)
     );
-    let hf = |algo: &str| Scheme::parse_hf_quant(&format!(r#"{{"quantization":{algo}}}"#));
+    let hf = |algo: &str| {
+        Layout::parse_hf_quant(&format!(r#"{{"quantization":{algo}}}"#)).map(|q| q.scheme)
+    };
     assert_eq!(
         hf(r#"{"quant_algo":"MIXED_PRECISION"}"#),
         Some(Scheme::Mixed)
     );
     assert_eq!(hf(r#"{"quant_algo":"NVFP4"}"#), Some(Scheme::NvFp4));
-    assert_eq!(Scheme::parse(r#"{"hidden_size":64}"#), None);
+    assert_eq!(scheme(r#"{"hidden_size":64}"#), None);
 }
 
 #[test]
@@ -363,7 +369,7 @@ fn check_packed_axes() {
 fn pairs_ue8m0_mxfp4() {
     let cfg = r#"{"quantization_config":{"quant_method":"fp8","weight_block_size":[32,32],"scale_fmt":"ue8m0","expert_dtype":"fp4"}}"#;
     assert_eq!(
-        Scheme::parse(cfg),
+        scheme(cfg),
         Some(Scheme::MixedFp8 {
             block: Some([32, 32])
         })
@@ -397,4 +403,50 @@ fn pairs_ue8m0_mxfp4() {
     assert_eq!(cut[33], 127);
     assert_eq!(cut[row_b], 128);
     assert_eq!(cut[row_b + 33], 129);
+}
+
+fn dense_nvfp4() -> Vec<Tensor<'static>> {
+    let (head, scales, codes) = split_blocks(&block::NVFP4.pack(&sample_data(192)), 4, 1, 8);
+    vec![
+        spec("layer.weight", "U8", &[3, 32], codes),
+        spec("layer.weight_scale", "F8_E4M3", &[3, 4], scales),
+        spec("layer.weight_scale_2", "F32", &[1], head),
+        spec("layer.input_scale", "F32", &[], floats(&[0.125])),
+    ]
+}
+
+const MIXED: &str = r#"{"quantization_config":{"quant_method":"modelopt",
+    "quant_algo":"MIXED_PRECISION","quantized_layers":{"layer":{"quant_algo":"NVFP4","group_size":16}}}}"#;
+
+#[test]
+fn modelopt_calibration() {
+    let tensors = dense_nvfp4();
+    let dir = stage_dir("activation", Some(MIXED), &tensors);
+    let offer = crate::open(&dir, None).unwrap();
+    let w = "layer.weight";
+    assert_eq!(offer.input_scale(w), Some(0.125));
+    let full = offer.floats(w).unwrap();
+    assert_eq!(offer.float_rows(w, (1, 1)).unwrap(), full[64..128]);
+    assert!(offer.float_rows(w, (2, 2)).is_err());
+    let cfg = r#"{"quantization_config":{"quant_method":"modelopt","quant_algo":"W4A16_NVFP4"}}"#;
+    let dir = stage_dir("weight_only", Some(cfg), &tensors[..3]);
+    let offer = crate::open(&dir.join("model.safetensors"), None).unwrap();
+    assert_eq!(offer.input_scale(w), None);
+    assert_eq!(offer.slices()[0].stored, Stored::Form(&block::NVFP4));
+}
+
+#[test]
+fn modelopt_incomplete() {
+    for i in 0..4 {
+        let mut tensors = dense_nvfp4();
+        tensors.remove(i);
+        let dir = stage_dir("missing", Some(MIXED), &tensors);
+        assert!(crate::open(&dir, None).is_err());
+    }
+    for (i, val) in [(2, 0.0), (2, f32::NAN), (3, f32::INFINITY), (3, -1.0)] {
+        let mut tensors = dense_nvfp4();
+        tensors[i].3 = floats(&[val]);
+        let dir = stage_dir("invalid", Some(MIXED), &tensors);
+        assert!(crate::open(&dir, None).is_err());
+    }
 }
