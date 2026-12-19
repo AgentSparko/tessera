@@ -11,16 +11,23 @@ use tessera_lower::{
 pub(crate) const KERNEL: &str = include_str!("grouped_mx4.cu");
 const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
+const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
 const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
     ("grouped_mx4_planar.cuh", PLANAR_CUH),
+    ("grouped_mx4_wide.cuh", WIDE_CUH),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const SMEM_RES256: usize = 96_768;
+pub(crate) const BN_WIDE384: usize = 384;
+const WIDE_MIN_X_ROWS: usize = 256;
+const SMEM_WIDE_M64_N256: usize = 66_368;
+const SMEM_WIDE_M128_N256: usize = 83_520;
+const SMEM_WIDE_M64_N384: usize = 90_944;
 pub(crate) const TILE: usize = 128;
 pub(crate) const BM_SMALL: usize = 64;
 pub(crate) const BM_LARGE: usize = 256;
@@ -80,6 +87,85 @@ pub(crate) fn dmres_entry(mode: u8, sorted: bool, planar: bool, out_f32: bool) -
         (_, false, _, true) => "ds41_mx4_dmres_f32",
         (_, true, _, false) => "ds41_mx4_dmres_sq_bf16",
         (_, true, _, true) => "ds41_mx4_dmres_sq_f32",
+    }
+}
+
+pub(crate) fn use_r2w(wide: usize, x_rows: usize, n: usize, k: usize, tm: usize) -> bool {
+    (wide & 1) != 0
+        && x_rows >= WIDE_MIN_X_ROWS
+        && n.is_multiple_of(256)
+        && k.is_multiple_of(TILE)
+        && matches!(tm, 64 | 128)
+}
+
+pub(crate) fn use_dmw(
+    eligible: bool,
+    wide: usize,
+    x_rows: usize,
+    site: &PickSite,
+    tm: usize,
+) -> u8 {
+    if site.planar
+        || !eligible
+        || (wide & 2) == 0
+        || x_rows < WIDE_MIN_X_ROWS
+        || !site.k().is_multiple_of(TILE)
+    {
+        return 0;
+    }
+    if tm == BM_SMALL && site.n().is_multiple_of(BN_WIDE384) {
+        2
+    } else if matches!(tm, 64 | 128) && site.n().is_multiple_of(256) {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn gu_entry(tm: usize, wide: bool, relu2: bool, planar: bool, bn96: u8) -> &'static str {
+    match tm {
+        BM_SMALL if wide => "ds41_mx4_r2w256_m64",
+        _ if wide => "ds41_mx4_r2w256_m128",
+        BM_SMALL if relu2 => "ds41_mx4_r2q_bm64",
+        _ if relu2 => "ds41_mx4_r2q",
+        _ if planar => "ds41_mx4_guq_bn96p",
+        _ if bn96 >= 2 => "ds41_mx4_guq_bn96s3",
+        _ if bn96 != 0 => "ds41_mx4_guq_bn96",
+        BM_LARGE => "ds41_mx4_guq_bm256",
+        BM_SMALL => "ds41_mx4_gu_q_bm64",
+        _ => "ds41_mx4_gu_q",
+    }
+}
+
+const DMW_ENTRIES: [&str; 12] = mx4_entries!(
+    "ds41_mx4_dm256k",
+    "ds41_mx4_dm256ks",
+    "ds41_mx4_dm256m64",
+    "ds41_mx4_dm256s64",
+    "ds41_mx4_dm384",
+    "ds41_mx4_dm384sq"
+);
+
+pub(crate) fn dmw_entry(mode: u8, sorted: bool, out_f32: bool, tm: usize) -> &'static str {
+    let base = match (mode, tm == BM_SMALL) {
+        (2, _) => 4,
+        (_, true) => 2,
+        _ => 0,
+    };
+    DMW_ENTRIES[((base + usize::from(sorted)) << 1) | usize::from(out_f32)]
+}
+
+pub(crate) const fn wide_smem(r2w: bool, dmw: u8, tm: usize) -> usize {
+    if dmw == 2 {
+        SMEM_WIDE_M64_N384
+    } else if r2w || dmw == 1 {
+        if tm == BM_SMALL {
+            SMEM_WIDE_M64_N256
+        } else {
+            SMEM_WIDE_M128_N256
+        }
+    } else {
+        0
     }
 }
 

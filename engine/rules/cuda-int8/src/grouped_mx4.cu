@@ -4,6 +4,7 @@
 #include "grouped_mx4_res.cuh"
 #include "grouped_mx4_dm256.cuh"
 #include "grouped_mx4_planar.cuh"
+#include "grouped_mx4_wide.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -807,6 +808,25 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
         mx4_dmr256_body<SQ, PL>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk, bias,     \
                                 bmode, sm);                                                        \
     }
+#define DS41_MX4_R2W_DEF(NAME, BM)                                                                 \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THR_WIDE, DS41_MX4_MIN_BLK_96) void NAME(     \
+        const u8* xq, const u8* xs, const u8* w, const u32* o, const u32* p, const u32* tm,        \
+        void* out, void* out_s, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap, u32 flags) {        \
+        extern __shared__ uint4 raw_sm[];                                                          \
+        auto& sm = *reinterpret_cast<mx4_smem_wide<BM, 256u>*>(raw_sm);                            \
+        mx4_r2q_wide<BM>(xq, xs, w, o, p, tm, out, out_s, n, k, s, wo, r, cap, flags, sm);         \
+    }
+#define DS41_MX4_DMW_DEF(NAME, OF, SQ, BM, BN)                                                     \
+    extern "C" __global__ __launch_bounds__(DS41_MX4_THR_WIDE, DS41_MX4_MIN_BLK_96) void NAME(     \
+        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
+        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
+        const void* bias, u32 bmode) {                                                             \
+        if (r == 0u) return mx4_init_out<OF>(out, bias, bmode, k, n);                              \
+        extern __shared__ uint4 raw_sm[];                                                          \
+        auto& sm = *reinterpret_cast<mx4_smem_wide<BM, BN>*>(raw_sm);                              \
+        mx4_dm_wide<OF, SQ, BM, BN>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk,       \
+                                    sm);                                                          \
+    }
 #else
 extern "C" __global__ void ds41_mx4_quant_bf16(const void*, u32*, u32, u32) {}
 extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
@@ -836,6 +856,8 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
                                     const u32*, void*, void*, u32, u32, u32, u32, u32, float,      \
                                     u32) {}
 #define DS41_MX4_DMR256_DEF(NAME, SQ, PL) DS41_MX4_DM256_DEF(NAME, false, 64u, SQ)
+#define DS41_MX4_R2W_DEF(NAME, BM) DS41_MX4_R2Q_DEF(NAME, BM)
+#define DS41_MX4_DMW_DEF(NAME, OF, SQ, BM, BN) DS41_MX4_DM256_DEF(NAME, OF, BM, SQ)
 #endif
 
 DS41_MX4_GEMM_DEF(ds41_mx4_gemm_bf16, false, DS41_MX4_TILE)
@@ -874,5 +896,19 @@ DS41_MX4_DMR256_DEF(ds41_mx4_dmr256_bf16, false, false)
 DS41_MX4_DMR256_DEF(ds41_mx4_dmr256_sq, true, false)
 DS41_MX4_DMR256_DEF(ds41_mx4_dmr256p_bf16, false, true)
 DS41_MX4_DMR256_DEF(ds41_mx4_dmr256p_sq, true, true)
+DS41_MX4_R2W_DEF(ds41_mx4_r2w256_m64, 64u)
+DS41_MX4_R2W_DEF(ds41_mx4_r2w256_m128, DS41_MX4_TILE)
+DS41_MX4_DMW_DEF(ds41_mx4_dm384_bf16, false, false, 64u, 384u)
+DS41_MX4_DMW_DEF(ds41_mx4_dm384_f32, true, false, 64u, 384u)
+DS41_MX4_DMW_DEF(ds41_mx4_dm384sq_bf16, false, true, 64u, 384u)
+DS41_MX4_DMW_DEF(ds41_mx4_dm384sq_f32, true, true, 64u, 384u)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256k_bf16, false, false, DS41_MX4_TILE, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256k_f32, true, false, DS41_MX4_TILE, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256ks_bf16, false, true, DS41_MX4_TILE, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256ks_f32, true, true, DS41_MX4_TILE, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256m64_bf16, false, false, 64u, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256m64_f32, true, false, 64u, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_bf16, false, true, 64u, DS41_MX4_BN256)
+DS41_MX4_DMW_DEF(ds41_mx4_dm256s64_f32, true, true, 64u, DS41_MX4_BN256)
 
 #endif

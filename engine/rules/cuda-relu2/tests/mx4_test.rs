@@ -8,18 +8,22 @@ use tessera_kernels as _;
 use tessera_linear as _;
 
 use tessera_gpukit::backend::Backend;
-use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Graph, NodeId, Op, PathSeg, Row, Select, Stage, Weight as GWeight};
+use tessera_graph::{
+    Act, DimName::Rows, Graph, NodeId, Op, PathSeg, Row, Select, Stage, Weight as GWeight,
+};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Compute, Device, lower};
-use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
-use tessera_rule_cases::testing::mx4::{
-    MoeParity, attach_down_mix, check_mix, check_moe_parity, clamped_ffn, cuda_env, has_entry,
-    io_pins, moe_down_graph, mx4_dev, with_bias_out, with_cuda,
+use tessera_lower::{Compute, Device, Plan, Shape, lower};
+use tessera_rule_cases::testing::{
+    cuda::{mx_dev, pack_wt},
+    gpu_runs,
+    mx4::{
+        MoeParity, attach_down_mix, check_mix, check_moe_parity, clamped_ffn, cuda_env, has_entry,
+        io_pins, moe_down_graph, mx4_dev, with_bias_out, with_cuda,
+    },
+    run_on,
+    trellis::{scope_node, scoped_recipe},
 };
-use tessera_rule_cases::testing::trellis::{scope_node, scoped_recipe};
-use tessera_rule_cases::testing::{gpu_runs, run_on};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -204,8 +208,7 @@ fn ds41_mx4_relu2_lowering() {
     let mx4 = named("mxfp4").unwrap();
     let g = moe_relu2_graph(2048, [512, 10, 768, 4096], 16.0);
     let dev = mx_dev("sm_121", mx4, Compute::Bf16);
-    let has_e =
-        |p: &tessera_lower::Plan, e: &str| p.steps.iter().any(|s| s.kernel.source().entry() == e);
+    let has_e = |p: &Plan, e: &str| p.steps.iter().any(|s| s.kernel.source().entry() == e);
     let p = lower(&g, 0, &[(Rows, 2048)], &dev).unwrap();
     assert_eq!(
         p.steps
@@ -614,4 +617,121 @@ fn moe_tc_res_parity() {
             );
         }
     });
+}
+
+#[test]
+fn wide_lowering() {
+    let mx4 = named("mxfp4").unwrap();
+    let g = moe_relu2_graph(4096, [512, 10, 768, 4096], 16.0);
+    let base = mx_dev("sm_121", mx4, Compute::Bf16);
+    let plan = |graph: &Graph, mut d: Device, rows, wide| {
+        d.knobs.set("cuda_grouped_mx4:w4a8_wide", wide).unwrap();
+        d.knobs.set("cuda_grouped_mx4:min_rpe", 0).unwrap();
+        lower(graph, 0, &[(Rows, rows)], &d).unwrap()
+    };
+    let entries = |p: Plan| {
+        p.steps
+            .iter()
+            .map(|s| s.kernel.source().entry().to_string())
+            .collect::<Vec<_>>()
+    };
+    for rows in [1, 4, 32, 128, 255] {
+        let run = |w| entries(plan(&g, base.clone(), rows, w));
+        assert_eq!(run(3), run(0));
+    }
+    for (arch, comp) in [("sm_90", Compute::Bf16), ("sm_121", Compute::Exact)] {
+        let p = plan(&g, mx_dev(arch, mx4, comp), 2048, 3);
+        assert!(!p.steps.iter().any(|s| s.rule == "cuda_grouped_mx4"));
+    }
+    for (rows, bm, up, down, sm, dm, tiles) in [
+        (256, 64, "r2w256_m64", "dm384sq", 66_368, 90_944, 2),
+        (2048, 64, "r2w256_m64", "dm384sq", 66_368, 90_944, 2),
+        (4096, 128, "r2w256_m128", "dm256ks", 83_520, 83_520, 3),
+    ] {
+        for wide in 1..=3 {
+            let io = if wide == 2 { F32_FORM } else { BF16_FORM };
+            let d = base
+                .clone()
+                .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(io));
+            let p = plan(&g, d, rows, wide);
+            let check = |name: &str, bytes, across, on| {
+                let entry = format!("ds41_mx4_{name}");
+                let step = p.steps.iter().find(|s| s.kernel.source().entry() == entry);
+                assert_eq!(step.is_some(), on, "{entry} rows={rows} wide={wide}");
+                if let Some(s) = step {
+                    assert_eq!(s.kernel.needs().dynamic_shared, bytes);
+                    let y = 512 + (rows as usize * 10).div_ceil(bm);
+                    assert_eq!(
+                        s.launches().last().unwrap().shape,
+                        Shape::grid((across, y), 512)
+                    );
+                }
+            };
+            check(up, sm, 16, wide & 1 != 0);
+            check(&format!("{down}_{}", io.name()), dm, tiles, wide & 2 != 0);
+        }
+    }
+    let mut single = base.clone();
+    single.knobs.set("cuda_grouped_mx4:routed_ffn", 0).unwrap();
+    let p = entries(plan(&g, single, 2048, 3));
+    assert!(p.iter().any(|s| s == "ds41_mx4_dm384_bf16"));
+    let tail = moe_relu2_graph(256, [8, 2, 576, 576], 16.0);
+    assert_eq!(
+        entries(plan(&tail, base.clone(), 256, 0)),
+        entries(plan(&tail, base, 256, 3))
+    );
+}
+
+#[test]
+fn wide_parity() {
+    let Some(settings) = gpu_runs(Backend::Cuda) else {
+        return;
+    };
+    let mx4 = named("mxfp4").unwrap();
+    let rows = 257;
+    let g = moe_relu2_graph(rows as u64, [8, 2, 768, 512], 16.0);
+    let probe = lower(&g, 0, &[(Rows, 2)], &Device::guess(&settings)).unwrap();
+    let plat = open(probe, &settings).unwrap().platform();
+    if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 90_944 {
+        return;
+    }
+    let mut rng = Noise(0x4018);
+    let weights = [[8, 512, 768], [8, 768, 512]].map(|s| pack_wt(mx4, s.to_vec(), &mut rng).1);
+    let mut x: Vec<_> = (0..rows * 768).map(|_| rng.draw() * 0.5).collect();
+    x[..768].fill(0.0);
+    let inputs = [
+        Tensor::f32(vec![rows, 768], BF16_FORM.roundtrip(&x)),
+        Tensor::u32(
+            vec![rows, 2],
+            (0..rows).flat_map(|i| [0, (i % 7 + 1) as u32]).collect(),
+        ),
+        Tensor::f32(vec![rows, 2], [1.0, 0.25].repeat(rows)),
+    ];
+    for (bm, io) in [(64, BF16_FORM), (128, F32_FORM)] {
+        let mut d = Device::default()
+            .on(plat.clone())
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(io));
+        d.knobs.set("cuda_grouped_mx4:bm", bm).unwrap();
+        d.knobs.set("cuda_grouped_mx4:dmix_res", 0).unwrap();
+        let eval = |dev: &Device, enabled| {
+            let p = lower(&g, 0, &[(Rows, rows as u64)], dev).unwrap();
+            let has = |name: &str| {
+                p.steps
+                    .iter()
+                    .any(|s| s.kernel.source().entry().starts_with(name))
+            };
+            assert_eq!(has("ds41_mx4_r2w"), enabled);
+            assert_eq!(has("ds41_mx4_dm384"), enabled && bm == 64);
+            assert_eq!(has("ds41_mx4_dm256ks"), enabled && bm == 128);
+            run_on(p, &settings, &weights, &inputs)
+        };
+        let reference = eval(&d, false);
+        d.knobs.set("cuda_grouped_mx4:w4a8_wide", 3).unwrap();
+        let result = eval(&d, true);
+        assert_eq!(
+            tessera_testkit::max_abs_diff(reference.floats().unwrap(), result.floats().unwrap()),
+            0.0
+        );
+    }
 }
