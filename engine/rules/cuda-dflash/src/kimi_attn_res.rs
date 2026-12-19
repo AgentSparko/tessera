@@ -31,7 +31,8 @@ struct KarV8Cfg {
     min_groups: usize,
     slots: usize,
     cache: usize,
-    bf16: bool,
+    j_bf16: bool,
+    l_bf16: bool,
 }
 
 fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
@@ -40,9 +41,6 @@ fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
     }
     let j_bf16 = flag_bf16(site.flags, 0);
     let l_bf16 = flag_bf16(site.flags, 1);
-    if j_bf16 != l_bf16 {
-        return None;
-    }
     let auto_warps = if site.width <= 4096 {
         site.width.div_ceil(256).clamp(4, 16)
     } else if site.width <= 8192 {
@@ -55,17 +53,20 @@ fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
     if slots == 0 || slots > MAX_V8_SLOTS {
         return None;
     }
-    let regs_per_slot = if j_bf16 { 4 } else { 8 };
+    let j_regs = if j_bf16 { 4 } else { 8 };
+    let l_regs = if l_bf16 { 4 } else { 8 };
     let default_mg = if warps <= 16 && slots == 1 { 2 } else { 1 };
     let min_groups = v8.min_groups().unwrap_or(default_mg);
     // Register budget per thread (8-reg granularity for 65536 regs/SM).
     let max_regs = (65536 / (warps * LANES * min_groups).max(1)) & !7;
     let overhead = slots * 4 + 32;
-    let max_cache = max_regs
-        .saturating_sub(overhead)
-        .checked_div(slots * regs_per_slot)
-        .unwrap_or(0)
-        .min(16);
+    let budget = max_regs.saturating_sub(overhead);
+    let max_cache = if budget >= slots * l_regs {
+        1 + (budget - slots * l_regs) / (slots * j_regs)
+    } else {
+        0
+    }
+    .min(16);
     let cache = v8
         .cache()
         .map_or((site.prev + 1).min(max_cache), |c| c.min(site.prev + 1));
@@ -74,7 +75,8 @@ fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
         min_groups,
         slots,
         cache,
-        bf16: j_bf16,
+        j_bf16,
+        l_bf16,
     })
 }
 
@@ -212,7 +214,8 @@ fn kar_source(k: &KimiAttnRes) -> Source {
             ("KAR_V8_MIN_GROUPS", c.min_groups),
             ("KAR_SLOTS", c.slots),
             ("KAR_CACHE", c.cache),
-            ("KAR_V8_BF16", usize::from(c.bf16)),
+            ("KAR_V8_J_BF16", usize::from(c.j_bf16)),
+            ("KAR_V8_L_BF16", usize::from(c.l_bf16)),
         ],
     )
 }

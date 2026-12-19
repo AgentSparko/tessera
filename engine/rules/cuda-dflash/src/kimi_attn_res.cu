@@ -26,8 +26,11 @@
 #if !defined(KAR_CACHE)
 #define KAR_CACHE 9u
 #endif
-#if !defined(KAR_V8_BF16)
-#define KAR_V8_BF16 1
+#if !defined(KAR_V8_J_BF16)
+#define KAR_V8_J_BF16 1
+#endif
+#if !defined(KAR_V8_L_BF16)
+#define KAR_V8_L_BF16 1
 #endif
 
 #if KAR_MIN_GROUPS > 0 && (KAR_WARPS * KAR_MIN_GROUPS <= 32u)
@@ -531,7 +534,7 @@ struct KarArgs {
     u32 flags;
 };
 
-template <typename Slot>
+template <typename JSlot, typename LSlot>
 TESSERA_FN void kar_v8_body(
     const KarArgs& a,
     float (&red_dot)[KAR_V8_WARPS][32],
@@ -541,7 +544,10 @@ TESSERA_FN void kar_v8_body(
     u32& s_bad_mask,
     u32& s_w_bad) {
 #if KAR_CACHE > 0
-    Slot cache[KAR_CACHE][KAR_SLOTS];
+    LSlot last_cache[KAR_SLOTS];
+#endif
+#if KAR_CACHE > 1
+    JSlot j_cache[KAR_CACHE - 1u][KAR_SLOTS];
 #endif
     const u32 width = a.width, prev = a.prev, tid = a.tid, sg = a.sg, lane = a.lane, flags = a.flags;
     {
@@ -561,9 +567,9 @@ TESSERA_FN void kar_v8_body(
                     && kar_w4_ok(rp0) && kar_w4_ok(rp1);
                 gp_lo[s] = kar_mul4(rn0, rp0);
                 gp_hi[s] = kar_mul4(rn1, rp1);
-                Slot pk = Slot::load(a.last, a.l_base + c);
+                LSlot pk = LSlot::load(a.last, a.l_base + c);
 #if KAR_CACHE > 0
-                cache[0][s] = pk;
+                last_cache[s] = pk;
 #endif
                 float4 lo, hi;
                 pk.unpack(lo, hi);
@@ -584,15 +590,15 @@ TESSERA_FN void kar_v8_body(
 #pragma unroll
         for (u32 d = 0u; d < KAR_CACHE - 1u; d++) {
             if (d < prev) {
-                kar_v8_score_depth<Slot>(
+                kar_v8_score_depth<JSlot>(
                     a.joined, a.j_row + u64(d) * u64(width), d, width, tid, sg, lane, gp_lo, gp_hi,
-                    red_dot, red_sq, cache[d + 1u]);
+                    red_dot, red_sq, j_cache[d]);
             }
         }
 #endif
         constexpr u32 CACHED_J = (KAR_CACHE > 1u) ? (KAR_CACHE - 1u) : 0u;
         for (u32 d = CACHED_J; d < prev; d++) {
-            kar_v8_score_depth<Slot>(
+            kar_v8_score_depth<JSlot>(
                 a.joined, a.j_row + u64(d) * u64(width), d, width, tid, sg, lane, gp_lo, gp_hi,
                 red_dot, red_sq, nullptr);
         }
@@ -610,9 +616,9 @@ TESSERA_FN void kar_v8_body(
         if (c < width) {
             float4 lo, hi;
 #if KAR_CACHE > 0
-            cache[0][s].unpack(lo, hi);
+            last_cache[s].unpack(lo, hi);
 #else
-            Slot::load(a.last, a.l_base + c).unpack(lo, hi);
+            LSlot::load(a.last, a.l_base + c).unpack(lo, hi);
 #endif
             ov_lo[s] = kar_scale4(lo, wp);
             ov_hi[s] = kar_scale4(hi, wp);
@@ -630,7 +636,7 @@ TESSERA_FN void kar_v8_body(
                 u32 c = (tid + s * KAR_V8_TH) * 8u;
                 if (c < width) {
                     float4 lo, hi;
-                    cache[d + 1u][s].unpack(lo, hi);
+                    j_cache[d][s].unpack(lo, hi);
                     ov_lo[s] = kar_fma4(lo, wd, ov_lo[s]);
                     ov_hi[s] = kar_fma4(hi, wd, ov_hi[s]);
                 }
@@ -647,7 +653,7 @@ TESSERA_FN void kar_v8_body(
             u32 c = (tid + s * KAR_V8_TH) * 8u;
             if (c < width) {
                 float4 lo, hi;
-                Slot::load(a.joined, j_off + c).unpack(lo, hi);
+                JSlot::load(a.joined, j_off + c).unpack(lo, hi);
                 ov_lo[s] = kar_fma4(lo, wd, ov_lo[s]);
                 ov_hi[s] = kar_fma4(hi, wd, ov_hi[s]);
             }
@@ -712,14 +718,19 @@ TESSERA_FN void kar_v8_body(
         prim::block_sync();
 
 KAR_ENTRY(kar_mix_v8, KAR_V8_BOUNDS, KAR_V8_WARPS)
-#if KAR_V8_BF16
-    using KarSlot = KarSlotBf16;
+#if KAR_V8_J_BF16
+    using KarJSlot = KarSlotBf16;
 #else
-    using KarSlot = KarSlotF32;
+    using KarJSlot = KarSlotF32;
+#endif
+#if KAR_V8_L_BF16
+    using KarLSlot = KarSlotBf16;
+#else
+    using KarLSlot = KarSlotF32;
 #endif
     KarArgs args{joined, last, res_norm, res_proj, out_norm, out, j_row, l_base, prev, width,
                  tid, sg, lane, inv_w, res_eps, out_eps, flags};
-    kar_v8_body<KarSlot>(args, red_dot, red_sq, rms_red, s_wt, s_bad_mask, s_w_bad);
+    kar_v8_body<KarJSlot, KarLSlot>(args, red_dot, red_sq, rms_red, s_wt, s_bad_mask, s_w_bad);
 }
 
 KAR_ENTRY(kar_mix, KAR_BOUNDS, KAR_WARPS)
