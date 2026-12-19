@@ -72,17 +72,17 @@ impl Boost {
                 .split_once('=')
                 .ok_or_else(|| format!("{part:?}: want key=value"))?;
             let (key, value) = (key.trim(), value.trim());
-            let num = |hi: f32| match value.parse::<f32>() {
-                Ok(v) if v.is_finite() && (0.0..=hi).contains(&v) => Ok(v),
-                _ => Err(format!("{key}={value:?}: want a number from 0 to {hi}")),
+            let num = || match value.parse::<f32>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+                _ => Err(format!("{key}={value:?}: want a finite number from 0")),
             };
             let slot = match key {
                 "start" => {
                     let limit = Limit::parse(value).map_err(|e| format!("start={e}"))?;
                     start.replace(limit).is_some()
                 }
-                "per1k" => per1k.replace(num(f32::MAX)?).is_some(),
-                "max" => max.replace(num(100.0)?).is_some(),
+                "per1k" => per1k.replace(num()?).is_some(),
+                "max" => max.replace(num()?).is_some(),
                 _ => return Err(format!("{key:?}: want start, per1k or max")),
             };
             if slot {
@@ -170,7 +170,9 @@ impl Curve {
     /// `mult:base:min:cap`. None when `mult` or `cap` is 0.
     fn parse(s: &str) -> Result<Option<Self>, String> {
         let want = || {
-            format!("{s:?}: want mult:base:min:cap, mult 0-100, base 1-10, min 1-4096, cap 0-100")
+            format!(
+                "{s:?}: want mult:base:min:cap, finite mult and cap from 0, base from 1, min from 1"
+            )
         };
         let mut parts = s.split(':').map(str::trim);
         let (Some(mult), Some(base), Some(min), Some(cap), None) = (
@@ -182,19 +184,19 @@ impl Curve {
         ) else {
             return Err(want());
         };
-        let num = |v: &str, lo: f32, hi: f32| match v.parse::<f32>() {
-            Ok(v) if (lo..=hi).contains(&v) => Ok(v),
+        let num = |v: &str, lo: f32| match v.parse::<f32>() {
+            Ok(v) if v.is_finite() && v >= lo => Ok(v),
             _ => Err(want()),
         };
         let min = match min.parse::<u32>() {
-            Ok(n) if (1..=4096).contains(&n) => n,
+            Ok(n) if n >= 1 => n,
             _ => return Err(want()),
         };
         let curve = Curve {
-            mult: num(mult, 0.0, 100.0)?,
-            base: num(base, 1.0, 10.0)?,
+            mult: num(mult, 0.0)?,
+            base: num(base, 1.0)?,
             min,
-            cap: num(cap, 0.0, 100.0)?,
+            cap: num(cap, 0.0)?,
         };
         Ok((curve.mult > 0.0 && curve.cap > 0.0).then_some(curve))
     }

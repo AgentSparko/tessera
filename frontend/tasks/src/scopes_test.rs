@@ -15,7 +15,7 @@ fn boost_specs() {
         "start",
         "start=0|0.5x",
         "start=1.5x",
-        "max=101",
+        "max=inf",
         "max=1,max=2",
         "x=1",
     ] {
@@ -53,7 +53,7 @@ fn sequence_specs() {
         "answer=1:1:1",
         "answer=1:0.5:1:1",
         "answer=1:1:0:1",
-        "answer=1:1:1:101",
+        "answer=1:1:1:inf",
         "answer=1:1:1:1,answer=1:1:1:1",
         "tool=1:1:1:1",
     ] {

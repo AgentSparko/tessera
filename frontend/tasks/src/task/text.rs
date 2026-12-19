@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[task(kind = "embed", example = "embed the text 'tea and toast'")]
 pub struct Embed {
     /// The text. Each line gets its own vector.
-    #[arg(positional, min = 1, max = 500, example = "tea and toast")]
+    #[arg(positional, min = 1, example = "tea and toast")]
     pub text: String,
     /// Optional Matryoshka output dimension count.
     #[arg(value = "<d>", min = 1)]
@@ -65,7 +65,7 @@ impl Run<&Model> for Embed {
 #[task(kind = "tag", example = "tag the words in 'dogs bark'")]
 pub struct Tag {
     /// The text. Tags name the line they come from.
-    #[arg(positional, min = 1, max = 500, example = "dogs bark")]
+    #[arg(positional, min = 1, example = "dogs bark")]
     pub text: String,
 }
 

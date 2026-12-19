@@ -60,11 +60,11 @@ fn flags_and_words() {
 fn tool_calls() {
     let schema = Image::schema();
     assert_eq!(schema["required"], json!(["prompt"]));
-    assert_eq!(schema["properties"]["n"]["maximum"], json!(8));
+    assert_eq!(schema["properties"]["n"]["minimum"], json!(1));
     assert_eq!(Image::function()["function"]["name"], json!("image"));
     let words = Image::tool_args(&Image::example()).ok();
     assert_eq!(words, Some(args(&["--n", "2", "a red bicycle"])));
-    assert!(Image::from_json(&json!({"prompt": "a", "n": 9})).is_err());
+    assert!(Image::from_json(&json!({"prompt": "a", "n": 0})).is_err());
     assert!(Image::from_json(&json!({"prompt": "a", "seed": 1})).is_err());
 }
 

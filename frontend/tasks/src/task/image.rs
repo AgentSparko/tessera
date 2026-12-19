@@ -10,10 +10,10 @@ use std::path::PathBuf;
 #[task(kind = "image", example = "draw two pictures of a red bicycle")]
 pub struct Image {
     /// The subject of the pictures.
-    #[arg(positional, min = 1, max = 500, example = "a red bicycle")]
+    #[arg(positional, min = 1, example = "a red bicycle")]
     pub prompt: String,
     /// How many pictures to make.
-    #[arg(value = "<k>", min = 1, max = 8, example = 2)]
+    #[arg(value = "<k>", min = 1, example = 2)]
     pub n: Option<usize>,
     /// The seed that repeats a set of pictures.
     #[arg(value = "<s>", cli_only)]

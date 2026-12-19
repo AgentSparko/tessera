@@ -165,7 +165,7 @@ fn thinking_keys() {
     let bad = [
         ("thinking_frequency_penalty", json!(-2.5)),
         ("think_end_boost", json!(true)),
-        ("think_end_boost", json!("start=1,per1k=1,max=101")),
+        ("think_end_boost", json!("start=1,per1k=1,max=inf")),
         ("sequence_penalty", json!(true)),
         ("sequence_penalty", json!("guard=1:1.5:8:10")),
     ];
