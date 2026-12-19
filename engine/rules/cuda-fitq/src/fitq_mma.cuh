@@ -79,10 +79,12 @@ __device__ __forceinline__ void fitq_mma_block(
     uint32_t k32_n = k >> 5u;
     for (uint32_t k32 = 0u; k32 < k32_n; k32++) {
         uint32_t next_buf = buf ^ 1u;
-        if (k32 + 1u < k32_n && warp < NT) {
+        bool has_next = (k32 + 1u < k32_n) && (warp < NT);
+        u32 nb0 = 0u, nb1 = 0u;
+        if (has_next) {
             const uint32_t* ap = a_row + ((k32 + 1u) << 3u);
-            smem.b[next_buf][warp][0][lane] = __ldg(ap + lane4);
-            smem.b[next_buf][warp][1][lane] = __ldg(ap + 4u + lane4);
+            nb0 = __ldg(ap + lane4);
+            nb1 = __ldg(ap + 4u + lane4);
         }
 
         u32 a[4];
@@ -111,6 +113,10 @@ __device__ __forceinline__ void fitq_mma_block(
         for (u32 ti = 0u; ti < NT; ti++) {
             uint2 bv = make_uint2(smem.b[buf][ti][0][lane], smem.b[buf][ti][1][lane]);
             trellis::mma_i8_m16n8k32<true>(d[ti], a, bv);
+        }
+        if (has_next) {
+            smem.b[next_buf][warp][0][lane] = nb0;
+            smem.b[next_buf][warp][1][lane] = nb1;
         }
         __syncthreads();
         buf = next_buf;

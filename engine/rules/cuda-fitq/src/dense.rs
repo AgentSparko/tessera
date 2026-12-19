@@ -33,7 +33,7 @@ tessera_lower::knob_table! {
     split_target = 96, knob 16..=256;
     max_splits = 24, knob 1..=64;
     max_split_gx = 32, knob 0..=64;
-    mma_min_m = 8, knob 1..=256;
+    mma_min_m = 2, knob 1..=256;
     mma_max_nt = 8, knob 1..=8;
 }
 

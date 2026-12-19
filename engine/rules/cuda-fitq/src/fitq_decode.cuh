@@ -847,10 +847,18 @@ __device__ __forceinline__ void fitq_rot_out_store(
             fitq_warp_had4(v0, v1, v2, v3, rot_out, lane);
             uint32_t dst_row = slot_list ? slot_list[m_base + b] : (m_base + b);
             uint32_t base = dst_row * n + r0;
-            fitq_store_y(y, base + 0u, v0 * s0, y_bf16);
-            fitq_store_y(y, base + 1u, v1 * s1, y_bf16);
-            fitq_store_y(y, base + 2u, v2 * s2, y_bf16);
-            fitq_store_y(y, base + 3u, v3 * s3, y_bf16);
+            float o0 = v0 * s0;
+            float o1 = v1 * s1;
+            float o2 = v2 * s2;
+            float o3 = v3 * s3;
+            if (y_bf16) {
+                uint32_t p0 = u32(prim::to_bf16(o0)) | (u32(prim::to_bf16(o1)) << 16u);
+                uint32_t p1 = u32(prim::to_bf16(o2)) | (u32(prim::to_bf16(o3)) << 16u);
+                *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(y) + base) = make_uint2(p0, p1);
+            } else {
+                *reinterpret_cast<float4*>(reinterpret_cast<float*>(y) + base) =
+                    make_float4(o0, o1, o2, o3);
+            }
         }
         __syncthreads();
         return;
