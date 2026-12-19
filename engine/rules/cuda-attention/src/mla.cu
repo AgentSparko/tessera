@@ -803,7 +803,10 @@ static __device__ __forceinline__ void gqa_stage_vec(const void* ptr, u64 rb, u3
         for (u32 q4 = l8; q4 < 32u; q4 += 8u) {
             u32 h0 = 0u, h1 = 0u;
             if (valid) {
-                float4 r = *reinterpret_cast<const float4*>(static_cast<const float*>(ptr) + rb + u64(q4) * 4ull);
+                u64 off = rb + u64(q4) * 4ull;
+                float4 r;
+                if constexpr (KV_FMT == 3u) r = prim::load_nvfp4x4(static_cast<const u8*>(ptr), off);
+                else r = *reinterpret_cast<const float4*>(static_cast<const float*>(ptr) + off);
                 h0 = attn_pack2<true>(r.x, r.y); h1 = attn_pack2<true>(r.z, r.w);
             }
             *reinterpret_cast<uint2*>(dst + q4 * 2u) = make_uint2(h0, h1);
@@ -950,6 +953,7 @@ static __device__ __forceinline__ void gqa_attend_body(
 GQA_DEF(tessera_gqa_attend_fp8, u8, 0u)
 GQA_DEF(tessera_gqa_attend_bf16, u16, 1u)
 GQA_DEF(tessera_gqa_attend_f32, float, 2u)
+GQA_DEF(tessera_gqa_attend_nvfp4, u8, 3u)
 // Warp-level reduction of split-K GQA partials for head_dim 128.
 #ifndef GQA_REDUCE_THREADS
 #define GQA_REDUCE_THREADS 128

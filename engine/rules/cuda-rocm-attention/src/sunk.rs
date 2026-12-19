@@ -71,6 +71,9 @@ fn sunk_entry(
         (64, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_64_bf16", x_bf16, y_bf16),
         (128, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_bf16", x_bf16, y_bf16),
         (256, "bf16", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_bf16", x_bf16, y_bf16),
+        (128, "nvfp4_g16", _, _) => {
+            xy_entry!(suffix "cuda_flash_sunk_v2_128_nvfp4", x_bf16, y_bf16)
+        }
         (128, "fp8", _, _) => xy_entry!(suffix "cuda_flash_sunk_v2_128_fp8", x_bf16, y_bf16),
         (256, "fp8", true, _) => xy_entry!(suffix "cuda_flash_sunk_v2_256_fp8", x_bf16, y_bf16),
         (256, "fp8", false, false) => Some("cuda_flash_sunk_v2_256_fp8_bf16"),

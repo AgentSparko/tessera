@@ -318,6 +318,7 @@ impl AttendKind {
             (Self::Mla64NoPe, "int4_512", MLA_LATENT, _) => Some("tessera_mla_attend_64_nope_int4"),
             (Self::Gqa, "fp8", _, _) => Some("tessera_gqa_attend_fp8"),
             (Self::Gqa, "bf16", _, _) => Some("tessera_gqa_attend_bf16"),
+            (Self::Gqa, "nvfp4_g16", _, _) => Some("tessera_gqa_attend_nvfp4"),
             (Self::Gqa, "f32", _, _) => Some("tessera_gqa_attend_f32"),
             _ => None,
         }

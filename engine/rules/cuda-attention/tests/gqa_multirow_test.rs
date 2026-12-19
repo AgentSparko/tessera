@@ -8,7 +8,9 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load as Stored};
+use tessera_lower::form::{
+    BF16_FORM, F32_FORM, FP8_FORM, Load as Stored, NVFP4_FORM, NVFP4_G16_FORM,
+};
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
 use tessera_run::{Run, open};
@@ -291,6 +293,40 @@ fn gqa_isolation_disjoint_back() {
             let want = run_kept(&g_back, &[], &mut store, 0, &q_inputs).unwrap();
             let label = format!("disjoint Back kv={} splits={splits}", kv_form.name());
             check_run(runner.as_mut(), &q_inputs, &want, &label);
+        }
+    }
+}
+
+#[test]
+fn gqa_nvfp4() {
+    let Some(live) = cuda_live() else {
+        return;
+    };
+    let g = gqa_graph(1, 256, 16, 32, 2, Mask::Causal);
+    let mut rng = Noise(127);
+    for (rows, splits, io) in [(1, 1, F32_FORM), (1, 4, BF16_FORM), (16, 4, BF16_FORM)] {
+        let bf = io.name() == "bf16";
+        let live_g = tessera_rule_cases::testing::cuda::opt_bf16_x(g.clone(), bf);
+        let pins = Pins::default().outputs(io).kept(NVFP4_FORM);
+        let sizes = [(Context, 256), (Rows, rows as u64)];
+        let mut runner = opened(
+            &live,
+            &live_g,
+            &sizes,
+            pins,
+            (splits, "tessera_gqa_attend_nvfp4"),
+        );
+        let mut store = Store::default();
+        for step in 0..9 {
+            let pos: Vec<u32> = (0..rows).map(|r| (step * rows + r) as u32).collect();
+            let ids = [vec![0; rows], pos.clone(), pos];
+            let mut inputs = feeds([rows, 32, 2], (io, NVFP4_G16_FORM), ids, &mut rng);
+            let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+            if bf {
+                let q = BF16_FORM.pack(inputs[0].floats().unwrap());
+                inputs[0] = Tensor::from_bytes(vec![rows, 32, 128], DType::Bf16, &q);
+            }
+            check_run(runner.as_mut(), &inputs, &want, "NVFP4");
         }
     }
 }

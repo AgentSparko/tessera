@@ -549,10 +549,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     } else {
         kind.kv_entry(kv, out_width, fp8_q)
     };
-    require!(
-        entry.is_some(),
-        "kv form {kv} (supports fp8, bf16, f32, int4)"
-    );
+    require!(entry.is_some(), "unsupported kv form {kv} for {kind:?}");
     let want = kind.width();
     let v_width = tree.node(v).shape.last() == Some(&want);
     require!(
