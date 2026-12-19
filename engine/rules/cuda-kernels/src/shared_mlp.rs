@@ -75,6 +75,7 @@ fn smlp_source(tune: base::Tune, entry: &'static str, evict: bool, early: bool) 
 pub(crate) enum WeightKind {
     Bf16,
     Mxfp8,
+    Mxfp8p,
     Int4,
 }
 
@@ -83,6 +84,7 @@ impl WeightKind {
         match form.name() {
             "bf16" => Some(Self::Bf16),
             "mxfp8" | "mxint8" => Some(Self::Mxfp8),
+            "mxfp8p" => Some(Self::Mxfp8p),
             "int4_g32" => Some(Self::Int4),
             _ => None,
         }
@@ -91,7 +93,7 @@ impl WeightKind {
     fn row_bytes(self, k: usize) -> Option<usize> {
         match self {
             Self::Bf16 => k.checked_mul(2),
-            Self::Mxfp8 => (k / 32).checked_mul(33),
+            Self::Mxfp8 | Self::Mxfp8p => (k / 32).checked_mul(33),
             Self::Int4 => (k / 32).checked_mul(18),
         }
     }
@@ -107,7 +109,7 @@ impl WeightKind {
                 fresh: 1.0,
                 ..Ops::default()
             },
-            Self::Mxfp8 => Ops {
+            Self::Mxfp8 | Self::Mxfp8p => Ops {
                 float: 12.0 * m,
                 int: 8.0 * m,
                 e4m3: 8.0 * m,
@@ -133,6 +135,7 @@ macro_rules! smlp_entry {
         match $kind {
             WeightKind::Bf16 => concat!("smlp_", $op, "_bf16"),
             WeightKind::Mxfp8 => concat!("smlp_", $op, "_mxfp8"),
+            WeightKind::Mxfp8p => concat!("smlp_", $op, "_mxfp8p"),
             WeightKind::Int4 => concat!("smlp_", $op, "_int4"),
         }
     };
@@ -157,6 +160,7 @@ fn situ_entry(kind: WeightKind, m: usize, k: usize, x_bf16: bool) -> &'static st
         (WeightKind::Int4, _, _, 1) => "smlp_situ_int4_m1",
         (WeightKind::Int4, _, _, 2..=4) => "smlp_situ_int4_m4",
         (WeightKind::Int4, _, _, _) => "smlp_situ_int4_m8",
+        (WeightKind::Mxfp8p, _, _, _) => unreachable!("mxfp8p declined in situ bounds"),
     }
 }
 
@@ -639,7 +643,7 @@ pub(crate) fn check_single_row_bounds(kind: WeightKind, n: usize, k: usize) -> O
 }
 
 pub(crate) fn check_situ_bounds(kind: WeightKind, m: usize, n: usize, k: usize) -> Option<()> {
-    if m == 0 || m > MAX_SITU_M || n > MAX_WIDE_ROWS {
+    if kind == WeightKind::Mxfp8p || m == 0 || m > MAX_SITU_M || n > MAX_WIDE_ROWS {
         return None;
     }
     check_single_row_bounds(kind, n, k)?;

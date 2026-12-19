@@ -125,12 +125,19 @@ fn gab_emits_at(k: &GdnAb, output: usize, form: &dyn Stored) -> bool {
     }
 }
 
+fn is_mx8_or_planar(form: &dyn Stored) -> bool {
+    mx8_weight(form) || form.name() == "mxfp8p"
+}
+
 fn gab_source(k: &GdnAb) -> Source {
-    let entry = match (mx8_weight(k.w_form), k.x_bf16) {
-        (true, true) => "gdn_ab_mxfp8_bf16",
-        (true, false) => "gdn_ab_mxfp8_f32",
-        (false, true) => "cuda_gdn_ab_bf16",
-        (false, false) => "cuda_gdn_ab_f32",
+    let planar = k.w_form.name() == "mxfp8p";
+    let entry = match (is_mx8_or_planar(k.w_form), planar, k.x_bf16) {
+        (true, true, true) => "gdn_ab_mxfp8p_bf16",
+        (true, true, false) => "gdn_ab_mxfp8p_f32",
+        (true, false, true) => "gdn_ab_mxfp8_bf16",
+        (true, false, false) => "gdn_ab_mxfp8_f32",
+        (false, _, true) => "cuda_gdn_ab_bf16",
+        (false, _, false) => "cuda_gdn_ab_f32",
     };
     let blk = (!k.rocm).then_some(("GAB_BLK", k.min_blocks));
     let rows = (k.rows > 1 && !k.tiled()).then_some(("GAB_ROWS", k.rows));
@@ -147,6 +154,7 @@ fn gab_source(k: &GdnAb) -> Source {
         .chain(rate)
         .chain(k.tiled().then_some(("GAB_TILED", 1)))
         .chain(waves)
+        .chain(planar.then_some(("GAB_PLANAR", 1)))
         .chain(mx8_code(k.w_form));
     if k.rocm {
         let entry = if k.tiled() {
@@ -373,11 +381,14 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         return None;
     }
     let w_form = tree.node(wb).form;
-    (mx8_weight(w_form) || w_form.name() == BF16_FORM.name()).then_some(())?;
+    (mx8_weight(w_form)
+        || (!rocm && w_form.name() == "mxfp8p")
+        || w_form.name() == BF16_FORM.name())
+    .then_some(())?;
     let [n, k] = tree.node(wb).shape[..] else {
         return None;
     };
-    let k_align = if mx8_weight(w_form) { 32 } else { 8 };
+    let k_align = if is_mx8_or_planar(w_form) { 32 } else { 8 };
     let rows = tree.elements(x).checked_div(k)?;
     if n == 0
         || n > MAX_N
