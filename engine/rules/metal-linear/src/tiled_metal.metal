@@ -571,7 +571,8 @@ static inline void tl_cat_rms_inv(
 }
 
 // Normalizes one RMS-normed half before staging into bf16 MMA.
-static inline void tl_cat_rms_half(
+template <bool FULL>
+static inline void tl_cat_rms_steps(
     device const float *xs,
     device const bfloat *w,
     TlFrame f,
@@ -592,36 +593,22 @@ static inline void tl_cat_rms_half(
     uint ac0 = (tid & 7u) << 2u;
     float s0 = inv_rms[ar0];
     float s1 = inv_rms[ar0 + 16u];
-    if (f.full) {
-        device const float *xp0 = xs + ulong(f.row0 + ar0) * x_stride + x_off + ac0;
-        device const float *xp1 = xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ac0;
-        for (uint ko = 0u; ko < ks; ko += TL_BK) {
-            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint k0 = k_base + ko;
-            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = bfloat4(*(device const float4 *)(xp0 + ko) * s0);
-            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = bfloat4(*(device const float4 *)(xp1 + ko) * s1);
-            tl_stage_b_full<64u>(b_s, w, f.col0, k0, k, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
-        }
-    } else {
-        for (uint ko = 0u; ko < ks; ko += TL_BK) {
-            if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint k0 = k_base + ko;
-            bfloat4 a0 = bfloat4(0.0bf);
-            bfloat4 a1 = bfloat4(0.0bf);
-            if (ko + ac0 < ks && f.row0 + ar0 < m) {
-                a0 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0) * x_stride + x_off + ko + ac0) * s0);
-            }
-            if (ko + ac0 < ks && f.row0 + ar0 + 16u < m) {
-                a1 = bfloat4(*(device const float4 *)(xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ko + ac0) * s1);
-            }
-            *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = a0;
-            *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = a1;
-            tl_stage_b_edge<64u>(b_s, w, f.col0, k0, n, k, tid);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
-        }
+    device const float *xp0 = xs + ulong(f.row0 + ar0) * x_stride + x_off + ac0;
+    device const float *xp1 = xs + ulong(f.row0 + ar0 + 16u) * x_stride + x_off + ac0;
+    for (uint ko = 0u; ko < ks; ko += TL_BK) {
+        if (need_first_barrier || ko > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k0 = k_base + ko;
+        bool in_k = FULL || ko + ac0 < ks;
+        bfloat4 a0 = bfloat4(0.0bf);
+        bfloat4 a1 = bfloat4(0.0bf);
+        if (in_k && (FULL || f.row0 + ar0 < m)) a0 = bfloat4(*(device const float4 *)(xp0 + ko) * s0);
+        if (in_k && (FULL || f.row0 + ar0 + 16u < m)) a1 = bfloat4(*(device const float4 *)(xp1 + ko) * s1);
+        *(threadgroup bfloat4 *)(&a_s[ar0][ac0]) = a0;
+        *(threadgroup bfloat4 *)(&a_s[ar0 + 16u][ac0]) = a1;
+        if constexpr (FULL) tl_stage_b_full<64u>(b_s, w, f.col0, k0, k, tid);
+        else tl_stage_b_edge<64u>(b_s, w, f.col0, k0, n, k, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tl_mma_kblock<2u, 4u, 32u, 64u>(a_s, b_s, f.wm0, f.wn0, acc);
     }
 }
 
@@ -658,8 +645,13 @@ kernel void tiled_metal_cat_rms(
     simdgroup_float8x8 acc[2][4];
     tl_zero_acc<2u, 4u>(acc);
 
-    tl_cat_rms_half(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
-    tl_cat_rms_half(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    if (f.full) {
+        tl_cat_rms_steps<true>(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
+        tl_cat_rms_steps<true>(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    } else {
+        tl_cat_rms_steps<false>(xa, w, f, m, n, k, 0u, ka, a_off, a_stride, tid, false, &inv_rms[0], a_s, b_s, acc);
+        tl_cat_rms_steps<false>(xb, w, f, m, n, k, ka, kb, b_off, b_stride, tid, true, &inv_rms[32u], a_s, b_s, acc);
+    }
     tl_epilogue<BM, BN>(acc, b_s, nullptr, out, f, m, n, post, 1.0f, 1.0f);
 }
 

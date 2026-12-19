@@ -258,6 +258,28 @@ static inline void mm_body_h16(
     else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS, Y_FMT>(out, other, (threadgroup float *)raw_u, m, n, row0, col0, sg, wn, tid, epi, acc);
 }
 
+// Sums bf16 weights in K steps of 16.
+template <uint TM, uint TN, uint BM, uint BN, uint STRIDE, uint RSTEP4, bool FULL>
+static inline void mm_bf16_k16(
+    threadgroup float (*sa)[STRIDE], threadgroup float (*sb)[STRIDE],
+    device const float *x, device const uchar *w, uint m, uint n, uint k,
+    uint row0, uint col0, uint r0, uint c4, uint wm, uint wn,
+    thread simdgroup_float8x8 (&acc)[TM][TN]) {
+    for (uint k0 = 0u; k0 < k; k0 += 16u) {
+        #pragma unroll
+        for (uint r = r0; r < BM; r += RSTEP4)
+            *(threadgroup float4 *)(&sa[r][c4]) = (FULL || row0 + r < m) ? *(device const float4 *)(x + ulong(row0 + r) * k + k0 + c4) : float4(0.0f);
+        #pragma unroll
+        for (uint r = r0; r < BN; r += RSTEP4) {
+            ushort4 q = (FULL || col0 + r < n) ? ushort4(*(device const packed_ushort4 *)((device const ushort *)w + ulong(col0 + r) * k + k0 + c4)) : ushort4(0u);
+            *(threadgroup float4 *)(&sb[r][c4]) = as_type<float4>(uint4(q) << 16u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm_mma_step<float, simdgroup_float8x8, TM, TN, 16u, STRIDE>(sa, sb, wm, wn, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Direct simdgroup_float8x8 tiled GEMM (max 8 accs/warp to avoid spills).
 template <uint KIND, uint BM, uint BN, uint BK, uint STRIDE, uint WM_WARPS, uint WN_WARPS, bool K_ALIGNED>
 static inline void mm_body(
@@ -299,34 +321,10 @@ static inline void mm_body(
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                 }
             } else {
-                for (uint k0 = 0u; k0 < k; k0 += 16u) {
-                    #pragma unroll
-                    for (uint r = r0; r < BM; r += RSTEP4)
-                        *(threadgroup float4 *)(&sa[r][c4]) = *(device const float4 *)(x + ulong(row0 + r) * k + k0 + c4);
-                    #pragma unroll
-                    for (uint r = r0; r < BN; r += RSTEP4) {
-                        ushort4 q = ushort4(*(device const packed_ushort4 *)((device const ushort *)w + ulong(col0 + r) * k + k0 + c4));
-                        *(threadgroup float4 *)(&sb[r][c4]) = as_type<float4>(uint4(q) << 16u);
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                    mm_mma_step<float, simdgroup_float8x8, TM, TN, BK, STRIDE>(sa, sb, wm, wn, acc);
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
+                mm_bf16_k16<TM, TN, BM, BN, STRIDE, RSTEP4, true>(sa, sb, x, w, m, n, k, row0, col0, r0, c4, wm, wn, acc);
             }
         } else {
-            for (uint k0 = 0u; k0 < k; k0 += 16u) {
-                #pragma unroll
-                for (uint r = r0; r < BM; r += RSTEP4)
-                    *(threadgroup float4 *)(&sa[r][c4]) = (row0 + r < m) ? *(device const float4 *)(x + ulong(row0 + r) * k + k0 + c4) : float4(0.0f);
-                #pragma unroll
-                for (uint r = r0; r < BN; r += RSTEP4) {
-                    ushort4 q = (col0 + r < n) ? ushort4(*(device const packed_ushort4 *)((device const ushort *)w + ulong(col0 + r) * k + k0 + c4)) : ushort4(0u);
-                    *(threadgroup float4 *)(&sb[r][c4]) = as_type<float4>(uint4(q) << 16u);
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                mm_mma_step<float, simdgroup_float8x8, TM, TN, BK, STRIDE>(sa, sb, wm, wn, acc);
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+            mm_bf16_k16<TM, TN, BM, BN, STRIDE, RSTEP4, false>(sa, sb, x, w, m, n, k, row0, col0, r0, c4, wm, wn, acc);
         }
         if (epi == 0u && full) mm_store_full(out, n, row0, col0, wm, wn, acc);
         else mm_store_tg<TM, TN, BN, WM_WARPS, WN_WARPS>((device uchar *)out, (device const uchar *)other, raw, m, n, row0, col0, sg, wn, tid, epi, acc);
