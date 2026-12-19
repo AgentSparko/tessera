@@ -26,9 +26,11 @@ tessera_lower::knob_table! {
     kernel "cuda_bf16_multi" as MultiTune;
     warps = 8, knob 1..=16;
     narrow_warps = 4, knob 1..=16;
+    narrow_warps = 8, chip "sm_120";
     narrow_warps = 8, chip "sm_121";
     narrow_max_n = 512, knob 0..=(u32::MAX as u64);
     narrow_max_n = 1024, chip "sm_70";
+    narrow_max_n = 8192, chip "sm_120";
     narrow_max_n = u32::MAX as usize, chip "sm_121";
     swiglu_narrow_max_n = 0, knob 0..=(u32::MAX as u64);
     swiglu_narrow_max_n = 1024, chip "sm_70";

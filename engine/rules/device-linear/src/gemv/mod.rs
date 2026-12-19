@@ -20,6 +20,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, chip "sm_120";
     evict, knob 0..=1, unset;
+    narrow_max_n = 4096, chip "sm_120";
     narrow_max_n = u32::MAX as usize, chip "sm_121";
 }
 

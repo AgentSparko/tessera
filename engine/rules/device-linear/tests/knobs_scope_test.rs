@@ -79,15 +79,16 @@ fn gemv_scope() {
         let p = lower(&g, 0, &[(Rows, r)], &dev(a, bw, "bf16", "fast_gemv", sp)).unwrap();
         p.steps[0].kernel.source().entry().to_owned()
     };
-    let (base, nar) = ("tessera_gemv_bf16", "tessera_gemv_bf16_narrow");
-    for (bw, max_n, b, t) in [(273e9, 256, base, nar), (1792e9, 1, nar, base)] {
-        let sp = &format!("fast_gemv_bf16:narrow_max_n={max_n},rows=1..1,chip=sm_120");
-        let got = (ent(1, "sm_120", bw, ""), ent(1, "sm_120", bw, sp));
-        assert_eq!(got, (b.into(), t.into()));
-        let off = (ent(1, "sm_90", bw, sp), ent(8, "sm_120", bw, sp));
-        assert_eq!(off, (b.into(), b.into()));
+    let (b0, n0) = ("tessera_gemv_bf16", "tessera_gemv_bf16_narrow");
+    for (c, o, bw, n, b, t) in [
+        ("sm_90", "sm_80", 273e9, 256, b0, n0),
+        ("sm_120", "sm_90", 1792e9, 1, n0, b0),
+    ] {
+        let sp = &format!("fast_gemv_bf16:narrow_max_n={n},rows=1..1,chip={c}");
+        assert_eq!((ent(1, c, bw, ""), ent(1, c, bw, sp)), (b.into(), t.into()));
+        assert_eq!((ent(1, o, bw, sp), ent(8, c, bw, sp)), (b.into(), b.into()));
     }
-    assert_eq!(ent(1, "sm_121", 273e9, ""), nar);
+    assert!(ent(1, "sm_120", 273e9, "") == n0 && ent(1, "sm_121", 273e9, "") == n0);
 }
 #[test]
 fn mm_multi_mx8_scope() {
