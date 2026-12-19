@@ -42,6 +42,11 @@ tessera_lower::knob_table! {
     rn = 4, knob 1..=8;
     mv_wave_ctas = 128, knob 0..=4096;
     mv_wave_ctas = 640, chip "sm_120";
+    mv_splits = 0, knob 0..=16;
+    mv_sk_wave_ctas = 0, knob 0..=4096;
+    mv_sk_wave_ctas = 1536, rows 1..=1, chip "sm_120";
+    mv_sk_wave_ctas = 1024, rows 2..=8, chip "sm_120";
+    mv_max_splits = 8, knob 1..=16;
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
@@ -102,11 +107,15 @@ fn entry_for(m: usize, mode: Mode, ks: usize) -> &'static str {
             (_, false) => "tessera_i8g_sm64",
             (_, true) => "tessera_i8g_sm64_sk",
         },
-        Mode::Mv => match m {
-            1 => "tessera_i8g_mv_r1",
-            2 => "tessera_i8g_mv_r2",
-            3..=4 => "tessera_i8g_mv_r4",
-            _ => "tessera_i8g_mv_r8",
+        Mode::Mv => match (m, ks > 1) {
+            (1, false) => "tessera_i8g_mv_r1",
+            (1, true) => "tessera_i8g_mv_r1_sk",
+            (2, false) => "tessera_i8g_mv_r2",
+            (2, true) => "tessera_i8g_mv_r2_sk",
+            (3..=4, false) => "tessera_i8g_mv_r4",
+            (3..=4, true) => "tessera_i8g_mv_r4_sk",
+            (_, false) => "tessera_i8g_mv_r8",
+            (_, true) => "tessera_i8g_mv_r8_sk",
         },
     }
 }
@@ -240,7 +249,7 @@ fn kernel_shape(k: &Int8G) -> Shape {
             threads: k.warps * 64,
         },
         Mode::Mv => Shape::Grid {
-            across: k.n.div_ceil(k.warps * k.rn),
+            across: k.n.div_ceil(k.warps * k.rn) * k.ks,
             down: 1,
             threads: k.warps * 32,
         },
@@ -253,7 +262,7 @@ fn kernel_launches(k: &Int8G, step: &Step) -> Vec<Launch> {
         .into_iter()
         .chain(counts)
         .collect();
-    if k.mode == Mode::Small && k.ks > 1 {
+    if matches!(k.mode, Mode::Small | Mode::Mv) && k.ks > 1 {
         args.extend([Arg::count(k.ks), step.out_at(1), step.out_at(2)]);
     }
     vec![Launch {
@@ -299,7 +308,7 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
         }
         Mode::Mv => (
             vec![w_bytes, x_bytes],
-            k.k.div_ceil(8 * k.group) as f64,
+            k.k.div_ceil(8 * k.group) as f64 / k.ks as f64,
             Ops {
                 float: (k.m * k.rn * k.group / 4) as f64,
                 int: (k.rn * k.group / 2) as f64,
@@ -347,6 +356,24 @@ fn pick_small_splits(n: usize, k: usize, warps: usize, tune: Tune) -> usize {
     (wave / across).clamp(1, tune.small_max_splits().min(chunks))
 }
 
+/// Picks split-K count for decode GEMV to fill GPU waves.
+fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tune: Tune) -> usize {
+    let chunks = k / (8 * group);
+    if chunks <= 1 {
+        return 1;
+    }
+    let forced = tune.mv_splits();
+    if forced > 0 {
+        return forced.min(chunks);
+    }
+    let wave = tune.mv_sk_wave_ctas();
+    if wave == 0 {
+        return 1;
+    }
+    let nblk = n.div_ceil(warps * rn);
+    (wave / nblk).clamp(1, tune.mv_max_splits().min(chunks))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     for (name, group) in FORMS {
         let Some(site) = match_matmul(tree, at, name, group) else {
@@ -379,10 +406,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Small => tune.small_warps(),
             Mode::Tall | Mode::Mv => tune.warps(),
         };
-        let ks = match mode {
-            Mode::Small => pick_small_splits(site.n, site.k, warps, tune),
-            Mode::Tall | Mode::Mv => 1,
-        };
         let base_rn = if group == 128 {
             tune.g128_rn().unwrap_or(tune.rn())
         } else {
@@ -392,6 +415,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             (site.n / (warps * tune.mv_wave_ctas())).clamp(1, base_rn)
         } else {
             base_rn
+        };
+        let ks = match mode {
+            Mode::Small => pick_small_splits(site.n, site.k, warps, tune),
+            Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
+            Mode::Tall => 1,
         };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
@@ -413,6 +441,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let mut draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);
         if mode == Mode::Small && ks > 1 {
             let cnt = site.n.div_ceil(warps * 16) * site.m.div_ceil(small_mt(site.m));
+            draft = draft.scratch(ks * site.m * site.n).counters(cnt);
+        } else if mode == Mode::Mv && ks > 1 {
+            let cnt = site.n.div_ceil(warps * rn);
             draft = draft.scratch(ks * site.m * site.n).counters(cnt);
         }
         return Some(vec![draft]);
