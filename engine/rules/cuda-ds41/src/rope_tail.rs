@@ -334,7 +334,25 @@ fn match_rot_add(tree: &Tree, add_t: T, primary: T, other: T) -> Option<(T, T, f
     Some((c_v, s_v, s_sc))
 }
 
-fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+pub(crate) struct RopeTailMatch {
+    pub(crate) x_t: T,
+    pub(crate) base: T,
+    pub(crate) base_unshared: bool,
+    pub(crate) cos: T,
+    pub(crate) sin: T,
+    pub(crate) rows: Extent,
+    pub(crate) heads: usize,
+    pub(crate) nope: usize,
+    pub(crate) half: usize,
+    pub(crate) cos_off: usize,
+    pub(crate) inv: bool,
+    pub(crate) x_bf16: bool,
+    pub(crate) c_bf16: bool,
+    pub(crate) s_bf16: bool,
+    pub(crate) out_bf16: bool,
+}
+
+pub(crate) fn match_rope_tail(tree: &Tree, at: T) -> Option<RopeTailMatch> {
     let end = tree.node(at);
     let rank = end.shape.len();
     let (cat_t, has_heads) = match &end.term {
@@ -547,9 +565,12 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let s_bf16 = s_form.name() == "bf16";
     let out_bf16 = out_form.name() == "bf16";
 
-    let reads = vec![Read::Node(x_t), Read::Node(cos), Read::Node(sin)];
-    let out_elems = rows_ext.most() * heads * dim;
-    let core = RopeTailCore {
+    Some(RopeTailMatch {
+        x_t,
+        base,
+        base_unshared,
+        cos,
+        sin,
         rows: rows_ext,
         heads,
         nope,
@@ -559,8 +580,26 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         x_bf16,
         c_bf16,
         s_bf16,
+        out_bf16,
+    })
+}
+
+fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let m = match_rope_tail(tree, at)?;
+    let reads = vec![Read::Node(m.x_t), Read::Node(m.cos), Read::Node(m.sin)];
+    let out_elems = m.rows.most() * m.heads * (m.nope + m.half * 2);
+    let core = RopeTailCore {
+        rows: m.rows,
+        heads: m.heads,
+        nope: m.nope,
+        half: m.half,
+        cos_off: m.cos_off,
+        inv: m.inv,
+        x_bf16: m.x_bf16,
+        c_bf16: m.c_bf16,
+        s_bf16: m.s_bf16,
     };
-    let can_inplace = base_unshared && !tree.leaf(base) && x_bf16 == out_bf16;
+    let can_inplace = m.base_unshared && !tree.leaf(m.base) && m.x_bf16 == m.out_bf16;
     if can_inplace {
         Some(Ok(vec![Draft::new(
             Ds41RopeTailInPlace(core),
@@ -568,7 +607,10 @@ fn check_rope_tail(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             out_elems,
         )]))
     } else {
-        let k = Ds41RopeTailCopy { core, out_bf16 };
+        let k = Ds41RopeTailCopy {
+            core,
+            out_bf16: m.out_bf16,
+        };
         Some(Ok(vec![Draft::new(k, reads, out_elems)]))
     }
 }

@@ -38,6 +38,7 @@ tessera_lower::knob_table! {
     tc_min_rows = 4, knob 1..=256;
     mx8 = 1, knob 0..=1;
     hg64 = 0, knob 0..=1;
+    fuse_rope = 0, knob 0..=1;
 }
 
 fn da_source(entry: &'static str) -> Source {
@@ -71,7 +72,7 @@ fn da_entry(mode: u8) -> &'static str {
     source = da_source(da_entry(self.mode)),
     launches = da_launches,
     load = da_load,
-    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16))),
+    load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16, self.rope_flags))),
     unproven,
 )]
 struct Ds41DaStep {
@@ -102,6 +103,8 @@ struct Ds41DaStep {
     swa_fmt: u8,
     comp_fmt: u8,
     out_bf16: bool,
+    rope_flags: u8,
+    rope_cos_off: usize,
 }
 
 fn da_needs(k: &Ds41DaStep) -> Needs {
@@ -122,14 +125,18 @@ fn da_needs(k: &Ds41DaStep) -> Needs {
 }
 
 fn da_accepts(k: &Ds41DaStep, input: usize, form: &dyn Stored) -> bool {
+    let dep_i = 5 + 2 * usize::from(k.ragged);
+    let cos_i = dep_i + usize::from(k.has_dep);
     match input {
         0 => io_match(k.q_bf16, form),
         1 => fmt_code(form.name()) == Some(k.swa_fmt),
         2 => fmt_code(form.name()) == Some(k.comp_fmt),
         3 => form.name() == "u32",
         4 => form.name() == "f32",
-        5 | 6 => k.ragged && form.name() == "u32",
-        7 => k.has_dep && plain_io(form),
+        5 | 6 if k.ragged => form.name() == "u32",
+        i if k.has_dep && i == dep_i => plain_io(form),
+        i if k.rope_flags != 0 && i == cos_i => io_match((k.rope_flags & 4) != 0, form),
+        i if k.rope_flags != 0 && i == cos_i + 1 => io_match((k.rope_flags & 8) != 0, form),
         _ => false,
     }
 }
@@ -178,7 +185,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
         5 => rows * (k.heads / 64) * k.splits,
         _ => rows * k.heads,
     };
-    let args = vec![
+    let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
@@ -217,6 +224,20 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             usize::from(k.out_bf16)
         }),
     ];
+    if k.mode == 5 {
+        let cos_i = 5 + 2 * usize::from(k.ragged) + usize::from(k.has_dep);
+        let (cos_arg, sin_arg) = if k.rope_flags != 0 {
+            (step.read(cos_i), step.read(cos_i + 1))
+        } else {
+            (step.read(0), step.read(0))
+        };
+        args.extend([
+            cos_arg,
+            sin_arg,
+            Arg::count(k.rope_flags as usize),
+            Arg::count(k.rope_cos_off),
+        ]);
+    }
     vec![Launch {
         args,
         shape: Shape::grid((blocks.max(1), 1), THREADS),
@@ -306,7 +327,67 @@ fn m_load(k: &Ds41DaMerge, _: usize) -> Option<Load> {
     })
 }
 
+struct DaRopePlan {
+    q_read: Option<(T, bool)>,
+    cos: T,
+    sin: T,
+    rows: Extent,
+    heads: usize,
+    flags: u8,
+    cos_off: usize,
+    out_bf16: bool,
+}
+
 fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    build_da(tree, at, None)
+}
+
+fn check_da_rope(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
+    let om = crate::rope_tail::match_rope_tail(tree, at)?;
+    if !om.inv || om.nope != 448 || om.half != 32 || !om.base_unshared {
+        return None;
+    }
+    let da_node = tree.node(om.x_t);
+    if !matches!(da_node.term, Term::Op(Op::DualAttend(_))) {
+        return None;
+    }
+    let tune = Ds41DaTune::at(&tree.knobs, plan_target(tree, om.rows.most().max(1)));
+    if tune.fuse_rope() == 0 {
+        return None;
+    }
+    let q_t = da_node.args[0];
+    let is_out = |t: T| tree.outputs.iter().any(|&(o, _)| o == t);
+    let q_m = (!is_out(q_t) && tree.readers_of(q_t).len() == 1)
+        .then(|| crate::rope_tail::match_rope_tail(tree, q_t))
+        .flatten()
+        .filter(|qm| {
+            !qm.inv
+                && qm.nope == 448
+                && qm.half == 32
+                && qm.cos == om.cos
+                && qm.sin == om.sin
+                && qm.cos_off == om.cos_off
+                && qm.c_bf16 == om.c_bf16
+                && qm.s_bf16 == om.s_bf16
+                && qm.rows == om.rows
+                && qm.heads == om.heads
+        });
+    let flags =
+        2u8 | u8::from(q_m.is_some()) | (u8::from(om.c_bf16) << 2) | (u8::from(om.s_bf16) << 3);
+    let plan = DaRopePlan {
+        q_read: q_m.map(|qm| (qm.x_t, qm.x_bf16)),
+        cos: om.cos,
+        sin: om.sin,
+        rows: om.rows,
+        heads: om.heads,
+        flags,
+        cos_off: om.cos_off,
+        out_bf16: om.out_bf16,
+    };
+    build_da(tree, om.x_t, Some(plan))
+}
+
+fn build_da(tree: &Tree, at: T, rope: Option<DaRopePlan>) -> Option<Result<Vec<Draft>, String>> {
     let node = tree.node(at);
     let Term::Op(Op::DualAttend(cfg)) = &node.term else {
         return None;
@@ -318,14 +399,24 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         node.args[3],
         node.args[4],
     ];
-    if !plain_io(tree.node(q).form) {
-        return Some(Err("ds41 dual_attend q form unsupported".into()));
-    }
-    let q_bf16 = tree.node(q).form.name() == "bf16";
-    if !plain_io(node.form) {
-        return Some(Err("ds41 dual_attend out form unsupported".into()));
-    }
-    let out_bf16 = node.form.name() == "bf16";
+    let (q_read_t, q_bf16) = match rope.as_ref().and_then(|r| r.q_read) {
+        Some((qt, bf)) => (qt, bf),
+        None => {
+            if !plain_io(tree.node(q).form) {
+                return Some(Err("ds41 dual_attend q form unsupported".into()));
+            }
+            (q, tree.node(q).form.name() == "bf16")
+        }
+    };
+    let out_bf16 = match &rope {
+        Some(r) => r.out_bf16,
+        None => {
+            if !plain_io(node.form) {
+                return Some(Err("ds41 dual_attend out form unsupported".into()));
+            }
+            node.form.name() == "bf16"
+        }
+    };
     let id_stride = *tree.node(ids).shape.last()?;
     let topk = if cfg.topk > 0 {
         (cfg.topk as usize).min(id_stride)
@@ -483,8 +574,13 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             tune.split_min_keys(),
         )
     };
+    if let Some(r) = &rope
+        && (mode != 5 || splits != 1 || r.rows != total_rows || r.heads != heads)
+    {
+        return None;
+    }
     let mut reads = vec![
-        Read::Node(q),
+        Read::Node(q_read_t),
         Read::Node(swa),
         comp_read,
         Read::Node(ids),
@@ -497,6 +593,14 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = dep {
         reads.push(d);
     }
+    let (rope_flags, rope_cos_off) = match &rope {
+        Some(r) => {
+            reads.push(Read::Node(r.cos));
+            reads.push(Read::Node(r.sin));
+            (r.flags, r.cos_off)
+        }
+        None => (0, 0),
+    };
     let packed_ids = is_sparse_index(tree, ids);
     let step = Ds41DaStep {
         mode,
@@ -526,6 +630,8 @@ fn check_dual_attend(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         swa_fmt,
         comp_fmt,
         out_bf16,
+        rope_flags,
+        rope_cos_off,
     };
     let lists = total_rows.most() * heads;
     if splits == 1 {
@@ -563,3 +669,4 @@ fn is_sparse_index(tree: &Tree, mut t: T) -> bool {
 }
 
 cuda_rule!("fast_ds41_dual_attend", check = check_dual_attend);
+cuda_rule!("fast_ds41_dual_attend_rope", check = check_da_rope);

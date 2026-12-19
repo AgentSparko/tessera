@@ -12,7 +12,7 @@ use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, Rows, Seqs};
 use tessera_graph::{
     CacheComp, DType, Dim, DimExpr, DualAttend, Entry, EntryKind, Graph, Node, NodeId, Op, Output,
-    PoolKv, Port, Role, SparseIndex, TensorType, View, Weight as GWeight,
+    PoolKv, Port, Role, Row, SparseIndex, Stage, TensorType, View, Weight as GWeight,
 };
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, NVFP4_FORM, Pins, named};
@@ -47,22 +47,42 @@ fn push_op(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     id
 }
 
-struct PipeCfg {
-    seqs: u64,
-    cap: u64,
-    heads: u64,
-    dim: u64,
-    ih: u64,
-    id: u64,
-    window: u32,
-    ratio: u32,
-    topk: u32,
-    ctopk: u32,
+struct PipeCfg(u64, u64, u64, u64, u64, u64, u32, u32, u32, u32);
+
+#[rustfmt::skip]
+fn push_rope_heads(g: &mut Graph, x: NodeId, cos: NodeId, sin: NodeId, inv: bool) -> NodeId {
+    let cat = |t: &[DimExpr]| [Heads.into(), Rows.into()].into_iter().chain(t.iter().cloned()).collect::<Vec<_>>();
+    let sl = |axis, s: u64, l: u64| Op::View(View::Slice { axis, start: s.into(), len: l.into() });
+    let rsh = |sh: &[DimExpr]| Op::View(View::Reshape(sh.to_vec().into()));
+    let mut op = |o, a, s| push_op(g, o, a, TensorType::new(s, DType::F32));
+    let perm = Op::View(View::Permute(vec![1, 0, 2]));
+    let (h, p, r) = (cat(&[32u64.into(), 1u64.into()]), cat(&[32u64.into(), 2u64.into()]), cat(&[64u64.into()]));
+    let xw = op(perm.clone(), vec![x], cat(&[HeadDim.into()]));
+    let rsl = op(sl(2, 448, 64), vec![xw], r.clone());
+    let pairs = op(rsh(&p), vec![rsl], p.clone());
+    let (ev, od) = (op(sl(3, 0, 1), vec![pairs], h.clone()), op(sl(3, 1, 1), vec![pairs], h.clone()));
+    let cs = vec![Rows.into(), 32u64.into(), 1u64.into()];
+    let (cv, sv) = (op(rsh(&cs), vec![cos], cs.clone()), op(rsh(&cs), vec![sin], cs));
+    let sg = if inv { 1.0f32 } else { -1.0f32 };
+    let mut rot = |a, b, sc| {
+        let p0 = op(Op::Row(Row(vec![Stage::Mul])), vec![a, cv], h.clone());
+        let p1 = op(Op::Row(Row(vec![Stage::Mul, Stage::Scale(sc)])), vec![b, sv], h.clone());
+        op(Op::Row(Row(vec![Stage::Add])), vec![p0, p1], h.clone())
+    };
+    let (r0, r1) = (rot(ev, od, sg), rot(od, ev, -sg));
+    let rr = op(Op::View(View::Concat), vec![r0, r1], p);
+    let nsl = op(sl(2, 0, 448), vec![xw], cat(&[448u64.into()]));
+    let rf = op(rsh(&r), vec![rr], r);
+    let jn = op(Op::View(View::Concat), vec![nsl, rf], cat(&[HeadDim.into()]));
+    op(perm, vec![jn], vec![Rows.into(), Heads.into(), HeadDim.into()])
 }
 
 fn ds41_pipeline_graph(cfg: PipeCfg) -> Graph {
-    #[rustfmt::skip]
-    let PipeCfg { seqs, cap, heads, dim, ih, id, window, ratio, topk, ctopk } = cfg;
+    ds41_pipe_graph_opt(cfg, false)
+}
+
+fn ds41_pipe_graph_opt(cfg: PipeCfg, with_rope: bool) -> Graph {
+    let PipeCfg(seqs, cap, heads, dim, ih, id, window, ratio, topk, ctopk) = cfg;
     let c = DimExpr::Const;
     let f32t = |ds: Vec<DimExpr>| TensorType::new(ds, DType::F32);
     let u32t = |ds: Vec<DimExpr>| TensorType::new(ds, DType::U32);
@@ -94,6 +114,10 @@ fn ds41_pipeline_graph(cfg: PipeCfg) -> Graph {
     let sinks = pin(TensorType::new([Heads], DType::F32), Role::Tokens);
     let slots = pin(TensorType::new([Rows], DType::U32), Role::Slots);
     let pos = pin(TensorType::new([Rows], DType::U32), Role::FramePositions);
+    let cs = with_rope.then(|| {
+        let ty = f32t(vec![rw(), c(32)]);
+        (pin(ty.clone(), Role::Tokens), pin(ty, Role::Tokens))
+    });
     drop(pin);
 
     // Kept slots: SWA, pool state, comp KV, comp idx_k.
@@ -104,33 +128,30 @@ fn ds41_pipeline_graph(cfg: PipeCfg) -> Graph {
         f32t(vec![sq(), cx(), c(id / r)]),
     ];
     let (k0, k2, k3) = (g.kept[0].clone(), g.kept[2].clone(), g.kept[3].clone());
+    let mut op = |o, a, t| push_op(&mut g, o, a, t);
     let d4 = vec![rw(), c(1), c(dim)];
-    let kv_4d = push_op(
-        &mut g,
+    let kv_4d = op(
         Op::View(View::Reshape(d4.clone().into())),
         vec![kv],
         f32t(d4),
     );
-    let swa = push_op(&mut g, Op::Append(0), vec![kv_4d, slots, pos], k0);
+    let swa = op(Op::Append(0), vec![kv_4d, slots, pos], k0);
     let pool_op = Op::PoolKv(PoolKv {
         ratio,
         eps: 1e-6,
         state: Some(1),
     });
-    let pooled = push_op(
-        &mut g,
+    let pooled = op(
         pool_op,
         vec![kv, gate, norm, slots, pos],
         f32t(vec![rw(), c(dim)]),
     );
-    let comp = push_op(
-        &mut g,
+    let comp = op(
         Op::CacheComp(CacheComp { kept: 2, ratio }),
         vec![pooled, slots, pos],
         k2,
     );
-    let ck = push_op(
-        &mut g,
+    let ck = op(
         Op::CacheComp(CacheComp { kept: 3, ratio }),
         vec![idx_k, slots, pos],
         k3,
@@ -146,12 +167,12 @@ fn ds41_pipeline_graph(cfg: PipeCfg) -> Graph {
             ragged: true,
         })
     };
-    let idx = push_op(
-        &mut g,
+    let idx = op(
         si(ctopk, false, 0),
         vec![idx_q, idx_w, ck, slots, pos],
         u32t(vec![rw(), c(u64::from(topk + ctopk))]),
     );
+    drop(op);
     let da = Op::DualAttend(DualAttend {
         scale: 1.0 / (dim as f32).sqrt(),
         window,
@@ -159,12 +180,20 @@ fn ds41_pipeline_graph(cfg: PipeCfg) -> Graph {
         topk,
         ragged: true,
     });
-    let out = push_op(
+    let q_in = match cs {
+        Some((cos, sin)) => push_rope_heads(&mut g, q, cos, sin, false),
+        None => q,
+    };
+    let out0 = push_op(
         &mut g,
         da,
-        vec![q, swa, comp, idx, sinks, slots, pos],
+        vec![q_in, swa, comp, idx, sinks, slots, pos],
         TensorType::new([Rows, Heads, HeadDim], DType::F32),
     );
+    let out = match cs {
+        Some((cos, sin)) => push_rope_heads(&mut g, out0, cos, sin, true),
+        None => out0,
+    };
     let mk_o = |role, node| Output { role, node };
     let mut outputs = vec![mk_o(Role::Logits, out), mk_o(Role::Candidates, idx)];
     if ctopk > 0 {
@@ -252,18 +281,7 @@ fn run_cuda_pipe(
 
 #[test]
 fn lowers_sm121() {
-    let g = ds41_pipeline_graph(PipeCfg {
-        seqs: 1,
-        cap: 1_048_576,
-        heads: 16,
-        dim: 512,
-        ih: 32,
-        id: 128,
-        window: 128,
-        ratio: 2,
-        topk: 512,
-        ctopk: 2048,
-    });
+    let g = ds41_pipeline_graph(PipeCfg(1, 1_048_576, 16, 512, 32, 128, 128, 2, 512, 2048));
     for kept in [BF16_FORM, FP8_FORM, NVFP4_FORM] {
         for (rows, ctx) in [(1, 8192), (6, 8192), (1024, 1_048_576)] {
             let dev = gb10_dev(kept);
@@ -339,18 +357,7 @@ fn lowers_sm121() {
 #[test]
 fn ds41_cuda_parity() {
     let (seqs, ctx, heads, dim, ih, id) = (2u64, 128u64, 16u64, 512u64, 32u64, 128u64);
-    let g = ds41_pipeline_graph(PipeCfg {
-        seqs,
-        cap: ctx,
-        heads,
-        dim,
-        ih,
-        id,
-        window: 16,
-        ratio: 2,
-        topk: 16,
-        ctopk: 4,
-    });
+    let g = ds41_pipeline_graph(PipeCfg(seqs, ctx, heads, dim, ih, id, 16, 2, 16, 4));
     let sizes = |rows: usize| [(Rows, rows as u64), (Seqs, seqs), (Context, ctx)];
     run_cuda_pipe(&g, &sizes(1), |platform, base_dev, launch| {
         if platform.fp16_tile().is_none() {
@@ -426,40 +433,35 @@ fn ds41_cuda_parity() {
 fn stacked_wo_graph(b: u64, n: u64, k: u64, dt: DType) -> Graph {
     let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
     let ty = |d: DType, dims: Vec<DimExpr>| TensorType::new(dims, d);
-    let w_ty = ty(DType::F32, vec![(b * n).into(), k.into()]);
+    let (w_ty, in_ty) = (
+        ty(DType::F32, vec![(b * n).into(), k.into()]),
+        ty(dt, vec![Rows.into(), b.into(), k.into()]),
+    );
     g.weights.push(GWeight {
         path: vec![],
         ty: w_ty.clone(),
     });
-    let wl = push_node(&mut g, Op::Weight(0), vec![], w_ty);
-    let in_ty = ty(dt, vec![Rows.into(), b.into(), k.into()]);
-    let x0 = push_node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        in_ty.clone(),
-    );
-    let xp = push_node(
-        &mut g,
-        Op::View(View::Permute(vec![1, 0, 2])),
+    let mut op = |o, a, t| push_node(&mut g, o, a, t);
+    let wl = op(Op::Weight(0), vec![], w_ty);
+    let x0 = op(Op::Input { entry: 0, port: 0 }, vec![], in_ty.clone());
+    let perm = Op::View(View::Permute(vec![1, 0, 2]));
+    let xp = op(
+        perm.clone(),
         vec![x0],
         ty(dt, vec![b.into(), Rows.into(), k.into()]),
     );
-    let wr = push_node(
-        &mut g,
+    let wr = op(
         Op::View(View::Reshape(vec![b.into(), n.into(), k.into()].into())),
         vec![wl],
         ty(DType::F32, vec![b.into(), n.into(), k.into()]),
     );
-    let mm = push_node(
-        &mut g,
+    let mm = op(
         Op::Matmul,
         vec![xp, wr],
         ty(DType::F32, vec![b.into(), Rows.into(), n.into()]),
     );
-    let out = push_node(
-        &mut g,
-        Op::View(View::Permute(vec![1, 0, 2])),
+    let out = op(
+        perm,
         vec![mm],
         ty(DType::F32, vec![Rows.into(), b.into(), n.into()]),
     );
@@ -627,19 +629,12 @@ fn ds41_stacked_mx8_parity() {
 
 #[test]
 fn da_hg64_parity() {
-    let mk = |heads| PipeCfg {
-        seqs: 1,
-        cap: 256,
-        heads,
-        dim: 512,
-        ih: 32,
-        id: 128,
-        window: 32,
-        ratio: 2,
-        topk: 64,
-        ctopk: 8,
-    };
+    let mk = |heads| PipeCfg(1, 256, heads, 512, 32, 128, 32, 2, 64, 8);
     let (g16, g64) = (ds41_pipeline_graph(mk(16)), ds41_pipeline_graph(mk(64)));
+    let (g16r, g64r) = (
+        ds41_pipe_graph_opt(mk(16), true),
+        ds41_pipe_graph_opt(mk(64), true),
+    );
     let sz = |r: u64| [(Rows, r), (Seqs, 1), (Context, 256)];
     let mut d = gb10_dev(NVFP4_FORM);
     d.knobs.parse("fast_ds41_dual_attend:hg64=1").unwrap();
@@ -648,38 +643,71 @@ fn da_hg64_parity() {
     assert_eq!(s16.kernel.source().entry(), "tessera_ds41_da_mx8n");
     let p64 = lower(&g64, 0, &sz(128), &d).unwrap();
     let s64 = find_step(&p64, "fast_ds41_dual_attend");
-    assert_eq!(s64.kernel.needs().dynamic_shared, 71 * 1024);
-    assert_eq!(s64.kernel.needs().group_threads, 256);
+    let n64 = s64.kernel.needs();
+    assert_eq!((n64.dynamic_shared, n64.group_threads), (71 * 1024, 256));
     assert_eq!(s64.kernel.source().entry(), "tessera_ds41_da_mx8n64");
-    run_cuda_pipe(&g64, &sz(1), |plat, base_dev, launch| {
+    let rope_n = |p: &Plan| {
+        p.steps
+            .iter()
+            .filter(|s| s.rule == "fast_ds41_rope_tail")
+            .count()
+    };
+    #[rustfmt::skip]
+    let cases: &[(&Graph, &[&str], &str, usize)] = &[
+        (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", 2),
+        (&g64r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64", 0),
+        (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", 2),
+        (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", 2),
+        (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", 2),
+    ];
+    for &(g, cfgs, entry, want_rope) in cases {
+        let mut dr = gb10_dev(NVFP4_FORM);
+        for k in cfgs {
+            dr.knobs
+                .parse(&format!("fast_ds41_dual_attend:{k}"))
+                .unwrap();
+        }
+        let pr = lower(g, 0, &sz(128), &dr).unwrap();
+        let src = find_step(&pr, "fast_ds41_dual_attend").kernel.source();
+        assert_eq!((src.entry(), rope_n(&pr)), (entry, want_rope));
+    }
+    run_cuda_pipe(&g64r, &sz(1), |plat, base_dev, launch| {
         if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 71 * 1024 {
             return;
         }
-        let mut pins = Pins::default().kept(NVFP4_FORM);
-        pins.activations = BF16_FORM;
+        let pins = Pins::default().kept(NVFP4_FORM).activations(BF16_FORM);
         let mut rng = Noise(0xF006_4242);
-        let norm = fill_bf16(vec![512], &mut rng, 0.5);
-        let sinks = fill_bf16(vec![64], &mut rng, 0.25);
+        let (norm, sinks) = (
+            fill_bf16(vec![512], &mut rng, 0.5),
+            fill_bf16(vec![64], &mut rng, 0.25),
+        );
         let ins: Vec<_> = [0u32, 96]
             .into_iter()
             .map(|b| {
-                pipe_step(
+                let mut v = pipe_step(
                     [64, 512, 32, 128],
                     (&norm, &sinks),
                     (vec![0; 96], (b..b + 96).collect()),
                     &mut rng,
-                )
+                );
+                let ang: Vec<f32> = (0..96 * 32).map(|_| rng.draw() * 3.0).collect();
+                v.push(x_pair_of(vec![96, 32], ang.iter().map(|a| a.cos()).collect(), true).0);
+                v.push(x_pair_of(vec![96, 32], ang.iter().map(|a| a.sin()).collect(), true).0);
+                v
             })
             .collect();
-        let eval = |sp: u32, hg64: u32| {
+        let eval = |sp: u32, hg64: u32, fr: u32| {
             let mut dev = base_dev.clone().pinned(pins.clone());
-            dev.knobs
-                .parse(&format!("fast_ds41_dual_attend:splits={sp}"))
-                .unwrap();
-            dev.knobs
-                .parse(&format!("fast_ds41_dual_attend:hg64={hg64}"))
-                .unwrap();
-            let mut exe = launch(lower(&g64, 0, &sz(96), &dev).unwrap());
+            for k in [
+                format!("splits={sp}"),
+                format!("hg64={hg64}"),
+                format!("fuse_rope={fr}"),
+            ] {
+                dev.knobs
+                    .parse(&format!("fast_ds41_dual_attend:{k}"))
+                    .unwrap();
+            }
+            let mut exe = launch(lower(&g64r, 0, &sz(96), &dev).unwrap());
             ins.iter()
                 .map(|x| {
                     exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
@@ -689,7 +717,8 @@ fn da_hg64_parity() {
                 .collect::<Vec<_>>()
         };
         for sp in [1u32, 2] {
-            for (i, (w, got)) in eval(sp, 0).iter().zip(eval(sp, 1)).enumerate() {
+            let (want, unfused) = (eval(sp, 0, 0), eval(sp, 1, 0));
+            for (i, (w, got)) in want.iter().zip(&unfused).enumerate() {
                 let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
                 let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
                     let d = (a - b).abs();
@@ -705,6 +734,12 @@ fn da_hg64_parity() {
                     "sp={sp} step={i} bad={bad} cos={cos}"
                 );
             }
+            if sp == 1 {
+                for (i, (w, got)) in unfused.iter().zip(eval(1, 1, 1)).enumerate() {
+                    let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
+                    assert!(cos >= 0.9999, "rope step={i} cos={cos}");
+                }
+            }
         }
     });
 }
@@ -712,9 +747,7 @@ fn da_hg64_parity() {
 #[test]
 fn ds41_index_nvf4_parity() {
     let mk_g = |cap, topk, ctopk| {
-        #[rustfmt::skip]
-        let cfg = PipeCfg { seqs: 2, cap, heads: 16, dim: 512, ih: 32, id: 128, window: 16, ratio: 2, topk, ctopk };
-        ds41_pipeline_graph(cfg)
+        ds41_pipeline_graph(PipeCfg(2, cap, 16, 512, 32, 128, 16, 2, topk, ctopk))
     };
     let set_idx = |d: &mut Device, kvs: &[(&str, u32)]| {
         for &(k, v) in kvs {

@@ -21,13 +21,32 @@ struct alignas(16) DaMx8Smem64 {
 };
 static_assert(sizeof(DaMx8Smem64) <= DA64_SMEM_B, "da64 smem");
 
+struct DaRopeArgs {
+    const void *cos_buf, *sin_buf;
+    u32 flags, cos_off;
+};
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+TESSERA_FN float2 da64_ld_cs2(const void* p, u64 off, u32 bf16) {
+    if (bf16 != 0u) {
+        u32 raw = *reinterpret_cast<const u32*>(static_cast<const u16*>(p) + off);
+        return make_float2(__uint_as_float(raw << 16u), __uint_as_float(raw & 0xFFFF0000u));
+    }
+    return *reinterpret_cast<const float2*>(static_cast<const float*>(p) + off);
+}
+
+TESSERA_FN float4 da64_rot4(float4 v, float2 c, float2 s, float sign) {
+    return make_float4(
+        fmaf(sign * s.x, v.y, v.x * c.x), fmaf(-sign * s.x, v.x, v.y * c.x),
+        fmaf(sign * s.y, v.w, v.z * c.y), fmaf(-sign * s.y, v.z, v.w * c.y));
+}
 
 TESSERA_FN void da_bar64(u32 hg) {
     asm volatile("bar.sync %0, 64;" :: "r"(hg + 1u) : "memory");
 }
 
-TESSERA_FN void da_tc512_mx8_64(const DaArgs& a, DaMx8Smem64& sm) {
+TESSERA_FN void da_tc512_mx8_64(const DaArgs& a, const DaRopeArgs& rp, DaMx8Smem64& sm) {
     u32 hb_cnt = a.heads >> 6u;
     u32 sp = blockIdx.x % a.splits, rh = blockIdx.x / a.splits;
     u32 hb = rh % hb_cnt, row = rh / hb_cnt;
@@ -54,23 +73,41 @@ TESSERA_FN void da_tc512_mx8_64(const DaArgs& a, DaMx8Smem64& sm) {
 
     // Quantize Q[64, 512] into swizzled shared MXFP8 and scales.
     u32 g = lane >> 2u, t = lane & 3u;
-    u64 qb = u64(row) * a.heads * u64(DA_D);
+    {
+        u64 qb = u64(row) * a.heads * u64(DA_D);
+        bool fuse_q = (rp.flags & 1u) != 0u;
+        u32 c_bf16 = (rp.flags >> 2u) & 1u, s_bf16 = (rp.flags >> 3u) & 1u;
+        u64 cs_row = u64(rp.cos_off + row) * 32ull;
+        float2 q_ca = make_float2(1.0f, 1.0f), q_sa = make_float2(0.0f, 0.0f);
+        float2 q_cb = make_float2(1.0f, 1.0f), q_sb = make_float2(0.0f, 0.0f);
+        if (fuse_q && g >= 6u) {
+            u32 pa = ((g - 6u) << 4u) + (t << 1u);
+            q_ca = da64_ld_cs2(rp.cos_buf, cs_row + pa, c_bf16);
+            q_sa = da64_ld_cs2(rp.sin_buf, cs_row + pa, s_bf16);
+            q_cb = da64_ld_cs2(rp.cos_buf, cs_row + pa + 8u, c_bf16);
+            q_sb = da64_ld_cs2(rp.sin_buf, cs_row + pa + 8u, s_bf16);
+        }
 #pragma unroll
-    for (u32 hi = 0u; hi < 8u; hi++) {
-        u32 lh = (warp << 3u) + hi, h7 = lh & 7u;
-        u64 qr = qb + u64(h0 + lh) * u64(DA_D);
+        for (u32 hi = 0u; hi < 8u; hi++) {
+            u32 lh = (warp << 3u) + hi, h7 = lh & 7u;
+            u64 qr = qb + u64(h0 + lh) * u64(DA_D);
 #pragma unroll
-        for (u32 half = 0u; half < 2u; half++) {
-            u32 st = (half << 3u) + g, off = (st << 5u) + (t << 2u), ch0 = st << 1u;
-            float4 va = da_ld_q4(a.q, qr + off, a.q_fmt);
-            float4 vb = da_ld_q4(a.q, qr + off + 16u, a.q_fmt);
-            float inv;
-            u32 sc = mla_max4_scale(va, vb, inv);
-            *reinterpret_cast<u32*>(&sm.q[lh][((ch0 ^ h7) << 4u) + (t << 2u)]) =
-                mla_pack4_fp8(va, inv);
-            *reinterpret_cast<u32*>(&sm.q[lh][(((ch0 | 1u) ^ h7) << 4u) + (t << 2u)]) =
-                mla_pack4_fp8(vb, inv);
-            if (t == 0u) sm.q_sc[lh][st] = u8(sc);
+            for (u32 half = 0u; half < 2u; half++) {
+                u32 st = (half << 3u) + g, off = (st << 5u) + (t << 2u), ch0 = st << 1u;
+                float4 va = da_ld_q4(a.q, qr + off, a.q_fmt);
+                float4 vb = da_ld_q4(a.q, qr + off + 16u, a.q_fmt);
+                if (fuse_q && half == 1u && g >= 6u) {
+                    va = da64_rot4(va, q_ca, q_sa, -1.0f);
+                    vb = da64_rot4(vb, q_cb, q_sb, -1.0f);
+                }
+                float inv;
+                u32 sc = mla_max4_scale(va, vb, inv);
+                *reinterpret_cast<u32*>(&sm.q[lh][((ch0 ^ h7) << 4u) + (t << 2u)]) =
+                    mla_pack4_fp8(va, inv);
+                *reinterpret_cast<u32*>(&sm.q[lh][(((ch0 | 1u) ^ h7) << 4u) + (t << 2u)]) =
+                    mla_pack4_fp8(vb, inv);
+                if (t == 0u) sm.q_sc[lh][st] = u8(sc);
+            }
         }
     }
     prim::block_sync();
@@ -249,23 +286,31 @@ TESSERA_FN void da_tc512_mx8_64(const DaArgs& a, DaMx8Smem64& sm) {
     float inv1 = (a.splits == 1u && da_live(tot_l1)) ? (1.0f / tot_l1) : 1.0f;
     u64 ob0 = (a.splits == 1u) ? (l0 * DA_D) : ((l0 * a.splits + sp) * DA_STRIDE);
     u64 ob1 = (a.splits == 1u) ? (l1 * DA_D) : ((l1 * a.splits + sp) * DA_STRIDE);
+    bool fuse_o = (rp.flags & 2u) != 0u;
+    u32 c_bf16 = (rp.flags >> 2u) & 1u, s_bf16 = (rp.flags >> 3u) & 1u;
+    u64 cs_row = u64(rp.cos_off + row) * 32ull;
 #pragma unroll
     for (u32 nt = 0u; nt < 32u; nt += 2u) {
         u32 col = d_base + nt * 8u + (t << 2u);
-        da_st4(
-            a.out, ob0 + col,
-            make_float4(o[nt][0] * inv0, o[nt + 1u][0] * inv0, o[nt][1] * inv0, o[nt + 1u][1] * inv0),
-            ofmt);
-        da_st4(
-            a.out, ob1 + col,
-            make_float4(o[nt][2] * inv1, o[nt + 1u][2] * inv1, o[nt][3] * inv1, o[nt + 1u][3] * inv1),
-            ofmt);
+        float4 vo0 = make_float4(
+            o[nt][0] * inv0, o[nt + 1u][0] * inv0, o[nt][1] * inv0, o[nt + 1u][1] * inv0);
+        float4 vo1 = make_float4(
+            o[nt][2] * inv1, o[nt + 1u][2] * inv1, o[nt][3] * inv1, o[nt + 1u][3] * inv1);
+        if (fuse_o && col >= 448u) {
+            u32 po = (col - 448u) >> 1u;
+            float2 co = da64_ld_cs2(rp.cos_buf, cs_row + po, c_bf16);
+            float2 so = da64_ld_cs2(rp.sin_buf, cs_row + po, s_bf16);
+            vo0 = da64_rot4(vo0, co, so, 1.0f);
+            vo1 = da64_rot4(vo1, co, so, 1.0f);
+        }
+        da_st4(a.out, ob0 + col, vo0, ofmt);
+        da_st4(a.out, ob1 + col, vo1, ofmt);
     }
 }
 
 #else
 
-TESSERA_FN void da_tc512_mx8_64(const DaArgs&, DaMx8Smem64&) {}
+TESSERA_FN void da_tc512_mx8_64(const DaArgs&, const DaRopeArgs&, DaMx8Smem64&) {}
 
 #endif
 

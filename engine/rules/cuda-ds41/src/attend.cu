@@ -618,13 +618,15 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         float scale, u32 seqs, u32 rows, u32 live_ctx, u32 heads, u32 splits,                      \
         u32 window, u32 ratio, u32 id_stride, u32 topk, u32 dim, u32 cd,                           \
         u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
-        u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt) {                       \
+        u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt,                         \
+        const void* rope_cos, const void* rope_sin, u32 rope_flags, u32 rope_cos_off) {            \
         extern __shared__ uint4 raw_smem[];                                                        \
         DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
                  seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
                  swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged, packed_ids,      \
                  q_fmt, swa_fmt, comp_fmt, out_fmt};                                               \
-        CALL(a, *reinterpret_cast<SM_T*>(raw_smem));                                               \
+        DaRopeArgs rp{rope_cos, rope_sin, rope_flags, rope_cos_off};                               \
+        CALL(a, rp, *reinterpret_cast<SM_T*>(raw_smem));                                           \
     }
 
 DA_ENTRY(tessera_ds41_da_dec512, da_dec512, 1)
