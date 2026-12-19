@@ -15,5 +15,5 @@ tessera is brought to you by the following contributors:
 - maxious (@maxious, X: @maxious)
 - itsnimbus (@itsnimbus)
 - sethforprivacy (@sethforprivacy)
-- bot-lab-21 (@bot-lab-21)
+- bot-lab-21 (@bot-lab-21, X: @alltheintelligence)
 - y0r-agent (@y0r-agent, X: @y0r_com)
