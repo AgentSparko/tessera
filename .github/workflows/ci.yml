@@ -31,7 +31,7 @@ env:
 jobs:
   changes:
     # Computes change-aware crate scopes, job triggers, and merge-queue reuse.
-    # Job ID stays `changes` so ci-gate.sh continues matching existing runs.
+    # Job ID stays `changes` so the gate action keeps matching existing runs.
     if: github.event.pull_request.draft != true
     # The org's build-pool runners for this org's branches (small tier: git diff
     # and cargo metadata). A fork's code runs on a hosted runner instead.
