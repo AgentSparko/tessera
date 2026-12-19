@@ -10,7 +10,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
-use tessera_lower::{Device, Limits, Pins, Platform, Settings, lower};
+use tessera_lower::{Device, Limits, Pins, Platform, Settings, Source, lower};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
 
@@ -81,11 +81,41 @@ fn int8_g_parity() {
     for (fi, name) in forms.into_iter().enumerate() {
         let pins = Pins::default().pin("w", named(name).unwrap());
         let dev = Device::default().on(plat.clone()).pinned(pins);
-        for r in [1u64, 3, 8, 64, 2048] {
+        for r in [1u64, 3, 5, 8, 64, 2048] {
             let p = lower(&graph(2048, 512, false), 0, &[(Rows, r)], &dev).unwrap();
             let hit = p.steps.iter().any(|s| s.rule == "cuda_int8_g");
             let ok = served(name, 16 << fi, r as usize, 2048);
             assert_eq!(hit, ok, "{name} r={r}");
+        }
+    }
+    let mut p121 = plat.clone();
+    p121.arch = "sm_121".into();
+    let q8_dev = |cs: Option<u64>| {
+        let pins = Pins::default().pin("w", named("q8_0").unwrap());
+        let mut dev = Device::default().on(p121.clone()).pinned(pins);
+        if let Some(v) = cs {
+            dev.knobs.set("cuda_int8_g:small_stream", v).unwrap();
+        }
+        dev
+    };
+    for (k, cs, want) in [
+        (2048usize, None, Some("#define I8G_SM_CS 2")),
+        (896, None, Some("#define I8G_SM_CS 1")),
+        (736, None, None),
+        (2048, Some(0), None),
+    ] {
+        let p = lower(&graph(k, 512, false), 0, &[(Rows, 12)], &q8_dev(cs)).unwrap();
+        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
+        let Source::Fixed { text, .. } = step.kernel.source() else {
+            panic!("expected fixed source");
+        };
+        let src = text.0[Backend::Cuda as usize];
+        match want {
+            Some(def) => assert!(src.contains(def), "k={k} cs={cs:?}"),
+            None => assert!(
+                !src.contains("#define I8G_SM_CS 1") && !src.contains("#define I8G_SM_CS 2"),
+                "k={k} cs={cs:?}"
+            ),
         }
     }
     let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);

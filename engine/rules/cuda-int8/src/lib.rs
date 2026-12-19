@@ -51,6 +51,7 @@ tessera_lower::knob_table! {
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
     min_rows = 2, chip "sm_120";
+    min_rows = 5, chip "sm_121";
     small_max_rows = 64, knob 0..=4096;
     small_max_rows = 512, chip "sm_120";
     tall_min_ctas = 0, knob 0..=4096;
@@ -63,6 +64,9 @@ tessera_lower::knob_table! {
     small_max_splits = 4, knob 1..=16;
     small_max_splits = 8, chip "sm_120";
     small_blk = 1, knob 1..=8;
+    small_blk = 3, chip "sm_121";
+    small_stream = 0, knob 0..=2;
+    small_stream = 2, chip "sm_121";
     swizzle = 8, knob 1..=64;
     swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
@@ -143,7 +147,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, self.small_blk)),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs))),
 )]
 struct Int8G {
     m: usize,
@@ -160,6 +164,7 @@ struct Int8G {
     fast_pipe: bool,
     ks: usize,
     small_blk: usize,
+    sm_cs: usize,
     form: &'static dyn Stored,
 }
 
@@ -196,7 +201,12 @@ fn kernel_needs(k: &Int8G) -> Needs {
             let mt = small_mt(k.m);
             let rk_w = if mt == 16 { 2 } else { 1 };
             let sm_n = k.warps * 16;
-            let stage = 2 * sm_n * k.stage_row() + mt * STAGE * 2;
+            let sw_bytes = match k.sm_cs {
+                0 => 2 * sm_n * k.stage_row(),
+                1 => sm_n * k.stage_row(),
+                _ => sm_n * 2 * (STAGE + 2 * STAGE / k.group),
+            };
+            let stage = sw_bytes + mt * STAGE * 2;
             let out = rk_w * mt * (sm_n + 4) * 4;
             needs(Backend::Cuda, stage.max(out), k.warps * 64)
         }
@@ -227,6 +237,9 @@ fn kernel_source(k: &Int8G) -> Source {
     if k.mode == Mode::Small {
         defs.push(("I8G_SM_WARPS", k.warps));
         defs.push(("I8G_SM_BLK", k.small_blk));
+        if k.sm_cs > 0 {
+            defs.push(("I8G_SM_CS", k.sm_cs));
+        }
     }
     let tail_align = if k.mode == Mode::Mv {
         8 * k.group
@@ -350,8 +363,15 @@ fn stage_aligned(group: usize) -> bool {
 }
 
 /// Picks split-K count for small-M tiles to fill GPU waves.
-fn pick_small_splits(m: usize, n: usize, k: usize, warps: usize, tune: Tune) -> usize {
-    let chunks = k.div_ceil(STAGE);
+fn pick_small_splits(
+    m: usize,
+    n: usize,
+    k: usize,
+    warps: usize,
+    stage: usize,
+    tune: Tune,
+) -> usize {
+    let chunks = k.div_ceil(stage);
     if chunks <= 1 {
         return 1;
     }
@@ -365,6 +385,23 @@ fn pick_small_splits(m: usize, n: usize, k: usize, warps: usize, tune: Tune) -> 
     }
     let base = n.div_ceil(warps * 16) * m.div_ceil(small_mt(m));
     (wave / base).clamp(1, tune.small_max_splits().min(chunks))
+}
+
+/// Picks streaming weight-load mode for small-M tiles.
+fn pick_small_cs(k: usize, group: usize, mode: Mode, tune: Tune) -> usize {
+    let want = tune.small_stream();
+    if mode != Mode::Small || want == 0 || !k.is_multiple_of(STAGE) {
+        return 0;
+    }
+    let cb = STAGE + 2 * STAGE / group;
+    if !cb.is_multiple_of(8) {
+        return 0;
+    }
+    if want >= 2 && k.is_multiple_of(2 * STAGE) && (2 * cb).is_multiple_of(16) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Picks split-K count for decode GEMV to fill GPU waves.
@@ -429,8 +466,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             base_rn
         };
+        let sm_cs = pick_small_cs(site.k, group, mode, tune);
+        let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
         let ks = match mode {
-            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, tune),
+            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, sm_stage, tune),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
@@ -449,6 +488,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             fast_pipe,
             ks,
             small_blk: tune.small_blk(),
+            sm_cs,
             form: site.form,
         };
         let mut draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);
