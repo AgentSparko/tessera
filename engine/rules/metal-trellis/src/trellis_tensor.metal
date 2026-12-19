@@ -119,24 +119,29 @@ static inline void tm_tx_body(
         r0, nr, tid, os, row_ids);
 }
 
-#define TM_PICKTX_CALL(K2, BOOK, _u)                                                             \
-    tm_tx_body<K2, BOOK, true>(                                                                  \
-        xh + ulong(t) * TM_TX_ROWS * k, tm_picked_walk<K2>(w, mat, n, k, ob),                    \
+#define TM_PICKTX_CALL(K2, BOOK, BM)                                                             \
+    tm_tx_body<K2, BOOK, true, BM>(                                                              \
+        xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2>(w, mat, n, k, ob),                      \
         sv + ulong(e) * n, extra, out, n, k, post, cap, 0u, ob, 0u, nr, tid,                     \
         scratch.ws, scratch.os, row_ids)
 
-#define TM_PICKTX_KERNEL(TAG, BOOK)                                                              \
-    kernel void tm_picktx_##TAG##_t(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {   \
+#define TM_PICKTX_ONE(NAME, BOOK, BM)                                                            \
+    kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
         (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
         threadgroup union {                                                                      \
             half ws[128u * TM_TX_WS];                                                            \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
         } scratch;                                                                               \
-        TM_PICK_TILE_START(TM_TX_ROWS)                                                           \
-        TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, 0)                                              \
+        TM_PICK_TILE_START(BM)                                                                   \
+        TM_DISPATCH_K2(BOOK, ek, TM_PICKTX_CALL, BM)                                             \
     }
 
-TM_EACH_BOOK(TM_PICKTX_KERNEL)
+#define TM_PICKTX_SET(TAG, BOOK)                                                                 \
+    TM_PICKTX_ONE(tm_picktx16_##TAG##_t, BOOK, 16u)                                              \
+    TM_PICKTX_ONE(tm_picktx32_##TAG##_t, BOOK, 32u)                                              \
+    TM_PICKTX_ONE(tm_picktx_##TAG##_t, BOOK, 64u)
+
+TM_EACH_BOOK(TM_PICKTX_SET)
 
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \

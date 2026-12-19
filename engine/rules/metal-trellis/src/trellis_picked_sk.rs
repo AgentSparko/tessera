@@ -19,15 +19,10 @@ pub(crate) fn why_picked(tree: &Tree, at: T) -> Option<String> {
     name.starts_with("trellis").then_some(())?;
     if s.any_bf16() {
         Some("bf16 picked input or output".into())
-    } else if s.post > 7 {
+    } else if s.post > 8 {
         Some(format!("unsupported picked post {}", s.post))
     } else if parse_form_half(name).is_none() && parse_mix_half(name).is_none() {
         Some(format!("unsupported trellis form {name}"))
-    } else if matches!(s.post, 3 | 4 | 6 | 7) {
-        Some(format!(
-            "capped picked post {} needs prefill or split-K",
-            s.post
-        ))
     } else {
         None
     }
@@ -101,7 +96,10 @@ fn picked_entry(p: &PickedTrellisMetal) -> &'static str {
 
 fn picked_launches(p: &PickedTrellisMetal, step: &Step) -> Vec<Launch> {
     let shape = Shape::grid((p.site.n / BLOCK, p.site.rows), THREADS);
-    let args = p.site.args(step, p.bits, p.book);
+    let mut args = p.site.args(step, p.bits, p.book);
+    if p.site.turned {
+        args.push(Arg::value(&p.site.cap));
+    }
     vec![Launch { args, shape }]
 }
 

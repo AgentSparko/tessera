@@ -22,14 +22,24 @@ const MIXED: &str = "tm_pickmix_pmcgx_t";
 const GENERAL: &str = "tm_picked_gen";
 /// The tensor-op prefill launches.
 const TENSOR: [&str; 3] = ["tm_pick_group", "tm_pick_turn_x", "tm_picktx_pmcgx_t"];
+const TENSOR16: [&str; 3] = ["tm_pick_group", "tm_pick_turn_x", "tm_picktx16_pmcgx_t"];
+const TENSOR32: [&str; 3] = ["tm_pick_group", "tm_pick_turn_x", "tm_picktx32_pmcgx_t"];
 const INP: usize = 256;
 const OUT: usize = 256;
 const COUNT: usize = 4;
 
 const CAP: f32 = PICK_CAP;
 /// Picked posts, in the order the tests number them.
-const POSTS: [PickPost; 8] = [
-    Plain, Signs, Gated, Softcap, Swing, Relu2, Clamp, ClampGated,
+const POSTS: [PickPost; 9] = [
+    Plain,
+    Signs,
+    Gated,
+    Softcap,
+    Swing,
+    Relu2,
+    Clamp,
+    ClampGated,
+    ClampedRelu2,
 ];
 
 /// Picked experts graph. `post`: 0..=7.
@@ -123,7 +133,7 @@ fn prefill_takes_mma() {
         let needs = p.steps[2].kernel.needs();
         assert_eq!((needs.group_threads, needs.group_bytes), (256, bytes));
     }
-    for post in [3u32, 4, 6, 7] {
+    for post in [3u32, 4, 6, 7, 8] {
         let g = picked_graph_experts(COUNT, true, post, 1);
         let p = plan_rows(&g, "trellis_mix_pmcgx", 64, apple());
         assert_eq!(entries(&p), PF16, "post={post}");
@@ -149,8 +159,8 @@ fn prefill_takes_tensor_ops() {
     let tx = plan.steps.iter().filter(|s| s.rule == RULE).nth(2).unwrap();
     let needs = tx.kernel.needs();
     assert!(needs.tensor_ops);
-    // Unbarred, wide experts switch between 16 and 32 rows each.
-    for (count, want) in [(8, &TENSOR[..]), (16, PF16)] {
+    // Tensor-op tiers pick BM=64, BM=32, BM=16 by per-expert occupancy.
+    for (count, want) in [(4, &TENSOR[..]), (8, &TENSOR32[..]), (16, &TENSOR16[..])] {
         let wide = picked_graph_sized([2048, 2048], count, true, 0, 1);
         let plan = lower(&wide, 0, &[(Rows, 256)], &device).unwrap();
         assert_eq!(entries(&plan), want, "count={count}");
@@ -168,17 +178,27 @@ fn grouped_decode_select() {
         let want = Shape::grid(((m * 8) as usize, OUT / 128), 256);
         assert_eq!(launch.shape, want, "tight max_pick_tiles for m={m}");
     }
-    // Capped grouped decode below prefill rows takes split-K.
+    // Capped decode posts fuse in grouped, direct, and split-K paths.
     let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
     let dev = Device::guess(&host()).on(apple()).pinned(pins);
-    let dev = tuned(&dev, &["picked_trellis_metal:dec_splits=2"]);
-    let capped = picked_graph_experts(128, true, 7, 8);
-    let p = lower(&capped, 0, &[(Rows, 4)], &dev).unwrap();
-    assert_eq!(entries(&p), ["tm_pick_sk_pmcgx_t", "tm_pick_reduce"]);
-    assert!(p.steps.iter().all(|s| s.rule != "map"));
-    let red = p.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
-    let a = red.kernel.launches(red).remove(0).args;
-    assert_eq!((a[10].u32(), a[11].u32()), (Some(7), Some(CAP.to_bits())));
+    for post in [7u32, 8] {
+        let capped = picked_graph_experts(128, true, post, 8);
+        let pg = lower(&capped, 0, &[(Rows, 4)], &dev).unwrap();
+        assert_eq!(entries(&pg), GRP, "grp post={post}");
+        assert!(pg.steps.iter().all(|s| s.rule != "map"));
+        let pd = lower(&capped, 0, &[(Rows, 1)], &dev).unwrap();
+        assert_eq!(entries(&pd), [MIXED], "dir post={post}");
+        assert!(pd.steps.iter().all(|s| s.rule != "map"));
+        let sk_dev = tuned(&dev, &["picked_trellis_metal:dec_splits=2"]);
+        let ps = lower(&capped, 0, &[(Rows, 1)], &sk_dev).unwrap();
+        assert_eq!(entries(&ps), ["tm_pick_sk_pmcgx_t", "tm_pick_reduce"]);
+        let red = ps.steps.iter().filter(|s| s.rule == RULE).nth(1).unwrap();
+        let a = red.kernel.launches(red).remove(0).args;
+        assert_eq!(
+            (a[10].u32(), a[11].u32()),
+            (Some(post), Some(CAP.to_bits()))
+        );
+    }
 }
 
 /// Packs `count` expert matrices, mixed or uniform.
@@ -282,6 +302,11 @@ fn metal_picked_matches_cpu() {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5,
         5, 6,
     ];
+    const TX: [[&str; 2]; 3] = [
+        ["tm_picktx16_pmcgx_t", "tm_picktx16_pmul1x_t"],
+        ["tm_picktx32_pmcgx_t", "tm_picktx32_pmul1x_t"],
+        ["tm_picktx_pmcgx_t", "tm_picktx_pmul1x_t"],
+    ];
     let mut draws = Noise(53);
     let su_all = draws.tensor(vec![GRP_COUNT, INP]);
     let sv_all = draws.tensor(vec![GRP_COUNT, OUT]);
@@ -360,12 +385,10 @@ fn metal_picked_matches_cpu() {
             let fast_pf = want_entries.iter().any(|e| e.starts_with("tm_pickmix_pf"));
             if device.platform.limits.tensor_ops && fast_pf {
                 let classic = device.without(form.suffixed("picked_metal_pf_t"));
-                let tx = if pmul1x {
-                    vec!["tm_pick_group", "tm_pick_turn_x", "tm_picktx_pmul1x_t"]
-                } else {
-                    TENSOR.to_vec()
-                };
-                legs.push((classic, tx));
+                let tier = usize::from(rows * repeat > count * 16)
+                    + usize::from(rows * repeat > count * 32);
+                let entry = TX[tier][usize::from(pmul1x)];
+                legs.push((classic, vec!["tm_pick_group", "tm_pick_turn_x", entry]));
             }
             for (device, want_entries) in legs {
                 let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
@@ -420,21 +443,28 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let mut draws = Noise(seed);
     let entry = |kind: &str| format!("tm_{kind}_{book}_t");
     let (direct, split) = (entry("pickmix"), entry("pick_sk"));
-    let (grp, tx) = (entry("pickgrp"), entry("picktx"));
+    let (grp, tx16, tx32, tx64) = (
+        entry("pickgrp"),
+        entry("picktx16"),
+        entry("picktx32"),
+        entry("picktx"),
+    );
     let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
         let c = (form, (io, count, rows, repeat, post), want, tensor);
         check_case(&settings, c, &mut draws);
     };
     let extra: &[u32] = if form == "trellis_k4_pmcgx" {
-        &[3, 4, 6, 7]
+        &[3, 4, 6, 7, 8]
     } else {
         &[]
     };
-    // Direct and grouped decode, plain and ReLU^2.
-    for post in [0, 5] {
-        case([256, 256], 4, 2, 1, post, &[&direct], false);
-        case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
+    // Direct and grouped decode, plain, ReLU^2, and clamped ReLU^2.
+    for post in [0, 5, 8] {
+        if post < 8 || extra.contains(&post) {
+            case([256, 256], 4, 2, 1, post, &[&direct], false);
+            case([256, 256], 8, 4, 4, post, &["tm_pick_group", &grp], false);
+        }
     }
     // Split-K decode across all post modes, including prime-K uneven split.
     let sk = [&split[..], "tm_pick_reduce"];
@@ -452,7 +482,9 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         case([256, 256], 4, 80, 1, post, &turned(&pf32), false);
         case([256, 256], 4, 200, 1, post, &turned(&pf64), false);
         if tensor_ops {
-            case([256, 256], 4, 64, 1, post, &turned(&tx), true);
+            case([256, 256], 4, 64, 1, post, &turned(&tx16), true);
+            case([256, 256], 4, 80, 1, post, &turned(&tx32), true);
+            case([256, 256], 4, 200, 1, post, &turned(&tx64), true);
         }
     }
 }

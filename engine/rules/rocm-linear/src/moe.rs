@@ -856,7 +856,7 @@ fn propose_rocm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return Some(mixed);
     }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
-    if site.any_bf16() {
+    if site.any_bf16() || site.post > 7 {
         return None;
     }
     let (bits, book) = parse_rocm_moe(site.form.name())?;

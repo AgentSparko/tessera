@@ -23,9 +23,9 @@ pub struct Coded {
     pub sv_first: usize,
     /// Whether per-matrix scales and rotations wrap the product.
     pub turned: bool,
-    /// Post op: 1..4/7 gated/cap, 5 ReLU^2, 6 clamp.
+    /// Post op: 1..4/7 gated/cap, 5/8 ReLU^2, 6 clamp.
     pub post: u32,
-    /// Softcap ceiling when `post` is `3` or `4`.
+    /// Softcap or clamp ceiling when `post` uses `cap`.
     pub cap: f32,
     pub form: &'static dyn Stored,
     /// Whether `x` is stored as bf16.
@@ -326,10 +326,19 @@ impl Coded {
             && tree.node(a).term == Term::Stage(Stage::Act(Act::Relu))
             && let &[inner] = tree.node(a).args.as_slice()
             && !tree.root(inner)
-            && let Some((mut site, reads)) = Self::rotated(tree, inner, block)
         {
-            site.post = 5;
-            return Some((site, reads));
+            if let Some((mut site, reads)) = Self::rotated(tree, inner, block) {
+                site.post = 5;
+                return Some((site, reads));
+            }
+            if let Some((src, cap)) = Self::softcap(tree, inner)
+                && !tree.root(src)
+                && let Some((mut site, reads)) = Self::rotated(tree, src, block)
+            {
+                site.post = 8;
+                site.cap = cap;
+                return Some((site, reads));
+            }
         }
         let silu = Term::Stage(Stage::Act(Act::Silu));
         for (cand, other) in [(a, b), (b, a)] {

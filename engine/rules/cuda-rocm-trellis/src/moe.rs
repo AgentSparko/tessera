@@ -828,6 +828,9 @@ fn eval_picked_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>>
         return Some(fused);
     }
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
+    if site.post > 7 {
+        return None;
+    }
     let (bits, book) = parse_trellis(&site)?;
     let ex = global_experts(tree, reads[1], site.count);
     if site.rows <= site.repeat || site.rows < prefill_min_rows(tree, site.rows, ex) {
@@ -873,6 +876,9 @@ fn eval_picked_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>>
 /// Matches picked trellis MoE matmuls (decode and non-MXFP8 fallback).
 fn eval_picked(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
+    if site.post > 7 {
+        return None;
+    }
     let (bits, book) = parse_trellis(&site)?;
     if (is_k2_form(bits, book) || is_q7x(book))
         && coded_compute(

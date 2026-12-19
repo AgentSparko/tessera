@@ -261,7 +261,7 @@ fn keeps_view_roots() {
 
 #[test]
 fn clamp_swiglu_posts() {
-    for post_want in [6u32, 7] {
+    for post_want in [6u32, 7, 8] {
         let mut g = build_graph(false, false, false);
         let (x_exp, ids, w0) = (NodeId(5), NodeId(1), NodeId(2));
         let [k_ty, o_ty, p_ty] = [5, 8, 6].map(|i| g.nodes[i].ty.clone());
@@ -276,17 +276,25 @@ fn clamp_swiglu_posts() {
         let yr = rot(&mut g, m_out, o_ty.clone());
         let sv_p = gather(&mut g, sv, ids, o_ty.clone());
         let c = stage(&mut g, Stage::Mul, &[yr, sv_p], o_ty.clone());
-        let mut hi = stage(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
-        let out = if post_want == 6 {
-            stage(&mut g, Stage::Max(-7.0), &[hi], o_ty)
+        let out = if post_want == 8 {
+            let s = stage(&mut g, Stage::Scale(1.0 / 16.0), &[c], o_ty.clone());
+            let t = stage(&mut g, Stage::Act(Act::Tanh), &[s], o_ty.clone());
+            let cap = stage(&mut g, Stage::Scale(16.0), &[t], o_ty.clone());
+            let r = stage(&mut g, Stage::Act(Act::Relu), &[cap], o_ty.clone());
+            stage(&mut g, Stage::Mul, &[r, r], o_ty)
         } else {
-            g.entries[0].inputs.push(Port {
-                role: Role::Logits,
-                ty: o_ty.clone(),
-            });
-            let ext = inp(&mut g, 2, o_ty.clone());
-            hi = stage(&mut g, Stage::Act(Act::Silu), &[hi], o_ty.clone());
-            stage(&mut g, Stage::Mul, &[hi, ext], o_ty)
+            let mut hi = stage(&mut g, Stage::Min(7.0), &[c], o_ty.clone());
+            if post_want == 6 {
+                stage(&mut g, Stage::Max(-7.0), &[hi], o_ty)
+            } else {
+                g.entries[0].inputs.push(Port {
+                    role: Role::Logits,
+                    ty: o_ty.clone(),
+                });
+                let ext = inp(&mut g, 2, o_ty.clone());
+                hi = stage(&mut g, Stage::Act(Act::Silu), &[hi], o_ty.clone());
+                stage(&mut g, Stage::Mul, &[hi, ext], o_ty)
+            }
         };
         g.entries[0].outputs = vec![Output {
             role: Role::Logits,

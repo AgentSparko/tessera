@@ -1,7 +1,7 @@
 //! Metal tile-streaming trellis matmul for decode and prefill.
 
 use crate::trellis_picked_sk::{PickedTrellisMetal, split_k_picked, split_way, why_picked};
-use crate::trellis_tensor::{mma_flops, pick_turn_draft, tensor_way};
+use crate::trellis_tensor::{mma_flops, pick_turn_draft, tensor_way, tier_bm};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, max_tiles, meta_len};
@@ -39,6 +39,8 @@ tessera_lower::knob_table! {
     pf_density = 2, knob 1..=32;
     pf_bm32_per_expert = 16, knob 1..=1024;
     pf_bm64_per_expert = 32, knob 1..=1024;
+    tx_bm32_per_expert = 16, knob 1..=1024;
+    tx_bm64_per_expert = 32, knob 1..=1024;
     dec_splits, knob 1..=16, unset;
     dec_split_goal = 128, knob 1..=1024;
     dec_split_min_k = 1024, knob 256..=8192;
@@ -241,7 +243,7 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
     };
     let shape = Shape::grid((across, down), THREADS);
     let mut args = p.site.args(step, p.bits, p.book);
-    if p.bm != GRP_BM && p.site.turned {
+    if p.site.turned {
         args.push(Arg::value(&p.site.cap));
     }
     if let Some(at) = p.turned_at {
@@ -253,30 +255,30 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
 /// Matches rotated or plain picked trellis matmuls of either kind.
 fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, reads) = Coded::find_capped(tree, at, BLOCK)?;
-    if site.any_bf16() || site.post > 7 {
+    if site.any_bf16() || site.post > 8 {
         return None;
     }
-    let capped = matches!(site.post, 3 | 4 | 6 | 7);
     let name = site.form.name();
     let mixed = parse_mix_half(name).map(|book| (0, book));
     let (bits, book) = parse_form_half(name)
         .filter(|&(_, b)| b != MUL1_F16_BOOK)
         .or(mixed)?;
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
-    let per = |n: usize| site.count.saturating_mul(n);
-    let prefill = site.rows >= tune.pf_min_rows() && site.rows >= per(tune.pf_density());
+    let prefill = site.rows >= tune.pf_min_rows()
+        && site.rows >= site.count.saturating_mul(tune.pf_density());
     let grouped = site.rows >= tune.group_min_rows();
-    // Capped decode posts go to split-K below.
-    if grouped && (prefill || !capped) {
+    if grouped {
         let fast_pf = prefill && site.turned;
         let bm = if !prefill {
             GRP_BM
-        } else if fast_pf && site.rows > per(tune.pf_bm64_per_expert()) {
-            64
-        } else if site.rows > per(tune.pf_bm32_per_expert()) {
-            32
         } else {
-            16
+            let t = tier_bm(
+                site.rows,
+                site.count,
+                tune.pf_bm32_per_expert(),
+                tune.pf_bm64_per_expert(),
+            );
+            if fast_pf { t } else { t.min(32) }
         };
         let mut grouped_reads: Vec<Read> = reads.iter().copied().map(Read::Node).collect();
         let node_reads = grouped_reads.clone();
@@ -297,7 +299,13 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         drafts.push(Draft::new(grouped, grouped_reads, site.rows * site.n));
         if fast_pf {
-            drafts.extend(tensor_way(site, &node_reads, (bits, book)));
+            let tx_bm = tier_bm(
+                site.rows,
+                site.count,
+                tune.tx_bm32_per_expert(),
+                tune.tx_bm64_per_expert(),
+            );
+            drafts.extend(tensor_way(site, &node_reads, (bits, book), tx_bm));
         }
         return Some(drafts);
     }
@@ -306,9 +314,6 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if splits > 1 {
             return Some(split_way(site, &reads, (bits, book), splits));
         }
-    }
-    if capped {
-        return None;
     }
     let kernel = PickedTrellisMetal { site, bits, book };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])

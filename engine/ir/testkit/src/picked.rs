@@ -497,6 +497,8 @@ pub enum PickPost {
     Clamp,
     /// Clamped above, SiLU, times a gate input.
     ClampGated,
+    /// Tanh-softcapped ReLU squared.
+    ClampedRelu2,
 }
 
 /// Picked `codes`, `k` inputs to `n` outputs, `top_k` a row.
@@ -596,6 +598,14 @@ pub fn trellis_pick(spec: &TrellisPick) -> Graph {
         }
         PickPost::Clamp => out.min(cap).max(-cap),
         PickPost::ClampGated => out.min(cap).act(Act::Silu).mul(gate()),
+        PickPost::ClampedRelu2 => {
+            let r = out
+                .scale(cap.recip())
+                .act(Act::Tanh)
+                .scale(cap)
+                .act(Act::Relu);
+            r.mul(&r)
+        }
     };
     m.finish([(Role::Logits, &out)])
 }
