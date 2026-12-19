@@ -186,22 +186,23 @@ impl Builder {
         if self.seen.iter().any(|k| k == key) {
             return Err(format!("{key} is given twice"));
         }
-        let count = |lo: u32, hi: u32| match value.parse::<u32>() {
-            Ok(v) if (lo..=hi).contains(&v) => Ok(v),
+        let count = |lo: u32| match value.parse::<u32>() {
+            Ok(v) if v >= lo => Ok(v),
             _ => Err(format!(
-                "{key}={value:?}: want a whole number from {lo} to {hi}"
+                "{key}={value:?}: want a whole number from {lo} to {}",
+                u32::MAX
             )),
         };
         let s = &mut self.spec;
         match key {
             "mode" => s.mode = Mode::parse(value)?,
-            "min" => s.min = count(4, 4096)?,
-            "copies" => s.copies = count(2, 1000)?,
-            "long" => s.long = count(0, 1 << 20)?,
-            "max" => s.max = count(1, 64)?,
-            "window" => s.window = count(0, 1 << 20)?,
-            "text" if (1..=2000).contains(&value.chars().count()) => s.text = value.into(),
-            "text" => return Err("text: want 1 to 2000 characters".into()),
+            "min" => s.min = count(1)?,
+            "copies" => s.copies = count(2)?,
+            "long" => s.long = count(0)?,
+            "max" => s.max = count(1)?,
+            "window" => s.window = count(0)?,
+            "text" if !value.is_empty() => s.text = value.into(),
+            "text" => return Err("text: want at least 1 character".into()),
             _ => {
                 return Err(format!(
                     "{key:?}: want mode, min, copies, long, max, window or text"
@@ -334,8 +335,11 @@ struct Roll {
 
 impl Roll {
     fn new(min: usize) -> Self {
-        let pow = (0..min).fold(1u64, |p, _| p.wrapping_mul(B));
-        Roll { hash: 0, pow }
+        let min = u32::try_from(min).expect("min comes from a u32");
+        Roll {
+            hash: 0,
+            pow: B.wrapping_pow(min),
+        }
     }
 
     /// Adds `t`, drops `gone`, and returns the hash.

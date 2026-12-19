@@ -128,7 +128,7 @@ fn specs_compose() {
         (vec!["phrase,close"], "want key=value"),
         (vec!["copies=1"], "from 2"),
         (vec!["speed=3"], "want mode, min"),
-        (vec!["text="], "1 to 2000"),
+        (vec!["text="], "at least 1"),
         (vec!["text=a\\x"], "unknown escape"),
         (vec!["long=10"], "at least min"),
         (vec!["@/nonexistent/lg.yaml"], "nonexistent"),
