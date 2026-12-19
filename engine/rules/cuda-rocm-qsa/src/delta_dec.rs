@@ -18,6 +18,7 @@ tessera_lower::knob_table! {
     wide_min_rows = 1, chip "sm_121";
     groups = 8, knob 1..=24;
     v4_warps = 8, knob 2..=8;
+    v4_warps = 4, chip "sm_120";
     v4_warps = 2, chip "sm_121";
     v4_groups = 3, knob 1..=12;
     v4_groups = 2, chip "sm_120";
