@@ -130,17 +130,7 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     };
     float acc[MT][RN] = {};
     u32 blk = lane >> 2u, q = lane & 3u;
-    if (chunks > 0u) fetch(0u);
-    for (u32 ch = 0u; ch < chunks; ch++) {
-        __syncwarp();
-#pragma unroll
-        for (u32 i = 0u; i < PER; i++) {
-            u32 idx = lane + 32u * i;
-            if (idx < TOT) *reinterpret_cast<uint4*>(buf + idx * 16u) = cur[i];
-        }
-        __syncwarp();
-        if (ch + 1u < chunks) fetch(ch + 1u);
-        u64 base = u64(ch) * 8u * I8G_G + blk * I8G_G + q * SPAN;
+    auto mv_accum = [&](u64 base) {
         float part[MT][RN] = {};
 #if I8G_FAST_PIPE && !defined(X_BF16)
         constexpr bool HOIST_W = (MT >= 8u && I8G_G == 32u);
@@ -189,6 +179,18 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
 #pragma unroll
             for (u32 mi = 0u; mi < MT; mi++) acc[mi][r] = fmaf(sc, part[mi][r], acc[mi][r]);
         }
+    };
+    if (chunks > 0u) fetch(0u);
+    for (u32 ch = 0u; ch < chunks; ch++) {
+        __syncwarp();
+#pragma unroll
+        for (u32 i = 0u; i < PER; i++) {
+            u32 idx = lane + 32u * i;
+            if (idx < TOT) *reinterpret_cast<uint4*>(buf + idx * 16u) = cur[i];
+        }
+        __syncwarp();
+        if (ch + 1u < chunks) fetch(ch + 1u);
+        mv_accum(u64(ch) * 8u * I8G_G + blk * I8G_G + q * SPAN);
     }
 #if I8G_TAIL
     if (rem > 0u) {
@@ -201,28 +203,7 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
                 __ldg(reinterpret_cast<const u16*>(src));
         }
         __syncwarp();
-        if (blk < rem) {
-            u64 base = u64(chunks) * 8u * I8G_G + blk * I8G_G + q * SPAN;
-            float part[MT][RN] = {};
-#pragma unroll
-            for (u32 e = 0u; e < SPAN; e += 4u) {
-#pragma unroll
-                for (u32 mi = 0u; mi < MT; mi++) {
-                    float4 xv = mi < m ? mma::load_x4(x + u64(mi) * k + base + e)
-                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-                    for (u32 r = 0u; r < RN; r++) {
-                        part[mi][r] += i8g_dot4(buf + r * CHB + blk * BLK + 2u + q * SPAN + e, xv);
-                    }
-                }
-            }
-#pragma unroll
-            for (u32 r = 0u; r < RN; r++) {
-                float sc = i8g_scale(buf + r * CHB + blk * BLK);
-#pragma unroll
-                for (u32 mi = 0u; mi < MT; mi++) acc[mi][r] = fmaf(sc, part[mi][r], acc[mi][r]);
-            }
-        }
+        if (blk < rem) mv_accum(u64(chunks) * 8u * I8G_G + blk * I8G_G + q * SPAN);
     }
 #endif
 #pragma unroll
@@ -239,8 +220,8 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
 
 // Matmul tile: 128 rows, 128 outputs, 128 inputs a stage.
 constexpr u32 CB = 128u + 256u / I8G_G;
-// Copies start 8-byte aligned, so rows may shift by 4.
-constexpr u32 RS = (CB % 8u == 0u) ? CB : (CB + 11u) / 8u * 8u;
+// Copies start 8-byte aligned. Rows shift up to 6.
+constexpr u32 RS = (!I8G_TAIL && CB % 8u == 0u) ? CB : (CB + 11u) / 8u * 8u;
 // Raw x words one thread stages per sx slice.
 constexpr u32 I8G_STAGES = I8G_FAST_PIPE ? 2u : 1u;
 constexpr u32 SX_W = I8G_FAST_PIPE ? 32u : 64u;
@@ -271,6 +252,31 @@ TESSERA_FN u32 i8g_scale2(const u8* p) {
 // Starts copying one stage of weight rows.
 template <u32 ROWS, u32 THREADS>
 TESSERA_FN void i8g_load_w(u8 (*sw)[RS], const u8* w, u32 n0, u32 n, u64 row_bytes, u32 ch, u32 tid) {
+#if I8G_TAIL
+    u64 off = u64(ch) * CB;
+    if (off + CB > row_bytes) {
+        constexpr u32 H = CB >> 1u;
+        u32 bytes = u32(row_bytes - off);
+        for (u32 i = tid; i < ROWS * H; i += THREADS) {
+            u32 nr = i / H, lo = (i % H) << 1u;
+            u16 v = (n0 + nr < n && lo < bytes)
+                        ? __ldg(reinterpret_cast<const u16*>(w + u64(n0 + nr) * row_bytes + off + lo))
+                        : 0u;
+            *reinterpret_cast<u16*>(&sw[nr][lo]) = v;
+        }
+        matmul::cp_commit();
+        return;
+    }
+    constexpr u32 VT = RS / 8u;
+    for (u32 i = tid; i < ROWS * VT; i += THREADS) {
+        u32 nr = i / VT, lo = (i % VT) * 8u;
+        u64 at = u64(n0 + nr) * row_bytes + off;
+        if (n0 + nr >= n || lo >= u32(at & 7u) + CB) continue;
+        matmul::cp8(&sw[nr][lo], w + (at & ~7ull) + lo, true);
+    }
+    matmul::cp_commit();
+    return;
+#endif
     constexpr u32 V = RS / 8u;
     if constexpr (CB % 8u == 0u) {
         for (u32 i = tid; i < ROWS * V; i += THREADS) {
@@ -297,9 +303,14 @@ TESSERA_FN void i8g_load_w(u8 (*sw)[RS], const u8* w, u32 n0, u32 n, u64 row_byt
 TESSERA_FN void i8g_fetch_x(uint4 (&xr)[XV], const mma::x_t* x, u32 r0, u32 m, u32 k, u32 at, u32 tid) {
     u32 r = tid >> 1u;
     constexpr u32 HALF_SH = I8G_FAST_PIPE ? 5u : 6u;
-    const uint4* p = reinterpret_cast<const uint4*>(x + u64(r0 + r) * k + at + ((tid & 1u) << HALF_SH));
+    constexpr u32 EL = 16u / sizeof(mma::x_t);
+    u32 col = at + ((tid & 1u) << HALF_SH);
+    const uint4* p = reinterpret_cast<const uint4*>(x + u64(r0 + r) * k + col);
 #pragma unroll
-    for (u32 i = 0u; i < XV; i++) xr[i] = r0 + r < m ? __ldg(p + i) : make_uint4(0u, 0u, 0u, 0u);
+    for (u32 i = 0u; i < XV; i++) {
+        bool ok = r0 + r < m && (!I8G_TAIL || col + i * EL < k);
+        xr[i] = ok ? __ldg(p + i) : make_uint4(0u, 0u, 0u, 0u);
+    }
 }
 
 // Writes fetched x into the stage as swizzled f16.
@@ -328,8 +339,8 @@ TESSERA_FN void i8g_stage(const u8 (*sw)[RS], const u32 (*sx)[SX_W], const u32 (
     const u8* hi[2];
 #pragma unroll
     for (u32 ni = 0u; ni < 2u; ni++) {
-        u32 sh0 = (I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][0];
-        u32 sh1 = (I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][1];
+        u32 sh0 = (!I8G_TAIL && I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][0];
+        u32 sh1 = (!I8G_TAIL && I8G_FAST_PIPE && CB % 8u == 0u) ? 0u : sh[ni][1];
         lo[ni] = sw[n_base + (ni << 4u) + g] + sh0;
         hi[ni] = sw[n_base + (ni << 4u) + g + 8u] + sh1;
     }
@@ -368,12 +379,12 @@ TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     u32 bx, by;
     matmul::swizzle((n + 127u) >> 7u, (m + 127u) >> 7u, blockIdx.x, blockIdx.y, bx, by, I8G_SW);
     u32 n0 = bx << 7u, r0 = by << 7u;
-    u32 n_base = wn << 5u, m_base = wm << 6u, chunks = k >> 7u;
-    u64 row_bytes = u64(chunks) * CB;
+    u32 n_base = wn << 5u, m_base = wm << 6u, chunks = (k + 127u) >> 7u;
+    u64 row_bytes = I8G_TAIL ? u64(k / I8G_G) * BLK : u64(chunks) * CB;
     float acc[2][8][4] = {};
     uint4 xr[XV];
     u32 row_sh[2][2] = {};
-    if constexpr (CB % 8u != 0u) {
+    if constexpr (I8G_TAIL || CB % 8u != 0u) {
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) {
             u64 row = n0 + n_base + ((i >> 1u) << 4u) + (lane >> 2u) + ((i & 1u) << 3u);
@@ -381,7 +392,8 @@ TESSERA_FN void i8g_mm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         }
     }
     auto calc_sh = [&](u32 ch, u32 (&sh)[2][2]) {
-        if constexpr (CB % 8u != 0u) {
+        if constexpr (I8G_TAIL || CB % 8u != 0u) {
+            if (I8G_TAIL && u64(ch) * CB + CB > row_bytes) return;
             u32 ch_sh = u32((u64(ch) * CB) & 7u);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) sh[i >> 1u][i & 1u] = (row_sh[i >> 1u][i & 1u] + ch_sh) & 7u;
@@ -455,7 +467,7 @@ TESSERA_FN void i8g_load_xs(u32 (*sx)[64u], const mma::x_t* x, u32 r0, u32 m, u3
     for (u32 i = tid; i < MT * 16u; i += THREADS) {
         u32 r = i >> 4u, chunk = i & 15u;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (r0 + r < m) {
+        if (r0 + r < m && (!I8G_TAIL || at + (chunk << 3u) < k)) {
             const mma::x_t* p = x + u64(r0 + r) * k + at + (chunk << 3u);
 #if defined(X_BF16)
             uint4 h = __ldg(reinterpret_cast<const uint4*>(p));
@@ -479,8 +491,8 @@ TESSERA_FN void i8g_stage_s(const u8 (*sw)[RS], const u32 (*sx)[64u], const u32 
                             u32 n_base, u32 m_base, u32 lane, float (&acc)[MI][4]) {
     u32 g = lane >> 2u, t = lane & 3u;
     u32 lb_row = ((lane >> 4u) << 3u) | (lane & 7u), lb_half = (lane >> 3u) & 1u;
-    const u8* lo = sw[n_base + g] + ((CB % 8u == 0u) ? 0u : sh[0]);
-    const u8* hi = sw[n_base + g + 8u] + ((CB % 8u == 0u) ? 0u : sh[1]);
+    const u8* lo = sw[n_base + g] + ((!I8G_TAIL && CB % 8u == 0u) ? 0u : sh[0]);
+    const u8* hi = sw[n_base + g + 8u] + ((!I8G_TAIL && CB % 8u == 0u) ? 0u : sh[1]);
     u32 s_lo = 0u, s_hi = 0u;
 #pragma unroll
     for (u32 kl = 0u; kl < NK; kl++) {
@@ -525,18 +537,18 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         matmul::swizzle(nblk, mblk, blockIdx.x, blockIdx.y, bx, by, I8G_SW);
     }
     u32 n0 = bx * SM_N, r0 = by * MT;
-    u32 n_base = wn << 4u, m_base = wm * (MT / RM_W), chunks = k >> 7u;
+    u32 n_base = wn << 4u, m_base = wm * (MT / RM_W), chunks = (k + 127u) >> 7u;
     u32 ch0 = SPLIT ? (chunks * sp) / ks : 0u;
     u32 ch1 = SPLIT ? (chunks * (sp + 1u)) / ks : chunks;
-    u64 row_bytes = u64(chunks) * CB;
+    u64 row_bytes = I8G_TAIL ? u64(k / I8G_G) * BLK : u64(chunks) * CB;
     float acc[MI][4] = {};
     u32 row_sh[2] = {};
-    if constexpr (CB % 8u != 0u) {
+    if constexpr (I8G_TAIL || CB % 8u != 0u) {
         u64 r_lo = n0 + n_base + (lane >> 2u);
         row_sh[0] = u32((r_lo * row_bytes) & 7u);
         row_sh[1] = u32(((r_lo + 8u) * row_bytes) & 7u);
     }
-    i8g_load_w<SM_N, THREADS>(sm.k.sw[0], w, n0, n, row_bytes, ch0, tid);
+    if (ch0 < ch1) i8g_load_w<SM_N, THREADS>(sm.k.sw[0], w, n0, n, row_bytes, ch0, tid);
     for (u32 ch = ch0; ch < ch1; ch++) {
         u32 cur = (ch - ch0) & 1u;
         i8g_load_xs<MT, THREADS>(sm.k.sx, x, r0, m, k, ch << 7u, tid);
@@ -546,10 +558,12 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             i8g_load_w<SM_N, THREADS>(sm.k.sw[cur ^ 1u], w, n0, n, row_bytes, ch + 1u, tid);
         }
         u32 sh[2] = {};
-        if constexpr (CB % 8u != 0u) {
-            u32 ch_sh = u32((u64(ch) * CB) & 7u);
-            sh[0] = (row_sh[0] + ch_sh) & 7u;
-            sh[1] = (row_sh[1] + ch_sh) & 7u;
+        if constexpr (I8G_TAIL || CB % 8u != 0u) {
+            if (!I8G_TAIL || u64(ch) * CB + CB <= row_bytes) {
+                u32 ch_sh = u32((u64(ch) * CB) & 7u);
+                sh[0] = (row_sh[0] + ch_sh) & 7u;
+                sh[1] = (row_sh[1] + ch_sh) & 7u;
+            }
         }
         if constexpr (RK_W == 2u) {
             if (wk == 0u) i8g_stage_s<0u, 4u, MI>(sm.k.sw[cur], sm.k.sx, sh, n_base, m_base, lane, acc);

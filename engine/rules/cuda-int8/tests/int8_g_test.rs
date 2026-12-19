@@ -28,7 +28,7 @@ fn graph(k: usize, n: usize, bf16: bool) -> Graph {
 }
 
 fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
-    (r <= 8 && k.is_multiple_of(g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(128))
+    (r <= 8 && k.is_multiple_of(g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(g))
 }
 
 fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usize) {
