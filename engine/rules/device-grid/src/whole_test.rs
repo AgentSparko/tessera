@@ -9,8 +9,7 @@ use tessera_device::proxy::Op;
 use tessera_device::resident::{Plan, USER, build_control};
 use tessera_gpukit::device::KernelStats;
 use tessera_lower::{ByBackend, Collective, Kernel, KernelRef, Launch, Resident, Source, Step};
-use tessera_profile::marks;
-use tessera_run::{FormMeta, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout};
+use tessera_run::{FormMeta, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, marks};
 
 #[test]
 fn prepares_resident_sources() {

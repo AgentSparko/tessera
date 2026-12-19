@@ -18,5 +18,4 @@ tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-profile = { workspace = true }
 tessera-run = { workspace = true }

@@ -22,7 +22,6 @@ tessera-graph = { workspace = true }
 tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
-tessera-profile = { workspace = true }
 
 [dev-dependencies]
 tessera-interp = { workspace = true }

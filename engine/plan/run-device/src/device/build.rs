@@ -5,9 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use tessera_gpukit::device::{Device, cached_prefixed, cached_source, source_ready};
 use tessera_gpukit::platform::host_headroom;
-use tessera_profile::marks;
-use tessera_run::Error;
 use tessera_run::kernels::{Job, Pending};
+use tessera_run::{Error, marks};
 
 /// Count of running builds, and their host memory use.
 #[derive(Default)]

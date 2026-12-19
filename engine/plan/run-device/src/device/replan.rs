@@ -14,11 +14,10 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_sourc
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
-use tessera_profile::marks;
-use tessera_run::Error;
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;
+use tessera_run::{Error, marks};
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Uploads packed bytes into `slot`, reallocating variable-size buffers.

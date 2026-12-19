@@ -8,7 +8,7 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Slot, Step};
-use tessera_profile::marks::{self, Stamps};
+use tessera_run::marks::{self, Stamps};
 use tessera_run::rank::{Capture, Sum, wire};
 use tessera_run::{Error, SplitSum};
 use tessera_steps::hazard::COMM_LANE;

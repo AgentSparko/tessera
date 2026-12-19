@@ -17,15 +17,14 @@ use tessera_graph::DimName;
 use tessera_lower::Dialect;
 use tessera_lower::{Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
-use tessera_profile::Marks;
-use tessera_profile::marks;
 use tessera_run::grid::{self, Grid};
 use tessera_run::kernels::{self, Kernels};
+use tessera_run::marks;
 use tessera_run::overrides::{self, Overrides};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
-    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, SampleRow, SavedKv, TapStageOp,
+    Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
 };
 use tessera_steps::hazard::Waves;

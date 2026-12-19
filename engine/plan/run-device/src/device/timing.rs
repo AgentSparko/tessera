@@ -11,13 +11,12 @@ use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Dialect;
 use tessera_lower::Step;
-use tessera_profile::Marks;
-use tessera_profile::marks;
-use tessera_run::Error;
 use tessera_run::kernels;
+use tessera_run::marks;
 use tessera_run::overrides::{self, Pending, Ready};
 use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
+use tessera_run::{Error, Marks};
 
 /// Compile flags of a launch override, if any.
 fn launch_flags(over: Option<&overrides::LaunchOverride>) -> Vec<&str> {

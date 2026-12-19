@@ -10,8 +10,7 @@ use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KeptInfo, KernelRef, Launching, Plan, Slot, Step};
 use tessera_mem::DType;
-use tessera_profile::marks;
-use tessera_run::{Error as RunError, Rank, Run, Sum};
+use tessera_run::{Error as RunError, Rank, Run, Sum, marks};
 
 #[derive(Clone, Copy)]
 struct HandOp {
