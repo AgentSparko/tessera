@@ -1,12 +1,12 @@
 //! Native packed varlen FlashAttention-2 rules for CUDA and ROCm.
 
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
-use tessera_graph::{DimName, Op, Order, View};
+use tessera_graph::{DimName, Mask, Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites;
 use tessera_lower::{
-    Arg, Attn, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
+    Arg, Attn, Draft, Extent, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
 };
 
 tessera_lower::knob_table! {
@@ -34,12 +34,16 @@ fn packed_hpad(width: usize) -> usize {
     }
 }
 
-fn packed_entry(width: usize) -> &'static str {
-    match packed_hpad(width) {
-        16 => "fa2_packed_d16",
-        64 => "fa2_packed_d64",
-        80 => "fa2_packed_d80",
-        _ => "fa2_packed_d128",
+fn packed_entry(width: usize, dense: bool) -> &'static str {
+    match (dense, packed_hpad(width)) {
+        (false, 16) => "fa2_packed_d16",
+        (false, 64) => "fa2_packed_d64",
+        (false, 80) => "fa2_packed_d80",
+        (false, _) => "fa2_packed_d128",
+        (true, 16) => "fa2_dense_d16",
+        (true, 64) => "fa2_dense_d64",
+        (true, 80) => "fa2_dense_d80",
+        (true, _) => "fa2_dense_d128",
     }
 }
 
@@ -130,14 +134,14 @@ fn packed_smem(rocm: bool, width: usize, x_bf16: bool) -> usize {
 #[launch(
     name = if self.rocm { "flash_packed_rocm" } else { "flash_packed_cuda" },
     sizes = self.attn.sizes(),
-    work = self.attn.heads * self.attn.queries * self.attn.seen() * self.attn.width,
+    work = self.attn.seqs * self.attn.heads * self.attn.queries * self.attn.seen() * self.attn.width,
     accepts = packed_accepts,
     emits = packed_emits,
     needs = packed_needs(self),
     order = Order::PerConfig,
     source = packed_source(
         self.rocm,
-        packed_entry(self.attn.width),
+        packed_entry(self.attn.width, self.dense),
         self.min_blocks,
         self.x_bf16,
         self.y_bf16,
@@ -150,6 +154,7 @@ struct PackedAttend {
     attn: Attn,
     scale: f32,
     rocm: bool,
+    dense: bool,
     min_blocks: Option<usize>,
     x_bf16: bool,
     y_bf16: bool,
@@ -158,7 +163,7 @@ struct PackedAttend {
 }
 
 fn packed_accepts(k: &PackedAttend, input: usize, form: &dyn Stored) -> bool {
-    if input == 3 {
+    if !k.dense && input == 3 {
         form.name() == "u32"
     } else {
         crate::io_form(k.x_bf16, form)
@@ -185,9 +190,14 @@ fn packed_needs(k: &PackedAttend) -> Needs {
 
 fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
     let a = &k.attn;
+    let total_rows = if k.dense {
+        a.seqs * a.queries
+    } else {
+        a.queries
+    };
     let bq = packed_bq(k.rocm, a.width);
     let threads = packed_threads(k.rocm, a.width);
-    let blocks = a.queries.div_ceil(bq);
+    let blocks = total_rows.div_ceil(bq);
     let groups = blocks * a.heads;
     let seen = a.seen().max(1);
     let x_w = if k.x_bf16 { 2 } else { 4 };
@@ -209,17 +219,27 @@ fn packed_load(k: &PackedAttend, len: usize) -> Option<Load> {
 
 fn packed_launches(k: &PackedAttend, step: &Step) -> Vec<Launch> {
     let a = &k.attn;
+    let total_rows = if k.dense {
+        a.seqs * a.queries
+    } else {
+        a.queries
+    };
     let bq = packed_bq(k.rocm, a.width);
     let shape = Shape::Grid {
         across: a.heads,
-        down: a.queries.div_ceil(bq),
+        down: total_rows.div_ceil(bq),
         threads: packed_threads(k.rocm, a.width),
     };
-    let mut args: Vec<Arg> = (0..4).map(|i| step.read(i)).collect();
+    let mut args: Vec<Arg> = if k.dense {
+        (0..3).map(|i| step.read(i)).collect()
+    } else {
+        (0..4).map(|i| step.read(i)).collect()
+    };
+    args.extend([step.out(), Arg::value(&k.scale), Arg::count(total_rows)]);
+    if k.dense {
+        args.push(Arg::count(a.queries));
+    }
     args.extend([
-        step.out(),
-        Arg::value(&k.scale),
-        Arg::count(a.queries),
         Arg::count(a.heads),
         Arg::count(a.kv_heads),
         Arg::count(a.width),
@@ -262,8 +282,21 @@ fn peel_row_slice(tree: &Tree, orig: T, rows: usize, row_w: usize) -> (T, usize,
 
 fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, String>> {
     let site: sites::Attend = tree.site(at)?;
-    let bounds = site.packed?;
     let a = site.sizes;
+    let dense = match site.packed {
+        Some(_) => false,
+        None => {
+            if site.rows.is_some()
+                || !matches!(a.mask, Mask::Causal | Mask::Bidirectional)
+                || a.keys != Extent::Fixed(a.queries)
+                || a.seqs == 0
+            {
+                return None;
+            }
+            true
+        }
+    };
+    let total_rows = if dense { a.seqs * a.queries } else { a.queries };
     let q_name = site.q_form.name();
     let x_bf16 = match (q_name, a.k_form.name(), a.v_form.name()) {
         ("f32", "f32", "f32") => false,
@@ -281,11 +314,11 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
             a.width
         )));
     }
-    if a.queries == 0 || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
+    if total_rows == 0 || a.kv_heads == 0 || !a.heads.is_multiple_of(a.kv_heads) {
         return Some(Err("packed fa2 requires positive rows and valid gqa".into()));
     }
     let target = Target {
-        rows: tree.size(DimName::Rows).unwrap_or(a.queries as u64),
+        rows: tree.size(DimName::Rows).unwrap_or(total_rows as u64),
         chip: &tree.chip,
     };
     let min_blocks = if rocm {
@@ -298,20 +331,26 @@ fn check_packed(tree: &Tree, at: T, rocm: bool) -> Option<Result<Vec<Draft>, Str
     };
     let qw = a.heads * a.width;
     let kvw = a.kv_heads * a.width;
-    let (q, qs, qo) = peel_row_slice(tree, site.q, a.queries, qw);
-    let (k, ks, ko) = peel_row_slice(tree, site.k, a.queries, kvw);
-    let (v, vs, vo) = peel_row_slice(tree, site.v, a.queries, kvw);
+    let (q, qs, qo) = peel_row_slice(tree, site.q, total_rows, qw);
+    let (k, ks, ko) = peel_row_slice(tree, site.k, total_rows, kvw);
+    let (v, vs, vo) = peel_row_slice(tree, site.v, total_rows, kvw);
     let kernel = PackedAttend {
         attn: a,
         scale: site.scale,
         rocm,
+        dense,
         min_blocks,
         x_bf16,
         y_bf16,
         strides: [qs, ks, vs],
         offs: [qo, ko, vo],
     };
-    Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], site.out())]))
+    let out_len = total_rows * a.heads * a.width;
+    if let Some(bounds) = site.packed {
+        Some(Ok(vec![Draft::new(kernel, [q, k, v, bounds], out_len)]))
+    } else {
+        Some(Ok(vec![Draft::new(kernel, [q, k, v], out_len)]))
+    }
 }
 
 fn check_cuda(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {

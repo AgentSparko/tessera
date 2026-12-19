@@ -168,7 +168,7 @@ struct TileRange {
 
 // Loads per-row bounds and computes warp and block KV spans.
 template <u32 WARPS, u32 QPW>
-TESSERA_FN void load_bounds(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
+TESSERA_FN void load_bounds(const u32* bounds, u32 seq_len, u32 s_from[WARPS * QPW * 16u],
                             u32 s_to[WARPS * QPW * 16u], u32 s_wmin[WARPS], u32 s_wmax[WARPS],
                             u32 q0, u32 m, u32 causal, u32 tid, u32 warp, u32 lane,
                             TileRange tr[QPW], u32& kv_start, u32& kv_end) {
@@ -179,8 +179,15 @@ TESSERA_FN void load_bounds(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
         u32 f = 0u;
         u32 t = 0u;
         if (r < m) {
-            f = bounds[u64(r) * 2u];
-            u32 end = bounds[u64(r) * 2u + 1u];
+            u32 end;
+            if (seq_len != 0u) {
+                u32 s = r / seq_len;
+                f = s * seq_len;
+                end = f + seq_len;
+            } else {
+                f = bounds[u64(r) * 2u];
+                end = bounds[u64(r) * 2u + 1u];
+            }
             t = (causal != 0u && r + 1u < end) ? (r + 1u) : end;
             if (t > m) t = m;
             if (f > t) f = t;
@@ -252,13 +259,13 @@ TESSERA_FN Fa2Tile fa2_tile_info(u32 m, u32 heads, u32 kv_heads, float scale, u3
 
 // Picks the block tile and loads its bounds.
 template <u32 WARPS, u32 QPW>
-TESSERA_FN Fa2Tile fa2_start(const u32* bounds, u32 s_from[WARPS * QPW * 16u],
+TESSERA_FN Fa2Tile fa2_start(const u32* bounds, u32 seq_len, u32 s_from[WARPS * QPW * 16u],
                              u32 s_to[WARPS * QPW * 16u], u32 s_wmin[WARPS], u32 s_wmax[WARPS],
                              u32 m, u32 heads, u32 kv_heads, float scale, u32 causal, u32 tid,
                              u32 warp, u32 lane, TileRange tr[QPW]) {
     Fa2Tile tile = fa2_tile_info<WARPS * QPW * 16u>(m, heads, kv_heads, scale, causal);
-    load_bounds<WARPS, QPW>(bounds, s_from, s_to, s_wmin, s_wmax, tile.q0, m, causal, tid, warp,
-                            lane, tr, tile.kv_start, tile.kv_end);
+    load_bounds<WARPS, QPW>(bounds, seq_len, s_from, s_to, s_wmin, s_wmax, tile.q0, m, causal, tid,
+                            warp, lane, tr, tile.kv_start, tile.kv_end);
     return tile;
 }
 
@@ -326,8 +333,8 @@ TESSERA_FN void fa2_stage_kv(u16 (&dk)[64][HPAD], u16 (&dv)[64][HPAD], const Fa2
 
 template <u32 HPAD, u32 WARPS>
 TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
-                             Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
-                             u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
+                             u32 seq_len, Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads,
+                             u32 hd, u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
                              u32 v_stride, u32 v_off) {
     constexpr u32 BQ = WARPS * 16u, NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 8u;
 #ifdef FA2_X_BF16
@@ -340,8 +347,8 @@ TESSERA_FN void fa2_cuda_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     TileRange tr[1];
-    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, s_from, s_to, s_wmin, s_wmax, m, heads, kv_heads,
-                                        scale, causal, tid, warp, lane, tr);
+    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, seq_len, s_from, s_to, s_wmin, s_wmax, m, heads,
+                                        kv_heads, scale, causal, tid, warp, lane, tr);
     if (lane == 0u) {
         s_wtr[warp][0] = tr[0].w_min_from; s_wtr[warp][1] = tr[0].w_max_from;
         s_wtr[warp][2] = tr[0].w_min_to;   s_wtr[warp][3] = tr[0].w_max_to;
@@ -674,8 +681,8 @@ TESSERA_FN void rocm_tile_step(const u32 q_reg[HPAD / 16u][QN], const rocm_kv_bu
 
 template <u32 HPAD, u32 WARPS, u32 BK, bool DBUF>
 TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds,
-                             Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads, u32 hd,
-                             u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
+                             u32 seq_len, Fa2Out* o, float scale, u32 m, u32 heads, u32 kv_heads,
+                             u32 hd, u32 causal, u32 q_stride, u32 q_off, u32 k_stride, u32 k_off,
                              u32 v_stride, u32 v_off) {
     constexpr u32 NT = WARPS * 32u, KS = HPAD / 16u, DT = HPAD / 16u;
     constexpr u32 VEC_SHIFT = FA2_BF16_X ? 3u : 2u;
@@ -683,7 +690,7 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
     __shared__ alignas(16) rocm_smem<HPAD, WARPS, BK, DBUF> sm;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, col16 = lane & 15u, half = lane >> 4u;
     TileRange tr[1];
-    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin,
+    Fa2Tile tile = fa2_start<WARPS, 1u>(bounds, seq_len, sm.bnd.s_from, sm.bnd.s_to, sm.bnd.s_wmin,
                                         sm.bnd.s_wmax, m, heads, kv_heads, scale, causal, tid, warp,
                                         lane, tr);
     u32 q_local = warp * 16u + col16, my_from = sm.bnd.s_from[q_local], my_to = sm.bnd.s_to[q_local];
@@ -786,14 +793,9 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #else
 #define FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD) ((CW) == 4u ? 2 : ((HPAD) <= 80u ? 2 : 1))
 #endif
-#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
-    extern "C" __global__ __launch_bounds__(CW * 32, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD)) void   \
-        NAME(const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,        \
-             float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride,       \
-             u32 q_off, u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                       \
-        fa2_cuda_run<HPAD, CW>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd, causal,         \
-                               q_stride, q_off, k_stride, k_off, v_stride, v_off);                \
-    }
+#define FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) \
+    __launch_bounds__(CW * 32, FA2_PACKED_CUDA_MIN_BLOCKS(CW, HPAD))
+#define FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB) fa2_cuda_run<HPAD, CW>
 #else
 #ifdef FA2_PACKED_WAVES
 #define FA2_ROCM_BOUNDS(RW, DW) \
@@ -802,23 +804,35 @@ TESSERA_FN void fa2_rocm_run(const Fa2In* q, const Fa2In* k, const Fa2In* v, con
 #define FA2_ROCM_BOUNDS(RW, DW) \
     __launch_bounds__(RW * 32) __attribute__((amdgpu_waves_per_eu(DW, 16)))
 #endif
-#define FA2_PACKED_DEF(NAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                                     \
-    extern "C" __global__ FA2_ROCM_BOUNDS(RW, RDW) void NAME(                                     \
+#define FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) FA2_ROCM_BOUNDS(RW, RDW)
+#define FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB) fa2_rocm_run<HPAD, RW, RBK, RDB>
+#endif
+#define FA2_PACKED_DEF(NAME, DNAME, HPAD, CW, CQ, RW, RBK, RDB, RDW)                              \
+    extern "C" __global__ FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) void NAME(                          \
         const Fa2In* q, const Fa2In* k, const Fa2In* v, const u32* bounds, Fa2Out* o,             \
         float scale, u32 m, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride, u32 q_off, \
         u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                                       \
-        fa2_rocm_run<HPAD, RW, RBK, RDB>(q, k, v, bounds, o, scale, m, heads, kv_heads, hd,       \
-                                         causal, q_stride, q_off, k_stride, k_off, v_stride,      \
-                                         v_off);                                                  \
+        FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB)(q, k, v, bounds, 0u, o, scale, m, heads, kv_heads,  \
+                                              hd, causal, q_stride, q_off, k_stride, k_off,       \
+                                              v_stride, v_off);                                   \
+    }                                                                                             \
+    extern "C" __global__ FA2_ENTRY_BOUNDS(HPAD, CW, RW, RDW) void DNAME(                         \
+        const Fa2In* q, const Fa2In* k, const Fa2In* v, Fa2Out* o, float scale, u32 m,            \
+        u32 seq_len, u32 heads, u32 kv_heads, u32 hd, u32 causal, u32 q_stride, u32 q_off,        \
+        u32 k_stride, u32 k_off, u32 v_stride, u32 v_off) {                                       \
+        FA2_ENTRY_RUN(HPAD, CW, RW, RBK, RDB)(q, k, v, nullptr, seq_len, o, scale, m, heads,      \
+                                              kv_heads, hd, causal, q_stride, q_off, k_stride,    \
+                                              k_off, v_stride, v_off);                            \
     }
-#endif
 
-FA2_PACKED_DEF(fa2_packed_d16, 16u, 4u, 1u, 4u, 64u, false, 4)
-FA2_PACKED_DEF(fa2_packed_d64, 64u, 8u, 2u, 16u, 64u, true, 8)
-FA2_PACKED_DEF(fa2_packed_d80, 80u, 8u, 2u, 16u, 32u, true, 8)
-FA2_PACKED_DEF(fa2_packed_d128, 128u, 8u, 1u, 16u, 32u, true, 8)
+FA2_PACKED_DEF(fa2_packed_d16, fa2_dense_d16, 16u, 4u, 1u, 4u, 64u, false, 4)
+FA2_PACKED_DEF(fa2_packed_d64, fa2_dense_d64, 64u, 8u, 2u, 16u, 64u, true, 8)
+FA2_PACKED_DEF(fa2_packed_d80, fa2_dense_d80, 80u, 8u, 2u, 16u, 32u, true, 8)
+FA2_PACKED_DEF(fa2_packed_d128, fa2_dense_d128, 128u, 8u, 1u, 16u, 32u, true, 8)
 
 #undef FA2_PACKED_DEF
+#undef FA2_ENTRY_RUN
+#undef FA2_ENTRY_BOUNDS
 #ifdef FA2_PACKED_CUDA_MIN_BLOCKS
 #undef FA2_PACKED_CUDA_MIN_BLOCKS
 #endif

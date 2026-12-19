@@ -231,6 +231,7 @@ impl Model {
             }
             planned => {
                 let mut runner = open(planned?, settings)?;
+                runner.profiling(settings.profile.is_some());
                 let device = stored_device(runner.as_mut(), recipe, settings, None, false)?;
                 let device = resolve_activations(&device, &graph, 0, &probe)?;
                 if recipe.pins.needs_resolve() {

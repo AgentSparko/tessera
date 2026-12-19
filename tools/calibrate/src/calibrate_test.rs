@@ -48,6 +48,7 @@ fn grid_reaches_rules() {
         "kv_norm_scatter",
         "l2_clip",
         "listed_split",
+        "multi_rope4",
         "permute_join",
         "pool_kv",
         "qsa",

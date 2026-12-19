@@ -49,6 +49,18 @@ fn main() -> Result<(), tessera_tasks::Error> {
             .zip(&v)
             .for_each(|(x, v)| *x -= v / steps as f32);
         eprintln!("step {k}: {:?}", started.elapsed());
+        if k == 0 {
+            let _ = flow.take_profile();
+        }
+    }
+    if steps > 1
+        && let Some(profile) = flow.take_profile()
+    {
+        let launches = (steps - 1) as u64;
+        eprintln!(
+            "profile of {launches} launches:\n{}",
+            profile.report(launches)
+        );
     }
     Ok(())
 }

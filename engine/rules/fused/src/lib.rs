@@ -9,6 +9,7 @@ mod hadamard_scale;
 mod hc;
 pub use hc::{match_hc_head, match_hc_pre};
 mod kv_norm_scatter;
+mod multi_rope;
 mod resid_gate;
 mod rms_gather_mix;
 mod rms_scale_mix;

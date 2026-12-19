@@ -112,7 +112,12 @@ impl Source for Repo<(Pipeline, Vec<LoraSpec>)> {
     }
 
     fn flow(&self, progress: &Progress) -> Result<Field, Error> {
-        let sizes = [1, self.plan.0.rows, self.largest * self.largest];
+        let seqs = if self.plan.0.kind == Kind::Two && self.plan.0.guidance > 1.0 {
+            2
+        } else {
+            1
+        };
+        let sizes = [seqs, self.plan.0.rows, self.largest * self.largest];
         let flowing = progress.step("transformer", Unit::Items, None);
         let (dir, settings, pair, prog) = (
             &self.dir,
@@ -191,8 +196,8 @@ impl Klein {
     pub fn paint(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
         let (largest, pipeline) = (self.stages.source.largest, &self.stages.source.plan.0);
         let rows = rows(grid, largest, noise, LATENT)?;
-        let guidance = pipeline.guidance;
-        let mut times = match pipeline.kind {
+        let (guidance, kind) = (pipeline.guidance, pipeline.kind);
+        let mut times = match kind {
             Kind::Two => sigmas(rows, self.steps),
             Kind::Three => shifted(pipeline.shift, self.steps),
         };
@@ -206,8 +211,24 @@ impl Klein {
         })?;
         let mut x = noise.to_vec();
         let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
+        let batch_cfg = kind == Kind::Two && neg.is_some();
+        let both_text = batch_cfg.then(|| {
+            let n = neg.as_ref().expect("neg");
+            let mut v = Vec::with_capacity(text.len() + n.len());
+            v.extend_from_slice(&text);
+            v.extend_from_slice(n);
+            v
+        });
         self.stages.flow(|flow| {
             let velocity = |x: &[f32], at| {
+                if let Some(bt) = &both_text {
+                    let mut bx = Vec::with_capacity(x.len() * 2);
+                    bx.extend_from_slice(x);
+                    bx.extend_from_slice(x);
+                    let out = flow.velocity(&bx, bt, grid, at)?;
+                    let (pos, neg_v) = out.split_at(x.len());
+                    return Ok(guide(pos, neg_v.to_vec(), guidance));
+                }
                 let pos = flow.velocity(x, &text, grid, at)?;
                 match &neg {
                     Some(neg) => Ok(guide(&pos, flow.velocity(x, neg, grid, at)?, guidance)),

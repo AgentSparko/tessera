@@ -49,7 +49,11 @@ impl Flow {
         let s = [seqs as u64, text as u64, rows as u64];
         let t = transformer(dir, s, config, loras, lower.diffusers_manifest(dir, true))?;
         reading.finish();
-        let built = (t.graph, t.weights, t.pins);
+        let built = (
+            t.graph,
+            t.weights,
+            t.pins.activations(tessera_engine::form::BF16_FORM),
+        );
         let model = load_with(built, "transformer", lower, settings, progress)?;
         Ok(Self { model, text })
     }
@@ -75,6 +79,11 @@ impl Flow {
             inputs.push(Tensor::u32(vec![n, joint], axis.repeat(n)));
         }
         Ok(self.model.run(&inputs)?[0].floats()?.to_vec())
+    }
+
+    /// Seconds per kernel and phase since the last take.
+    pub fn take_profile(&mut self) -> Option<tessera_engine::Profile> {
+        self.model.take_profile()
     }
 }
 

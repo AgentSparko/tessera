@@ -3,8 +3,8 @@ mod common;
 use tessera_cuda_rocm_attention::{packed_cuda_source, packed_rocm_source};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows};
-use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Port, Role, Shape, TensorType};
+use tessera_graph::DimName::{HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::{DType, Dim, DimExpr, EntryKind, Graph, Mask, Port, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::module::bare_bounds;
@@ -159,6 +159,51 @@ fn packed_gpu_parity() {
     };
     let dev = Device::guess(&settings).on(probe_platform(&settings));
     let mut rng = Noise(12345);
+    let bf_dev = dev.clone().pinned(bf16_pins());
+    for &(seqs, q_len, h, d, causal) in &[
+        (1usize, 128usize, 4usize, 128usize, false),
+        (2, 128, 4, 128, false),
+        (2, 150, 8, 128, false),
+        (2, 128, 4, 128, true),
+    ] {
+        let dims = vec![
+            Dim::bounded(Seqs, 4),
+            Dim::bounded(Rows, 2048),
+            Dim::fixed(Heads, h as u64),
+            Dim::fixed(HeadDim, d as u64),
+        ];
+        let mask = if causal {
+            Mask::Causal
+        } else {
+            Mask::Bidirectional
+        };
+        let make = |dt| {
+            let m = Model::new(dims.clone());
+            let p = || Port {
+                role: Role::Tokens,
+                ty: TensorType::new([Seqs, Rows, Heads, HeadDim], dt),
+            };
+            let [q, k, v] = m.entry(EntryKind::Forward, [p(), p(), p()]);
+            let out = m.attend(mask, (d as f32).powf(-0.5), [&q, &k, &v], None);
+            m.finish([(Role::Logits, &out)])
+        };
+        let (g_ref, g) = (make(DType::F32), make(DType::Bf16));
+        let plan = lower(&g, 0, &[(Seqs, seqs as u64), (Rows, q_len as u64)], &bf_dev).unwrap();
+        assert_eq!(
+            (plan.steps.len(), plan.steps[0].kernel.name()),
+            (1, want_name)
+        );
+        let sh = [seqs, q_len, h, d];
+        let ins: Vec<Tensor> = (0..3).map(|_| rng.scaled(&sh, false, 0.5)).collect();
+        let want = run(&g_ref, &[], 0, &ins).unwrap();
+        let bf_in: Vec<Tensor> = ins.iter().map(to_bf16).collect();
+        let got = common::run_step(&mut *open(plan, &settings).unwrap(), &bf_in);
+        let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+        assert!(
+            cos >= 0.9995,
+            "dense s={seqs} q={q_len} c={causal} cos={cos}"
+        );
+    }
     let cases: &[([usize; 3], &[usize], bool)] = &[
         ([16, 8, 128], &[64, 19, 130, 5], true),
         ([32, 8, 128], &[37, 91], true),
