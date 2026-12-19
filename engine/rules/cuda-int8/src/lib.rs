@@ -50,6 +50,7 @@ tessera_lower::knob_table! {
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
+    min_rows = 2, chip "sm_120";
     small_max_rows = 64, knob 0..=4096;
     small_max_rows = 512, chip "sm_120";
     small_warps = 4, knob 1..=4;
@@ -303,9 +304,12 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
                 (k.k / 16) as f64 / ks as f64,
                 Ops {
                     bf16_flops: (2 * tm * tn * 16 / threads) as f64,
-                    int: 24.0,
-                    held: 64.0,
-                    loads: 2.0,
+                    int: (3 * tn * 16 / threads) as f64,
+                    held: (tm * tn / threads) as f64,
+                    loads: match k.mode {
+                        Mode::Small => 2.0 / (STAGE / 16) as f64,
+                        _ => 2.0,
+                    },
                     ..Ops::default()
                 },
             )
