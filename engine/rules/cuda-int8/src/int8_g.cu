@@ -38,6 +38,10 @@
 #define I8G_SM_BLK 1
 #endif
 
+#ifndef I8G_TAIL
+#define I8G_TAIL 0
+#endif
+
 #if defined(TESSERA_CUDA)
 
 namespace {
@@ -73,6 +77,25 @@ TESSERA_FN float i8g_dot4(const u8* p, float4 x) {
     return fmaf(static_cast<float>(static_cast<signed char>(hi >> 8u)), x.w, d);
 }
 
+// Loads 16 bytes from any 2-byte aligned address.
+TESSERA_FN uint4 i8g_load_u4(const u8* p) {
+    u64 a = reinterpret_cast<u64>(p);
+    if ((a & 15ull) == 0ull) return __ldg(reinterpret_cast<const uint4*>(p));
+    if ((a & 7ull) == 0ull) {
+        const uint2* d = reinterpret_cast<const uint2*>(p);
+        uint2 lo = __ldg(d), hi = __ldg(d + 1u);
+        return make_uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+    if ((a & 3ull) == 0ull) {
+        const u32* q = reinterpret_cast<const u32*>(p);
+        return make_uint4(__ldg(q), __ldg(q + 1u), __ldg(q + 2u), __ldg(q + 3u));
+    }
+    const u16* h = reinterpret_cast<const u16*>(p);
+    u32 h0 = __ldg(h), h1 = __ldg(h + 1u), h2 = __ldg(h + 2u), h3 = __ldg(h + 3u);
+    u32 h4 = __ldg(h + 4u), h5 = __ldg(h + 5u), h6 = __ldg(h + 6u), h7 = __ldg(h + 7u);
+    return make_uint4(h0 | (h1 << 16u), h2 | (h3 << 16u), h4 | (h5 << 16u), h6 | (h7 << 16u));
+}
+
 // Decode: one warp reads RN rows, eight blocks a step.
 template <u32 MT, u32 RN>
 TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n, u32 k) {
@@ -82,8 +105,13 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 r0 = (blockIdx.x * I8G_WARPS + warp) * RN;
     if (r0 >= n) return;
-    u64 row_bytes = u64(k / I8G_G) * BLK;
-    u32 chunks = k / (8u * I8G_G);
+    u32 ng = k / I8G_G;
+    u64 row_bytes = u64(ng) * BLK;
+    u32 chunks = ng >> 3u;
+#if I8G_TAIL
+    u32 rem = ng & 7u;
+    bool aligned = ((reinterpret_cast<u64>(w) | row_bytes) & 15ull) == 0ull;
+#endif
     u8* buf = sm[warp];
     uint4 cur[PER];
     auto fetch = [&](u32 ch) {
@@ -93,12 +121,16 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             if (idx >= TOT) continue;
             u32 row = min(r0 + idx / CHV, n - 1u);
             const u8* src = w + u64(row) * row_bytes + u64(ch) * CHB + (idx % CHV) * 16u;
+#if I8G_TAIL
+            cur[i] = aligned ? __ldg(reinterpret_cast<const uint4*>(src)) : i8g_load_u4(src);
+#else
             cur[i] = __ldg(reinterpret_cast<const uint4*>(src));
+#endif
         }
     };
     float acc[MT][RN] = {};
     u32 blk = lane >> 2u, q = lane & 3u;
-    fetch(0u);
+    if (chunks > 0u) fetch(0u);
     for (u32 ch = 0u; ch < chunks; ch++) {
         __syncwarp();
 #pragma unroll
@@ -158,6 +190,41 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             for (u32 mi = 0u; mi < MT; mi++) acc[mi][r] = fmaf(sc, part[mi][r], acc[mi][r]);
         }
     }
+#if I8G_TAIL
+    if (rem > 0u) {
+        u32 rem_h = (rem * BLK) >> 1u, tot_h = RN * rem_h;
+        __syncwarp();
+        for (u32 idx = lane; idx < tot_h; idx += 32u) {
+            u32 ri = idx / rem_h, hi = idx % rem_h, row = min(r0 + ri, n - 1u);
+            const u8* src = w + u64(row) * row_bytes + u64(chunks) * CHB + hi * 2u;
+            *reinterpret_cast<u16*>(buf + ri * CHB + hi * 2u) =
+                __ldg(reinterpret_cast<const u16*>(src));
+        }
+        __syncwarp();
+        if (blk < rem) {
+            u64 base = u64(chunks) * 8u * I8G_G + blk * I8G_G + q * SPAN;
+            float part[MT][RN] = {};
+#pragma unroll
+            for (u32 e = 0u; e < SPAN; e += 4u) {
+#pragma unroll
+                for (u32 mi = 0u; mi < MT; mi++) {
+                    float4 xv = mi < m ? mma::load_x4(x + u64(mi) * k + base + e)
+                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                    for (u32 r = 0u; r < RN; r++) {
+                        part[mi][r] += i8g_dot4(buf + r * CHB + blk * BLK + 2u + q * SPAN + e, xv);
+                    }
+                }
+            }
+#pragma unroll
+            for (u32 r = 0u; r < RN; r++) {
+                float sc = i8g_scale(buf + r * CHB + blk * BLK);
+#pragma unroll
+                for (u32 mi = 0u; mi < MT; mi++) acc[mi][r] = fmaf(sc, part[mi][r], acc[mi][r]);
+            }
+        }
+    }
+#endif
 #pragma unroll
     for (u32 r = 0u; r < RN; r++) {
 #pragma unroll

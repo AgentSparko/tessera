@@ -33,6 +33,7 @@ tessera_lower::knob_table! {
     warps = 4, knob 1..=8;
     warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
+    mv_wave_ctas = 128, knob 0..=4096;
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
@@ -202,6 +203,9 @@ fn kernel_source(k: &Int8G) -> Source {
         defs.push(("I8G_SM_WARPS", k.warps));
         defs.push(("I8G_SM_BLK", k.small_blk));
     }
+    if k.mode == Mode::Mv && !k.k.is_multiple_of(8 * k.group) {
+        defs.push(("I8G_TAIL", 1));
+    }
     for (flag, name) in k.io.into_iter().zip(["X_BF16", "Y_BF16"]) {
         if flag {
             defs.push((name, 1));
@@ -282,7 +286,7 @@ fn kernel_load(k: &Int8G, _: usize) -> Option<Load> {
         }
         Mode::Mv => (
             vec![w_bytes, x_bytes],
-            (k.k / (8 * k.group)) as f64,
+            k.k.div_ceil(8 * k.group) as f64,
             Ops {
                 float: (k.m * k.rn * k.group / 4) as f64,
                 int: (k.rn * k.group / 2) as f64,
@@ -353,7 +357,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let fits = match mode {
             Mode::Tall | Mode::Small => mm_fits,
-            Mode::Mv => site.k.is_multiple_of(8 * group) && (1..=8).contains(&site.m),
+            Mode::Mv => site.k.is_multiple_of(group) && (1..=8).contains(&site.m),
         };
         if !fits {
             return None;
@@ -366,10 +370,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Small => pick_small_splits(site.n, site.k, warps, tune),
             Mode::Tall | Mode::Mv => 1,
         };
-        let rn = if group == 128 {
+        let base_rn = if group == 128 {
             tune.g128_rn().unwrap_or(tune.rn())
         } else {
             tune.rn()
+        };
+        let rn = if mode == Mode::Mv && tune.mv_wave_ctas() > 0 {
+            (site.n / (warps * tune.mv_wave_ctas())).clamp(1, base_rn)
+        } else {
+            base_rn
         };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());

@@ -28,7 +28,7 @@ fn graph(k: usize, n: usize, bf16: bool) -> Graph {
 }
 
 fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
-    (r <= 8 && k.is_multiple_of(8 * g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(128))
+    (r <= 8 && k.is_multiple_of(g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(128))
 }
 
 fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usize) {
@@ -98,4 +98,6 @@ fn int8_g_parity() {
             check(&set, &mut rng, k, n, name, 16 << fi);
         }
     }
+    check(&set, &mut rng, 736, 704, "q8_0", 32);
+    check(&set, &mut rng, 2432, 7168, "q8_0", 32);
 }
