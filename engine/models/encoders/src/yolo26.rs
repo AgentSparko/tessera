@@ -12,6 +12,8 @@ use tessera_trace::{
 pub const TAPS: u64 = 9;
 /// Neighbours a separable 5-tap max pool reads.
 pub(crate) const POOL_TAPS: u64 = 5;
+/// Most pixels per image. Ids stay below the `u32::MAX` pad.
+pub const MAX_PIXELS: u64 = u32::MAX as u64;
 /// Number of precomputed index tables the graph reads.
 pub(crate) const ID_PORTS: usize = 11;
 /// Feature pyramid strides for P3, P4, and P5.
@@ -161,7 +163,11 @@ pub struct SpatialIds {
 }
 
 /// Generates all 11 spatial index tables for `(h, w)`.
-pub fn spatial_ids(img_h: u64, img_w: u64) -> SpatialIds {
+pub fn spatial_ids(img_h: u64, img_w: u64) -> Result<SpatialIds, String> {
+    let pixels = img_h.checked_mul(img_w);
+    if pixels.is_none_or(|n| n > MAX_PIXELS) {
+        return Err(format!("{img_h}x{img_w} pixel ids reach the u32::MAX pad"));
+    }
     let lv = [
         (img_h, img_w),
         (img_h / 2, img_w / 2),
@@ -172,20 +178,37 @@ pub fn spatial_ids(img_h: u64, img_w: u64) -> SpatialIds {
     ];
     let mut tables = Vec::with_capacity(ID_PORTS);
     for &(h, w) in &lv[..5] {
-        tables.push(conv3x3_ids(h, w, 2));
+        tables.push(conv3x3_ids(h, w, 2)?);
     }
     for &(h, w) in &lv[2..] {
-        tables.push(conv3x3_ids(h, w, 1));
+        tables.push(conv3x3_ids(h, w, 1)?);
     }
-    tables.push(pool5_ids(lv[5].0, lv[5].1, false));
-    tables.push(pool5_ids(lv[5].0, lv[5].1, true));
-    SpatialIds { tables }
+    tables.push(pool5_ids(lv[5].0, lv[5].1, false)?);
+    tables.push(pool5_ids(lv[5].0, lv[5].1, true)?);
+    Ok(SpatialIds { tables })
+}
+
+/// An empty host-reserved id table of `rows` by `taps`.
+fn id_table(rows: u64, taps: u64) -> Result<(Vec<usize>, Vec<u32>), String> {
+    let too_big = || format!("{rows}x{taps} id table does not fit host memory");
+    let len = rows.checked_mul(taps).ok_or_else(too_big)?;
+    let len = usize::try_from(len).map_err(|_| too_big())?;
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(len).map_err(|_| too_big())?;
+    Ok((vec![rows as usize, taps as usize], ids))
 }
 
 /// 3x3 zero-padded convolution neighbour table (`u32::MAX` out of bounds).
-pub(crate) fn conv3x3_ids(in_h: u64, in_w: u64, stride: u64) -> (Vec<usize>, Vec<u32>) {
+pub(crate) fn conv3x3_ids(
+    in_h: u64,
+    in_w: u64,
+    stride: u64,
+) -> Result<(Vec<usize>, Vec<u32>), String> {
     let (out_h, out_w) = (in_h / stride, in_w / stride);
-    let mut ids = Vec::with_capacity((out_h * out_w * TAPS) as usize);
+    let rows = out_h
+        .checked_mul(out_w)
+        .ok_or("id table rows overflow u64")?;
+    let (shape, mut ids) = id_table(rows, TAPS)?;
     for oy in 0..out_h {
         for ox in 0..out_w {
             for ky in 0..3isize {
@@ -203,12 +226,13 @@ pub(crate) fn conv3x3_ids(in_h: u64, in_w: u64, stride: u64) -> (Vec<usize>, Vec
             }
         }
     }
-    (vec![(out_h * out_w) as usize, TAPS as usize], ids)
+    Ok((shape, ids))
 }
 
 /// Clamped 1x5 or 5x1 neighbour table for 5x5 pooling.
-fn pool5_ids(h: u64, w: u64, vertical: bool) -> (Vec<usize>, Vec<u32>) {
-    let mut ids = Vec::with_capacity((h * w * POOL_TAPS) as usize);
+fn pool5_ids(h: u64, w: u64, vertical: bool) -> Result<(Vec<usize>, Vec<u32>), String> {
+    let rows = h.checked_mul(w).ok_or("id table rows overflow u64")?;
+    let (shape, mut ids) = id_table(rows, POOL_TAPS)?;
     for y in 0..h {
         for x in 0..w {
             for d in -2isize..=2 {
@@ -221,7 +245,7 @@ fn pool5_ids(h: u64, w: u64, vertical: bool) -> (Vec<usize>, Vec<u32>) {
             }
         }
     }
-    (vec![(h * w) as usize, POOL_TAPS as usize], ids)
+    Ok((shape, ids))
 }
 
 /// Path cursor declaring weights with exact Ultralytics dotted paths.

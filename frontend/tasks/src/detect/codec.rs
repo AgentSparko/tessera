@@ -470,6 +470,11 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         if self.map.len() < self.cap {
             return None;
         }
+        self.pop_oldest()
+    }
+
+    /// Drops the oldest entry. Gives its key.
+    pub(crate) fn pop_oldest(&mut self) -> Option<K> {
         let old = self.order.pop_front()?;
         self.map.remove(&old);
         Some(old)

@@ -66,12 +66,15 @@ fn letterbox_pads() {
     // PixelPool bounds buffers per size and clears evicted sizes.
     let pool: PixelPool = Arc::new(Mutex::new(HashMap::new()));
     (0..6).for_each(|_| {
-        let b = take_pixels(&pool, 32);
-        return_pixels(&pool, 32, b);
+        let b = take_pixels(&pool, 32).unwrap();
+        return_pixels(&pool, 32, b, 8);
     });
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(1));
-    let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32)).collect();
-    bufs.into_iter().for_each(|b| return_pixels(&pool, 32, b));
+    assert!(take_pixels(&pool, u64::MAX).is_err());
+    assert!(tessera_engine::yolo26::spatial_ids(1 << 33, 1 << 33).is_err());
+    let bufs: Vec<_> = (0..10).map(|_| take_pixels(&pool, 32).unwrap()).collect();
+    bufs.into_iter()
+        .for_each(|b| return_pixels(&pool, 32, b, 8));
     assert_eq!(pool.lock().unwrap().get(&32).map(Vec::len), Some(8));
     evict_pixels(&pool, 32);
     assert!(!pool.lock().unwrap().contains_key(&32));

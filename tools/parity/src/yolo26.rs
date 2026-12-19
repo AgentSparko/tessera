@@ -36,6 +36,7 @@ fn synthetic_inputs(imgsz: u64) -> Vec<Tensor> {
     let px = (imgsz * imgsz) as usize;
     let img: Vec<f32> = (0..px * 3).map(|_| (noise.draw() + 1.0) * 0.5).collect();
     let mut inputs: Vec<Tensor> = spatial_ids(imgsz, imgsz)
+        .expect("spatial ids")
         .tables
         .into_iter()
         .map(|(sh, data)| Tensor::u32(sh, data))
@@ -134,6 +135,7 @@ fn check_golden(tag: &str, got: &[Tensor], want_b: &[f32], want_s: &[f32]) {
 fn golden_inputs(path: &Path) -> Vec<Tensor> {
     let pixels: Vec<f32> = read_f32s(path).into_iter().map(|v| v / 255.0).collect();
     let mut inputs: Vec<Tensor> = spatial_ids(640, 640)
+        .expect("spatial ids")
         .tables
         .into_iter()
         .map(|(sh, data)| Tensor::u32(sh, data))
@@ -461,6 +463,7 @@ pub fn batch_and_static_parity() {
     let imgsz = 64u64;
     let px = (imgsz * imgsz) as usize;
     let ids: Vec<Tensor> = spatial_ids(imgsz, imgsz)
+        .expect("spatial ids")
         .tables
         .into_iter()
         .map(|(sh, data)| Tensor::u32(sh, data))

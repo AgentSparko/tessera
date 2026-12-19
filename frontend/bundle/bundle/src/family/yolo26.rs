@@ -761,6 +761,7 @@ pub fn load_rect_batched(
     } else {
         (program(&config), Yolo26Variant::Detect)
     };
+    check_counts(&graph)?;
     let form = target_form(weight_dtype)?;
     let (weights, pins) = bind_weights(&src, &graph, form)?;
     Ok(LoadedYolo26 {
@@ -771,6 +772,26 @@ pub fn load_rect_batched(
         pins,
         labels,
     })
+}
+
+/// Refuses a graph whose largest tensor overflows `u32` kernel counts.
+fn check_counts(graph: &Graph) -> Result<()> {
+    let size = |name| {
+        let dim = graph.dims.iter().find(|d| d.name == name)?;
+        Some(dim.size.max())
+    };
+    for node in &graph.nodes {
+        let elems = node.ty.shape.elements(&graph.dims);
+        let elems = elems.map_err(|name| format!("YOLO26 tensor has unbound dim {name:?}"))?;
+        let Some(n) = elems.eval(&size) else {
+            return Err("YOLO26 tensor has an unbound size".into());
+        };
+        if n > u64::from(u32::MAX) {
+            let why = format!("YOLO26 tensor of {n} elements exceeds u32 kernel counts");
+            return Err(why.into());
+        }
+    }
+    Ok(())
 }
 
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {

@@ -69,7 +69,7 @@ fn detect_http() {
     assert_eq!(
         (
             st(&m, "conf=2.0"),
-            st(&m, "imgsz=4096"),
+            st(&m, "imgsz=4100"),
             st(&mock_model(false), "")
         ),
         (400, 400, 404)
