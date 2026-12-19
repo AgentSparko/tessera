@@ -4,7 +4,7 @@ use crate::add_frame_dim;
 use crate::recipe::ring_chunk;
 use crate::variants::{Buckets, Variant, Variants, buckets, graph_row_cap, pick_graph};
 use serde::Deserialize;
-use tessera_engine_hooks::{Error, Row, context_bucket, resolve_engine};
+use tessera_engine_hooks::{DraftProbe, Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
@@ -46,17 +46,6 @@ pub fn launch_of(
         (EditWords, 0),
     ];
     (sizes, [filled, wanted])
-}
-
-/// Drafter graph, wants, dimensions and device for offline probes.
-pub struct DraftProbe<'a> {
-    pub graph: &'a Graph,
-    pub wants: Wants,
-    pub slots: usize,
-    pub context: usize,
-    pub block: usize,
-    pub cost: &'a Device,
-    pub name: String,
 }
 
 /// The launch a report lowers.

@@ -903,6 +903,17 @@ pub fn top1_lp(best: Option<f32>, vals: impl Iterator<Item = f32>) -> f32 {
     if sum > 0.0 { -sum.ln() } else { f32::NAN }
 }
 
+/// Drafter graph, wants, dimensions and device for offline probes.
+pub struct DraftProbe<'a> {
+    pub graph: &'a tessera_graph::Graph,
+    pub wants: tessera_lower::Wants,
+    pub slots: usize,
+    pub context: usize,
+    pub block: usize,
+    pub cost: &'a tessera_lower::Device,
+    pub name: String,
+}
+
 #[cfg(test)]
 mod bucket_test;
 #[cfg(all(test, target_pointer_width = "64"))]

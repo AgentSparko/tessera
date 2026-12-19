@@ -33,7 +33,7 @@ pub use mtp_headless::{
 };
 pub use solo_pool::SoloPool;
 pub use speculate::{Drafter, TapJob};
-pub use tessera_engine_forward::probe::DraftProbe;
+pub use tessera_engine_hooks::DraftProbe;
 use tessera_speculate_core::spec_len;
 
 pub fn initial_dflash_base(
