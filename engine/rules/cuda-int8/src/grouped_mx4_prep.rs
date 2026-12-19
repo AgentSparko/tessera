@@ -397,43 +397,43 @@ pub(crate) fn prep_drafts_raw(
     (drafts, max_tiles, tiled)
 }
 
-pub(crate) struct PickSite {
-    pub(crate) x: T,
-    pub(crate) w: T,
-    pub(crate) ids: T,
-    pub(crate) rows: usize,
-    pub(crate) dims: [usize; 3],
-    pub(crate) share: Option<usize>,
-    pub(crate) repeat: usize,
-    pub(crate) x_f32: bool,
-    pub(crate) planar: bool,
+pub struct PickSite {
+    pub x: T,
+    pub w: T,
+    pub ids: T,
+    pub rows: usize,
+    pub dims: [usize; 3],
+    pub share: Option<usize>,
+    pub repeat: usize,
+    pub x_f32: bool,
+    pub planar: bool,
 }
 
 impl PickSite {
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.dims[0]
     }
-    pub(crate) fn n(&self) -> usize {
+    pub fn n(&self) -> usize {
         self.dims[1]
     }
-    pub(crate) fn k(&self) -> usize {
+    pub fn k(&self) -> usize {
         self.dims[2]
     }
-    pub(crate) fn first(&self) -> usize {
+    pub fn first(&self) -> usize {
         self.share.unwrap_or(0)
     }
-    pub(crate) fn shared(&self) -> bool {
+    pub fn shared(&self) -> bool {
         self.share.is_some()
     }
 }
 
-pub(crate) struct MixMatch {
-    pub(crate) down: T,
-    pub(crate) gates: T,
-    pub(crate) x_rows: usize,
-    pub(crate) top_k: usize,
-    pub(crate) n: usize,
-    pub(crate) g_bf16: bool,
+pub struct MixMatch {
+    pub down: T,
+    pub gates: T,
+    pub x_rows: usize,
+    pub top_k: usize,
+    pub n: usize,
+    pub g_bf16: bool,
 }
 
 pub(crate) struct Relu2Site {
@@ -443,7 +443,7 @@ pub(crate) struct Relu2Site {
     pub(crate) flags: u32,
 }
 
-pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
+pub fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
     let node = tree.node(at);
     let Term::Op(Op::Mix(axis)) = node.term else {
         return None;
@@ -475,7 +475,7 @@ pub(crate) fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
     })
 }
 
-pub(crate) fn match_mx4_pick(
+pub fn match_mx4_pick(
     tree: &Tree,
     mat: T,
     n_align: usize,

@@ -4,9 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "CUDA MoE kernels: fused ReLU^2 trellis and grouped MXFP4"
+description = "CUDA MoE kernels: fused ReLU^2 trellis and picked MXFP4"
 
 [dependencies]
+tessera-cuda-int8 = { workspace = true }
 tessera-cuda-linear = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-cuda-trellis-a8 = { workspace = true }

@@ -1,7 +1,7 @@
 //! Dynamic zero-skipping MXFP4 down+mix kernels over repacked `mxfp4_kn`.
 
 use super::{GRP_BM, Pmx4Group, Pmx4Tune, group_sizes, mx4_ops, pmx4_source};
-use crate::grouped_mx4::{MixMatch, PickSite};
+use tessera_cuda_int8::{MixMatch, PickSite};
 use tessera_device::{Backend, form_bf16, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;

@@ -2614,6 +2614,7 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
+ "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
@@ -2686,6 +2687,7 @@ name = "tessera-cuda-relu2"
 version = "0.1.0"
 dependencies = [
  "tessera-cuda-ds41",
+ "tessera-cuda-int8",
  "tessera-cuda-linear",
  "tessera-cuda-rocm-trellis",
  "tessera-cuda-trellis-a8",

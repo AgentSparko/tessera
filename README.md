@@ -215,11 +215,11 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-fitq">cuda-fitq/</a></td><td>tessera-cuda-fitq</td><td>CUDA FITQ 1.0 dense and MoE kernels and lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-gqa256">cuda-gqa256/</a></td><td>tessera-cuda-gqa256</td><td>CUDA listed GQA-256 attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-head">cuda-head/</a></td><td>tessera-cuda-head</td><td>CUDA screened LM head: INT4 screen, exact BF16 pick</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA decode and Tensor-Core matmul for int8 and fp8 group weights</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-int8">cuda-int8/</a></td><td>tessera-cuda-int8</td><td>CUDA matmul for int8 and fp8 group weights and grouped MXFP4 MoE</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-kernels">cuda-kernels/</a></td><td>tessera-cuda-kernels</td><td>CUDA kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-linear">cuda-linear/</a></td><td>tessera-cuda-linear</td><td>CUDA MXFP8 and linear lowering rules and kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-mhc">cuda-mhc/</a></td><td>tessera-cuda-mhc</td><td>CUDA 4-stream mHC kernels, registered as lowering rules</td></tr>
-<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis and grouped MXFP4</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/cuda-relu2">cuda-relu2/</a></td><td>tessera-cuda-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis and picked MXFP4</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-attention">cuda-rocm-attention/</a></td><td>tessera-cuda-rocm-attention</td><td>CUDA and ROCm attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-bf16">cuda-rocm-bf16/</a></td><td>tessera-cuda-rocm-bf16</td><td>CUDA and ROCm BF16 decode projection kernels</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cuda-rocm-qsa">cuda-rocm-qsa/</a></td><td>tessera-cuda-rocm-qsa</td><td>CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules</td></tr>

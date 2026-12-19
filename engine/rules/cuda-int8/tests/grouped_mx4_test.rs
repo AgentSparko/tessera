@@ -1,61 +1,84 @@
-//! Lowering and CUDA parity tests for grouped MXFP4 dmix.
+//! Lowering and CUDA parity tests for grouped MXFP4 MoE.
 
-use tessera_cuda_ds41 as _;
+use tessera_cuda_int8 as _;
 use tessera_cuda_linear as _;
-use tessera_cuda_relu2 as _;
-use tessera_hca as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 
-mod moe;
-
-use moe::{MoeParity, check_moe_parity, cuda_env, has_entry, moe_down_graph, with_bias_out};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
+use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Backend, Compute, Device, LowerPlatform, Plan, lower};
+use tessera_lower::{Backend, Compute, Device, Plan, Weight, lower};
 use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
-use tessera_run::{Run, open};
-use tessera_testkit::Noise;
-use tessera_testkit::graphs::push_node;
+use tessera_rule_cases::testing::mx4::{
+    MoeParity, check_moe_parity, clamped_ffn, count_entry, cuda_env, has_entry, io_pins,
+    moe_down_graph, mx4_dev, with_bias_out, with_cuda, with_knobs,
+};
+use tessera_run::open;
+use tessera_testkit::graphs::{picked_ffn, push_node};
+use tessera_testkit::{Noise, cosine_f32};
 
 fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
     mx_dev("sm_121", form, Compute::Bf16)
         .pinned(Pins::all(form).activations(BF16_FORM).outputs(out))
 }
 
-fn with_knobs(mut d: Device, ks: &[&str]) -> Device {
-    for k in ks {
-        d.knobs.parse(k).unwrap();
+#[test]
+fn ds41_mx4_cuda_parity() {
+    let Some((plat, settings)) = cuda_env() else {
+        return;
+    };
+    if plat.mxfp8_tile().is_none() {
+        return;
     }
-    d
-}
-
-fn cuda_dev(p: &LowerPlatform, pins: Pins, ks: &[&str]) -> Device {
-    let d = Device::default()
-        .on(p.clone())
-        .with_compute(Compute::Bf16)
-        .pinned(pins);
-    with_knobs(d, ks)
-}
-
-fn io_pins(mx4: &'static dyn Load, bf16: bool) -> Pins {
-    let io = if bf16 { BF16_FORM } else { F32_FORM };
-    Pins::all(mx4).activations(io).outputs(io)
-}
-
-fn count_entry(p: &Plan, e: &str) -> usize {
-    p.steps
+    let mx4 = named("mxfp4").unwrap();
+    let (rows, exps, topk, k, n) = (75usize, 8usize, 4usize, 576usize, 576usize);
+    let mut rng = Noise(0x4141_4D58);
+    let x_raw: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+    let x_bf = Tensor::f32(vec![rows, k], BF16_FORM.roundtrip(&x_raw));
+    let counts = [0usize, 1, 63, 64, 65, 107, 0, 0];
+    let raw_ids: Vec<u32> = counts
         .iter()
-        .filter(|s| s.kernel.source().entry() == e)
-        .count()
-}
-
-fn with_cuda(f: impl FnOnce(LowerPlatform, &dyn Fn(Plan) -> Box<dyn Run>)) {
-    if let Some((cplat, s)) = cuda_env()
-        && cplat.mxfp8_tile().is_some()
-    {
-        f(cplat.into(), &|p| open(p, &s).unwrap());
+        .enumerate()
+        .flat_map(|(e, &c)| std::iter::repeat_n(e as u32, c))
+        .collect();
+    let mut mixed = vec![0u32; raw_ids.len()];
+    for (i, &id) in raw_ids.iter().enumerate() {
+        mixed[(i * 73) % raw_ids.len()] = id;
+    }
+    let ids = Tensor::u32(vec![rows, topk], mixed);
+    let (wg_r, wg) = pack_wt(mx4, vec![exps, n, k], &mut rng);
+    let (wu_r, wu) = pack_wt(mx4, vec![exps, n, k], &mut rng);
+    for (g, fused) in [
+        (picked_ffn(80, [8, 4, 576, 576], false, false), false),
+        (picked_ffn(80, [8, 4, 576, 576], true, false), true),
+        (clamped_ffn(80, [8, 4, 576, 576], 10.0), true),
+    ] {
+        let (ref_w, dev_w): (Vec<Tensor>, Vec<&Weight>) = if fused {
+            (vec![wg_r.clone(), wu_r.clone()], vec![&wg, &wu])
+        } else {
+            (vec![wg_r.clone()], vec![&wg])
+        };
+        let want = run(&g, &ref_w, 0, &[x_bf.clone(), ids.clone()]).unwrap();
+        for bm in [64u32, 128] {
+            let mut dev = Device::default()
+                .on(plat.clone())
+                .pinned(Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM))
+                .with_compute(Compute::Bf16);
+            dev.knobs
+                .parse(&format!("cuda_grouped_mx4:bm={bm}"))
+                .unwrap();
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
+            assert_eq!(plan.steps.last().unwrap().rule, "cuda_grouped_mx4");
+            let mut exe = open(plan, &settings).unwrap();
+            for (i, w) in dev_w.iter().enumerate() {
+                exe.load_weight(i as u32, w).unwrap();
+            }
+            let got = exe.run(&[x_bf.view(), ids.view()]).unwrap().remove(0);
+            let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
+            assert!(cos > 0.999, "mx4 fused={fused} bm={bm} cos={cos}");
+        }
     }
 }
 
@@ -144,7 +167,7 @@ fn dmix_bn256_parity() {
             }
             let kb = format!("cuda_grouped_mx4:dmix_bn256={bn256}");
             let ke = format!("cuda_grouped_mx4:dmix_evict={evict}");
-            let d = cuda_dev(
+            let d = mx4_dev(
                 &cplat,
                 io_pins(mx4, bf16),
                 &["cuda_grouped_mx4:dmix_res=0", &kb, &ke],
@@ -184,7 +207,7 @@ fn dmix_bn256_parity() {
         ] {
             let g = moe_down_graph(256, [16, 6, hid, 576], 10.0);
             let km = format!("cuda_grouped_mx4:gu_bn96={mode}");
-            let d = cuda_dev(
+            let d = mx4_dev(
                 &cplat,
                 io_pins(mx4, bf16),
                 &[
@@ -263,62 +286,9 @@ fn moe_residual_bf16() {
 }
 
 #[test]
-fn moe_tc_res_parity() {
-    let mx4 = named("mxfp4").unwrap();
-    let ks = [
-        "cuda_ds41_pmx4:tc=1",
-        "cuda_ds41_pmx4:gu_tc=1",
-        "cuda_ds41_pmx4:gu_max_rpe=6",
-        "cuda_ds41_pmx4:dmix_max_rpe=6",
-        "cuda_grouped_mx4:min_rpe=6",
-        "cuda_grouped_mx4:dmix_res=1",
-        "cuda_grouped_mx4:bm128_rpe=49",
-        "cuda_grouped_mx4:bm256_rpe=112",
-    ];
-    let (pm_g, pm_d) = ("ds41_pmx4_grp_tc", "ds41_pmx4_dgrp_tc");
-    let (res_b, res_f) = ("ds41_mx4_dmres_sq_bf16", "ds41_mx4_dmres_sq_f32");
-    with_cuda(|cplat, run_plan| {
-        let mut rng = Noise(0xE016_7C01);
-        // Test pmx4 TC (nr<=8 and nr>8) plus dmres and gu_q_bm256.
-        for (rows, hid, bf16, hot, w_gu, w_dn) in [
-            (6usize, 512usize, true, false, pm_g, pm_d),
-            (6, 1024, false, false, pm_g, pm_d),
-            (12, 512, true, true, pm_g, pm_d),
-            (12, 512, false, true, pm_g, pm_d),
-            (64, 512, true, false, "ds41_mx4_gu_q_bm64", res_b),
-            (320, 512, true, false, "ds41_mx4_guq_bm256", res_b),
-            (320, 512, false, false, "ds41_mx4_guq_bm256", res_f),
-        ] {
-            let g = moe_down_graph(320, [16, 6, hid as u64, 576], 10.0);
-            let d = cuda_dev(&cplat, io_pins(mx4, bf16), &ks);
-            let plan = lower(&g, 0, &[(Rows, rows as u64)], &d).unwrap();
-            assert!(has_entry(&plan, w_gu), "missing {w_gu} for rows={rows}");
-            assert!(has_entry(&plan, w_dn), "missing {w_dn} for rows={rows}");
-            let cfg = MoeParity {
-                dims: [rows, 16, 6, hid, 576],
-                bf16,
-                add_b: false,
-                hot,
-                min_cos: 0.998,
-            };
-            check_moe_parity(
-                &g,
-                run_plan(plan),
-                mx4,
-                &mut rng,
-                cfg,
-                &format!("r={rows} b={bf16} h={hot}"),
-            );
-        }
-    });
-}
-
-#[test]
 fn share_prep_parity() {
     use tessera_graph::{PathSeg, Weight as GWeight};
-    use tessera_interp::{Tensor, run};
     use tessera_lower::Source;
-    use tessera_testkit::cosine_f32;
     let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
     let mut g = moe_down_graph(512, [16, 6, 512, 576], 10.0);
     let x = g
@@ -391,7 +361,7 @@ fn share_prep_parity() {
             let kb = format!("cuda_grouped_mx4:bm={bm}");
             let kg = format!("cuda_grouped_mx4:gu_bn96={bn96}");
             let dc = with_knobs(
-                cuda_dev(&cplat, pins.clone(), &pf_ks),
+                mx4_dev(&cplat, pins.clone(), &pf_ks),
                 &["cuda_grouped_mx4:share_prep=1", &kb, &kg],
             );
             let plan = lower(&g, 0, &[(Rows, rows as u64)], &dc).unwrap();
@@ -515,7 +485,7 @@ fn dmix_inplace_parity() {
         let mut rng = Noise(0xF007_55AA);
         for res in [0u32, 1, 2] {
             let kr = format!("cuda_grouped_mx4:dmix_res={res}");
-            let dc = cuda_dev(
+            let dc = mx4_dev(
                 &cplat,
                 io_pins(mx4, true),
                 &["cuda_grouped_mx4:fuse_add=2", &kr],
@@ -581,7 +551,7 @@ fn dmix_res2_parity() {
             }
             let kr = format!("cuda_grouped_mx4:routed_ffn={rt}");
             let kg = format!("cuda_grouped_mx4:dmix_gn={gn}");
-            let dc = cuda_dev(&cp, pins.clone(), &[k2, &kr, &kg]);
+            let dc = mx4_dev(&cp, pins.clone(), &[k2, &kr, &kg]);
             let plan = lower(&gx, 0, &[(Rows, r)], &dc).unwrap();
             assert!(has_entry(&plan, ent));
             let dims = [r as usize, 8, 6, h as usize, f as usize];

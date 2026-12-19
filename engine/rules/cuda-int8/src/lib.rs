@@ -1,6 +1,11 @@
-//! CUDA decode and matmul for int8 and fp8 group weights.
+//! CUDA int8 and fp8 group matmuls, and grouped MXFP4 MoE.
 
 mod fp8_g128;
+mod grouped_mx4;
+mod grouped_mx4_prep;
+
+pub use grouped_mx4::match_swiglu_pair;
+pub use grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
 
 use tessera_cuda_linear::{match_matmul, plain_bf16};
 use tessera_device::{Backend, cuda_rule, needs};

@@ -2,7 +2,7 @@
 
 mod zskip;
 
-use crate::grouped_mx4::{match_mix, match_mx4_pick, match_swiglu_pair};
+use tessera_cuda_int8::{match_mix, match_mx4_pick, match_swiglu_pair};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};

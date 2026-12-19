@@ -5,7 +5,7 @@ use crate::grouped_mx4_prep::{
     dmres_entry, gemm_entry, match_clamped_relu2_pick, match_mx4_pick_any, mx4_smem, mx4_source,
     plain_float, prep_drafts_raw,
 };
-pub(crate) use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
+use crate::grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick};
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
@@ -613,7 +613,7 @@ fn peel_up_clamp(tree: &Tree, node: T, lim: f32) -> Option<T> {
     }
 }
 
-pub(crate) fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)> {
+pub fn match_swiglu_pair(tree: &Tree, at: T) -> Option<(PickSite, T, f32)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) {
         return None;

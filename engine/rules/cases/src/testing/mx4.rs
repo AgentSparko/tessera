@@ -1,5 +1,6 @@
 //! Shared MXFP4 MoE graph builders and parity helpers.
 
+use super::cuda::pack_wt;
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
@@ -7,9 +8,8 @@ use tessera_graph::{
     Weight as GWeight,
 };
 use tessera_interp::{Tensor, run};
-use tessera_lower::form::{BF16_FORM, Load};
-use tessera_lower::{Device, Plan, Platform, Settings, lower};
-use tessera_rule_cases::testing::cuda::pack_wt;
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins};
+use tessera_lower::{Compute, Device, LowerPlatform, Plan, Platform, Settings, lower};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
@@ -251,4 +251,41 @@ pub fn check_mix(
     }
     let cos = cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(cos > c.min_cos, "{label} cos={cos}");
+}
+
+pub fn with_knobs(mut d: Device, ks: &[&str]) -> Device {
+    for k in ks {
+        d.knobs.parse(k).unwrap();
+    }
+    d
+}
+
+/// A bf16 device on `p` with `pins` and knobs `ks`.
+pub fn mx4_dev(p: &LowerPlatform, pins: Pins, ks: &[&str]) -> Device {
+    let d = Device::default()
+        .on(p.clone())
+        .with_compute(Compute::Bf16)
+        .pinned(pins);
+    with_knobs(d, ks)
+}
+
+pub fn io_pins(mx4: &'static dyn Load, bf16: bool) -> Pins {
+    let io = if bf16 { BF16_FORM } else { F32_FORM };
+    Pins::all(mx4).activations(io).outputs(io)
+}
+
+pub fn count_entry(p: &Plan, e: &str) -> usize {
+    p.steps
+        .iter()
+        .filter(|s| s.kernel.source().entry() == e)
+        .count()
+}
+
+/// Runs `f` on a CUDA platform with MXFP8 tiles.
+pub fn with_cuda(f: impl FnOnce(LowerPlatform, &dyn Fn(Plan) -> Box<dyn Run>)) {
+    if let Some((cplat, s)) = cuda_env()
+        && cplat.mxfp8_tile().is_some()
+    {
+        f(cplat.into(), &|p| open(p, &s).unwrap());
+    }
 }
