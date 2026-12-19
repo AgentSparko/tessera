@@ -12,7 +12,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k4_mul1", "entry": "tm_mul1_k4_d1"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"pick": {"kernel": "trellis_metal_trellis_k4_mul1", "entry": "tm_mul1_k4_d1"}},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -60,7 +60,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k4_mul1", "entry": "tm_mul1_k4_d1"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"pick": {"kernel": "trellis_turned_trellis_k4_mul1", "entry": "tm_mul1_k4_d1"}},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -213,7 +213,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k2_mul1_f16", "entry": "tm_m1f_any_d1"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_turned_trellis_k2_mul1_f16", "entry": "tm_m1f_any_d1"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -229,7 +229,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k2_mul1_f16", "entry": "tm_m1f_any_d4"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_turned_trellis_k2_mul1_f16", "entry": "tm_m1f_any_d4"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -293,7 +293,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k3_mul1_f16", "entry": "tm_m1f_any_d1"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_turned_trellis_k3_mul1_f16", "entry": "tm_m1f_any_d1"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -309,7 +309,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k3_mul1_f16", "entry": "tm_m1f_any_d4"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}, {"decline": "map"}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_turned_trellis_k3_mul1_f16", "entry": "tm_m1f_any_d4"}}, {"decline": "map"}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -390,7 +390,7 @@
   },
   {
     "name": "gap_split_default_04",
-    "graph": {"turned_linear": {"k": 256, "n": 128, "max_rows": 128, "post": "signs"}},
+    "graph": {"turned_linear": {"k": 768, "n": 128, "max_rows": 128, "post": "signs"}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "metal", "arch": "apple9", "name": "Apple apple9", "units": 20, "bandwidth": 273000000000.0}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmcgx"]]},
@@ -401,12 +401,12 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_metal_trellis_k3_pmcgx", "entry": "tm_pmcgx_k3_d4"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turned_trellis_k3_pmcgx", "entry": "tm_pmcgx_k3_d4"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
     "name": "gap_split_max_rows",
-    "graph": {"turned_linear": {"k": 256, "n": 128, "max_rows": 128, "post": "signs"}},
+    "graph": {"turned_linear": {"k": 768, "n": 128, "max_rows": 128, "post": "signs"}},
     "sizes": {"Rows": 4},
     "platform": {"mock": {"backend": "metal", "arch": "apple9", "name": "Apple apple9", "units": 20, "bandwidth": 273000000000.0}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["w", "trellis_k3_pmcgx"]]},
@@ -417,7 +417,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in_swiz", "entry": "tm_turn_in_swiz"}}, {"pick": {"kernel": "trellis_turned_trellis_k3_pmcgx", "entry": "tm_pmcgx_k3_d4"}}, {"decline": "tm_reduce"}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turned_trellis_k3_pmcgx", "entry": "tm_pmcgx_k3_d4"}}, {"decline": "tm_reduce"}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   }
 ]

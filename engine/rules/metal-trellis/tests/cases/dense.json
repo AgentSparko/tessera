@@ -44,7 +44,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_trellis_k6_mul1_f16", "entry": "tm_m1f_any_pf64"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_metal_trellis_k6_mul1_f16", "entry": "tm_m1f_k6_pf64"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -221,7 +221,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turned_trellis_k6_mul1_f16", "entry": "tm_m1f_any_pf16"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turned_trellis_k6_mul1_f16", "entry": "tm_m1f_k6_pf16"}}, {"pick": {"kernel": "trellis_reduce", "entry": "tm_reduce"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   }
 ]

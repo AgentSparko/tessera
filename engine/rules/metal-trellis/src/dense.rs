@@ -15,8 +15,10 @@ tessera_lower::knob_table! {
     kernel "trellis_metal" as TrellisTune;
     splits, knob 1..=16, unset;
     split_max_rows = 8, knob 1..=8;
-    split_goal = 80, knob 1..=1024;
-    split_cap = 8, knob 1..=16;
+    split_goal = 320, knob 1..=1024;
+    split_cap = 12, knob 1..=16;
+    split_min_blocks = 3, knob 1..=16;
+    inline_in = 1, knob 0..=1;
     mid_rows = 16, knob 8..=64;
     pf32_max_rows = 32, knob 16..=2048;
     pf_tile_goal = 32, knob 1..=512;
@@ -30,6 +32,13 @@ tessera_lower::knob_table! {
     geglu_chain_tgs = 1024, knob 1..=8192;
 }
 
+fn trim_splits(ibs: usize, mut s: usize) -> usize {
+    while s > 1 && ibs.div_ceil(s) == ibs.div_ceil(s - 1) {
+        s -= 1;
+    }
+    s
+}
+
 fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
@@ -40,11 +49,12 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
             return s.min(ibs);
         }
         let goal = tune.split_goal();
-        let cap = tune.split_cap();
-        return goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
+        let cap = tune.split_cap().min((ibs / tune.split_min_blocks()).max(1));
+        let s = goal.div_ceil(n / BLOCK).clamp(1, cap).min(ibs);
+        return trim_splits(ibs, s);
     }
     // Prefill split-K when the tile grid underfills GPU cores.
-    if k >= tune.pf_split_min_k() {
+    if m > 8 && k >= tune.pf_split_min_k() {
         let bm = tile_rows(
             m,
             n,
@@ -55,11 +65,8 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         let base = (n / BLOCK) * m.div_ceil(bm);
         let goal = tune.pf_split_goal();
         if base > 0 && base < goal {
-            let mut s = (goal / base).clamp(1, tune.split_cap()).min(ibs);
-            while s > 1 && ibs.div_ceil(s) == ibs.div_ceil(s - 1) {
-                s -= 1;
-            }
-            return s;
+            let s = (goal / base).clamp(1, tune.split_cap()).min(ibs);
+            return trim_splits(ibs, s);
         }
     }
     1
@@ -93,12 +100,26 @@ const DENSE: &[(u32, u32, [&str; 11])] = dense_sets![
     (1, "mul1": 4 "k2", 6 "k3", 8 "k4"),
     (2, "pmcgx": 4 "k2", 6 "k3", 8 "k4"),
     (3, "pmul1xf16": 4 "k2", 5 "k2p5", 6 "k3", 8 "k4"),
+    (5, "m1f": 12 "k6"),
 ];
 const DENSE_GEN: [&str; 11] = dense_set!("gen", "any");
 const DENSE_M1F: [&str; 11] = dense_set!("m1f", "any");
 
+fn uses_inline(t: &TrellisMetal) -> bool {
+    t.shape[0] <= 8
+        && t.inline_in
+        && DENSE
+            .iter()
+            .any(|&(book, k2, _)| book == t.book && k2 == t.bits)
+}
+
 fn entry(t: &TrellisMetal) -> &'static str {
     let [m, n, _] = t.shape;
+    let any = if t.book == MUL1_F16_BOOK {
+        DENSE_M1F
+    } else {
+        DENSE_GEN
+    };
     let tier = if m <= 8 {
         m - 1
     } else {
@@ -108,8 +129,8 @@ fn entry(t: &TrellisMetal) -> &'static str {
             _ => 10,
         }
     };
-    if t.book == MUL1_F16_BOOK {
-        return DENSE_M1F[tier];
+    if m <= 8 && !t.inline_in {
+        return any[tier];
     }
     if tier == 10 && (t.epi != 0 || t.rot_out) {
         if t.book == 3
@@ -120,12 +141,12 @@ fn entry(t: &TrellisMetal) -> &'static str {
         {
             return "tm_pmul1xf16_k4_pf64_geglu";
         }
-        return DENSE_GEN[tier];
+        return any[tier];
     }
-    let set = DENSE
+    DENSE
         .iter()
-        .find(|&&(book, k2, _)| book == t.book && k2 == t.bits);
-    set.map_or(DENSE_GEN, |s| s.2)[tier]
+        .find(|&&(book, k2, _)| book == t.book && k2 == t.bits)
+        .map_or(any, |s| s.2)[tier]
 }
 
 fn smem_bytes(
@@ -135,9 +156,11 @@ fn smem_bytes(
     mid_rows: usize,
     pf32_max_rows: usize,
     tile_goal: usize,
+    inline_in: bool,
 ) -> usize {
     if m <= 8 {
-        m.min(4) * 128 * 4 + usize::from(book == 1 && m == 8) * 2048
+        let base = if inline_in { 4 } else { m.min(4) } * 128 * 4;
+        base + usize::from(book == 1 && m == 8) * 2048
     } else {
         let bm = tile_rows(m, n, mid_rows, pf32_max_rows, tile_goal);
         let xs_stride = if bm == 64 { 72 } else { 132 };
@@ -157,7 +180,15 @@ fn metal_needs(t: &TrellisMetal) -> Needs {
         tile: m > 8,
         ..Needs::metal(
             THREADS,
-            smem_bytes(m, n, t.book, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal),
+            smem_bytes(
+                m,
+                n,
+                t.book,
+                t.mid_rows,
+                t.pf32_max_rows,
+                t.pf_tile_goal,
+                uses_inline(t),
+            ),
         )
     }
 }
@@ -206,6 +237,7 @@ struct TrellisMetal {
     turned_out: bool,
     scale_out: bool,
     half_in: bool,
+    inline_in: bool,
     rot_out: bool,
     x_bf16: bool,
     y_bf16: bool,
@@ -232,7 +264,14 @@ fn dense_load_key(t: &TrellisMetal) -> u64 {
         t.shape,
         [t.splits, t.mid_rows, t.pf32_max_rows, t.pf_tile_goal, t.tx],
         [t.bits, t.book, t.epi, t.a8],
-        [t.turned_in, t.turned_out, t.scale_out, t.half_in, t.rot_out],
+        [
+            t.turned_in,
+            t.turned_out,
+            t.scale_out,
+            t.half_in,
+            t.inline_in,
+            t.rot_out,
+        ],
         [t.x_bf16, t.y_bf16, t.bias_bf16],
         t.form.name(),
     ))
@@ -260,7 +299,7 @@ fn load(t: &TrellisMetal, _: usize) -> Option<Load> {
     let groups = (n / BLOCK) * t.splits * down;
     let x_bytes = if t.tx > 0 {
         tx_in_bytes(m, k, t.tx, t.a8)
-    } else if m <= 8 || t.half_in || t.x_bf16 {
+    } else if t.half_in || t.x_bf16 || (m <= 8 && !uses_inline(t)) {
         2 * m * k
     } else {
         4 * m * k
@@ -351,6 +390,7 @@ impl TrellisMetal {
             turned_out: s.turn[0].is_some(),
             scale_out: s.turn[1].is_some(),
             half_in: false,
+            inline_in: tune.inline_in() != 0,
             rot_out: false,
             x_bf16: s.x_bf16,
             y_bf16: s.y_bf16,
@@ -430,7 +470,7 @@ fn build_drafts(
         .into_iter()
         .chain(tail.iter().copied())
         .collect();
-    let mut out = if m <= 8 || m > t.mid_rows {
+    let mut out = if (m <= 8 && !uses_inline(&t)) || m > t.mid_rows {
         let swiz = m <= 8;
         let d0 = Draft::new(t.turn_in(swiz, 0, g_flags), in_reads.clone(), (m * k) / 2);
         if splits > 1 {
