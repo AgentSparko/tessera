@@ -654,7 +654,8 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let target = crate::plan_target(tree, site.m);
     let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
     let tall_rows = mx_tune.tall_rows();
-    if site.form.name() != "mxfp8"
+    let planar = site.form.name() == "mxfp8p";
+    if !(planar || site.form.name() == "mxfp8")
         || site.m > 64
         || fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), site.k / 256).is_some()
     {
@@ -692,6 +693,7 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
             (384, 576)
         };
         let ks = SplitK::new(stop, 128, [4, 12], target).ks(chunks, base);
+        let ks = planar_ks(site.form, site.k, ks);
         if ks <= 1 || (site.kind == kind && ks <= site.ks) {
             return None;
         }
@@ -730,6 +732,9 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
 pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (mut site, epi) = match_cuda_site(tree, at, mxfp8_wide_site)?;
+    if site.form.name() == "mxfp8p" {
+        return None;
+    }
     site.kind = site.kind.fallback_r64()?;
     wide_draft(site, epi)
 }
@@ -776,4 +781,56 @@ fn x_bf16_load(k: &XBf16, _: usize) -> Option<Load> {
         written,
         ..Load::default()
     })
+}
+
+/// Keeps each planar split on whole 512-column chunks.
+pub(super) fn planar_ks(form: &dyn Stored, k: usize, ks: usize) -> usize {
+    if form.name() == "mxfp8p" {
+        tessera_linear::io::pick_divisor(k / 512, ks, ks)
+    } else {
+        ks
+    }
+}
+
+pub(super) fn mm_entry_blk(kind: MmKind, planar: bool) -> (&'static str, &'static str) {
+    use MmKind::*;
+    macro_rules! mx {
+        ($s:literal) => {
+            if planar {
+                concat!("tessera_mm_mxfp8p_", $s)
+            } else {
+                concat!("tessera_mm_mxfp8_", $s)
+            }
+        };
+    }
+    match kind {
+        Bf16 => ("tessera_mm_bf16", "MM_BF16_BLK"),
+        Bf16Split => ("tessera_mm_bf16_ks2", "MM_BF16_KS2_BLK"),
+        Bf16SplitK => ("tessera_mm_bf16_sk", "MM_BF16_SK_BLK"),
+        Bf16Tall => ("tessera_mm_bf64", "MM_BF64_BLK"),
+        Bf16TallSplit => ("tessera_mm_bf64_sk", "MM_BF64_SK_BLK"),
+        Bf16Wide => ("tessera_mm_bf128", "MM_BF128_BLK"),
+        Bf16Big => ("tessera_mm_bf128x128", "MM_BF128X128_BLK"),
+        Mxint8 => ("tessera_mm_mxi8", "MM_MXI8_BLK"),
+        Mxint8Split => ("tessera_mm_mxi8_sk", "MM_MXI8_SK_BLK"),
+        Mxint8Big => ("tessera_mm_mxi8_128", "MM_MXI8_BIG_BLK"),
+        Mxfp8 => (mx!("r8"), "MM_MX_R8_BLK"),
+        Mxfp8Split => (mx!("r8_sk"), "MM_MX_R8_SK_BLK"),
+        Mxfp8Wide => (mx!("r16"), "MM_MX_R16_BLK"),
+        Mxfp8WideSplit => (mx!("r16_sk"), "MM_MX_R16_SK_BLK"),
+        Mxfp8Mid => (mx!("r32"), "MM_MX_R32_BLK"),
+        Mxfp8MidSplit => (mx!("r32_sk"), "MM_MX_R32_SK_BLK"),
+        Mxfp8Tall => (mx!("r64"), "MM_MX_R64_BLK"),
+        Mxfp8TallSplit => (mx!("r64_sk"), "MM_MX_R64_SK_BLK"),
+        Mxfp8TallDbuf => (mx!("r64_dbuf"), "MM_MX_R64_DBUF_BLK"),
+        Mxfp8TallDbufSplit => (mx!("r64_dbuf_sk"), "MM_MX_R64_DBUF_SK_BLK"),
+        Int4 => ("tessera_mm_int4_r8", "MM_I4_R8_BLK"),
+        Int4Split => ("tessera_mm_int4_r8_sk", "MM_I4_R8_SK_BLK"),
+        Int4Wide => ("tessera_mm_int4_r16", "MM_I4_R16_BLK"),
+        Int4WideSplit => ("tessera_mm_int4_r16_sk", "MM_I4_R16_SK_BLK"),
+        Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
+        Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
+        F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+        Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
+    }
 }

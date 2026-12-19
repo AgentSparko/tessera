@@ -489,3 +489,81 @@ fn mxfp8_multi_siblings() {
     let fused = build(k, &[1024, 1280], None, true);
     assert!(find_multi(&lower(&fused, 0, &[(Rows, m)], &dev).unwrap()).is_none());
 }
+
+fn check_planar(
+    ctx: &(Settings, Platform),
+    g: &Graph,
+    (m, yb, rule): (u64, bool, Option<&str>),
+    ws: &[&Tensor],
+    x: &Tensor,
+) {
+    if m > 32 && ctx.1.mxfp8_tile().is_none() {
+        return;
+    }
+    let go = |nm| {
+        let mut p = Pins::all(named(nm).unwrap());
+        if yb {
+            p = p.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
+        }
+        let d = Device::default().on(ctx.1.clone()).pinned(p);
+        let d = if let Some(r) = rule { d.favoring(r) } else { d };
+        let plan = lower(g, 0, &[(Rows, m)], &d).unwrap();
+        let e = find_multi(&plan)
+            .unwrap_or(&plan.steps[0])
+            .kernel
+            .source()
+            .entry()
+            .to_string();
+        let mut r = tessera_run::open(plan, &ctx.0).unwrap();
+        for (i, w) in ws.iter().enumerate() {
+            r.load(i as u32, w.view()).unwrap();
+        }
+        (e, r.run(&[x.view()]).unwrap())
+    };
+    let ((we, want), (e, got)) = (go("mxfp8"), go("mxfp8p"));
+    assert_eq!(e, we.replace("mxfp8_", "mxfp8p_"), "m={m}");
+    got.iter()
+        .zip(&want)
+        .for_each(|(a, b)| assert_eq!(a.bytes(), b.bytes(), "m={m} {e}"));
+}
+
+#[test]
+fn planar_mm_bits() {
+    let Some(ctx) = cuda_platform() else { return };
+    let (rows, mut rng) = ([Dim::bounded(Rows, 2048)], Noise(0x0BAD_F8F8));
+    for (k, n, m, xb, yb, rule) in [
+        (2048, 4096, 2, false, false, "fast_mm"),
+        (8192, 256, 2, true, true, "fast_mm"),
+        (2048, 4096, 13, false, false, "fast_mm"),
+        (2048, 576, 11, true, true, "fast_mm"),
+        (2048, 3072, 24, false, false, "fast_mm"),
+        (4096, 2048, 8, true, false, "fast_mm_mxfp8_wide"),
+        (2048, 2048, 48, true, true, "fast_mm"),
+        (8192, 256, 40, false, false, "fast_mm"),
+    ] {
+        let (ms, ns, ks) = (m as usize, n as usize, k as usize);
+        let g = linear(&rows, k, n);
+        let g = if xb { with_bf16_x(g) } else { g };
+        let x = x_pair_of(vec![ms, ks], draw(ms * ks, 0.5, &mut rng), xb).1;
+        let w = Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng));
+        check_planar(&ctx, &g, (m, yb, Some(rule)), &[&w], &x);
+    }
+}
+
+#[test]
+fn planar_multi_bits() {
+    let Some(ctx) = cuda_platform() else { return };
+    let (mr, mut rng) = ([Dim::bounded(Rows, 64)], Noise(0x0BAD_3333));
+    for (m, n, k) in [
+        (2, 2048, 2048),
+        (8, 512, 4096),
+        (16, 1024, 2048),
+        (40, 512, 2048),
+    ] {
+        let (ms, ns, ks) = (m as usize, n as usize, k as usize);
+        let g = multi_graph(&mr, k, &[n; 3], None, false);
+        let ws = [0, 1, 2].map(|_| Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng)));
+        let x = Tensor::f32(vec![ms, ks], draw(ms * ks, 0.5, &mut rng));
+        check_planar(&ctx, &g, (m, false, None), &[&ws[0], &ws[1], &ws[2]], &x);
+    }
+}

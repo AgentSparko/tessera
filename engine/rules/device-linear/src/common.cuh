@@ -434,9 +434,28 @@ static __device__ __forceinline__ void fg_mx64_cp16_ca(void* dst, const void* sr
                  :: "r"(a), "l"(src), "r"(bytes) : "memory");
 }
 
+static __device__ __forceinline__ const u8* fg_mxfp8p_scales(const u8* w) {
+    return w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w));
+}
+
 static __device__ __forceinline__ void fg_mx64_load_sw256(
     u32 (*sw_buf)[68], const u8* w, u32 n, u32 n0, u64 row_bytes, u32 ch, u32 tid) {
     u32 wr_row = tid >> 4u, wr_col = tid & 15u;
+#if defined(MM_MX_PLANAR)
+    // MXFP8P: `row_bytes` is k. Codes, then a scale chunk.
+    const u8* sp = fg_mxfp8p_scales(w) + ((u64(ch) << 3u) & ~15ull);
+#pragma unroll
+    for (u32 i = 0u; i < 4u; i++) {
+        u32 nr = wr_row + (i << 4u);
+        bool ok = n0 + nr < n;
+        const u8* p = w + 128u + u64(n0 + nr) * row_bytes + (u64(ch) << 8u) + (u64(wr_col) << 4u);
+        fg_mx64_cp16_ca(&sw_buf[nr][wr_col << 2u], ok ? p : w, ok);
+    }
+    if (tid < 64u) {
+        bool ok = n0 + tid < n;
+        fg_mx64_cp16_ca(&sw_buf[tid][64u], ok ? (sp + u64(n0 + tid) * (row_bytes >> 5u)) : w, ok);
+    }
+#else
     u64 w_total = u64(n) * row_bytes, ch_off = u64(ch) * 264ull;
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
@@ -455,6 +474,7 @@ static __device__ __forceinline__ void fg_mx64_load_sw256(
             fg_mx64_cp16_ca(&sw_buf[tid][64u], ok ? (w + aligned + 256u) : w, ok);
         }
     }
+#endif
     matmul::cp_commit();
 }
 

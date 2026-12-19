@@ -98,11 +98,11 @@ fn linear_mm_entries() {
         }
     };
     let lin = "tessera_mm_bf16( tessera_mm_bf16_ks2( tessera_mm_bf16_sk( \
-         FG_MX_R_DEF(tessera_mm_mxfp8_r8, FG_MX_FSK_DEF(tessera_mm_mxfp8_r8_sk, \
-         FG_MX_FSK_DEF(tessera_mm_mxfp8_r16_sk, tessera_mm_reduce( \
-         FG_MX_R_DEF(tessera_mm_mxfp8_r16, FG_MX_DEF(tessera_mm_mxfp8_r64, \
-         FG_MX_SK_DEF(tessera_mm_mxfp8_r64_sk, FG_MX_DBUF_DEF(tessera_mm_mxfp8_r64_dbuf, \
-         FG_MX_DBUF_SK_DEF(tessera_mm_mxfp8_r64_dbuf_sk,";
+         FG_MX_R_DEF(FG_MX_NAME(r8), FG_MX_FSK_DEF(FG_MX_NAME(r8_sk), \
+         FG_MX_FSK_DEF(FG_MX_NAME(r16_sk), tessera_mm_reduce( \
+         FG_MX_R_DEF(FG_MX_NAME(r16), FG_MX_DEF(FG_MX_NAME(r64), \
+         FG_MX_SK_DEF(FG_MX_NAME(r64_sk), FG_MX_DBUF_DEF(FG_MX_NAME(r64_dbuf), \
+         FG_MX_DBUF_SK_DEF(FG_MX_NAME(r64_dbuf_sk),";
     let bf = "tessera_mm_bf64( tessera_mm_bf64_sk( tessera_mm_bf128( tessera_mm_bf128x128(";
     let mx = "tessera_mm_mxfp8_prep( tessera_mm_mxfp8_mx8( tessera_mm_mxfp8_mx8_sk(";
     has(linear_source(), lin);

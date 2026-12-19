@@ -77,7 +77,9 @@ pub fn find_mxfp8_siblings(
     k_align: usize,
 ) -> Option<SiblingGroup> {
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
-    if !io::mx8_weight(first.form)
+    let planar = first.form.name() == "mxfp8p";
+    if (!planar && !io::mx8_weight(first.form))
+        || (planar && !first.k.is_multiple_of(512))
         || first.x_mx8
         || first.n < min_n
         || !first.n.is_multiple_of(16)
