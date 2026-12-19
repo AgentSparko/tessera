@@ -61,7 +61,7 @@ pub use tessera_engine_forward::{
 pub(crate) use tessera_engine_hooks::Hooks;
 pub use tessera_engine_hooks::{
     Cancel, Error, Event, PhaseState, Place, Read, Reason, Request, Row, Sink, ThinkLimit,
-    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, row_bucket,
+    ThinkPhase, TokenLogprob, TokenSeq, VisualPrompt, VisualSpan, over_budget_msg, row_bucket,
 };
 pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
@@ -623,6 +623,67 @@ impl Engine {
             launch_of(rows, picks, self.slots, self.context, self.row_bucket_ctx());
         bounded::add_frame_dim(&self.graph, &mut sizes);
         (sizes, counts)
+    }
+
+    /// Fast-path diagnostic report for a `rows`-row decode launch.
+    pub fn lowering_report(&mut self, rows: usize) -> Result<tessera_lower::Report, Error> {
+        self.explained(Launch::Decode(rows))
+    }
+
+    /// The report for one prompt's prefill step of `rows`.
+    pub fn prefill_report(&mut self, rows: usize) -> Result<tessera_lower::Report, Error> {
+        self.explained(Launch::Prefill(rows))
+    }
+
+    fn explained(&mut self, launch: Launch) -> Result<tessera_lower::Report, Error> {
+        let view = tessera_engine_forward::probe::Lowering {
+            graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
+            full: self.full,
+            taps: self.taps.is_some(),
+            slots: self.slots,
+            context: self.context,
+            device: &self.device,
+        };
+        Ok(view.explain(&mut self.plans, launch)?.report)
+    }
+
+    /// Validates a single-rank prompt launch against the runner budget.
+    pub(crate) fn check_prompt_budget(
+        &mut self,
+        prompt_len: usize,
+        rows: usize,
+        full: bool,
+    ) -> Result<(), Error> {
+        if self.runner.base().budget().is_none()
+            || self.rank().is_some()
+            || self.bounded_plan().is_some()
+            || prompt_len == 0
+            || rows == 0
+        {
+            return Ok(());
+        }
+        let rows = rows.min(prompt_len);
+        let start = prompt_len - rows;
+        let sample: Vec<Row> = (0..rows)
+            .map(|i| Row {
+                slot: 0,
+                token: 0,
+                position: (start + i) as u32,
+            })
+            .collect();
+        let picks = if full {
+            vec![(rows - 1) as u32]
+        } else {
+            vec![]
+        };
+        let wants = if full {
+            self.wants_full()
+        } else {
+            self.fill_wants()
+        };
+        let (_, plan, runner) = self.planned(&sample, &picks, wants)?;
+        let extra = runner.base().beside + runner.base().stage;
+        runner.base().validate(plan, extra).map_err(Error::Run)
     }
 
     /// The graph, plan and runner for `rows`, `picks` and `wants`.

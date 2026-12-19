@@ -1,26 +1,29 @@
 use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
-use std::sync::{Arc, mpsc};
-use tessera_engine::{Engine, Error, Norm, Recipe, Request, Settings, Sink, SpecStats};
+use std::sync::{Arc, mpsc, mpsc::Sender};
+use tessera_engine::{Engine, Error, Event, Norm, Recipe, Request, Settings, Sink, SpecStats};
 use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
 use tessera_engine::{metrics::WAITING, progress::Progress, progress::Unit};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
 use tessera_tasks::{Job, api::Info, api::Tune};
 #[test]
 fn draft_waiting_metrics() {
-    struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize);
+    struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize, Option<Error>);
     impl SpecRun for Spy {
-        fn generate(&mut self, _: Request, _: &mut Sink) -> Result<SpecStats, Error> {
+        fn generate(&mut self, _: Request, sink: &mut Sink) -> Result<SpecStats, Error> {
             self.0.push(WAITING.get());
+            if let Some(err) = self.3.take() {
+                return Err(err);
+            }
             if let Some(tx) = self.1.take() {
-                tx.send(Job::new(Request::default(), Box::new(|_| true)))
-                    .unwrap();
+                let _ = tx.send(Job::new(Request::default(), Box::new(|_| true)));
                 self.0.push(WAITING.get());
             }
             if self.2 > 0 && self.0.len() >= self.2 {
                 return Err(Error::Guided);
             }
+            let _ = sink(Event::Token(7));
             Ok(SpecStats::default())
         }
         fn settle(&mut self) -> Result<(), Error> {
@@ -30,28 +33,31 @@ fn draft_waiting_metrics() {
             Ok(())
         }
     }
-    let job = || Job::new(Request::default(), Box::new(|_| true));
+    let mk = |c: Sender<_>| Job::new(Default::default(), Box::new(move |e| c.send(e).is_ok()));
     let feed = |rx| Feed::new(rx, Box::new(Arrival::default()));
-    let peer = job();
-    let ((tx, rx), mut spy) = (mpsc::channel(), Spy(Vec::new(), None, 0));
-    tx.send(job()).unwrap();
-    spy.1 = Some(tx);
-    serve_tuned(&Settings::default(), &mut feed(rx), None, "test", &mut spy).unwrap();
+    let ((ev, got), (tx, rx)) = (mpsc::channel(), mpsc::channel());
+    let (peer, d) = (mk(ev.clone()), Settings::default());
+    tx.send(mk(ev.clone())).unwrap();
+    let mut spy = Spy(vec![], Some(tx), 0, None);
+    serve_tuned(&d, &mut feed(rx), None, ("test", true), &mut spy).unwrap();
     assert_eq!((spy.0, WAITING.get()), (vec![1, 2, 1], 1));
-    let ((tx, rx), mut spy) = (mpsc::channel(), Spy(Vec::new(), None, 2));
-    (0..3).for_each(|_| tx.send(job()).unwrap());
-    drop(tx);
-    assert!(serve_tuned(&Settings::default(), &mut feed(rx), None, "test", &mut spy).is_err());
-    assert_eq!((spy.0, WAITING.get()), (vec![3, 2], 1));
+    let (mut s, (tx, rx), r) = (host_settings(), mpsc::channel(), Default::default());
+    s.memory = tessera_engine::Memory::Bytes(1);
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 16));
+    let mut spy = Spy(vec![], None, 3, Engine::open(g, 16, &r, &s).err());
+    (0..4).for_each(|_| tx.send(mk(ev.clone())).unwrap());
+    drop((tx, ev));
+    assert!(serve_tuned(&s, &mut feed(rx), None, ("t", true), &mut spy).is_err());
+    assert_eq!((spy.0, WAITING.get()), (vec![4, 3, 2], 1));
     drop(peer);
-    assert_eq!(WAITING.get(), 0);
+    let got: Vec<_> = got.iter().collect();
+    let e = &got[1];
+    assert!(matches!(e, Event::Error { message: m, retryable: false } if m.contains("available")));
+    assert!(got[2] == Event::Token(7) && WAITING.get() == 0);
 }
 #[test]
 fn mtp_recipe_paged() {
-    let (s, mut o) = (
-        tessera_engine::testing::host_settings(),
-        crate::start::Options::default(),
-    );
+    let (s, mut o) = (host_settings(), crate::start::Options::default());
     let d = |o: &_| super::mtp::draft_recipe((o, &s), Default::default(), &None, true);
     assert!(d(&o).kept.page().is_none());
     o.kv_stores.push("ram:,size=1M".into());

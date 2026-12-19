@@ -6,8 +6,8 @@ use crate::lanes::Lanes;
 use crate::ranks::ParkedProfile;
 use crate::sample::{Sampler, Target, Weights, accept, take};
 use crate::{
-    Allowed, Engine, Error, Event, Hooks, Launch, Reason, Request, Row, Sink, TokenLogprob,
-    VisualPrompt, ends, launch_of,
+    Allowed, Engine, Error, Event, Hooks, Reason, Request, Row, Sink, TokenLogprob, VisualPrompt,
+    ends, launch_of,
 };
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -15,8 +15,9 @@ use tessera_engine_forward::Live;
 use tessera_engine_hooks::{CoalesceCfg, CoalesceCuts, CoalesceLeader, pick_waiting};
 use tessera_engine_settings::progress::Progress;
 use tessera_graph::Role;
-use tessera_lower::{PEEK, Report, Wants};
+use tessera_lower::{PEEK, Wants};
 
+mod budget;
 mod live;
 mod marks;
 #[cfg(test)]
@@ -25,9 +26,9 @@ mod runtime;
 mod warm;
 
 pub use live::LiveId;
-pub use runtime::Hold;
 pub(crate) use runtime::buckets;
-use tessera_engine_forward::probe::{Lowering, sample_at};
+pub use runtime::{Fair, Hold};
+use tessera_engine_forward::probe::sample_at;
 pub(crate) use tessera_engine_forward::recipe::ring_chunk;
 
 use tessera_engine_settings::metrics::{
@@ -153,6 +154,12 @@ impl Seq {
     }
 }
 
+/// Result of launching one batch step.
+enum StepOut {
+    Filled(bool),
+    Picked(Picked),
+}
+
 /// One launch's result for each pick.
 enum Picked {
     Ids(Vec<u32>),
@@ -191,31 +198,6 @@ pub trait Policy {
 
     /// After a launch fed rows of each `seqs[at]`.
     fn fed(&mut self, _seqs: &[Seq], _owners: &[usize]) {}
-}
-
-/// Decodes first, then prompts contiguously within the budget.
-pub struct Fair;
-
-impl Policy for Fair {
-    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
-        let mut rows: Vec<Row> = seqs
-            .iter()
-            .filter(|s| !s.prefilling())
-            .filter_map(|s| s.row(0))
-            .collect();
-        for s in seqs.iter().filter(|s| s.prefilling()) {
-            let room = budget.saturating_sub(rows.len());
-            if room == 0 {
-                break;
-            }
-            for i in 0..room.min(s.pending()) {
-                if let Some(row) = s.row(i) {
-                    rows.push(row);
-                }
-            }
-        }
-        rows
-    }
 }
 
 /// Prefix length before the first visual span.
@@ -291,28 +273,6 @@ impl Engine {
             true => Wants::roles(&self.graph, self.full, &[Role::Tokens, Role::Taps]),
             false => Wants::role(&self.graph, self.full, Role::Tokens),
         }
-    }
-
-    /// Fast-path diagnostic report for a `rows`-row decode launch.
-    pub fn lowering_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Decode(rows))
-    }
-
-    /// The report for one prompt's prefill step of `rows`.
-    pub fn prefill_report(&mut self, rows: usize) -> Result<Report, Error> {
-        self.explained(Launch::Prefill(rows))
-    }
-
-    fn explained(&mut self, launch: Launch) -> Result<Report, Error> {
-        let view = Lowering {
-            graphs: (&self.graph, &self.owned, &self.split, &self.split_owned),
-            full: self.full,
-            taps: self.taps.is_some(),
-            slots: self.slots,
-            context: self.context,
-            device: &self.device,
-        };
-        Ok(view.explain(&mut self.plans, launch)?.report)
     }
 
     /// Where kernel compiles report while plans build.
@@ -651,6 +611,24 @@ impl<'a> Batch<'a> {
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
+            if let Some(msg) =
+                self.check_admit_budget(request.tokens.len(), request.tokens.len() - skip)?
+            {
+                let mut sink = sink;
+                sink(Event::Error {
+                    message: msg,
+                    retryable: !self.active.is_empty(),
+                });
+                let snaps = SnapTrack::adopted(ad.snaps, ad.restored).into_snaps();
+                self.release_slot(
+                    ad.slot,
+                    request.tokens[..skip].to_vec(),
+                    snaps,
+                    (skip, request.visual.as_ref()),
+                );
+                self.maybe_shrink_kv_pool()?;
+                continue;
+            }
             let marks = self.plan_marks(&request.tokens, skip, &request);
             PROMPT.add(request.tokens.len() as u64);
             if skip > 0 {
@@ -838,33 +816,27 @@ impl<'a> Batch<'a> {
         ran
     }
 
-    fn turn(&mut self) -> Result<bool, Error> {
-        self.drop_cancelled()?;
-        self.policy.turn(&self.active, self.engine.context);
-        self.admit()?;
-        let mut read = self.read()?;
-        while self.fit()? {
-            self.admit()?;
-            read |= self.read()?;
+    /// Runs the device launch for `rows` without mutating sequence positions.
+    fn launch_rows(
+        &mut self,
+        rows: &[Row],
+        ends: &[u32],
+        owners: &[(usize, bool)],
+        budget: usize,
+        sampling: bool,
+    ) -> Result<StepOut, Error> {
+        // Every pick is dropped, so skip the head.
+        if owners.iter().all(|&(_, keep)| !keep) {
+            if self.engine.has_ple() && owners.len() == 1 {
+                self.hint_ple(owners[0].0, rows.len(), budget);
+            }
+            let early = self.can_yoco_early(rows, owners);
+            match early {
+                true => self.engine.fill_early(rows)?,
+                false => self.engine.fill(rows)?,
+            }
+            return Ok(StepOut::Filled(early));
         }
-        let scored = self.score_prompt()?;
-        let (budget, mixed) = self.rows();
-        let rows = loop {
-            let seqs: Vec<&Seq> = self.active.iter().filter(|s| !s.scoring_prompt()).collect();
-            let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
-            self.trim_rows(&mut rows);
-            if rows.is_empty() {
-                return Ok(read || scored);
-            }
-            match self.page(&rows) {
-                Ok(()) => break rows,
-                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => continue,
-                Err(e) => return Err(e),
-            }
-        };
-        let ends = ends(&rows);
-        let owners = self.owners(&rows, &ends);
-        let sampling = self.active.iter().any(|s| !s.request.sampling.greedy());
         let edited = owners
             .iter()
             .any(|&(at, keep)| keep && !self.active[at].edits.is_empty());
@@ -872,48 +844,23 @@ impl<'a> Batch<'a> {
         let fits = owners
             .iter()
             .all(|&(at, keep)| !keep || self.engine.edits_fit(self.active[at].edits.len()));
-        // Every pick is dropped, so skip the head.
-        if owners.iter().all(|&(_, keep)| !keep) {
-            if self.engine.has_ple() && owners.len() == 1 {
-                self.hint_ple(owners[0].0, rows.len(), budget);
-            }
-            let early = self.can_yoco_early(&rows, &owners);
-            if early {
-                self.engine.fill_early(&rows)?;
-            } else {
-                self.engine.fill(&rows)?;
-            }
-            self.launched(&owners, rows.len());
-            for &(at, _) in &owners {
-                let seq = &mut self.active[at];
-                if sampling {
-                    seq.sampler.unit();
-                }
-                let n = rows.iter().filter(|r| r.slot == seq.slot).count();
-                seq.advance(n, Target::Ids(&[]), None);
-            }
-            for &(at, _) in &owners {
-                self.save_points(at, !early)?;
-            }
-            return Ok(true);
-        }
         let need_lp = owners
             .iter()
             .any(|&(at, keep)| keep && self.active[at].request.logprobs.is_some());
-        let mut picked = match (
+        let picked = match (
             sampling || need_lp || (edited && !fits),
             edited,
-            self.allowed(&owners),
+            self.allowed(owners),
         ) {
             (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
                 let mut params = Vec::with_capacity(owners.len());
-                for &(at, _) in &owners {
+                for &(at, _) in owners {
                     params.push(self.active[at].sampler.device_row());
                 }
-                Picked::Ids(self.engine.last_sampled(&rows, &params)?)
+                Picked::Ids(self.engine.last_sampled(rows, &params)?)
             }
             (true, _, allowed) => {
-                let (mut logits, vocab) = self.engine.last_logits(&rows)?;
+                let (mut logits, vocab) = self.engine.last_logits(rows)?;
                 let mut weights = Vec::with_capacity(ends.len());
                 let mut units = Vec::with_capacity(ends.len());
                 let mut lps = Vec::with_capacity(ends.len());
@@ -936,13 +883,65 @@ impl<'a> Batch<'a> {
             (false, true, allowed) => {
                 let allowed = allowed.unwrap_or_else(|| vec![Allowed::Any; ends.len()]);
                 let mut edits: Vec<&[Edit]> = Vec::with_capacity(ends.len());
-                for &(at, keep) in &owners {
+                for &(at, keep) in owners {
                     edits.push(if keep { &self.active[at].edits } else { &[] });
                 }
-                Picked::Ids(self.engine.last_edited(&rows, &allowed, &edits)?)
+                Picked::Ids(self.engine.last_edited(rows, &allowed, &edits)?)
             }
-            (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(&rows, &allowed)?),
-            (false, false, None) => Picked::Ids(self.engine.last(&rows)?),
+            (false, false, Some(allowed)) => Picked::Ids(self.engine.last_guided(rows, &allowed)?),
+            (false, false, None) => Picked::Ids(self.engine.last(rows)?),
+        };
+        Ok(StepOut::Picked(picked))
+    }
+
+    fn turn(&mut self) -> Result<bool, Error> {
+        self.drop_cancelled()?;
+        self.policy.turn(&self.active, self.engine.context);
+        self.admit()?;
+        let mut read = self.read()?;
+        while self.fit()? {
+            self.admit()?;
+            read |= self.read()?;
+        }
+        let scored = self.score_prompt()?;
+        let (budget, mixed) = self.rows();
+        let rows = loop {
+            let seqs: Vec<&Seq> = self.active.iter().filter(|s| !s.scoring_prompt()).collect();
+            let mut rows = self.policy.pick(&seqs, self.fold_budget(mixed));
+            self.trim_rows(&mut rows);
+            if rows.is_empty() {
+                return Ok(read || scored);
+            }
+            match self.page(&rows) {
+                Ok(()) => break rows,
+                Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => continue,
+                Err(e) => return self.fail_over_budget(&rows, e),
+            }
+        };
+        let ends = ends(&rows);
+        let owners = self.owners(&rows, &ends);
+        let sampling = self.active.iter().any(|s| !s.request.sampling.greedy());
+        let launched = match self.launch_rows(&rows, &ends, &owners, budget, sampling) {
+            Ok(out) => out,
+            Err(e) => return self.fail_over_budget(&rows, e),
+        };
+        let mut picked = match launched {
+            StepOut::Filled(early) => {
+                self.launched(&owners, rows.len());
+                for &(at, _) in &owners {
+                    let seq = &mut self.active[at];
+                    if sampling {
+                        seq.sampler.unit();
+                    }
+                    let n = rows.iter().filter(|r| r.slot == seq.slot).count();
+                    seq.advance(n, Target::Ids(&[]), None);
+                }
+                for &(at, _) in &owners {
+                    self.save_points(at, !early)?;
+                }
+                return Ok(true);
+            }
+            StepOut::Picked(p) => p,
         };
         self.launched(&owners, rows.len());
         // Advance every slot before optional checkpoint saves.

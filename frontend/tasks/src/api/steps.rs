@@ -25,6 +25,7 @@ pub(crate) fn collect(
             }
             Step::Text { text, .. } => (text, false),
             Step::Done { text, .. } => (text, true),
+            Step::Error { message, .. } => return Err(message.into()),
         };
         each(&text);
         all += &text;

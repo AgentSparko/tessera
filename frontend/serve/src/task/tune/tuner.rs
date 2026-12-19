@@ -178,6 +178,7 @@ pub(super) fn run(
                 }
                 Step::Text { token, .. } => *token,
                 Step::Done { tokens, .. } => *tokens,
+                Step::Error { .. } => return false,
             };
             if count > seen {
                 seen = count;

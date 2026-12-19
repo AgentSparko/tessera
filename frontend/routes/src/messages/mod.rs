@@ -42,6 +42,16 @@ impl Fail {
     fn busy(msg: impl Into<String>) -> Self {
         Self::of(503, "overloaded_error", msg)
     }
+    fn too_large(msg: impl Into<String>) -> Self {
+        Self::of(413, "request_too_large", msg)
+    }
+    fn step_fail(msg: String, retryable: bool) -> Self {
+        if retryable {
+            Self::busy(msg)
+        } else {
+            Self::too_large(msg)
+        }
+    }
     fn internal(msg: impl Into<String>) -> Self {
         Self::of(500, "api_error", msg)
     }
@@ -555,6 +565,9 @@ impl Started {
         while let Some(step) = recv_step(&self.steps, || peer.disconnected()) {
             match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
+                Step::Error { message, retryable } => {
+                    return Fail::step_fail(message, retryable).response();
+                }
                 Step::Spec(s) => spec = Some(s),
                 Step::Token { text: piece, .. } | Step::Text { text: piece, .. } => {
                     text.push_str(&piece)
@@ -678,6 +691,10 @@ impl Started {
         while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {
             let (piece, end) = match step {
                 Step::Logprob(_) | Step::PromptLogprobs(_) => continue,
+                Step::Error { message, retryable } => {
+                    let _ = send("error", Fail::step_fail(message, retryable).body());
+                    return;
+                }
                 Step::Spec(s) => {
                     spec = Some(s);
                     continue;

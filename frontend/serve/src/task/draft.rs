@@ -17,8 +17,8 @@ use tessera_engine::comm::Transport;
 use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, BoundedKvConfig, CostModel, Drafter, Engine, Graph, Knobs, ModeTokens, Pins,
-    Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats,
+    BatchDFlash, BoundedKvConfig, CostModel, Drafter, Engine, Event, Graph, Knobs, ModeTokens,
+    Pins, Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats,
     Speculate, Steps,
 };
 use tessera_tasks::{Generate, Job, Steer};
@@ -758,7 +758,8 @@ fn serve_dflash(
             if reuse && !s.reuse() && load.on("--reuse-prefix") {
                 eprintln!("warning: prefix reuse is off for one slot on this target");
             }
-            let next = |s: &mut Speculate<'_>| serve_tuned(settings, &mut jobs, tuner, "dflash", s);
+            let tag = ("dflash", o.ranks.alone());
+            let next = |s: &mut Speculate<'_>| serve_tuned(settings, &mut jobs, tuner, tag, s);
             drain_live(&mut s, (tuner, &mut current), next, |s, r| {
                 s.apply_knobs(&r.shape)
             })?
@@ -942,11 +943,9 @@ pub(super) fn serve(
         load.ready();
         return spec.follow().map_err(|e| e.to_string());
     }
-    let tuner = served.tuner();
-    Tuner::track(
-        tuner.as_deref(),
-        serve_tuned(settings, &mut served.queue(load), None, label, spec).map(drop),
-    )
+    let (tuner, tag) = (served.tuner(), (label, load.options.ranks.alone()));
+    let out = serve_tuned(settings, &mut served.queue(load), None, tag, spec).map(drop);
+    Tuner::track(tuner.as_deref(), out)
 }
 
 /// As `serve`, until an apply waits. Gives its recipe.
@@ -954,29 +953,34 @@ pub(super) fn serve_tuned(
     settings: &Settings,
     jobs: &mut Feed<Job>,
     tuner: Option<&Tuner>,
-    label: &str,
+    (label, alone): (&str, bool),
     spec: &mut impl SpecRun,
 ) -> Result<Option<Asked>, String> {
     let mut step = || -> Result<Option<Asked>, String> {
         loop {
-            if let Some(tuner) = tuner.filter(|t| t.asked()) {
-                spec.settle().map_err(|e| e.to_string())?;
-                return Ok(tuner.take());
+            if let Some(t) = tuner.filter(|t| t.asked()) {
+                return spec.settle().map(|()| t.take()).map_err(|e| e.to_string());
             }
-            let Some(started) = jobs.pull(false) else {
-                spec.settle().map_err(|e| e.to_string())?;
-                return Ok(None);
+            let started = match jobs.pull(false) {
+                Some(s) if !s.is_empty() => s,
+                None => return spec.settle().map(|()| None).map_err(|e| e.to_string()),
+                Some(_) => {
+                    spec.settle().map_err(|e| e.to_string())?;
+                    continue;
+                }
             };
-            if started.is_empty() {
-                spec.settle().map_err(|e| e.to_string())?;
-                continue;
-            }
             for job in started {
-                let (request, mut sink) = job.into_parts();
-                let t0 = Instant::now();
-                let s = spec
-                    .generate(request, &mut sink)
-                    .map_err(|e| e.to_string())?;
+                let (t0, (request, mut sink)) = (Instant::now(), job.into_parts());
+                let s = match spec.generate(request, &mut sink) {
+                    Ok(s) => s,
+                    Err(e) => match alone.then(|| Event::over_budget(&e, false)).flatten() {
+                        Some(ev) => {
+                            let _ = sink(ev);
+                            continue;
+                        }
+                        None => return Err(e.to_string()),
+                    },
+                };
                 if settings.profile.is_some() && s.steps > 0 {
                     let (ms, mean) = (t0.elapsed().as_secs_f64() * 1e3, s.mean_step());
                     let (em, st, df, mt, sw) =

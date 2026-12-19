@@ -154,6 +154,10 @@ impl Running {
                 };
                 self.end(end);
             }
+            Step::Error { .. } => {
+                self.end(End::Early);
+                return false;
+            }
             _ => {}
         }
         !run.stop.load(Relaxed)

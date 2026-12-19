@@ -1,6 +1,7 @@
 //! Completions and chat completions, whole or streamed.
 
-use crate::echo::{EchoPrompt, format_logprobs, parse_logprobs, parse_prompt_lp};
+use crate::echo::{EchoPrompt, StepErr, format_logprobs, parse_logprobs, parse_prompt_lp};
+pub(crate) use crate::echo::{insert_spec, next_step, step_refusal};
 use crate::http::{Body, Peer, Request, Response};
 use crate::wire::{self, Chat, Common, Completion, Prompt, Refusal, ResponseFormat, bad, refuse};
 use crate::{CancelGuard, Fed, Model, Slot, Usage, recv_step, take_meta, with_model};
@@ -174,7 +175,7 @@ pub(crate) fn sender(
             hold.release();
             return false;
         }
-        if matches!(step, Step::Done { .. }) {
+        if matches!(step, Step::Done { .. } | Step::Error { .. }) {
             hold.release();
         }
         let sent = sink.send(step).is_ok();
@@ -504,23 +505,24 @@ impl Started {
     /// Waits for the end and answers in one body.
     fn whole(self, peer: &Peer) -> Response {
         if let Some(echo) = &self.echo {
-            let Some((choice, usage)) =
-                echo.collect_whole(&self.steps, peer, self.logprobs, finish)
-            else {
-                return refuse(500, STOPPED, None).into();
+            return match echo.collect_whole(&self.steps, peer, self.logprobs, finish) {
+                Ok((choice, usage)) => {
+                    Response::json(200, &self.body(json!([choice]), Some(&usage)))
+                }
+                Err(err) => step_refusal(err).into(),
             };
-            return Response::json(200, &self.body(json!([choice]), Some(&usage)));
         }
         let p = &self.parsing;
         let flags = (p.tools, p.thinking, p.content);
-        let Some((text, finish, usage, logprobs)) = collect_steps(
+        let (text, finish, usage, logprobs) = match collect_steps(
             &self.steps,
             peer,
             p.parser.as_ref(),
             flags,
             &p.forced_prefix,
-        ) else {
-            return refuse(500, STOPPED, None).into();
+        ) {
+            Ok(got) => got,
+            Err(err) => return step_refusal(err).into(),
         };
         let choice = match self.choice(&text, Some(finish), &logprobs) {
             Ok(choice) => choice,
@@ -559,6 +561,9 @@ impl Started {
                 continue;
             };
             let (text, end) = match step {
+                Step::Error { message, retryable } => {
+                    return self.done(out, Some(step_refusal(Some((message, retryable))).body()));
+                }
                 Step::Token { text, .. } | Step::Text { text, .. } if text.is_empty() => continue,
                 Step::Token { text, .. } | Step::Text { text, .. } => (text, None),
                 Step::Done {
@@ -646,6 +651,9 @@ impl Started {
             let Some(step) = take_meta(step, &mut step_lp, &mut spec) else {
                 continue;
             };
+            if let Step::Error { message, retryable } = step {
+                return self.done(out, Some(step_refusal(Some((message, retryable))).body()));
+            }
             let (tok, text, end) = next_step(step, &mut seen);
             fed.feed(&mut stream, tok, &text, end.map(|e| e.0));
             for event in fed.events.drain(..) {
@@ -914,7 +922,7 @@ pub(crate) fn collect_steps(
     parser: Option<&ResponseParser>,
     (tools, thinking, content): (bool, bool, bool),
     forced_prefix: &str,
-) -> Option<(String, Finish, Usage, Vec<StepLogprob>)> {
+) -> Result<(String, Finish, Usage, Vec<StepLogprob>), StepErr> {
     let mut text = forced_prefix.to_string();
     let mut stream = parser.map(|p| p.stream_with(tools, thinking, content));
     let mut fed = Fed::default();
@@ -931,6 +939,9 @@ pub(crate) fn collect_steps(
         let Some(step) = take_meta(step, &mut logprobs, &mut spec) else {
             continue;
         };
+        if let Step::Error { message, retryable } = step {
+            return Err(Some((message, retryable)));
+        }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             fed.events.clear();
@@ -946,52 +957,8 @@ pub(crate) fn collect_steps(
                 fed.reasoning = 0;
             }
             let usage = (tokens, fed.reasoning.min(tokens), cached, spec);
-            return Some((text, finish, usage, logprobs));
+            return Ok((text, finish, usage, logprobs));
         }
     }
-    None
-}
-
-/// Maps one generator step into token index, text, and end.
-pub(crate) fn next_step(
-    step: Step,
-    seen: &mut usize,
-) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
-    match step {
-        Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) => (None, String::new(), None),
-        Step::Token { text, .. } => {
-            *seen += 1;
-            (Some(*seen), text, None)
-        }
-        Step::Text { token, text } => {
-            *seen = (*seen).max(token);
-            (Some(token), text, None)
-        }
-        Step::Done {
-            text,
-            finish,
-            tokens,
-            cached,
-        } => {
-            let tok = (!text.is_empty()).then(|| {
-                if *seen < tokens {
-                    *seen += 1;
-                }
-                *seen
-            });
-            (tok, text, Some((finish, tokens, cached)))
-        }
-    }
-}
-
-/// Inserts `speculative` totals into an API `usage` JSON object.
-pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecStats>) {
-    if let Some(s) = spec {
-        usage["speculative"] = json!({
-            "steps": s.steps,
-            "drafted": s.drafted,
-            "accepted": s.accepted,
-            "accepted_hist": s.accepted_hist,
-        });
-    }
+    Err(None)
 }

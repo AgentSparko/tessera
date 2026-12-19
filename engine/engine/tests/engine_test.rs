@@ -825,3 +825,122 @@ fn cancel_prefill() {
     while batch.step().unwrap() {}
     assert_eq!(ids(&out.lock().unwrap()).len(), 2);
 }
+
+#[test]
+fn over_budget_recovers() {
+    let peer = tessera_engine::Error::Run(tessera_run::Error::OverBudget {
+        planned: 0,
+        budget: 0,
+    });
+    let peer_msg = tessera_engine::over_budget_msg(&peer).unwrap();
+    assert!(peer_msg.contains("peer") && !peer_msg.contains("0 bytes"));
+    let measure = |prompt: &[u32], chunk: Option<usize>| {
+        let (_, _, mut eng) = open_sized(
+            19,
+            [2, 64],
+            Steps::Plain,
+            Recipe::default(),
+            &Settings::default(),
+        );
+        let mut b = Batch::new(&mut eng, Box::new(Fair));
+        if let Some(c) = chunk {
+            b.budget(c);
+        }
+        b.submit(req(prompt, 1), Box::new(|_| true));
+        while b.step().unwrap() {}
+        eng.bytes()
+    };
+    let short = [1u32, 2, 3];
+    let mut long = short.to_vec();
+    long.extend((4..=48).map(|i| (i % 15 + 1) as u32));
+    let (small_b, big_b) = (measure(&short, None), measure(&long, Some(8)));
+    assert!(big_b > small_b, "{big_b} <= {small_b}");
+    let cfg = Settings {
+        memory: tessera_engine::Memory::Bytes(small_b),
+        ..Settings::default()
+    };
+    let (_, _, mut eng) = open_sized(19, [2, 64], Steps::Plain, Recipe::default(), &cfg);
+    let mut batch = Batch::new(&mut eng, Box::new(Fair));
+    batch.reuse();
+    batch.budget(8);
+    let collect = |b: &mut Batch<'_>, prompt: &[u32]| {
+        let ev = Arc::new(Mutex::new(Vec::new()));
+        let sink = ev.clone();
+        b.submit(
+            req(prompt, 2),
+            Box::new(move |e| {
+                sink.lock().unwrap().push(e);
+                true
+            }),
+        );
+        while b.step().unwrap() {}
+        ev.lock().unwrap().clone()
+    };
+    // Seed cached prefix, reject multi-chunk over-budget prompt, confirm prefix kept.
+    let first = collect(&mut batch, &short);
+    assert_eq!(ids(&first).len(), 2);
+    let errs = collect(&mut batch, &long);
+    assert!(
+        matches!(
+            errs.as_slice(),
+            [Event::Error {
+                message: m,
+                retryable: false,
+            }] if m.contains(&small_b.to_string())
+        ),
+        "{errs:?}"
+    );
+    let second = collect(&mut batch, &short);
+    assert_eq!(ids(&second), ids(&first));
+    assert!(
+        second
+            .iter()
+            .any(|e| matches!(e, Event::Kept(k) if *k >= 2))
+    );
+    // Runtime contention fails the heavier request while survivor matches greedy.
+    let mid: Vec<u32> = (1..=16).map(|i| i % 15 + 1).collect();
+    let mid_b = measure(&mid, None);
+    let (_, _, mut eng2) = open_sized(
+        19,
+        [2, 64],
+        Steps::Plain,
+        Recipe::default(),
+        &Settings {
+            memory: tessera_engine::Memory::Bytes(mid_b),
+            ..Settings::default()
+        },
+    );
+    let mut b2 = Batch::new(&mut eng2, Box::new(Fair));
+    let (ev_s, ev_m) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let (ss, sm) = (ev_s.clone(), ev_m.clone());
+    b2.submit(
+        req(&short, 2),
+        Box::new(move |e| {
+            ss.lock().unwrap().push(e);
+            true
+        }),
+    );
+    b2.submit(
+        req(&mid, 2),
+        Box::new(move |e| {
+            sm.lock().unwrap().push(e);
+            true
+        }),
+    );
+    while b2.step().unwrap() {}
+    assert_eq!(ids(&ev_s.lock().unwrap()), ids(&first));
+    let m_evs = ev_m.lock().unwrap();
+    assert!(
+        matches!(
+            m_evs.as_slice(),
+            [Event::Error {
+                retryable: true,
+                ..
+            }]
+        ),
+        "{m_evs:?}"
+    );
+}

@@ -689,6 +689,11 @@ impl Answer {
                 };
                 self.done(finish)
             }
+            Event::Error { message, retryable } => {
+                self.ended = true;
+                let _ = (self.sink)(Step::Error { message, retryable });
+                false
+            }
         }
     }
 
@@ -833,6 +838,7 @@ impl Score for Queued {
         for event in taken {
             match event {
                 Event::Scores(scores) => return Ok(scores),
+                Event::Error { message, .. } => return Err(message.into()),
                 Event::Done(_) => break,
                 _ => {}
             }

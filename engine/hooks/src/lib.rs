@@ -360,6 +360,30 @@ pub enum Event {
     /// Each read's logits, in the request's order.
     Scores(Vec<Vec<f32>>),
     Done(Reason),
+    /// This request failed without stopping the server.
+    Error {
+        message: String,
+        retryable: bool,
+    },
+}
+
+impl Event {
+    /// Error event when `err` is a memory budget failure.
+    pub fn over_budget(err: &Error, retryable: bool) -> Option<Self> {
+        over_budget_msg(err).map(|message| Self::Error { message, retryable })
+    }
+}
+
+/// Formatted message when `err` is a memory budget error.
+pub fn over_budget_msg(err: &Error) -> Option<String> {
+    match err {
+        Error::Run(tessera_run::Error::OverBudget {
+            planned: 0,
+            budget: 0,
+        }) => Some("request exceeded a peer rank's memory budget".into()),
+        Error::Run(e @ tessera_run::Error::OverBudget { .. }) => Some(e.to_string()),
+        _ => None,
+    }
 }
 
 /// Takes each event. `false` ends the answer early.

@@ -625,6 +625,7 @@ impl StepMeter {
                     }
                 }
             }
+            Step::Error { .. } => self.abort(),
             _ => {}
         }
     }

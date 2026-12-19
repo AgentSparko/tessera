@@ -644,6 +644,31 @@ impl Engine {
     }
 }
 
+/// Decodes first, then prompts contiguously within the budget.
+pub struct Fair;
+
+impl Policy for Fair {
+    fn pick(&mut self, seqs: &[&Seq], budget: usize) -> Vec<Row> {
+        let mut rows: Vec<Row> = seqs
+            .iter()
+            .filter(|s| !s.prefilling())
+            .filter_map(|s| s.row(0))
+            .collect();
+        for s in seqs.iter().filter(|s| s.prefilling()) {
+            let room = budget.saturating_sub(rows.len());
+            if room == 0 {
+                break;
+            }
+            for i in 0..room.min(s.pending()) {
+                if let Some(row) = s.row(i) {
+                    rows.push(row);
+                }
+            }
+        }
+        rows
+    }
+}
+
 /// Feeds answers alone for `batch:decode_steps` steps after mixed ones.
 pub struct Hold {
     inner: Box<dyn Policy>,
@@ -798,7 +823,6 @@ impl Batch<'_> {
                     .fold_scored(budget, 0, need, scored)
                     .unwrap_or(need.min(budget));
                 let rows: Vec<Row> = (0..n).filter_map(|i| seq.row(i)).collect();
-                self.page(&rows)?;
                 let (mut picks, mut ids) = (Vec::new(), Vec::new());
                 for r in &seq.request.reads[scores.len()..] {
                     let at = r.row as usize - seq.fed;
@@ -808,9 +832,20 @@ impl Batch<'_> {
                     picks.push(at as u32);
                     ids.push(r.ids.clone());
                 }
-                match picks.is_empty() {
-                    true => self.engine.fill(&rows)?,
-                    false => scores.extend(self.engine.scores(&rows, &picks, &ids)?),
+                let step = self.page(&rows).and_then(|()| match picks.is_empty() {
+                    true => self.engine.fill(&rows).map(|()| Vec::new()),
+                    false => self.engine.scores(&rows, &picks, &ids),
+                });
+                match step {
+                    Ok(got) => scores.extend(got),
+                    Err(e) => {
+                        if let Some(ev) = Event::over_budget(&e, true) {
+                            (seq.sink)(ev);
+                            self.retire_failed(seq)?;
+                            continue 'reads;
+                        }
+                        return Err(e);
+                    }
                 }
                 seq.history.extend(seq.pending.drain(..n));
                 seq.fed += n;
@@ -839,7 +874,7 @@ impl Batch<'_> {
         match self.page(&rows) {
             Ok(()) => {}
             Err(Error::Kept(tessera_kv::Error::NoRoom(_))) if self.preempt() => return Ok(true),
-            Err(e) => return Err(e),
+            Err(e) => return self.fail_over_budget(&rows, e),
         }
         let n = rows.len();
         let s = &self.active[at];
@@ -853,13 +888,18 @@ impl Batch<'_> {
         }
         let picks = plan.picks();
         if picks.is_empty() {
-            self.engine.fill(&rows)?;
+            if let Err(e) = self.engine.fill(&rows) {
+                return self.fail_over_budget(&rows, e);
+            }
             self.launched(&[(at, false)], n);
             self.active[at].advance(n, SampleTarget::Ids(&[]), None);
             self.save_points(at, true)?;
             return Ok(true);
         }
-        let (mut logits, vocab) = self.engine.logits_for(&rows, &picks)?;
+        let (mut logits, vocab) = match self.engine.logits_for(&rows, &picks) {
+            Ok(out) => out,
+            Err(e) => return self.fail_over_budget(&rows, e),
+        };
         self.launched(&[(at, plan.is_last)], n);
         let mut emit_ok = true;
         let scored_n = plan.scored();

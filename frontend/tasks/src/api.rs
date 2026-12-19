@@ -192,6 +192,8 @@ pub enum Step {
         /// Prompt tokens that kept rows covered.
         cached: usize,
     },
+    /// This request failed without stopping the server.
+    Error { message: String, retryable: bool },
 }
 
 /// Takes each step. Returns false when it wants no more.

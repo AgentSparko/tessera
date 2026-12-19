@@ -1,11 +1,14 @@
 //! Prompt echo and prompt logprob formatting for `/v1/completions`.
 
-use crate::answer::Kind;
-use crate::wire::{Refusal, bad};
+use crate::answer::{Kind, STOPPED};
+use crate::wire::{Refusal, bad, refuse};
 use crate::{Usage, take_meta};
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_tasks::api::{Finish, Step, StepLogprob};
+
+/// Step collection failure: `None` when stopped, else `(message, retryable)`.
+pub(crate) type StepErr = Option<(String, bool)>;
 
 /// Echo and prompt-logprob settings for one text completion.
 pub(crate) struct EchoPrompt {
@@ -65,7 +68,7 @@ impl EchoPrompt {
         peer: &crate::http::Peer,
         logprobs_on: bool,
         finish_str: fn(Finish, bool) -> &'static str,
-    ) -> Option<(Value, Usage)> {
+    ) -> Result<(Value, Usage), StepErr> {
         let (mut text, mut gen_lps, mut prompt_lps) = (String::new(), Vec::new(), Vec::new());
         let (mut spec, mut end) = (None, None);
         while let Some(step) = crate::recv_step(steps, || peer.disconnected()) {
@@ -77,6 +80,7 @@ impl EchoPrompt {
                 continue;
             };
             match step {
+                Step::Error { message, retryable } => return Err(Some((message, retryable))),
                 Step::Token { text: t, .. } | Step::Text { text: t, .. } => text += &t,
                 Step::Done {
                     text: t,
@@ -91,7 +95,9 @@ impl EchoPrompt {
                 _ => {}
             }
         }
-        let (f, usage) = end?;
+        let Some((f, usage)) = end else {
+            return Err(None);
+        };
         let choice = self.apply_whole(
             &text,
             Some(finish_str(f, false)),
@@ -99,7 +105,7 @@ impl EchoPrompt {
             &gen_lps,
             logprobs_on,
         );
-        Some((choice, usage))
+        Ok((choice, usage))
     }
 
     /// Formats the leading streaming echo chunk and next char offset.
@@ -295,4 +301,59 @@ pub(crate) fn format_prompt_lp(prompt_lps: &[StepLogprob], top_k: usize) -> Valu
         out.push(Value::Object(map));
     }
     Value::Array(out)
+}
+
+/// Maps a failed step collection to an HTTP refusal.
+pub(crate) fn step_refusal(err: StepErr) -> Refusal {
+    match err {
+        Some((msg, true)) => refuse(503, msg, None),
+        Some((msg, false)) => refuse(413, msg, None),
+        None => refuse(500, STOPPED, None),
+    }
+}
+
+/// Maps one generator step into token index, text, and end.
+pub(crate) fn next_step(
+    step: Step,
+    seen: &mut usize,
+) -> (Option<usize>, String, Option<(Finish, usize, usize)>) {
+    match step {
+        Step::Logprob(_) | Step::PromptLogprobs(_) | Step::Spec(_) | Step::Error { .. } => {
+            (None, String::new(), None)
+        }
+        Step::Token { text, .. } => {
+            *seen += 1;
+            (Some(*seen), text, None)
+        }
+        Step::Text { token, text } => {
+            *seen = (*seen).max(token);
+            (Some(token), text, None)
+        }
+        Step::Done {
+            text,
+            finish,
+            tokens,
+            cached,
+        } => {
+            let tok = (!text.is_empty()).then(|| {
+                if *seen < tokens {
+                    *seen += 1;
+                }
+                *seen
+            });
+            (tok, text, Some((finish, tokens, cached)))
+        }
+    }
+}
+
+/// Inserts `speculative` totals into an API `usage` JSON object.
+pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecStats>) {
+    if let Some(s) = spec {
+        usage["speculative"] = json!({
+            "steps": s.steps,
+            "drafted": s.drafted,
+            "accepted": s.accepted,
+            "accepted_hist": s.accepted_hist,
+        });
+    }
 }

@@ -430,7 +430,13 @@ fn serve_mtp(
             }
             false => {
                 let mut s = mtp_solo(o, &mut engine, &mut drafter, depth, &sl)?;
-                serve_tuned(settings, &mut jobs, tuner.as_deref(), "mtp", &mut s)?
+                serve_tuned(
+                    settings,
+                    &mut jobs,
+                    tuner.as_deref(),
+                    ("mtp", o.ranks.alone()),
+                    &mut s,
+                )?
             }
         };
         let (Some(asked), Some(tuner), Some(kept)) = (asked, &tuner, &mut kept) else {

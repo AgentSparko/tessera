@@ -163,7 +163,7 @@ impl Reply {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
-        if matches!(step, Step::Done { .. }) {
+        if matches!(step, Step::Done { .. } | Step::Error { .. }) {
             self.active.store(false, Ordering::Release);
         }
         self.inbox.send(Event::Step(self.serial, step)).is_ok()
@@ -715,6 +715,10 @@ impl Worker {
                 Event::Step(n, _) if n != serial => continue,
                 Event::Step(_, Step::Token { text, .. } | Step::Text { text, .. }) => (text, None),
                 Event::Step(_, Step::Done { text, finish, .. }) => (text, Some(finish)),
+                Event::Step(_, Step::Error { message, .. }) => {
+                    failure = Some(message.into());
+                    break 'turn "failed";
+                }
                 Event::Step(..) => continue,
             };
             if done.is_none() {

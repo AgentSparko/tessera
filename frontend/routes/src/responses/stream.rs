@@ -3,7 +3,7 @@
 use super::{ResponseStore, Started, StoredResponse, next_id};
 use crate::answer::{
     STOPPED, check_call_name, check_calls, collect_steps, format_args, insert_spec, missing_call,
-    next_call_id, next_step,
+    next_call_id, next_step, step_refusal,
 };
 use crate::http::{Peer, Response};
 use crate::wire::{Refusal, refuse};
@@ -185,11 +185,11 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
 pub(super) fn whole(started: Started, peer: &Peer) -> Response {
     let s = &started;
     let flags = (s.tools_on, s.thinking, s.content);
-    let Some((text, finish, usage, _)) =
-        collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix)
-    else {
-        return refuse(500, STOPPED, None).into();
-    };
+    let (text, finish, usage, _) =
+        match collect_steps(&s.steps, peer, s.parser.as_ref(), flags, &s.forced_prefix) {
+            Ok(got) => got,
+            Err(err) => return step_refusal(err).into(),
+        };
     let output = match output_items(s, &text, finish) {
         Ok(o) => o,
         Err(e) => return e.into(),
@@ -538,6 +538,10 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     }
     let mut spec = None;
     while let Some(step) = recv_step(&started.steps, || started.cancel.is_set()) {
+        if let Step::Error { message, .. } = step {
+            emit_fail(&started, &mut emit, out, None, &message);
+            return;
+        }
         if let Step::Spec(s) = step {
             spec = Some(s);
             continue;
