@@ -137,6 +137,8 @@ fn take(dims: &[Dim], x: &TensorType, ids: &TensorType) -> Result<TensorType, Ty
     need(
         (matches!(x.placement, Placement::Replicated | Placement::Split { .. })
             && ids.placement == x.placement)
+            || (matches!(x.placement, Placement::Owned { axis } if (axis as usize) < lead)
+                && ids.placement == x.placement)
             || last_split,
         ErrorKind::Placement,
         || format!("take cannot read {:?} at {:?}", x.placement, ids.placement),

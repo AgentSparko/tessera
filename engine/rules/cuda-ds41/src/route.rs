@@ -3,7 +3,7 @@
 use crate::rope_tail::lead_extent;
 use tessera_cuda_attention::{io_match, plain_io};
 use tessera_device::{Backend, cuda_rule, needs};
-use tessera_graph::{Act, DType, Op, Order, Select, Stage, View};
+use tessera_graph::{Act, DType, DimExpr, Op, Order, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term, Tree,
@@ -85,6 +85,7 @@ struct Ds41Route {
     k: usize,
     flags: u32,
     bos_token: u32,
+    tok_off: usize,
     inv_temp: f32,
     sqrt_up: f32,
     sqrt_dn: f32,
@@ -194,6 +195,7 @@ fn rt_launches(k: &Ds41Route, step: &Step) -> Vec<Launch> {
             Arg::count(k.k),
             Arg::count(k.flags as usize),
             Arg::count(k.bos_token as usize),
+            Arg::count(k.tok_off),
         ],
         shape: Shape::grid((grid, 1), k.threads()),
     }]
@@ -400,6 +402,7 @@ struct GuardMatch {
     guard: T,
     src: T,
     bos: u32,
+    tok_off: usize,
     from_tok: bool,
     gd_bf: bool,
     src_bf: bool,
@@ -419,19 +422,33 @@ fn peel_guard_expand(tree: &Tree, t: T, last_ax: u32) -> Option<T> {
     }
 }
 
-fn peel_bos_tok(tree: &Tree, nb: T, rows: usize) -> Option<(T, u32)> {
+fn peel_bos_tok(tree: &Tree, nb: T, rows: usize) -> Option<(T, u32, usize)> {
     if !only_inner(tree, nb) {
         return None;
     }
-    let cur = match &tree.node(nb).term {
-        Term::Op(Op::View(View::Reshape(_))) => {
+    let (inner, tok_off) = match &tree.node(nb).term {
+        Term::Op(Op::View(View::Slice {
+            axis: 0,
+            start: DimExpr::Const(off),
+            ..
+        })) => {
             let arg = tree.node(nb).args[0];
+            if !only_inner(tree, arg) {
+                return None;
+            }
+            (arg, *off as usize)
+        }
+        _ => (nb, 0usize),
+    };
+    let cur = match &tree.node(inner).term {
+        Term::Op(Op::View(View::Reshape(_))) => {
+            let arg = tree.node(inner).args[0];
             if !only_inner(tree, arg) {
                 return None;
             }
             arg
         }
-        _ => nb,
+        _ => inner,
     };
     let n = tree.node(cur);
     let Term::Stage(Stage::Min(hi)) = n.term else {
@@ -472,7 +489,11 @@ fn peel_bos_tok(tree: &Tree, nb: T, rows: usize) -> Option<(T, u32)> {
         }
         _ => return None,
     };
-    (tree.node(tok).form.name() == "u32" && tree.elements(tok) == rows).then_some((tok, bos))
+    let ok = tree.node(tok).form.name() == "u32"
+        && tok_off
+            .checked_add(rows)
+            .is_some_and(|end| end <= tree.elements(tok));
+    ok.then_some((tok, bos, tok_off))
 }
 
 fn match_guard(tree: &Tree, biased: T, rows: usize, width: usize) -> Option<GuardMatch> {
@@ -501,13 +522,13 @@ fn match_guard(tree: &Tree, biased: T, rows: usize, width: usize) -> Option<Guar
             if tree.elements(nb) != rows {
                 continue;
             }
-            let (src, bos, from_tok, src_bf) = match peel_bos_tok(tree, nb, rows) {
-                Some((tok, bos)) => (tok, bos, true, false),
+            let (src, bos, tok_off, from_tok, src_bf) = match peel_bos_tok(tree, nb, rows) {
+                Some((tok, bos, off)) => (tok, bos, off, true, false),
                 None => {
                     let Some(bf) = is_bf16(tree, nb) else {
                         continue;
                     };
-                    (nb, 0, false, bf)
+                    (nb, 0, 0, false, bf)
                 }
             };
             return Some(GuardMatch {
@@ -515,6 +536,7 @@ fn match_guard(tree: &Tree, biased: T, rows: usize, width: usize) -> Option<Guar
                 guard,
                 src,
                 bos,
+                tok_off,
                 from_tok,
                 gd_bf,
                 src_bf,
@@ -613,7 +635,7 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         reads.push(Read::Node(bv));
         reads.push(Read::Node(mk));
     }
-    let bos_token = if let Some(gm) = gm {
+    let (bos_token, tok_off) = if let Some(gm) = gm {
         flags |= F_HAS_GUARD
             | bit(gm.from_tok, F_GUARD_TOK)
             | bit(gm.src_bf, F_GNB_BF16)
@@ -622,9 +644,9 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             | bit(gm.add_bf, F_GADD_BF16);
         reads.push(Read::Node(gm.guard));
         reads.push(Read::Node(gm.src));
-        gm.bos
+        (gm.bos, gm.tok_off)
     } else {
-        0
+        (0, 0)
     };
     let kernel = Ds41Route {
         rows,
@@ -632,6 +654,7 @@ fn check_route(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         k,
         flags,
         bos_token,
+        tok_off,
         inv_temp,
         sqrt_up,
         sqrt_dn,

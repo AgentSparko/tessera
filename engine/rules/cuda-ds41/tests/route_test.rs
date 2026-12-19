@@ -30,26 +30,24 @@ impl B {
         });
         id
     }
+    fn f(&mut self, op: Op, args: Vec<NodeId>, sh: &[DimExpr]) -> NodeId {
+        self.n(op, args, sh, DType::F32)
+    }
     fn rs(&mut self, s: Vec<Stage>, a: Vec<NodeId>, sh: &[DimExpr]) -> NodeId {
-        self.n(Op::Row(Row(s)), a, sh, DType::F32)
+        self.f(Op::Row(Row(s)), a, sh)
     }
     fn r(&mut self, s: Stage, a: Vec<NodeId>, sh: &[DimExpr]) -> NodeId {
         self.rs(vec![s], a, sh)
     }
 }
 
-fn route_graph(e: u64, k: u64, vl: bool, norm: bool, temp: f32, bos: Option<u32>) -> Graph {
-    route_graph_vl(e, k, (vl, false), norm, temp, bos)
-}
-
-fn route_graph_vl(
-    e: u64,
-    k: u64,
-    (vl, fused): (bool, bool),
-    norm: bool,
+fn route_graph(
+    ek: (u64, u64),
+    fl: (bool, bool, bool),
     temp: f32,
-    bos: Option<u32>,
+    bos: Option<(u32, u64)>,
 ) -> Graph {
+    let ((e, k), (vl, fused, norm)) = (ek, fl);
     let dims = vec![
         Dim::bounded(Rows, 64),
         Dim::fixed(Experts, e),
@@ -57,7 +55,14 @@ fn route_graph_vl(
     ];
     let (mut b, mut ins) = (B(Graph::new(dims)), Vec::new());
     let (re, rk) = ([Rows.into(), Experts.into()], [Rows.into(), TopK.into()]);
-    let (ev, r1, r0) = ([Experts.into()], [Rows.into(), 1u64.into()], [Rows.into()]);
+    let (ev, r1) = ([Experts.into()], [Rows.into(), 1u64.into()]);
+    let off = bos.map_or(0, |(_, o)| o);
+    let t_row = if off > 0 {
+        DimExpr::Const(64 + off)
+    } else {
+        Rows.into()
+    };
+    let (t0, t1) = ([t_row.clone()], [t_row, 1u64.into()]);
     let mut port = |sh: &[DimExpr], dt: DType| {
         let (p, ty) = (ins.len() as u32, TensorType::new(sh.to_vec(), dt));
         ins.push(Port {
@@ -68,7 +73,7 @@ fn route_graph_vl(
     };
     let (raw, bt) = (port(&re, DType::F32), port(&ev, DType::F32));
     let vl_in = vl.then(|| (port(&ev, DType::F32), port(&r1, DType::F32)));
-    let gd_in = bos.map(|id| (port(&ev, DType::F32), port(&r0, DType::U32), id));
+    let gd_in = bos.map(|(id, o)| (port(&ev, DType::F32), port(&t0, DType::U32), id, o));
     let mut st = Vec::new();
     if (temp - 1.0).abs() > f32::EPSILON {
         st.push(Stage::Scale(1.0 / temp));
@@ -85,16 +90,13 @@ fn route_graph_vl(
         to: Experts.into(),
     });
     let biased = if let Some((bv, mk)) = vl_in {
-        let tm = b.n(exp.clone(), vec![mk], &re, DType::F32);
+        let tm = b.f(exp.clone(), vec![mk], &re);
         let inv = b.rs(vec![Stage::Scale(-1.0), Stage::Shift(1.0)], vec![mk], &r1);
-        let vm = b.n(exp.clone(), vec![inv], &re, DType::F32);
+        let vm = b.f(exp.clone(), vec![inv], &re);
         if fused {
             let p1 = b.rs(vec![Stage::Add, Stage::Mul], vec![sc, bv, vm], &re);
-            b.rs(
-                vec![Stage::Add, Stage::Mul, Stage::Add],
-                vec![sc, bt, tm, p1],
-                &re,
-            )
+            let s = vec![Stage::Add, Stage::Mul, Stage::Add];
+            b.rs(s, vec![sc, bt, tm, p1], &re)
         } else {
             let a0 = b.r(Stage::Add, vec![sc, bt], &re);
             let a1 = b.r(Stage::Add, vec![sc, bv], &re);
@@ -105,22 +107,25 @@ fn route_graph_vl(
     } else {
         b.r(Stage::Add, vec![sc, bt], &re)
     };
-    let biased = if let Some((gd, tok, bos_id)) = gd_in {
-        let tf = b.n(Op::Cast(DType::F32), vec![tok], &r0, DType::F32);
+    let biased = if let Some((gd, tok, bos_id, tok_off)) = gd_in {
+        let tf = b.f(Op::Cast(DType::F32), vec![tok], &t0);
         let d = if bos_id == 0 {
             tf
         } else {
-            let s = b.r(Stage::Shift(-(bos_id as f32)), vec![tf], &r0);
-            b.r(Stage::Mul, vec![s, s], &r0)
+            let s = b.r(Stage::Shift(-(bos_id as f32)), vec![tf], &t0);
+            b.r(Stage::Mul, vec![s, s], &t0)
         };
-        let cl = b.r(Stage::Min(1.0), vec![d], &r0);
-        let nb = b.n(
-            Op::View(View::Reshape(r1.to_vec().into())),
-            vec![cl],
-            &r1,
-            DType::F32,
-        );
-        let nbe = b.n(exp, vec![nb], &re, DType::F32);
+        let cl = b.r(Stage::Min(1.0), vec![d], &t0);
+        let mut nb = b.f(Op::View(View::Reshape(t1.to_vec().into())), vec![cl], &t1);
+        if tok_off > 0 {
+            let sl = View::Slice {
+                axis: 0,
+                start: DimExpr::Const(tok_off),
+                len: Rows.into(),
+            };
+            nb = b.f(Op::View(sl), vec![nb], &r1);
+        }
+        let nbe = b.f(exp, vec![nb], &re);
         let pen = b.r(Stage::Mul, vec![nbe, gd], &re);
         b.r(Stage::Add, vec![biased, pen], &re)
     } else {
@@ -128,7 +133,7 @@ fn route_graph_vl(
     };
     let topk = Op::Select(Select::TopK { k: TopK.into() });
     let ids = b.n(topk, vec![biased], &rk, DType::U32);
-    let pk = b.n(Op::Select(Select::Take), vec![sc, ids], &rk, DType::F32);
+    let pk = b.f(Op::Select(Select::Take), vec![sc, ids], &rk);
     let pk = if norm {
         b.r(Stage::UnitSum, vec![pk], &rk)
     } else {
@@ -137,8 +142,9 @@ fn route_graph_vl(
     let gates = b.r(Stage::Scale(1.5), vec![pk], &rk);
     let out = |role, node| Output { role, node };
     let outputs = vec![out(Role::Logits, gates), out(Role::Tokens, ids)];
+    let kind = EntryKind::Step;
     b.0.entries.push(Entry {
-        kind: EntryKind::Step,
+        kind,
         inputs: ins,
         outputs,
     });
@@ -173,7 +179,8 @@ fn route_lowers() {
     for bf16 in [false, true] {
         let dev = cuda_dev(p.clone(), bf16);
         for (e, k, vl, norm, temp, rows, bos) in cases {
-            let g = route_graph(e, k, vl, norm, temp, bos);
+            let b = bos.map(|id| (id, u64::from(rows == 3 && !vl) * 3));
+            let g = route_graph((e, k), (vl, false, norm), temp, b);
             let plan = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
             let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
             assert_eq!(
@@ -193,7 +200,7 @@ fn route_parity() {
     let Some(set) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
         return;
     };
-    let g0 = route_graph(384, 6, true, true, 1.0, None);
+    let g0 = route_graph((384, 6), (true, false, true), 1.0, None);
     let p0 = lower(&g0, 0, &[(Rows, 3)], &Device::guess(&set)).unwrap();
     let plat = open(p0, &set).unwrap().platform();
     let mut rng = Noise(0x524F_5554);
@@ -209,24 +216,26 @@ fn route_parity() {
         (128, 3, false, true, 1.0, false, 5, None),
         (384, 6, true, false, 0.7, false, 4, None),
     ] {
-        let g = route_graph(e as u64, k as u64, vl, norm, temp, bos);
+        let off = u64::from(bos == Some(5)) * 3;
+        let b = bos.map(|id| (id, off));
+        let g = route_graph((e as u64, k as u64), (vl, false, norm), temp, b);
         let dev = cuda_dev(plat.clone().into(), bf16);
         let plan = lower(&g, 0, &[(Rows, rows as u64)], &dev).unwrap();
         assert_eq!(plan.steps.len(), 1);
         let mut rv = fill(&mut rng, rows * e, 6.0, -2.0, bf16);
         rv[0] = -40.0;
-        let mut bt_v = if rows == 32 {
+        let mut bt = if rows == 32 {
             vec![0.25; e]
         } else {
             fill(&mut rng, e, 0.5, 0.0, bf16)
         };
         if bos.is_some() {
-            bt_v[355.min(e - 1)] = 50.0;
+            bt[355.min(e - 1)] = 50.0;
         }
         if rows == 32 {
             rv[..e].fill(1.0);
         }
-        let mut ins = vec![Tensor::f32(vec![rows, e], rv), Tensor::f32(vec![e], bt_v)];
+        let mut ins = vec![Tensor::f32(vec![rows, e], rv), Tensor::f32(vec![e], bt)];
         if vl {
             let mk: Vec<f32> = (0..rows).map(|r| ((r >> 1) & 1) as f32).collect();
             let mut bv = fill(&mut rng, e, 0.5, 0.0, bf16);
@@ -238,15 +247,16 @@ fn route_parity() {
         if let Some(bos_id) = bos {
             let mut gd = vec![0.0f32; e];
             gd[355.min(e - 1)] = -1.0e9;
-            let tok = |r| {
+            let ntok = if off > 0 { 64 + off as usize } else { rows };
+            let f = |r| {
                 if r % 2 == 0 {
                     bos_id
                 } else {
                     bos_id + 1 + u32::from(r > 1) * r as u32
                 }
             };
-            let toks: Vec<u32> = (0..rows).map(tok).collect();
-            ins.extend([Tensor::f32(vec![e], gd), Tensor::u32(vec![rows], toks)]);
+            let toks: Vec<u32> = (0..ntok).map(f).collect();
+            ins.extend([Tensor::f32(vec![e], gd), Tensor::u32(vec![ntok], toks)]);
         }
         let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
         let want = if bf16 {
@@ -257,18 +267,14 @@ fn route_parity() {
             run(&g, &[], 0, &ins).unwrap()
         };
         let got = open(plan, &set).unwrap().run(&vs).unwrap();
-        let (gi, wi) = (
-            got[1].view().as_u32().unwrap(),
-            want[1].view().as_u32().unwrap(),
+        let (gi, wi) = (got[1].view(), want[1].view());
+        assert_eq!(gi.as_u32().unwrap(), wi.as_u32().unwrap());
+        let (tol, ga, wa) = (
+            if bf16 { 2e-2 } else { 1e-5 },
+            got[0].floats().unwrap(),
+            want[0].floats().unwrap(),
         );
-        assert_eq!(gi, wi, "e={e} vl={vl} bf16={bf16} rows={rows}");
-        let tol = if bf16 { 2e-2 } else { 1e-5 };
-        for (a, b) in got[0]
-            .floats()
-            .unwrap()
-            .iter()
-            .zip(want[0].floats().unwrap())
-        {
+        for (a, b) in ga.iter().zip(wa) {
             let d = (a - b).abs();
             assert!(!d.is_nan() && d < tol, "e={e} vl={vl} bf16={bf16} err={d}");
         }
@@ -282,18 +288,23 @@ fn bf16_bos_tie_guard() {
     let run_ids = |g: &Graph, ins: &[Tensor]| -> Vec<u32> {
         let vs: Vec<_> = ins.iter().map(Tensor::view).collect();
         let p = lower(g, 0, &[(Rows, 2)], &dev).unwrap();
-        open(p, &cpu).unwrap().run(&vs).unwrap()[1]
-            .view()
-            .as_u32()
-            .unwrap()
-            .to_vec()
+        let out = open(p, &cpu).unwrap().run(&vs).unwrap();
+        out[1].view().as_u32().unwrap().to_vec()
     };
     let (e, k) = (16usize, 6usize);
     let (mut bias, raw, mut gd) = (vec![0.0f32; e], vec![0.0f32; 2 * e], vec![0.0f32; e]);
     bias[..4].fill(5.0);
     // Experts 5 and 6 tie in BF16.
     (bias[5], bias[6], bias[10], gd[10]) = (129.0 / 512.0, 130.0 / 512.0, 50.0, -1.0e9);
-    let rg = |vl, f, bos| route_graph_vl(e as u64, k as u64, (vl, f), true, 1.0, bos);
+    let tf = |s: &[usize], v: Vec<f32>| Tensor::f32(s.into(), v);
+    let rg = |vl, f, bos: Option<u32>| {
+        route_graph(
+            (e as u64, k as u64),
+            (vl, f, true),
+            1.0,
+            bos.map(|id| (id, 0)),
+        )
+    };
     for (vl, f, mk) in [
         (false, false, 1.0f32),
         (true, false, 1.0),
@@ -301,21 +312,12 @@ fn bf16_bos_tie_guard() {
         (true, true, 1.0),
         (true, true, 0.0),
     ] {
-        let mut bi = vec![
-            Tensor::f32(vec![2, e], raw.clone()),
-            Tensor::f32(vec![e], bias.clone()),
-        ];
+        let mut bi = vec![tf(&[2, e], raw.clone()), tf(&[e], bias.clone())];
         if vl {
-            bi.extend([
-                Tensor::f32(vec![e], bias.clone()),
-                Tensor::f32(vec![2, 1], vec![mk, mk]),
-            ]);
+            bi.extend([tf(&[e], bias.clone()), tf(&[2, 1], vec![mk, mk])]);
         }
         let mut gi = bi.clone();
-        gi.extend([
-            Tensor::f32(vec![e], gd.clone()),
-            Tensor::u32(vec![2], vec![0, 7]),
-        ]);
+        gi.extend([tf(&[e], gd.clone()), Tensor::u32(vec![2], vec![0, 7])]);
         let (b_ids, g_ids) = (
             run_ids(&rg(vl, f, None), &bi),
             run_ids(&rg(vl, f, Some(0)), &gi),
@@ -325,15 +327,12 @@ fn bf16_bos_tie_guard() {
         assert!(!g_ids[k..].contains(&10), "vl={vl} f={f} mk={mk}");
     }
     // Separate nonzero-BOS check: token 257 must not round to 256.
-    let nz_in = [
-        Tensor::f32(vec![2, e], raw),
-        Tensor::f32(vec![e], bias),
-        Tensor::f32(vec![e], gd),
+    let nz = [
+        tf(&[2, e], raw),
+        tf(&[e], bias),
+        tf(&[e], gd),
         Tensor::u32(vec![2], vec![256, 257]),
     ];
-    let nz_ids = run_ids(
-        &route_graph(e as u64, k as u64, false, true, 1.0, Some(256)),
-        &nz_in,
-    );
+    let nz_ids = run_ids(&rg(false, false, Some(256)), &nz);
     assert!(nz_ids[..k].contains(&10) && !nz_ids[k..].contains(&10));
 }

@@ -357,3 +357,181 @@ fn own_ple_unshards() {
     assert!(pw(&s) == sp && pw(&own_rows(&s).unwrap()) == sp && pw(&oa) == Placement::Replicated);
     assert!(has(&s, &ag) && !has(&oa, &ag) && has(&oa, &ow));
 }
+
+#[test]
+fn own_moe_router_local() {
+    use tessera_graph::DimName::{Experts, Ffn, TopK};
+    use tessera_graph::{Composite, Placement, Region, Select, View, own_rows};
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Hidden, 64),
+        Dim::fixed(Experts, 8),
+        Dim::fixed(TopK, 2),
+        Dim::fixed(Ffn, 32),
+    ]);
+    let t_x = TensorType::new([Rows, Hidden], DType::F32);
+    let t_m = TensorType::new(vec![DimExpr::Dim(Rows), DimExpr::Const(1)], DType::F32);
+    let t_hh = TensorType::new([Hidden, Hidden], DType::F32);
+    let t_rw = TensorType::new([Experts, Hidden], DType::F32);
+    let t_e = TensorType::new([Experts, Ffn, Hidden], DType::F32);
+    let t_d = TensorType::new([Experts, Hidden, Ffn], DType::F32);
+    g.weights = [t_rw, t_e, t_d, t_hh.clone(), t_hh]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Weight {
+            path: vec![PathSeg::Index(i as u32)],
+            ty,
+        })
+        .collect();
+    g.weights[1].ty.placement = Placement::split(1);
+    g.weights[2].ty.placement = Placement::split(2);
+    g.weights[3].ty.placement = Placement::split(0);
+    g.weights[4].ty.placement = Placement::split(1);
+    let add = |g: &mut Graph, op: Op, args: &[NodeId], ty: TensorType, num: Option<Numerics>| {
+        let id = NodeId(g.nodes.len() as u32);
+        g.nodes.push(Node {
+            op,
+            args: args.to_vec(),
+            ty,
+            numerics: num,
+        });
+        id
+    };
+    let x0 = add(
+        &mut g,
+        Op::Input { entry: 0, port: 0 },
+        &[],
+        t_x.clone(),
+        None,
+    );
+    let mk = add(
+        &mut g,
+        Op::Input { entry: 0, port: 1 },
+        &[],
+        t_m.clone(),
+        None,
+    );
+    let rw = push(&mut g, Op::Weight(0), &[]);
+    let ew = push(&mut g, Op::Weight(1), &[]);
+    let dw = push(&mut g, Op::Weight(2), &[]);
+    let w0 = push(&mut g, Op::Weight(3), &[]);
+    let w1 = push(&mut g, Op::Weight(4), &[]);
+    let h = push(&mut g, Op::Matmul, &[x0, w0]);
+    let p = push(&mut g, Op::Matmul, &[h, w1]);
+    let x_ar = add(
+        &mut g,
+        Op::Row(Row(vec![Stage::AllReduce])),
+        &[p],
+        t_x.clone(),
+        Some(Numerics {
+            wire: Some(DType::Fp8),
+            ..Numerics::default()
+        }),
+    );
+    let moe_start = NodeId(g.nodes.len() as u32);
+    let raw = push(&mut g, Op::Matmul, &[x_ar, rw]);
+    let me = push(
+        &mut g,
+        Op::View(View::Expand {
+            axis: 1,
+            to: Experts.into(),
+        }),
+        &[mk],
+    );
+    let sc = push(&mut g, Op::Row(Row(vec![Stage::Add])), &[raw, me]);
+    let ids = push(&mut g, Op::Select(Select::TopK { k: TopK.into() }), &[sc]);
+    let pk = push(&mut g, Op::Select(Select::Take), &[sc, ids]);
+    let gt = push(&mut g, Op::Row(Row(vec![Stage::UnitSum])), &[pk]);
+    let xr = push(
+        &mut g,
+        Op::View(View::Reshape(
+            vec![DimExpr::Dim(Rows), DimExpr::Const(1), DimExpr::Dim(Hidden)].into(),
+        )),
+        &[x_ar],
+    );
+    let x_ex = push(
+        &mut g,
+        Op::View(View::Expand {
+            axis: 1,
+            to: TopK.into(),
+        }),
+        &[xr],
+    );
+    let wu = push(&mut g, Op::Select(Select::Gather), &[ew, ids]);
+    let wd = push(&mut g, Op::Select(Select::Gather), &[dw, ids]);
+    let up = push(&mut g, Op::Matmul, &[x_ex, wu]);
+    let dn = push(&mut g, Op::Matmul, &[up, wd]);
+    let mix_start = NodeId(g.nodes.len() as u32);
+    let out = push(&mut g, Op::Mix(1), &[dn, gt]);
+    let moe_end = NodeId(g.nodes.len() as u32);
+    let mut mix_r = Region {
+        kind: Composite::Named,
+        start: mix_start,
+        end: moe_end,
+        inputs: g.reads(mix_start, moe_end),
+        outputs: vec![out],
+        named: None,
+    };
+    tessera_graph::name_region(
+        &g,
+        &mut mix_r,
+        "mix_test",
+        &[("x", dn), ("gates", gt)],
+        &["mix"],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let want_body = mix_r.named.as_ref().unwrap().body;
+    g.regions.push(mix_r);
+    g.regions.push(Region {
+        kind: Composite::Moe,
+        start: moe_start,
+        end: moe_end,
+        inputs: g.reads(moe_start, moe_end),
+        outputs: vec![out],
+        named: None,
+    });
+    let port = |ty| Port {
+        role: Role::Tokens,
+        ty,
+    };
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: vec![port(t_x), port(t_m)],
+        outputs: vec![Output {
+            role: Role::Logits,
+            node: out,
+        }],
+    });
+    let ow = own_rows(&g).unwrap();
+    let owned = Placement::Owned { axis: 0 };
+    let gr = Op::Row(Row(vec![Stage::GatherRows]));
+    let r = ow
+        .regions
+        .iter()
+        .find(|r| r.kind == Composite::Moe)
+        .unwrap();
+    assert!(
+        ow.nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Select(Select::TopK { .. })) && n.ty.placement == owned)
+    );
+    assert!(
+        ow.nodes
+            .iter()
+            .any(|n| n.op == Op::Select(Select::Take) && n.ty.placement == owned)
+    );
+    assert!(
+        ow.nodes
+            .iter()
+            .any(|n| n.op == Op::Row(Row(vec![Stage::OwnRows])))
+    );
+    assert!(ow.nodes[..r.start.0 as usize].iter().any(|n| n.op == gr));
+    let mix_out = ow.regions.iter().find(|r| r.named.is_some()).unwrap();
+    assert_eq!(tessera_graph::body_hash(&ow, mix_out), want_body);
+    assert!(ow.nodes.iter().filter(|n| n.op == gr).all(|n| {
+        let exact = n.ty.dtype == DType::U32 || n.ty.shape.0.last() == Some(&DimExpr::Dim(TopK));
+        !exact || n.numerics.and_then(|u| u.wire) == Some(DType::F32)
+    }));
+}
