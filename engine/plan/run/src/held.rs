@@ -1,7 +1,6 @@
 //! Buffers a runner keeps across plans.
 
 use crate::Error;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan, Slot};
 use tessera_mem::{Buffer, View, ViewMut};
@@ -390,70 +389,6 @@ impl Held {
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
         self.all[at].view_mut(slot.start(), slot.form.dtype(), vec![slot.len])
-    }
-
-    /// Remaps subset weight arenas to already-loaded offsets in place.
-    pub fn reuse_weights<'a>(
-        &self,
-        plan: &'a Plan,
-        sized: impl Fn(u32, Option<u8>) -> Option<usize>,
-    ) -> Cow<'a, Plan> {
-        let mut by_buf: HashMap<u32, Vec<&Loaded>> = HashMap::new();
-        for l in &plan.weights {
-            by_buf.entry(l.slot.buffer).or_default().push(l);
-        }
-        let mut remap: HashMap<(u32, usize), (u32, usize)> = HashMap::new();
-        let mut sizes: HashMap<u32, usize> = HashMap::new();
-        for (&b, entries) in &by_buf {
-            let zone = plan.zone(b);
-            let first = (entries[0].weight, entries[0].part);
-            let Some(places) = self.weights.get(&first) else {
-                continue;
-            };
-            let hit = places
-                .iter()
-                .filter_map(|p| {
-                    let buf = &self.all[p.buffer];
-                    if buf.zone != zone {
-                        return None;
-                    }
-                    let mut moved = Vec::with_capacity(entries.len());
-                    let mut shifted = false;
-                    for l in entries {
-                        let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
-                        let q = self
-                            .weights
-                            .get(&(l.weight, l.part))?
-                            .iter()
-                            .find(|q| q.buffer == p.buffer && q.bytes == bytes)?;
-                        shifted |= q.offset != l.slot.offset;
-                        moved.push((l.slot.offset, q.offset));
-                    }
-                    let changed = shifted || buf.bytes() != plan.buffers[b as usize];
-                    Some((changed, buf.bytes(), moved))
-                })
-                .min_by_key(|&(changed, bytes, _)| (changed, bytes));
-            if let Some((true, buf_bytes, moved)) = hit {
-                sizes.insert(b, buf_bytes);
-                for (old_off, new_off) in moved {
-                    remap.insert((b, old_off), (b, new_off));
-                }
-            }
-        }
-        if sizes.is_empty() && remap.is_empty() {
-            return Cow::Borrowed(plan);
-        }
-        let mut out = plan.clone();
-        for (&b, &bytes) in &sizes {
-            out.buffers[b as usize] = bytes;
-        }
-        for l in &mut out.weights {
-            if let Some(&(_, off)) = remap.get(&(l.slot.buffer, l.slot.offset)) {
-                l.slot.offset = off;
-            }
-        }
-        remap_reads(&mut out, &remap);
-        Cow::Owned(out)
     }
 
     /// Uploads `bytes` to every matching held place of `(weight, part)`.

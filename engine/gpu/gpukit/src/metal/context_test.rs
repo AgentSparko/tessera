@@ -349,3 +349,13 @@ fn metal_queue_fence() {
     ctx.finish().unwrap();
     assert!(ctx.finished_ticket() < tf && dev.read_bytes(&mut [0; 4]).is_err() && f.is_poisoned());
 }
+
+#[test]
+fn max_buffer_error() {
+    let err = super::context::alloc_error(41_887_454_464, 41_750_000_000);
+    let msg = err.to_string();
+    assert!(msg.contains("41887454464") && msg.contains("41750000000") && err.is_oom());
+    with_metal(|ctx| {
+        assert!(ctx.limits().max_buffer_bytes.is_some_and(|n| n > 0));
+    });
+}

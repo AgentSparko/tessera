@@ -59,6 +59,7 @@ fn preset_list() -> &'static [Platform] {
                     pdl: false,
                     msl_bfloat: s.msl_bfloat,
                     tensor_ops: false,
+                    max_buffer_bytes: None,
                 },
                 units: s.units,
                 bandwidth: s.bandwidth_gb * 1e9,

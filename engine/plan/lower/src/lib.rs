@@ -146,15 +146,16 @@ fn pack(
     } else {
         picked
     };
+    let max_buf = device.platform.limits.max_buffer_bytes;
     let mut plan = if Backend::named(&device.platform.backend) == Some(Backend::Metal) {
-        assign_waves(picked, &schedule_waves(picked))
+        assign::assign_capped(picked, &schedule_waves(picked), true, false, max_buf)
     } else {
         let side = assign::router_side(
             &device.knobs,
             &device.platform.arch,
             batch_rows.unwrap_or(0),
         );
-        assign::assign_side(picked, &schedule(picked), side)
+        assign::assign_capped(picked, &schedule(picked), false, side, max_buf)
     };
     plan.batch_rows = batch_rows;
     plan

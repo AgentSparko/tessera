@@ -134,6 +134,7 @@ impl Context {
             pdl: false,
             msl_bfloat: false,
             tensor_ops: false,
+            max_buffer_bytes: None,
         };
         let version = driver.int("cuDriverGetVersion", |v| unsafe {
             (driver.cu_driver_get_version)(v)

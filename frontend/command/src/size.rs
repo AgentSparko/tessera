@@ -58,6 +58,9 @@ impl Run<Option<Origin>> for Size {
             },
             "host": {"total": total, "available": available},
         });
+        if let Some(limit) = specs.max_buffer {
+            out["device"]["max_buffer"] = limit.into();
+        }
         if self.boot {
             out["boot"] = self::boot(options, &settings)?;
         } else {
@@ -74,7 +77,9 @@ impl Run<Option<Origin>> for Size {
             if attic > 0 {
                 out["attic"] = attic.into();
             }
-            out["fits"] = (need <= avail).into();
+            out["fits"] = check_fit(need, avail, sizes.largest, specs.max_buffer)
+                .is_ok()
+                .into();
             out["headroom"] = (avail as i64 - need as i64).into();
         }
         if !sink.show(Shown::Size(&out)) {
@@ -97,6 +102,8 @@ pub struct Specs {
     pub integrated: bool,
     pub memory: u64,
     pub free: Option<u64>,
+    /// Largest single allocation the device allows, if capped.
+    pub max_buffer: Option<u64>,
     /// Host total and available bytes.
     pub host: [u64; 2],
 }
@@ -112,6 +119,7 @@ pub fn specs(settings: &Settings) -> Specs {
         integrated: platform.integrated,
         memory: platform.memory,
         free: sizer::free(settings),
+        max_buffer: platform.limits.max_buffer_bytes,
         host: sizer::host(),
     }
 }
@@ -154,7 +162,26 @@ fn sizing_settings(options: &tessera_serve::start::Options) -> Settings {
 
 pub(crate) fn preflight(options: tessera_serve::start::Options) -> Result<(), Stop> {
     let settings = sizing_settings(&options);
-    let (_, _, need, available) = plan(options, &specs(&settings), sizer::attic(&settings))?;
+    let specs = specs(&settings);
+    let (sizes, _, need, available) = plan(options, &specs, sizer::attic(&settings))?;
+    check_fit(need, available, sizes.largest, specs.max_buffer)
+}
+
+pub(crate) fn check_fit(
+    need: u64,
+    available: u64,
+    largest: u64,
+    max_buffer: Option<u64>,
+) -> Result<(), Stop> {
+    if let Some(limit) = max_buffer
+        && largest > limit
+    {
+        return Err(Stop::Failed(format!(
+            "largest buffer needs {:.2} GB but device max buffer is {:.2} GB",
+            crate::source::gb(largest),
+            crate::source::gb(limit),
+        )));
+    }
     check_room(need, available)
 }
 

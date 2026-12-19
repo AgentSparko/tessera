@@ -33,11 +33,15 @@ fn parses_hub_models() {
 
 #[test]
 fn recipe_room() {
-    use crate::size::check_room;
+    use crate::size::{check_fit, check_room};
     let free = 6 << 30;
     assert!(check_room(free, free).is_ok());
     let error = check_room(15_910_108_672, free).unwrap_err();
     assert!(error.to_string().contains("15.91 GB"));
+    assert!(check_fit(free, free, 4 << 30, Some(5 << 30)).is_ok());
+    assert!(check_fit(free, free, 6 << 30, None).is_ok());
+    let err = check_fit(free, free, 6 << 30, Some(5 << 30)).unwrap_err();
+    assert!(err.to_string().contains("max buffer"));
 }
 
 /// A recipe's module rules ride in the serve options.

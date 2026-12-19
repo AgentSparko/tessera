@@ -32,6 +32,9 @@ pub struct Limits {
     /// Whether MSL 4.0 tensor ops (`matmul2d`) run on matrix units.
     #[serde(default)]
     pub tensor_ops: bool,
+    /// Largest single allocation in bytes, if the backend caps it.
+    #[serde(default)]
+    pub max_buffer_bytes: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -50,6 +53,7 @@ impl Limits {
             pdl: false,
             msl_bfloat: false,
             tensor_ops: false,
+            max_buffer_bytes: None,
         }
     }
 
@@ -64,6 +68,7 @@ impl Limits {
             pdl: false,
             msl_bfloat: false,
             tensor_ops: false,
+            max_buffer_bytes: None,
         }
     }
 }

@@ -38,10 +38,10 @@ mod tests {
     use super::scale_add_device;
     use crate::assign::scratch_bytes;
     use crate::cache::Cache;
-    use crate::{Wants, assign, schedule, select};
+    use crate::{Limits, Platform, Wants, assign, lower, schedule, select};
     use std::sync::Arc;
     use tessera_graph::DimName::{Context, Rows, Segments};
-    use tessera_testkit::graphs::scale_add_chain;
+    use tessera_testkit::graphs::{push_node, scale_add_chain};
 
     #[test]
     fn cache_evicts_by_steps() {
@@ -114,5 +114,29 @@ mod tests {
         let ranked = assign(&selected, &order);
         assert!(ranked.layer_live.is_empty());
         assert_eq!(scratch_bytes(&selected, &order), ranked.scratch());
+    }
+
+    #[test]
+    fn pack_weights_splits() {
+        use tessera_graph::{DType::F32, Op, PathSeg::Index, Row, Stage::Add, TensorType, Weight};
+        let mut g = scale_add_chain(0);
+        let ty = TensorType::new(vec![1u64.into(), 8u64.into()], F32);
+        for w in 0..2u32 {
+            let (path, t) = (vec![Index(w)], ty.clone());
+            g.weights.push(Weight { path, ty: t });
+            let wn = push_node(&mut g, Op::Weight(w), vec![], ty.clone());
+            let (cur, add) = (g.entries[0].outputs[0].node, Op::Row(Row(vec![Add])));
+            g.entries[0].outputs[0].node = push_node(&mut g, add, vec![cur, wn], ty.clone());
+        }
+        let run = |cap| {
+            let mut lim = Limits::host(8);
+            lim.max_buffer_bytes = cap;
+            let dev = scale_add_device().on(Platform::host(lim));
+            let p = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
+            let (a, b) = (p.weights[0].slot.buffer, p.weights[1].slot.buffer);
+            (a == b, p.buffers[a as usize], p.buffers[b as usize])
+        };
+        let (got, sp) = ([None, Some(256), Some(128)].map(run), (false, 256, 256));
+        assert_eq!(got, [(true, 512, 512), sp, sp]);
     }
 }

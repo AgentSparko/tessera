@@ -1,7 +1,9 @@
 //! Weight-arena staging and fallback cleanup for `Held`.
 
-use super::{Held, Holds, Place, WeightKey, copy_span, plan_weight_entries};
+use super::{Held, Holds, Place, WeightKey, copy_span, plan_weight_entries, remap_reads};
 use crate::Error;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use tessera_lower::{Loaded, Plan};
 use tessera_mem::Buffer;
 
@@ -38,7 +40,131 @@ pub fn check_repack_alloc(
     Ok(next)
 }
 
+type SplitReuse = Vec<(usize, Vec<(usize, usize)>)>;
+
 impl Held {
+    /// Remaps subset weight arenas to already-loaded offsets in place.
+    pub fn reuse_weights<'a>(
+        &self,
+        plan: &'a Plan,
+        sized: impl Fn(u32, Option<u8>) -> Option<usize>,
+    ) -> Cow<'a, Plan> {
+        let mut by_buf: HashMap<u32, Vec<&Loaded>> = HashMap::new();
+        for l in &plan.weights {
+            by_buf.entry(l.slot.buffer).or_default().push(l);
+        }
+        let mut remap: HashMap<(u32, usize), (u32, usize)> = HashMap::new();
+        let mut sizes: HashMap<u32, usize> = HashMap::new();
+        let mut extra: Vec<(u32, usize)> = Vec::new();
+        let mut next_buf = plan.buffers.len() as u32;
+        let mut bufs: Vec<u32> = by_buf.keys().copied().collect();
+        bufs.sort_unstable();
+        for b in bufs {
+            let entries = &by_buf[&b];
+            let zone = plan.zone(b);
+            let first = (entries[0].weight, entries[0].part);
+            let hit = self.weights.get(&first).and_then(|places| {
+                places
+                    .iter()
+                    .filter_map(|p| {
+                        let buf = &self.all[p.buffer];
+                        if buf.zone != zone {
+                            return None;
+                        }
+                        let mut moved = Vec::with_capacity(entries.len());
+                        let mut shifted = false;
+                        for l in entries {
+                            let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
+                            let q = self
+                                .weights
+                                .get(&(l.weight, l.part))?
+                                .iter()
+                                .find(|q| q.buffer == p.buffer && q.bytes == bytes)?;
+                            shifted |= q.offset != l.slot.offset;
+                            moved.push((l.slot.offset, q.offset));
+                        }
+                        let changed = shifted || buf.bytes() != plan.buffers[b as usize];
+                        Some((changed, buf.bytes(), moved))
+                    })
+                    .min_by_key(|&(changed, bytes, _)| (changed, bytes))
+            });
+            if let Some((true, buf_bytes, moved)) = hit {
+                sizes.insert(b, buf_bytes);
+                for (old_off, new_off) in moved {
+                    remap.insert((b, old_off), (b, new_off));
+                }
+            } else if hit.is_none()
+                && let Some(groups) = self.split_reuse_buf(zone, entries, &sized)
+            {
+                for (gi, (hb, moved)) in groups.into_iter().enumerate() {
+                    let target = if gi == 0 {
+                        sizes.insert(b, self.all[hb].bytes());
+                        b
+                    } else {
+                        let nb = next_buf;
+                        next_buf += 1;
+                        extra.push((zone, self.all[hb].bytes()));
+                        nb
+                    };
+                    for (old_off, new_off) in moved {
+                        remap.insert((b, old_off), (target, new_off));
+                    }
+                }
+            }
+        }
+        if sizes.is_empty() && remap.is_empty() && extra.is_empty() {
+            return Cow::Borrowed(plan);
+        }
+        let mut out = plan.clone();
+        for (zone, bytes) in extra {
+            if !out.zones.is_empty() {
+                out.zones.push(zone);
+            } else if zone != 0 {
+                out.zones.resize(out.buffers.len(), 0);
+                out.zones.push(zone);
+            }
+            out.buffers.push(bytes);
+        }
+        for (&b, &bytes) in &sizes {
+            out.buffers[b as usize] = bytes;
+        }
+        for l in &mut out.weights {
+            if let Some(&(buf, off)) = remap.get(&(l.slot.buffer, l.slot.offset)) {
+                (l.slot.buffer, l.slot.offset) = (buf, off);
+            }
+        }
+        remap_reads(&mut out, &remap);
+        Cow::Owned(out)
+    }
+
+    /// Matches `entries` across multiple already-held weight arenas in `zone`.
+    fn split_reuse_buf(
+        &self,
+        zone: u32,
+        entries: &[&Loaded],
+        sized: &impl Fn(u32, Option<u8>) -> Option<usize>,
+    ) -> Option<SplitReuse> {
+        let mut groups: SplitReuse = Vec::new();
+        for l in entries {
+            let bytes = sized(l.weight, l.part).unwrap_or_else(|| l.bytes());
+            let found = self
+                .weights
+                .get(&(l.weight, l.part))?
+                .iter()
+                .filter(|q| self.all[q.buffer].zone == zone && q.bytes == bytes)
+                .min_by_key(|q| {
+                    let seen = groups.iter().any(|(b, _)| *b == q.buffer);
+                    (!seen, self.all[q.buffer].bytes(), q.buffer)
+                })?;
+            if let Some((_, moved)) = groups.iter_mut().find(|(b, _)| *b == found.buffer) {
+                moved.push((l.slot.offset, found.offset));
+            } else {
+                groups.push((found.buffer, vec![(l.slot.offset, found.offset)]));
+            }
+        }
+        (groups.len() > 1).then_some(groups)
+    }
+
     /// Held weight buffers covered by `entries` up to `max_bytes`.
     fn subset_weight_buffers(
         &self,

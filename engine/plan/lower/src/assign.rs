@@ -40,29 +40,49 @@ struct Buffers<'a> {
     scratch_only: bool,
     /// `(zone, write_bytes, spare_bytes)` for commits in `scratch_only` mode.
     commit_sizes: Vec<(u32, usize, Option<usize>)>,
+    /// Largest single arena in bytes, if the backend caps it.
+    max_buffer: Option<usize>,
 }
 
 /// Exact `assign(s, order).scratch()` bytes without building steps.
 pub(crate) fn scratch_bytes(s: &Selected, order: &[usize]) -> usize {
-    assign_with(s, order, false, false, true).scratch()
+    assign_with(s, order, false, false, true, None).scratch()
 }
 
 /// Buffers and steps for `s`, its ops in `order`.
 pub fn assign(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, false, false, false)
+    assign_with(s, order, false, false, false, None)
 }
 
 /// Buffers and steps, the MoE router aside when `side`.
 pub fn assign_side(s: &Selected, order: &[usize], side: bool) -> Plan {
-    assign_with(s, order, false, side, false)
+    assign_with(s, order, false, side, false, None)
 }
 
 /// Buffers and steps, deferring scratch reuse across wave steps.
 pub fn assign_waves(s: &Selected, order: &[usize]) -> Plan {
-    assign_with(s, order, true, false, false)
+    assign_with(s, order, true, false, false, None)
 }
 
-fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool, scratch_only: bool) -> Plan {
+/// Buffers and steps, splitting arenas above `max_buf`.
+pub(crate) fn assign_capped(
+    s: &Selected,
+    order: &[usize],
+    waves: bool,
+    side: bool,
+    max_buf: Option<u64>,
+) -> Plan {
+    assign_with(s, order, waves, side, false, max_buf)
+}
+
+fn assign_with(
+    s: &Selected,
+    order: &[usize],
+    waves: bool,
+    side: bool,
+    scratch_only: bool,
+    max_buf: Option<u64>,
+) -> Plan {
     let nvals = s.values.len();
     let (mut last, mut last_write) = (vec![0usize; nvals], vec![0usize; nvals]);
     for (at, &i) in order.iter().enumerate() {
@@ -161,6 +181,8 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool, scratch_o
         rank: s.rank,
         ..Plan::default()
     };
+    let max_buffer =
+        max_buf.and_then(|n| (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX)));
     let mut b = Buffers {
         s,
         plan,
@@ -176,6 +198,7 @@ fn assign_with(s: &Selected, order: &[usize], waves: bool, side: bool, scratch_o
         wave_freed: Vec::new(),
         scratch_only,
         commit_sizes: Vec::new(),
+        max_buffer,
     };
     if scratch_only {
         for (v, val) in s.values.iter().enumerate() {
@@ -280,6 +303,20 @@ impl Buffers<'_> {
         self.slot(v)
     }
 
+    /// Places `step` bytes in `arena`, splitting past `max_buffer`.
+    fn arena_slot(&mut self, arena: &mut (u32, usize), zone: u32, step: usize) -> (u32, usize) {
+        if let Some(limit) = self.max_buffer
+            && arena.1 > 0
+            && arena.1.saturating_add(step) > limit
+        {
+            self.plan.buffers[arena.0 as usize] = arena.1;
+            *arena = (self.buffer(0, zone), 0);
+        }
+        let offset = arena.1;
+        arena.1 += step;
+        (arena.0, offset)
+    }
+
     /// Packs whole and sharded weights into separate arenas per zone.
     fn pack_weights(&mut self) {
         let mut items: Vec<(u32, bool, u32, Option<u8>, usize)> = Vec::new();
@@ -309,13 +346,16 @@ impl Buffers<'_> {
                 self.slots[v] = Some(existing);
                 continue;
             }
-            let (buffer, cursor) = arenas
-                .entry((zone, shared))
-                .or_insert_with(|| (self.buffer(0, zone), 0));
-            let offset = *cursor;
+            let arena = match arenas.get_mut(&(zone, shared)) {
+                Some(entry) => entry,
+                None => {
+                    let buf = self.buffer(0, zone);
+                    arenas.entry((zone, shared)).or_insert((buf, 0))
+                }
+            };
             let alloc = value.bytes.unwrap_or_else(|| value.form.bytes(value.len));
-            *cursor += span(alloc);
-            let slot = value.slot(*buffer, offset);
+            let (buffer, offset) = self.arena_slot(arena, zone, span(alloc));
+            let slot = value.slot(buffer, offset);
             self.slots[v] = Some(slot);
             seen.insert(key, slot);
             self.plan.weights.push(Loaded {
@@ -331,7 +371,7 @@ impl Buffers<'_> {
         }
     }
 
-    /// Packs kept rows into one contiguous arena per zone.
+    /// Packs kept rows into contiguous arenas per zone.
     fn pack_kept(&mut self) {
         let mut items: Vec<(u32, u32, usize, KeptInfo, usize)> = Vec::new();
         for (v, value) in self.s.values.iter().enumerate() {
@@ -343,17 +383,20 @@ impl Buffers<'_> {
         let mut arenas: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
         for (zone, index, room, info, v) in items {
             let value = self.s.values[v];
+            let step = span(value.form.bytes(room));
             let (buffer, offset) = if self.s.split_kept
                 || (self.s.dynamic_kept && self.s.table > 0 && info.context > 1)
             {
-                (self.buffer(span(value.form.bytes(room)), zone), 0)
+                (self.buffer(step, zone), 0)
             } else {
-                let (buffer, cursor) = arenas
-                    .entry(zone)
-                    .or_insert_with(|| (self.buffer(0, zone), 0));
-                let offset = *cursor;
-                *cursor += span(value.form.bytes(room));
-                (*buffer, offset)
+                let arena = match arenas.get_mut(&zone) {
+                    Some(entry) => entry,
+                    None => {
+                        let buf = self.buffer(0, zone);
+                        arenas.entry(zone).or_insert((buf, 0))
+                    }
+                };
+                self.arena_slot(arena, zone, step)
             };
             let slot = value.slot(buffer, offset);
             self.slots[v] = Some(slot);

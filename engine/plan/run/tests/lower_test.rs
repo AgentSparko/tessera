@@ -858,3 +858,27 @@ fn test_val(len: usize, home: Home, zone: u32, form: &'static dyn Load) -> Value
         ..value(len, home)
     }
 }
+
+#[test]
+fn reuse_split_weights() {
+    let wt = |(w, b, o)| {
+        let mut s = Slot::floats(b, 128);
+        s.offset = o;
+        loaded(w, s)
+    };
+    let mk = |buffers, ws: &[_]| Plan {
+        buffers,
+        zones: vec![0, 0],
+        weights: ws.iter().copied().map(wt).collect(),
+        ..Plan::default()
+    };
+    let ws = [(0, 0, 0), (1, 0, 512), (2, 1, 0), (3, 1, 512)];
+    let a = mk(vec![1024, 1024], &ws);
+    let b = mk(vec![1024, 512], &[(0, 0, 0), (2, 0, 512), (3, 1, 0)]);
+    let (mut h, mut r) = (Held::default(), Vec::new());
+    let alloc = |z, b, _| Ok(Buffer::new(z, tessera_mem::Host::new(b)));
+    h.bind_sized(&a, |_, _| None, &mut r, alloc).unwrap();
+    let reused = h.reuse_weights(&b, |_, _| None);
+    h.bind_sized(&reused, |_, _| None, &mut r, alloc).unwrap();
+    assert!(h.total() == 2048 && r.is_empty());
+}

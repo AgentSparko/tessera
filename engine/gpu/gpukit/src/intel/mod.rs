@@ -244,6 +244,7 @@ fn platform(
             pdl: false,
             msl_bfloat: false,
             tensor_ops: false,
+            max_buffer_bytes: None,
         },
         units: props.slices as usize * props.subslices as usize,
         bandwidth,

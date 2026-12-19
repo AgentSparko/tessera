@@ -40,6 +40,7 @@ fn target_platform(target: &str) -> Result<Platform, Error> {
         pdl: false,
         msl_bfloat: false,
         tensor_ops: false,
+        max_buffer_bytes: None,
     };
     Ok(Platform::new(Asked {
         backend: Backend::Cuda.name(),
