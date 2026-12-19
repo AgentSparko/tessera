@@ -1,6 +1,7 @@
 //! CUDA warp-cooperative direct and expert-grouped MXFP4 picked matmul rules.
 
 use crate::gemv_mxfp8::match_clamped_relu2;
+use crate::picked_group::{GRP_BM, SORT_SMEM, SORT_THREADS, tile_layout};
 use crate::plain_bf16;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::Order;
@@ -18,9 +19,6 @@ const WIDE_SMEM: usize = WIDE_WARPS * SMEM_U32_PER_WARP * 4;
 const K768_COLS_PER_CTA: usize = WIDE_WARPS * 8;
 const K768_WIDE_SMEM: usize = WIDE_WARPS * 208 * 4;
 const K768_GRP_SMEM: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
-const SORT_THREADS: usize = 256;
-const SORT_SMEM: usize = 2064 * 4;
-const GRP_BM: usize = 4;
 const GRP_MAX_BLK: u32 = 4;
 
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 256;
@@ -29,7 +27,7 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 1024;
 
 tessera_device::device_module!(
     picked_mxfp4_source,
-    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::LINEAR_UTIL)
+    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::PICKED_UTIL)
 );
 
 tessera_kernel_registry::knob_table! {
@@ -85,22 +83,11 @@ impl PickKind {
 }
 
 pub(crate) fn max_tiles(rows: usize, count: usize) -> Option<usize> {
-    let buckets = count.checked_add(1)?;
-    let bound = (rows / GRP_BM).checked_add(buckets)?;
-    Some(rows.min(bound))
+    Some(tile_layout(rows, count, GRP_BM)?.0)
 }
 
 pub(crate) fn meta_len(rows: usize, count: usize) -> Option<usize> {
-    let tiles = max_tiles(rows, count)?;
-    let buckets = count.checked_add(1)?;
-    let base = 1usize
-        .checked_add(tiles.checked_mul(3)?)?
-        .checked_add(rows)?;
-    if buckets <= 1024 {
-        Some(base)
-    } else {
-        base.checked_add(buckets.checked_mul(2)?)
-    }
+    Some(tile_layout(rows, count, GRP_BM)?.1)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,6 +1,7 @@
 // Warp-cooperative CUDA BF16 and MXFP8 picked decode kernels.
 #include <tessera/1/core>
 #include <tessera/1/mma>
+#include "picked_group/picked_group.cuh"
 
 #if defined(TESSERA_CUDA)
 using namespace tessera;
@@ -34,12 +35,6 @@ using namespace tessera;
 #endif
 #ifndef PBF16_GRP_RN
 #define PBF16_GRP_RN 1u
-#endif
-#ifndef PBF16_SORT_THREADS
-#define PBF16_SORT_THREADS 256u
-#endif
-#ifndef PBF16_SORT_BLK
-#define PBF16_SORT_BLK 2
 #endif
 
 static constexpr u32 PBF16_DEC_THREADS = PBF16_DEC_WARPS * 32u;
@@ -572,19 +567,6 @@ TESSERA_FN void pbf16_mx8_grp4_body(const u8* __restrict__ x, const u8* __restri
     else pbf16_mx8_grp_finish<X_BF16, Y_BF16, FUSED, 4u>(sm_buf[warp], x, w0, w1, out, order, start, n, k, w_row, repeat, col, lane);
 }
 
-TESSERA_FN u32 pbf16_bucket(u32 raw, u32 first, u32 count) {
-    return (raw >= first && (raw - first) < count) ? (raw - first) : count;
-}
-
-template <u32 W>
-TESSERA_FN void pbf16_scan2(u32& a, u32& b, u32 lane) {
-#pragma unroll
-    for (u32 off = 1u; off < W; off <<= 1u) {
-        u32 pa = __shfl_up_sync(0xFFFFFFFFu, a, off), pb = __shfl_up_sync(0xFFFFFFFFu, b, off);
-        if (lane >= off) { a += pa; b += pb; }
-    }
-}
-
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void
@@ -621,55 +603,11 @@ cuda_picked_bf16_mix(const u8* __restrict__ x, const u8* __restrict__ w,
                                                         offset, topk, first);
 }
 
-extern "C" __global__ __launch_bounds__(PBF16_SORT_THREADS, PBF16_SORT_BLK) void
+extern "C" __global__ __launch_bounds__(PICKED_GROUP_THREADS, PICKED_GROUP_MIN_BLOCKS) void
 cuda_picked_mxfp8_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32 rows, u32 count,
                         u32 first, u32 bm) {
-    __shared__ u32 sh[2048], wc_tot[8], wt_tot[8];
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, buckets = count + 1u;
-    u32 max_tiles = min(rows, (rows / bm) + buckets);
-    u32* tiles = meta + 1u;
-    u32* order = tiles + 3u * max_tiles;
-    u32* counts = (buckets <= 1024u) ? sh : (order + rows);
-    u32* cursor = (buckets <= 1024u) ? (sh + buckets) : (counts + buckets);
-    for (u32 b = tid; b < buckets; b += PBF16_SORT_THREADS) counts[b] = 0u;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += PBF16_SORT_THREADS) {
-        atomicAdd(counts + pbf16_bucket(ids[r], first, count), 1u);
-    }
-    prim::block_sync();
-    u32 c_carry = 0u, t_carry = 0u;
-    for (u32 base = 0u; base < buckets; base += PBF16_SORT_THREADS) {
-        u32 b = base + tid, c = (b < buckets) ? counts[b] : 0u;
-        u32 tbm = (b == count) ? 32u : bm;
-        u32 nt_b = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
-        u32 c_sc = c, t_sc = nt_b;
-        pbf16_scan2<32u>(c_sc, t_sc, lane);
-        if (lane == 31u) { wc_tot[warp] = c_sc; wt_tot[warp] = t_sc; }
-        prim::block_sync();
-        if (warp == 0u) {
-            u32 vc = (lane < 8u) ? wc_tot[lane] : 0u, vt = (lane < 8u) ? wt_tot[lane] : 0u;
-            pbf16_scan2<8u>(vc, vt, lane);
-            if (lane < 8u) { wc_tot[lane] = vc; wt_tot[lane] = vt; }
-        }
-        prim::block_sync();
-        u32 c_pre = c_carry + c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
-        u32 t_pre = t_carry + t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
-        if (b < buckets) {
-            cursor[b] = c_pre;
-            for (u32 i = 0u; i < nt_b; i++) {
-                u32 off = i * tbm, *dst = tiles + 3u * (t_pre + i);
-                dst[0] = b; dst[1] = c_pre + off; dst[2] = min(tbm, c - off);
-            }
-        }
-        c_carry += wc_tot[7];
-        t_carry += wt_tot[7];
-        if (base + PBF16_SORT_THREADS < buckets) prim::block_sync();
-    }
-    if (tid == 0u) meta[0] = t_carry;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += PBF16_SORT_THREADS) {
-        order[atomicAdd(cursor + pbf16_bucket(ids[r], first, count), 1u)] = r;
-    }
+    __shared__ u32 sh[PICKED_GROUP_SH_WORDS], wc_tot[PICKED_GROUP_WARPS], wt_tot[PICKED_GROUP_WARPS];
+    picked_group_run(sh, wc_tot, wt_tot, ids, meta, rows, count, first, bm);
 }
 
 extern "C" __global__ __launch_bounds__(PBF16_DEC_THREADS, PBF16_DEC_MIN_BLK) void

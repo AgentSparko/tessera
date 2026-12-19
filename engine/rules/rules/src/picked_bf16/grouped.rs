@@ -3,6 +3,8 @@
 use super::{
     DecSourceSpec, PickKind, PickedBf16Tune, picked_bf16_source_with, picked_dec_source, plain_bf16,
 };
+pub(crate) use tessera_cuda_linear::picked_group::{GRP_BM, tile_layout};
+use tessera_cuda_linear::picked_group::{SORT_SMEM, SORT_THREADS};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
@@ -11,24 +13,6 @@ use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, load_key,
 };
-
-const SORT_THREADS: usize = 256;
-const SORT_SMEM: usize = 2064 * 4;
-pub(crate) const GRP_BM: usize = 4;
-
-pub(crate) fn tile_layout(rows: usize, count: usize, bm: usize) -> Option<(usize, usize)> {
-    let buckets = count.checked_add(1)?;
-    let max_tiles = rows.min((rows / bm).checked_add(buckets)?);
-    let core = 1usize
-        .checked_add(max_tiles.checked_mul(3)?)?
-        .checked_add(rows)?;
-    let words = if buckets <= 1024 {
-        core
-    } else {
-        core.checked_add(buckets.checked_mul(2)?)?
-    };
-    Some((max_tiles, words))
-}
 
 #[derive(Clone, Copy, Debug)]
 struct CudaMx8GroupBackend;

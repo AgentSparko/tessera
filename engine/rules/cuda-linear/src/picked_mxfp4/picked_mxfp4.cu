@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "linear_util.cuh"
+#include "picked_group/picked_group.cuh"
 
 #define MX4_WIDE_THREADS 128
 #ifndef MX4_WIDE_BLK
@@ -20,8 +21,6 @@
 #ifndef MX4_GRP_BLK
 #define MX4_GRP_BLK 4
 #endif
-#define MX4_SORT_THREADS 256
-#define MX4_SORT_BLK 2
 #ifndef MX4_EVICT
 #define MX4_EVICT 1
 #endif
@@ -496,33 +495,6 @@ TESSERA_FN void mx4_grp_finish(u32* sm_u32, const mma::x_t* __restrict__ x,
 }
 #endif
 
-TESSERA_FN u32 mx4_bucket_of(u32 raw, u32 first, u32 count) {
-    return (raw >= first && raw - first < count) ? (raw - first) : count;
-}
-
-template <u32 W>
-TESSERA_FN void mx4_scan_pair(u32& a, u32& b, u32 lane) {
-#pragma unroll
-    for (u32 off = 1u; off < W; off <<= 1u) {
-        u32 pa = __shfl_up_sync(0xFFFFFFFFu, a, off);
-        u32 pb = __shfl_up_sync(0xFFFFFFFFu, b, off);
-        if (lane >= off) {
-            a += pa;
-            b += pb;
-        }
-    }
-}
-
-TESSERA_FN void mx4_emit_tiles(u32* tiles, u32 b, u32 c, u32 tbm, u32 nt_b, u32 c_pre, u32 t_pre) {
-    for (u32 i = 0u; i < nt_b; i++) {
-        u32 off = i * tbm;
-        u32* dst = tiles + 3u * (t_pre + i);
-        dst[0] = b;
-        dst[1] = c_pre + off;
-        dst[2] = min(tbm, c - off);
-    }
-}
-
 }  // namespace
 
 #if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 1
@@ -600,64 +572,12 @@ cuda_picked_mxfp4_dec_nar8(const mma::x_t* __restrict__ x, const u8* __restrict_
 
 #if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 4
 // Single-CTA expert grouper with bucket `count` for OOB rows.
-extern "C" __global__ __launch_bounds__(MX4_SORT_THREADS, MX4_SORT_BLK) void
+extern "C" __global__ __launch_bounds__(PICKED_GROUP_THREADS, PICKED_GROUP_MIN_BLOCKS) void
 cuda_picked_mxfp4_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32 rows, u32 count,
                         u32 first, u32 bm) {
     TESSERA_PDL();
-    __shared__ u32 sh[2048];
-    __shared__ u32 wc_tot[8], wt_tot[8];
-    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 buckets = count + 1u;
-    u32 max_tiles = min(rows, (rows / bm) + buckets);
-    u32* tiles = meta + 1u;
-    u32* order = tiles + 3u * max_tiles;
-    u32* counts = (buckets <= 1024u) ? sh : (order + rows);
-    u32* cursor = (buckets <= 1024u) ? (sh + buckets) : (counts + buckets);
-    for (u32 b = tid; b < buckets; b += MX4_SORT_THREADS) counts[b] = 0u;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += MX4_SORT_THREADS) {
-        atomicAdd(counts + mx4_bucket_of(ids[r], first, count), 1u);
-    }
-    prim::block_sync();
-    u32 c_carry = 0u, t_carry = 0u;
-    for (u32 base = 0u; base < buckets; base += MX4_SORT_THREADS) {
-        u32 b = base + tid;
-        u32 c = (b < buckets) ? counts[b] : 0u;
-        u32 tbm = (b == count) ? 32u : bm;
-        u32 nt_b = (c > 0u) ? ((c + tbm - 1u) / tbm) : 0u;
-        u32 c_sc = c, t_sc = nt_b;
-        mx4_scan_pair<32u>(c_sc, t_sc, lane);
-        if (lane == 31u) {
-            wc_tot[warp] = c_sc;
-            wt_tot[warp] = t_sc;
-        }
-        prim::block_sync();
-        if (warp == 0u) {
-            u32 vc = (lane < 8u) ? wc_tot[lane] : 0u;
-            u32 vt = (lane < 8u) ? wt_tot[lane] : 0u;
-            mx4_scan_pair<8u>(vc, vt, lane);
-            if (lane < 8u) {
-                wc_tot[lane] = vc;
-                wt_tot[lane] = vt;
-            }
-        }
-        prim::block_sync();
-        u32 c_pre = c_carry + c_sc - c + (warp > 0u ? wc_tot[warp - 1u] : 0u);
-        u32 t_pre = t_carry + t_sc - nt_b + (warp > 0u ? wt_tot[warp - 1u] : 0u);
-        if (b < buckets) {
-            cursor[b] = c_pre;
-            mx4_emit_tiles(tiles, b, c, tbm, nt_b, c_pre, t_pre);
-        }
-        c_carry += wc_tot[7];
-        t_carry += wt_tot[7];
-        if (base + MX4_SORT_THREADS < buckets) prim::block_sync();
-    }
-    if (tid == 0u) meta[0] = t_carry;
-    prim::block_sync();
-    for (u32 r = tid; r < rows; r += MX4_SORT_THREADS) {
-        u32 b = mx4_bucket_of(ids[r], first, count);
-        order[atomicAdd(cursor + b, 1u)] = r;
-    }
+    __shared__ u32 sh[PICKED_GROUP_SH_WORDS], wc_tot[PICKED_GROUP_WARPS], wt_tot[PICKED_GROUP_WARPS];
+    picked_group_run(sh, wc_tot, wt_tot, ids, meta, rows, count, first, bm);
 }
 #endif
 
