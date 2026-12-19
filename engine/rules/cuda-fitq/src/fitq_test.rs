@@ -3,6 +3,7 @@
 use crate::{pick_ob, prep_f32_len};
 use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Port, Role, TensorType};
+use tessera_linear as _;
 use tessera_lower::Compute;
 use tessera_lower::form::{Weight, named};
 use tessera_mem::Tensor;

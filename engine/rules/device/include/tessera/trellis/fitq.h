@@ -9,38 +9,7 @@
 
 namespace tessera {
 namespace trellis {
-
-#if defined(TESSERA_CUDA)
-// Int8 m16n8k32 MMA on sm_80+: u8*s8 or s8*s8 to s32.
-template <bool UNSIGNED_A = false>
-TESSERA_FN void mma_i8_m16n8k32(int d[4], const u32 a[4], uint2 b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if constexpr (UNSIGNED_A) {
-        asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
-    } else {
-        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-            : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
-    }
-#else
-    (void)d; (void)a; (void)b;
-#endif
-}
-#endif
-
 namespace fitq {
-
-TESSERA_FN u32 ldg_u32(const u32* p) {
-#if defined(TESSERA_CUDA)
-    return __ldg(p);
-#else
-    return *p;
-#endif
-}
 
 // Decodes a FITQ form_kind into code id `0..7`.
 TESSERA_FN bool from_form_kind(u32 form_kind, u32* code_out) {
@@ -184,7 +153,7 @@ TESSERA_FN u32 decode_step(const u32* tile, const step& s) {
     constexpr u32 HALF = NW >> 1u;
     u32 wi = HI ? ((s.wi >= HALF) ? (s.wi - HALF) : (s.wi + HALF)) : s.wi;
     u32 wn = HI ? ((s.wn >= HALF) ? (s.wn - HALF) : (s.wn + HALF)) : s.wn;
-    u32 x = shf_l(ldg_u32(tile + wn), ldg_u32(tile + wi), s.sh);
+    u32 x = shf_l(ldg(tile + wn), ldg(tile + wi), s.sh);
     if constexpr (CODE <= 2) {
         u32 r1 = x * s.k0;
         return (r1 & 0x87878787u) * 0x11u + r1;
@@ -192,22 +161,22 @@ TESSERA_FN u32 decode_step(const u32* tile, const step& s) {
         x >>= 8u;
         u32 a = x * s.k0;
         u32 cv = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
-        u32 fv = (ldg_u32(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
+        u32 fv = (ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
         return cv + 4u * fv;
     } else {
         u32 a = x * s.k0;
         u32 b = x * s.k1;
         u32 cv = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu) + (b & 0x0F0F0F0Fu);
         if constexpr (CODE == 4) {
-            u32 fv = (ldg_u32(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
+            u32 fv = (ldg(tile + s.wf0 + (HI ? 8u : 0u)) >> s.fsh0) & 0x03030303u;
             return cv + 4u * fv;
         } else if constexpr (CODE == 5) {
             u32 d = HI ? 12u : 0u;
-            u32 fv = ((ldg_u32(tile + s.wf0 + d) >> s.fsh0) & s.fm0)
-                   | ((ldg_u32(tile + s.wf1 + d) >> s.fsh1) & s.fm1);
+            u32 fv = ((ldg(tile + s.wf0 + d) >> s.fsh0) & s.fm0)
+                   | ((ldg(tile + s.wf1 + d) >> s.fsh1) & s.fm1);
             return 4u * cv + 7u * fv;
         } else {
-            u32 fv = (ldg_u32(tile + s.wf0 + (HI ? 16u : 0u)) >> s.fsh0) & 0x0F0F0F0Fu;
+            u32 fv = (ldg(tile + s.wf0 + (HI ? 16u : 0u)) >> s.fsh0) & 0x0F0F0F0Fu;
             return 4u * cv + 3u * fv;
         }
     }

@@ -14,6 +14,7 @@ tessera-mem = { workspace = true }
 
 [dev-dependencies]
 tessera-interp = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
