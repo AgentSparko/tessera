@@ -1,6 +1,6 @@
 //! The fused depth attention residual site and kernel.
 
-use crate::mean::{peel_mix_concat, strip_reshapes};
+use crate::mean::peel_mix_concat;
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::module::{LANES, Ported, Target};
@@ -274,13 +274,13 @@ fn peel_score_transpose(
         {
             return None;
         }
-        return Some(strip_reshapes(tree, src));
+        return Some(tree.strip_reshapes(src));
     }
     if queries == 1
         && tree.node(at).shape.last() == Some(&depth)
         && tree.elements(at) == outer_len * depth
     {
-        return Some(strip_reshapes(tree, at));
+        return Some(tree.strip_reshapes(at));
     }
     None
 }
@@ -296,7 +296,7 @@ fn match_scores(
     inner: usize,
     queries: usize,
 ) -> Option<(T, f32, bool)> {
-    let mut cur = strip_reshapes(tree, w_id);
+    let mut cur = tree.strip_reshapes(w_id);
     if queries == 1
         && !tree.root(cur)
         && let Term::Op(Op::View(View::Slice { axis, start, .. })) = &tree.node(cur).term
@@ -304,7 +304,7 @@ fn match_scores(
         if tree.eval(start) != Some(0) || tree.node(cur).shape[*axis as usize] != 1 {
             return None;
         }
-        cur = strip_reshapes(tree, tree.node(cur).args[0]);
+        cur = tree.strip_reshapes(tree.node(cur).args[0]);
     }
     if tree.root(cur) || tree.node(cur).term != Term::Stage(Stage::Softmax) {
         return None;
@@ -325,8 +325,8 @@ fn match_scores(
     {
         return None;
     }
-    let s_prev = strip_reshapes(tree, c0);
-    let s_last = strip_reshapes(tree, c1);
+    let s_prev = tree.strip_reshapes(c0);
+    let s_last = tree.strip_reshapes(c1);
     if tree.root(s_prev)
         || tree.root(s_last)
         || tree.node(s_prev).term != Term::Op(Op::Matmul)
@@ -341,8 +341,8 @@ fn match_scores(
     }
     let query = tree.node(s_prev).args[1];
     if tree.node(s_last).args[1] != query
-        || strip_reshapes(tree, tree.node(s_prev).args[0]) != joined
-        || strip_reshapes(tree, tree.node(s_last).args[0]) != last
+        || tree.strip_reshapes(tree.node(s_prev).args[0]) != joined
+        || tree.strip_reshapes(tree.node(s_last).args[0]) != last
         || tree.elements(query) != queries * inner
     {
         return None;
@@ -420,7 +420,7 @@ fn match_attn_res(tree: &Tree, at: T, max_prev: usize, wide: usize) -> Option<At
             _ => Extent::Fixed(x.shape[..axis - 1].iter().product()),
         };
         let rows_len: usize = x.shape[..axis - 1].iter().product();
-        let src = strip_reshapes(tree, tree.node(node.args[0]).args[0]);
+        let src = tree.strip_reshapes(tree.node(node.args[0]).args[0]);
         if queries == 3
             && tree.elements(src) == rows_len * count * inner
             && let Some((a_id, b_id, count_a, count_b)) =

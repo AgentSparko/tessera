@@ -4,6 +4,7 @@ use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, Shape, TensorType};
 use tessera_interp::{Tensor, run};
+use tessera_kernels as _;
 use tessera_lower::{Device, Pins, Settings, form::BF16_FORM, form::F32_FORM, lower};
 use tessera_rule_cases::testing::cuda::cuda_settings;
 use tessera_run::open;

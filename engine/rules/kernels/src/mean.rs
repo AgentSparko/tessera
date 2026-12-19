@@ -334,14 +334,6 @@ fn mix_expand_source(k: &MixExpand) -> Source {
     Source::named(body, entry)
 }
 
-/// Strips unshared reshape views above `t`.
-pub fn strip_reshapes(tree: &Tree, mut t: T) -> T {
-    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
-        t = tree.node(t).args[0];
-    }
-    t
-}
-
 /// Peels an unshared depth `Concat` feeding a `Mix`.
 pub(crate) fn peel_mix_concat(
     tree: &Tree,
@@ -351,7 +343,7 @@ pub(crate) fn peel_mix_concat(
     inner: usize,
     x_form: &'static dyn Stored,
 ) -> Option<(T, T, usize, usize)> {
-    let cur = strip_reshapes(tree, x_id);
+    let cur = tree.strip_reshapes(x_id);
     if tree.root(cur) || tree.node(cur).term != Term::Op(Op::View(View::Concat)) {
         return None;
     }
@@ -520,7 +512,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             _ => Extent::Fixed(x.shape[..axis - 1].iter().product()),
         };
         let rows_len: usize = x.shape[..axis - 1].iter().product();
-        let src = strip_reshapes(tree, tree.node(node.args[0]).args[0]);
+        let src = tree.strip_reshapes(tree.node(node.args[0]).args[0]);
         if queries > 1
             && plain(tree.node(src).form).name() == x_form.name()
             && tree.elements(src) == rows_len * count * inner

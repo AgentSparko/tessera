@@ -9,12 +9,12 @@ description = "CUDA 4-stream mHC kernels, registered as lowering rules"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }

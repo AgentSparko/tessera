@@ -1,8 +1,6 @@
 //! Fused CUDA HyperConn residual injection and grouped RMSNorm.
 
-use crate::kit::{
-    flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes, with_cuda_define,
-};
+use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
 use tessera_composites::hc_post::{
     gain_shape_ok, match_post_norm as match_post_norm_site, peel_reshape,
 };
@@ -377,7 +375,7 @@ fn peel_expand(tree: &Tree, t: T, want_axis: u32, hshape: &[usize]) -> Option<T>
     {
         return None;
     }
-    Some(strip_reshapes(tree, src))
+    Some(tree.strip_reshapes(src))
 }
 
 struct PostMatch {

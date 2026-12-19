@@ -1,11 +1,5 @@
 //! Fused hyper-connection pre-mix and post-inject kernels.
 
-fn strip_reshapes(tree: &Tree, mut t: T) -> T {
-    while !tree.root(t) && matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
-        t = tree.node(t).args[0];
-    }
-    t
-}
 use tessera_codegen::prelude::*;
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
@@ -780,8 +774,8 @@ fn propose_hc_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             {
                 continue;
             }
-            let y = strip_reshapes(tree, y_in);
-            let w = strip_reshapes(tree, w_in);
+            let y = tree.strip_reshapes(y_in);
+            let w = tree.strip_reshapes(w_in);
             if tree.elements(y) != outer_len * inner || tree.elements(w) != outer_len * count {
                 continue;
             }

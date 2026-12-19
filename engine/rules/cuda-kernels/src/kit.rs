@@ -3,7 +3,6 @@
 pub(crate) use tessera_device::{
     bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, with_cuda_define,
 };
-pub(crate) use tessera_kernels::mean::strip_reshapes;
 use tessera_lower::form::BF16_FORM;
 pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{T, Tree};

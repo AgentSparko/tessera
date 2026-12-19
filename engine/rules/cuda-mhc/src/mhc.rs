@@ -2,8 +2,7 @@
 
 use crate::mhc_post_rms::{auto_split_k, match_scale_bias_site, strip_broadcast_views};
 use crate::{
-    bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, strip_reshapes,
-    with_cuda_define,
+    bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define,
 };
 use base::Tune;
 use tessera_device::{Backend, needs};
@@ -533,7 +532,7 @@ fn match_sinkhorn(tree: &Tree, at: T) -> Option<(T, usize, usize, f32, usize, us
     if tree.root(sm) || tree.node(sm).term != Term::Stage(Stage::Softmax) {
         return None;
     }
-    let raw = strip_reshapes(tree, tree.node(sm).args[0]);
+    let raw = tree.strip_reshapes(tree.node(sm).args[0]);
     let rows: usize = end.shape[..rank - 2].iter().product();
     let (src, stride, off) =
         peel_scaled_slice(tree, raw, rows, 8, 16).map_or((raw, 16, 0), |s| (s, 24, 8));
@@ -596,7 +595,7 @@ fn match_scaled_y(
         Term::Op(Op::View(View::Expand { axis, .. }))
             if !tree.root(id) && axis as usize == want =>
         {
-            Some(strip_reshapes(tree, tree.node(id).args[0]))
+            Some(tree.strip_reshapes(tree.node(id).args[0]))
         }
         _ => None,
     };
@@ -827,7 +826,7 @@ fn try_rms_proj(
     else {
         return None;
     };
-    let x_id = strip_reshapes(tree, tree.node(rms_id).args[0]);
+    let x_id = tree.strip_reshapes(tree.node(rms_id).args[0]);
     if !valid_dim(depth) || !depth.is_multiple_of(8) || tree.elements(x_id) != rows * depth {
         return None;
     }

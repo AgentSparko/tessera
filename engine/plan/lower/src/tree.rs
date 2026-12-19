@@ -818,6 +818,13 @@ impl<'a> Tree<'a> {
         let node = self.node(t);
         (node.term == *term && !self.root(t)).then_some(&node.args[..])
     }
+    /// Strips unshared reshape views above `t`.
+    pub fn strip_reshapes(&self, mut t: T) -> T {
+        while !self.root(t) && matches!(self.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
+            t = self.node(t).args[0];
+        }
+        t
+    }
     /// Whether a region rule claims `t` as an output.
     pub(crate) fn end(&self, t: T) -> bool {
         self.ends[t.0 as usize]
