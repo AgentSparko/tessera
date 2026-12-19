@@ -8,15 +8,15 @@ use tessera_lower::{Backend, Compute, Device, Limits, Pins, Platform, kept, rule
 use tessera_run_device::testing::host;
 use tessera_testkit::Placed;
 use tessera_testkit::graphs::{
-    AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, DflashConv, Gate, GateBlend,
+    AbsorbedQ, Attend, AttnRes, ConvRows, ConvWhole, DeltaRule, Dense, DflashConv, Gate, GateBlend,
     GateDown, GdnAb, HcMix, HcPost, Hyper, Lightning, Listed, Matmul, MlaKv, Multi, Narrow, Near,
     NormGate, PartialQ, PickedRows, PickedTrellis, PostGateNorm, QsaAttend, QsaIndex, RmsMix,
-    Route, Routed, SharedMlp, SplitMla, SsmScan, Swiglu, TrellisPick, TurnedLinear, WideTopK,
-    absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule, dflash_conv, gate_blend,
-    gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul, mla_kv, multi, narrow,
-    near, norm_gate, partial_q, picked_rows, picked_trellis_spec, post_gate_norm, qsa_attend,
-    qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp, split_mla, ssm_scan, swiglu,
-    trellis_pick, turned_linear, wide_top_k,
+    Route, Routed, SharedMlp, SplitMla, SsmScan, Stacked, Swiglu, TrellisPick, TurnedLinear,
+    WideTopK, absorbed_q, attend, attn_res, conv_rows, conv_whole, delta_rule, dense_spec,
+    dflash_conv, gate_blend, gate_down, gdn_ab, hc_mix, hc_post, hyper, lightning, listed, matmul,
+    mla_kv, multi, narrow, near, norm_gate, partial_q, picked_rows, picked_trellis_spec,
+    post_gate_norm, qsa_attend, qsa_index, resid_gate, rms_mix, route, routed_spec, shared_mlp,
+    split_mla, ssm_scan, stacked, swiglu, trellis_pick, turned_linear, wide_top_k,
 };
 
 /// One graph, its sizes, one device, one expected plan.
@@ -132,6 +132,8 @@ pub enum Graph {
     TurnedLinear(TurnedLinear),
     TrellisPick(TrellisPick),
     PickedTrellis(PickedTrellis),
+    Dense(Dense),
+    Stacked(Stacked),
 }
 
 /// The device the pick check lowers for.
@@ -261,6 +263,8 @@ impl Graph {
             Graph::TurnedLinear(spec) => turned_linear(spec),
             Graph::TrellisPick(spec) => trellis_pick(spec),
             Graph::PickedTrellis(spec) => picked_trellis_spec(spec),
+            Graph::Dense(spec) => dense_spec(spec),
+            Graph::Stacked(spec) => stacked(spec),
         }
     }
 
@@ -354,6 +358,8 @@ impl Graph {
             Graph::TurnedLinear(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::TrellisPick(spec) => sizeless!(spec, sized, k, n, max_rows),
             Graph::PickedTrellis(spec) => sizeless!(spec, sized, k, n),
+            Graph::Dense(spec) => sizeless!(spec, sized, k, n, max_rows),
+            Graph::Stacked(spec) => sizeless!(spec, sized, block_rows, width, max_rows),
         }
     }
 }

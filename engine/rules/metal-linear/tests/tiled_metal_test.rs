@@ -8,10 +8,10 @@ use tessera_graph::{Act, Composite};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
-use tessera_lower::{Backend, Compute, Device, Pins, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, lower};
 use tessera_metal_linear as _;
 use tessera_run_device::testing::host;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
 const RULE: &str = "tiled_metal";
@@ -494,69 +494,5 @@ fn cat_rms_finite() {
     for (g_v, w_v) in got_f.iter().zip(want_f) {
         let rel = (g_v - w_v).abs() / w_v.abs().max(1.0);
         assert!(rel < 1e-2, "got={g_v} want={w_v} rel={rel}");
-    }
-}
-
-#[test]
-fn tensor_mm_matches_cpu() {
-    let Some(settings) = gpu_runs(Backend::Metal) else {
-        return;
-    };
-    if !Device::guess(&settings).platform.limits.tensor_ops {
-        return;
-    }
-    let mut draws = Noise(0x7e50_1234);
-    let mut half = |shape: Vec<usize>| {
-        let n: usize = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| draws.draw() * 0.5).collect())
-    };
-    let cases = [
-        (64usize, 128usize, 64usize, 0u32, "tmm_bf16_32x64"),
-        (512, 1024, 256, 0, "tmm_bf16_64x128"),
-        (512, 1024, 256, 1, "tmm_bf16_64x128"),
-        (512, 1024, 256, 2, "tmm_bf16_64x128"),
-        (512, 1024, 256, 3, "tmm_bf16_64x128"),
-        (512, 1024, 256, 4, "tmm_bf16_64x128"),
-        (512, 256, 256, 5, "tmm_bf16_32x64"),
-        (67, 100, 72, 0, "tmm_bf16_32x64"),
-        (95, 70, 80, 5, "tmm_bf16_32x64"),
-        (129, 260, 136, 3, "tmm_bf16_32x64"),
-        (1024, 1024, 256, 0, "tmm_bf16_64x128"),
-        (1024, 256, 512, 5, "tmm_bf16_32x64"),
-        (64, 32, 128, 6, "tmm_bf16_32x64"),
-        (512, 1024, 256, 7, "tmm_bf16_64x128"),
-        (512, 1024, 256, 8, "tmm_bf16_64x128"),
-        (129, 260, 136, 9, "tmm_bf16_32x64"),
-    ];
-    for (m, n, k, post, want_entry) in cases {
-        let g = dense(k as u64, n as u64, post);
-        let dev = Device::guess(&settings)
-            .pinned(Pins::all(BF16_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring("tensor_mm_metal");
-        let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let case = format!("{m}x{n}x{k} post={post}");
-        assert_eq!(entries(&plan), ["tmm_cast_bf16", want_entry], "{case}");
-        let w_packed = BF16_FORM.pack(half(vec![n, k]).floats().unwrap());
-        let w_ref = Tensor::f32(vec![n, k], BF16_FORM.unpack_all(&w_packed));
-        let mut ins = vec![half(vec![m, k])];
-        if two_inputs(post) {
-            ins.push(half(vec![m, n]));
-        }
-        let want = run(&g, &[w_ref], 0, &ins).unwrap();
-        let got = run_on(
-            plan,
-            &settings,
-            &[Weight::Packed(BF16_FORM, w_packed)],
-            &ins,
-        );
-        let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
-        assert_cos(got, want, 0.9999, &case);
-        let max_err = max_abs_diff(got, want);
-        let peak = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
-        assert!(
-            max_err <= 0.03 * peak,
-            "{case} max_err={max_err} peak={peak}"
-        );
     }
 }

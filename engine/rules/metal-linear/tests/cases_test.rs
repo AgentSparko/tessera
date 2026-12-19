@@ -15,6 +15,8 @@ fn metal_linear_cases_match() {
             "lanes_metal",
             "mm_metal",
             "moe_metal",
+            "stacked_metal",
+            "tensor_mm_metal",
             "tiled_metal",
         ],
     );

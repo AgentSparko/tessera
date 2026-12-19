@@ -31,43 +31,7 @@ pub struct Layer {
 
 /// A `k` to `n` matmul, then post-op `post`.
 pub fn dense(k: u64, n: u64, post: u32) -> Graph {
-    let rows = Dim::bounded(Rows, 4096);
-    let m = Model::new(vec![rows, Dim::fixed(Hidden, k), Dim::fixed(Ffn, n)]);
-    let w: Layer = tessera_trace::declare(&m);
-    let x_ty = TensorType::new([Rows, Hidden], DType::F32);
-    let o_ty = TensorType::new([Rows, Ffn], DType::F32);
-    let out = match post {
-        0..=2 | 5 | 6 => {
-            let [x] = m.entry(EntryKind::Forward, [logits(x_ty)]);
-            let prod = x.matmul(&w.w);
-            match post {
-                1 => prod.act(Act::Tanh),
-                2 => prod.act(Act::Sigmoid),
-                5 => prod.scale(0.25).act(Act::Silu),
-                6 => prod.scale(0.5).act(Act::Sigmoid).scale(2.0),
-                _ => prod,
-            }
-        }
-        3 | 4 | 7..=10 => {
-            let [x, other] = m.entry(EntryKind::Forward, [logits(x_ty), logits(o_ty)]);
-            let prod = x.matmul(&w.w);
-            match post {
-                10 => other.act(Act::Sigmoid).mul(&prod),
-                3 => prod.act(Act::Sigmoid).mul(&other),
-                4 => prod.act(Act::Tanh).mul(&other),
-                7 => prod.act(Act::Silu).mul(&other),
-                8 => other.add(&prod),
-                _ => prod.mul(&other),
-            }
-        }
-        _ => unreachable!(),
-    };
-    m.finish([(Role::Logits, &out)])
-}
-
-/// Whether `dense` with `post` takes a second input.
-pub fn two_inputs(post: u32) -> bool {
-    matches!(post, 3 | 4 | 7..=10)
+    tessera_testkit::graphs::dense(4096, k, n, post)
 }
 
 /// Matmul inside `layer.0` followed by a sigmoid outside it.
