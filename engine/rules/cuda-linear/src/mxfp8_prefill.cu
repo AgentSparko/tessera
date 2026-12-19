@@ -556,7 +556,7 @@ TESSERA_FN void cmx_128_multi_run(const float* __restrict__ xpre, const u8* __re
             epi.n = 0u;
         } else {
             u32 bx = ob, by = blockIdx.y;
-            matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
+            if (nb > 16u) matmul::swizzle(nb, mb, ob, blockIdx.y, bx, by);
             const u8* w;
             mma::y_t* out;
             u32 n, lbx;

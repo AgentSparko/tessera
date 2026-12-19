@@ -521,7 +521,7 @@ fn mxfp8_multi_cuda_parity() {
     if Device::guess(&s).platform.mxfp8_tile().is_none() {
         return;
     }
-    // Direct and split-K multi-output parity across BF16/F32.
+    // Direct and split-K multi-output parity (nb<=8 and 9..=16).
     run_multi_cuda_case(&s, true, 1024, &[512, 256, 256], 512, false);
     run_multi_cuda_case(&s, false, 1024, &[256, 144], 512, false);
     run_multi_cuda_case(&s, true, 128, &[256, 128, 144], 1024, true);
@@ -529,6 +529,10 @@ fn mxfp8_multi_cuda_parity() {
     run_multi_cuda_case(&s, true, 256, &[512, 512], 576, false);
     run_multi_cuda_case(&s, false, 256, &[512, 512], 608, false);
     run_multi_cuda_case(&s, true, 128, &[256, 128], 1056, true);
+    run_multi_cuda_case(&s, true, 256, &[576, 576], 512, false);
+    run_multi_cuda_case(&s, false, 256, &[640, 512, 768], 512, false);
+    run_multi_cuda_case(&s, true, 128, &[576, 576], 1024, true);
+    run_multi_cuda_case(&s, false, 128, &[640, 640], 1024, true);
 }
 
 #[test]
