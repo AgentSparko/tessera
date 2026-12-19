@@ -2,8 +2,9 @@
 
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, module::LANES,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
 
 const CONCAT: usize = 0;
@@ -68,50 +69,46 @@ struct RmsConcatSpec {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.names[CONCAT],
-    sizes = [self.spec.rows, self.spec.w_a, self.spec.w_b],
-    work = self.spec.rows * (self.spec.w_a + self.spec.w_b),
+    name = self.0.port.names[CONCAT],
+    sizes = [self.0.spec.rows, self.0.spec.w_a, self.0.spec.w_b],
+    work = self.0.spec.rows * (self.0.spec.w_a + self.0.spec.w_b),
     guess = GUESS * 0.25,
     accepts = form.name() == F32_FORM.name(),
     emits = f32_only,
-    needs = self.port.module.needs(sum_bytes(self.tune), threads(self.tune)),
+    needs = self.0.port.module.needs(sum_bytes(self.0.tune), threads(self.0.tune)),
     order = Order::PerConfig,
-    source = self.port.source(self.tune, self.port.entries[CONCAT]),
+    source = self.0.port.source(self.0.tune, self.0.port.entries[CONCAT]),
     launches = rms_concat_launches,
     load = rms_concat_load,
     load_key = load_key((
-        self.spec.rows,
-        self.spec.w_a,
-        self.spec.w_b,
-        self.port.names,
-        self.tune,
+        self.0.spec.rows,
+        self.0.spec.w_a,
+        self.0.spec.w_b,
+        self.0.port.names,
+        self.0.tune,
     )),
 )]
-struct RmsConcat {
-    spec: RmsConcatSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct RmsConcat(Ported<RmsConcatSpec, Port, Tune>);
 
 fn rms_concat_load(k: &RmsConcat, _: usize) -> Option<Load> {
-    let s = &k.spec;
-    let threads = threads(k.tune);
+    let s = &k.0.spec;
+    let threads = threads(k.0.tune);
     let groups = s.rows * 2;
     Some(Load {
         threads: groups * threads,
         group: threads,
-        trips: row_trips(k.tune, s.w_a.max(s.w_b)),
+        trips: row_trips(k.0.tune, s.w_a.max(s.w_b)),
         reads: vec![(4 * s.rows * s.w_a) as f64, (4 * s.rows * s.w_b) as f64],
         written: (4 * s.rows * (s.w_a + s.w_b)) as f64,
         flight: 256.0,
-        group_bytes: sum_bytes(k.tune) as f64,
+        group_bytes: sum_bytes(k.0.tune) as f64,
         ..Load::default()
     })
 }
 
 fn rms_concat_launches(k: &RmsConcat, step: &Step) -> Vec<Launch> {
-    let s = &k.spec;
-    let threads = threads(k.tune);
+    let s = &k.0.spec;
+    let threads = threads(k.0.tune);
     let args = vec![
         step.read(0),
         step.read(1),
@@ -147,42 +144,38 @@ struct GateSpec {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.names[self.pick()],
-    sizes = [self.spec.rows, self.spec.width, self.spec.mode as usize],
-    work = self.spec.rows * self.spec.width,
+    name = self.0.port.names[self.pick()],
+    sizes = [self.0.spec.rows, self.0.spec.width, self.0.spec.mode as usize],
+    work = self.0.spec.rows * self.0.spec.width,
     guess = GUESS * 0.25,
     accepts = gate_accepts,
     emits = f32_only,
-    needs = self.port.module.needs(self.group_bytes(), threads(self.tune)),
+    needs = self.0.port.module.needs(self.group_bytes(), threads(self.0.tune)),
     order = Order::PerConfig,
-    source = self.port.source(self.tune, self.port.entries[self.pick()]),
+    source = self.0.port.source(self.0.tune, self.0.port.entries[self.pick()]),
     launches = gate_launches,
     load = gate_load,
     load_key = load_key((
-        self.spec.rows,
-        self.spec.width,
-        self.spec.mode,
-        self.spec.w_bf16,
-        self.spec.with_norm,
-        self.port.names,
-        self.tune,
+        self.0.spec.rows,
+        self.0.spec.width,
+        self.0.spec.mode,
+        self.0.spec.w_bf16,
+        self.0.spec.with_norm,
+        self.0.port.names,
+        self.0.tune,
     )),
 )]
-struct Gate {
-    spec: GateSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct Gate(Ported<GateSpec, Port, Tune>);
 
 impl Gate {
     fn pick(&self) -> usize {
-        if self.spec.with_norm { NORM } else { BLEND }
+        if self.0.spec.with_norm { NORM } else { BLEND }
     }
 
     /// The norm entry reduces over the group.
     fn group_bytes(&self) -> usize {
-        if self.spec.with_norm {
-            sum_bytes(self.tune)
+        if self.0.spec.with_norm {
+            sum_bytes(self.0.tune)
         } else {
             0
         }
@@ -190,7 +183,7 @@ impl Gate {
 }
 
 fn gate_accepts(k: &Gate, input: usize, form: &dyn Stored) -> bool {
-    let s = &k.spec;
+    let s = &k.0.spec;
     let w_idx = if s.mode == 0 { 3 } else { 4 };
     if s.with_norm && input == w_idx {
         form.name()
@@ -205,8 +198,8 @@ fn gate_accepts(k: &Gate, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gate_load(k: &Gate, _: usize) -> Option<Load> {
-    let s = &k.spec;
-    let threads = threads(k.tune);
+    let s = &k.0.spec;
+    let threads = threads(k.0.tune);
     let n_in = if s.mode == 0 { 3 } else { 4 };
     let buf = (4 * s.rows * s.width) as f64;
     let mut reads = vec![buf; n_in];
@@ -215,7 +208,7 @@ fn gate_load(k: &Gate, _: usize) -> Option<Load> {
         reads.push((bw * s.width) as f64);
     }
     let (groups, trips) = if s.with_norm {
-        (s.rows, row_trips(k.tune, s.width))
+        (s.rows, row_trips(k.0.tune, s.width))
     } else {
         ((s.rows * s.width).div_ceil(threads), 1.0)
     };
@@ -232,8 +225,8 @@ fn gate_load(k: &Gate, _: usize) -> Option<Load> {
 }
 
 fn gate_launches(k: &Gate, step: &Step) -> Vec<Launch> {
-    let s = &k.spec;
-    let threads = threads(k.tune);
+    let s = &k.0.spec;
+    let threads = threads(k.0.tune);
     let (b_arg, fg_arg, mg_arg) = if s.mode == 0 {
         (step.read(2), step.read(0), step.read(0))
     } else {
@@ -347,7 +340,7 @@ fn match_rms_concat(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opti
         eps_b,
     };
     Some(Draft::new(
-        RmsConcat { spec, port, tune },
+        RmsConcat(Ported::new(spec, port, tune)),
         [a, b],
         rows * (w_a + w_b),
     ))
@@ -580,7 +573,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let fallback = row_dims(tree, at).map_or(0, |(rows, _)| rows);
     let target = crate::plan_target(tree, fallback);
     let tune = port.tune(&tree.knobs, &target);
-    let build = |spec| Gate { spec, port, tune };
+    let build = |spec| Gate(Ported::new(spec, port, tune));
     if let Some(draft) = match_rms_concat(tree, at, port, tune) {
         return Some(Ok(vec![draft]));
     }

@@ -2,9 +2,9 @@
 
 use tessera_graph::{Op, Order, Select, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key,
-    module::LANES, sites,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Shape, Step, T, Term, Tree, load_key, sites,
 };
 
 /// The standalone top-k declines wider rows.
@@ -81,56 +81,52 @@ impl RouteSpec {
 /// Fused router or top-k in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.names[usize::from(self.spec.route_mode == 0)],
-    sizes = [self.spec.rows, self.spec.width, self.spec.k],
-    work = self.spec.rows * self.spec.width * self.spec.k,
+    name = self.0.port.names[usize::from(self.0.spec.route_mode == 0)],
+    sizes = [self.0.spec.rows, self.0.spec.width, self.0.spec.k],
+    work = self.0.spec.rows * self.0.spec.width * self.0.spec.k,
     guess = GUESS * 0.25,
     accepts = route_accepts,
     emits = route_emits,
-    needs = self.port.module.needs(self.group_bytes(), self.threads()),
+    needs = self.0.port.module.needs(self.group_bytes(), self.threads()),
     order = Order::PerConfig,
-    source = self.port.source(self.tune, self.port.entries[self.entry_idx()]),
+    source = self.0.port.source(self.0.tune, self.0.port.entries[self.entry_idx()]),
     launches = route_launches,
     load = route_load,
-    load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+    load_key = load_key((self.0.spec.load_key(), self.0.port.names, self.0.tune)),
 )]
-struct Route {
-    spec: RouteSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct Route(Ported<RouteSpec, Port, Tune>);
 
 impl Route {
     /// Width fits the register-resident 512-wide wave path.
     fn wave512(&self) -> bool {
-        let cap = self.tune.slots() * LANES;
-        self.spec.width > cap.max(256) && self.spec.width <= 512
+        let cap = self.0.tune.slots() * LANES;
+        self.0.spec.width > cap.max(256) && self.0.spec.width <= 512
     }
 
     /// Packed-u32 1-warp/row fast path for unbiased BF16 width=512.
     fn fast512_eligible(&self) -> bool {
-        self.spec.width == 512 && self.spec.scores_bf16 && !self.spec.has_bias
+        self.0.spec.width == 512 && self.0.spec.scores_bf16 && !self.0.spec.has_bias
     }
 
     /// Small-batch 4-warp single-row path for 512-wide routing.
     fn wave512_block(&self) -> bool {
         self.wave512()
             && !self.fast512_eligible()
-            && self.spec.rows <= 32
-            && self.tune.wave512_warps() == 4
+            && self.0.spec.rows <= 32
+            && self.0.tune.wave512_warps() == 4
     }
 
     /// The row exceeds one lane group's registers.
     fn wide(&self) -> bool {
-        !self.wave512() && self.spec.width > self.tune.slots() * LANES
+        !self.wave512() && self.0.spec.width > self.0.tune.slots() * LANES
     }
 
     fn entry_idx(&self) -> usize {
         if self.wave512() {
             2
         } else if self.wide() {
-            if self.spec.extended_flags() { 4 } else { 3 }
-        } else if self.spec.extended_flags() {
+            if self.0.spec.extended_flags() { 4 } else { 3 }
+        } else if self.0.spec.extended_flags() {
             1
         } else {
             0
@@ -139,9 +135,9 @@ impl Route {
 
     fn threads(&self) -> usize {
         if self.wave512() {
-            self.tune.wave512_warps() * LANES
+            self.0.tune.wave512_warps() * LANES
         } else if self.wide() {
-            self.tune.warps() * LANES
+            self.0.tune.warps() * LANES
         } else {
             LANES
         }
@@ -149,22 +145,22 @@ impl Route {
 
     /// Small-width wide rows fit 4 register slots per thread.
     fn wide_block(&self) -> bool {
-        self.port.wide_block
+        self.0.port.wide_block
             && self.wide()
-            && self.tune.warps() <= 32
-            && self.spec.width <= self.tune.warps() * LANES * 4
-            && self.spec.k <= self.tune.max_k()
+            && self.0.tune.warps() <= 32
+            && self.0.spec.width <= self.0.tune.warps() * LANES * 4
+            && self.0.spec.k <= self.0.tune.max_k()
     }
 
     /// Static shared memory of the selected entry.
     fn group_bytes(&self) -> usize {
-        let max_k = self.tune.max_k();
+        let max_k = self.0.tune.max_k();
         if self.wave512() {
             4 * max_k * 12 + 16
         } else if self.wide() {
-            let warps = self.tune.warps();
+            let warps = self.0.tune.warps();
             let stream = (12 * warps + 8 * max_k).next_multiple_of(8);
-            if self.port.wide_block {
+            if self.0.port.wide_block {
                 let blk = (warps * max_k * 12 + warps * 4).next_multiple_of(8);
                 blk.max(stream)
             } else {
@@ -186,15 +182,15 @@ fn form_name(bf16: bool) -> &'static str {
 
 fn route_accepts(k: &Route, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == form_name(k.spec.scores_bf16),
-        1 if k.spec.has_bias => form.name() == form_name(k.spec.bias_bf16),
+        0 => form.name() == form_name(k.0.spec.scores_bf16),
+        1 if k.0.spec.has_bias => form.name() == form_name(k.0.spec.bias_bf16),
         _ => true,
     }
 }
 
 fn route_emits(k: &Route, form: &dyn Stored) -> bool {
-    let want = if k.spec.route_mode != 0 {
-        form_name(k.spec.out_bf16)
+    let want = if k.0.spec.route_mode != 0 {
+        form_name(k.0.spec.out_bf16)
     } else {
         "u32"
     };
@@ -202,7 +198,7 @@ fn route_emits(k: &Route, form: &dyn Stored) -> bool {
 }
 
 fn route_load(k: &Route, _: usize) -> Option<Load> {
-    let s = &k.spec;
+    let s = &k.0.spec;
     let threads = k.threads();
     let trips = if k.wide_block() {
         s.width.div_ceil(threads) + s.k
@@ -239,7 +235,7 @@ fn route_load(k: &Route, _: usize) -> Option<Load> {
 }
 
 fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
-    let s = &k.spec;
+    let s = &k.0.spec;
     let bias = step.read(usize::from(s.has_bias));
     let out_ids = if s.route_mode != 0 && s.write_ids {
         step.out_at(1)
@@ -268,7 +264,7 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
         Arg::count(usize::from(s.write_ids)),
     ];
     let across = if k.wave512() && !k.wave512_block() {
-        s.rows.div_ceil(k.tune.wave512_warps())
+        s.rows.div_ceil(k.0.tune.wave512_warps())
     } else {
         s.rows
     };
@@ -384,8 +380,12 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
     };
     let write_ids = tree.root(ids);
     let make = |spec: RouteSpec, reads: Vec<T>, choice: usize| {
-        let mut draft =
-            Draft::new(Route { spec, port, tune }, reads, top.rows * top.k).choice(choice);
+        let mut draft = Draft::new(
+            Route(Ported::new(spec, port, tune)),
+            reads,
+            top.rows * top.k,
+        )
+        .choice(choice);
         if write_ids {
             draft = draft.also(ids, top.rows * top.k);
         }
@@ -468,7 +468,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         ..Default::default()
     };
     Some(Ok(vec![Draft::new(
-        Route { spec, port, tune },
+        Route(Ported::new(spec, port, tune)),
         [top.x],
         top.rows * top.k,
     )]))

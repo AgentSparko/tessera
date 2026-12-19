@@ -3,9 +3,9 @@
 use crate::gate::{GateMatch, f32_only, match_normed, peel_mul_pair, peel_slice, row_dims};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
+use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
-    module::LANES,
 };
 
 /// The text has one entry for each rank.
@@ -70,30 +70,26 @@ struct GateMmNormSpec {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.name,
-    sizes = [self.spec.rows, self.spec.width, self.spec.rank],
-    work = self.spec.rows * self.spec.width * (self.spec.rank * 2 + 4),
+    name = self.0.port.name,
+    sizes = [self.0.spec.rows, self.0.spec.width, self.0.spec.rank],
+    work = self.0.spec.rows * self.0.spec.width * (self.0.spec.rank * 2 + 4),
     guess = GUESS * 0.5,
     accepts = gate_mm_norm_accepts,
     emits = f32_only,
-    needs = self.port.module.needs(group_bytes(self.tune), threads(self.tune)),
+    needs = self.0.port.module.needs(group_bytes(self.0.tune), threads(self.0.tune)),
     order = Order::PerConfig,
-    source = self.port.source(self.tune, self.entry()),
+    source = self.0.port.source(self.0.tune, self.entry()),
     launches = gate_mm_norm_launches,
     load = gate_mm_norm_load,
-    load_key = load_key((self.spec.rows, self.spec.width, self.spec.rank, self.spec.w_bf16, self.port.name, self.tune)),
+    load_key = load_key((self.0.spec.rows, self.0.spec.width, self.0.spec.rank, self.0.spec.w_bf16, self.0.port.name, self.0.tune)),
 )]
-struct GateMmNorm {
-    spec: GateMmNormSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct GateMmNorm(Ported<GateMmNormSpec, Port, Tune>);
 
 impl GateMmNorm {
     fn entry(&self) -> &'static str {
-        let i = RANKS.iter().position(|&r| r == self.spec.rank).unwrap();
-        if self.tune.warps() != 4 {
-            return self.port.entries[i];
+        let i = RANKS.iter().position(|&r| r == self.0.spec.rank).unwrap();
+        if self.0.tune.warps() != 4 {
+            return self.0.port.entries[i];
         }
         macro_rules! r4 {
             ($p:literal) => {
@@ -104,7 +100,7 @@ impl GateMmNorm {
                 ][i]
             };
         }
-        match (self.tune.cols(), self.spec.w_bf16) {
+        match (self.0.tune.cols(), self.0.spec.w_bf16) {
             (64, false) => r4!("cuda_gate_mm_r4_c64_f32_"),
             (64, true) => r4!("cuda_gate_mm_r4_c64_bf16_"),
             (_, false) => r4!("cuda_gate_mm_r4_c128_f32_"),
@@ -117,7 +113,7 @@ fn gate_mm_norm_accepts(k: &GateMmNorm, input: usize, form: &dyn Stored) -> bool
     let expected = match input {
         0..=2 => F32_FORM,
         3 | 4 => BF16_FORM,
-        5 if k.spec.w_bf16 => BF16_FORM,
+        5 if k.0.spec.w_bf16 => BF16_FORM,
         5 => F32_FORM,
         _ => return false,
     };
@@ -125,16 +121,16 @@ fn gate_mm_norm_accepts(k: &GateMmNorm, input: usize, form: &dyn Stored) -> bool
 }
 
 fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
-    let s = &k.spec;
-    let threads = threads(k.tune);
+    let s = &k.0.spec;
+    let threads = threads(k.0.tune);
     let buf = (4 * s.rows * s.width) as f64;
     let (g_b, w_b) = ((4 * s.rows * s.rank) as f64, (2 * s.width * s.rank) as f64);
     let nw_b = ((if s.w_bf16 { 2 } else { 4 }) * s.width) as f64;
     let ks = s.rank / 16;
     Some(Load {
-        threads: s.rows.div_ceil(k.tune.warps()) * threads,
+        threads: s.rows.div_ceil(k.0.tune.warps()) * threads,
         group: threads,
-        trips: s.width.div_ceil(k.tune.cols()) as f64,
+        trips: s.width.div_ceil(k.0.tune.cols()) as f64,
         trip: Ops {
             float: 24.0,
             int: (8 * ks + 12) as f64,
@@ -150,12 +146,12 @@ fn gate_mm_norm_load(k: &GateMmNorm, _: usize) -> Option<Load> {
         reads: vec![buf, buf, buf, g_b, w_b, w_b, nw_b],
         written: 2.0 * buf,
         flight: 256.0,
-        group_bytes: group_bytes(k.tune) as f64,
+        group_bytes: group_bytes(k.0.tune) as f64,
     })
 }
 
 fn gate_mm_norm_launches(k: &GateMmNorm, step: &Step) -> Vec<Launch> {
-    let s = &k.spec;
+    let s = &k.0.spec;
     let mut args: Vec<_> = (0..6).map(|i| step.read(i)).collect();
     args.extend([step.out(), Arg::value(&s.scale_a), Arg::value(&s.eps)]);
     let counts = [
@@ -168,7 +164,7 @@ fn gate_mm_norm_launches(k: &GateMmNorm, step: &Step) -> Vec<Launch> {
         usize::from(s.w_bf16),
     ];
     args.extend(counts.into_iter().map(Arg::count));
-    let shape = Shape::grid((s.rows.div_ceil(k.tune.warps()), 1), threads(k.tune));
+    let shape = Shape::grid((s.rows.div_ceil(k.0.tune.warps()), 1), threads(k.0.tune));
     vec![Launch { args, shape }]
 }
 
@@ -256,7 +252,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     };
     let inputs = vec![h_src, m_src, g_f, w_fg, w_mg, w_norm];
     Some(Ok(vec![Draft::new(
-        GateMmNorm { spec, port, tune },
+        GateMmNorm(Ported::new(spec, port, tune)),
         inputs,
         len,
     )]))

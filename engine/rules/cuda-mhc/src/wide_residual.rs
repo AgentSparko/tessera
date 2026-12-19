@@ -5,6 +5,7 @@ use crate::{bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_targe
 use tessera_device::{Backend, cuda_prefixed, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, writable};
+use tessera_lower::module::Ported;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Source, Step, T, Term, Tree, knob_table,
     load_key,
@@ -312,30 +313,26 @@ fn spec_load<K: HasWideSpec>(k: &K, _: usize) -> Option<Load> {
 /// Fused CUDA wide-residual stream read, write, and RMSNorm kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = WideResidual::META[self.spec.kind_idx()].0,
-    sizes = [self.spec.rows, self.spec.streams, self.spec.dim],
-    work = self.spec.work(),
-    guess = self.spec.guess(),
+    name = WideResidual::META[self.0.spec.kind_idx()].0,
+    sizes = [self.0.spec.rows, self.0.spec.streams, self.0.spec.dim],
+    work = self.0.spec.work(),
+    guess = self.0.spec.guess(),
     order = Order::PerConfig,
     accepts = spec_accepts,
     emits = spec_emits,
     emits_at = spec_emits_at,
-    needs = needs(Backend::Cuda, self.spec.smem(), self.spec.threads),
-    source = self.port.source(self.tune, WideResidual::META[self.spec.kind_idx()].1),
+    needs = needs(Backend::Cuda, self.0.spec.smem(), self.0.spec.threads),
+    source = self.0.port.source(self.0.tune, WideResidual::META[self.0.spec.kind_idx()].1),
     launches = spec_launches,
     load = spec_load,
     load_key = self.key(),
     pdl,
 )]
-struct WideResidual {
-    spec: WideSpec,
-    port: &'static base::Port,
-    tune: base::Tune,
-}
+struct WideResidual(Ported<WideSpec, base::Port, base::Tune>);
 
 impl HasWideSpec for WideResidual {
     fn spec(&self) -> WideSpec {
-        self.spec
+        self.0.spec
     }
 }
 
@@ -348,7 +345,7 @@ impl WideResidual {
     ];
 
     fn key(&self) -> u64 {
-        load_key((self.spec.base_key(), self.tune))
+        load_key((self.0.spec.base_key(), self.0.tune))
     }
 }
 
@@ -750,10 +747,9 @@ fn propose_with<K: Kernel + 'static>(
 }
 
 fn check(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
-    propose_with(tree, at, |spec| WideResidual {
-        spec,
-        port,
-        tune: port.tune(&tree.knobs, &plan_target(tree, spec.rows)),
+    propose_with(tree, at, |spec| {
+        let tune = port.tune(&tree.knobs, &plan_target(tree, spec.rows));
+        WideResidual(Ported::new(spec, port, tune))
     })
     .map(Ok)
 }

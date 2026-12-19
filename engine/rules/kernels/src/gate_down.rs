@@ -4,7 +4,7 @@ use crate::gate::{f32_only, peel_slice};
 use crate::norm::RowCfg;
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
-use tessera_lower::module::{LANES, Target};
+use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Ops, Shape, Step, T, Term, Tree, load_key,
 };
@@ -85,31 +85,27 @@ impl GateDownSpec {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.name,
-    sizes = [self.spec.rows, self.spec.n, self.spec.w_a + self.spec.w_b],
-    work = self.spec.rows * self.spec.n * (self.spec.w_a + self.spec.w_b),
+    name = self.0.port.name,
+    sizes = [self.0.spec.rows, self.0.spec.n, self.0.spec.w_a + self.0.spec.w_b],
+    work = self.0.spec.rows * self.0.spec.n * (self.0.spec.w_a + self.0.spec.w_b),
     guess = GUESS * 0.25,
     accepts = gate_down_accepts,
     emits = f32_only,
-    needs = self.port.module.needs(self.spec.smem(), threads(self.tune)),
+    needs = self.0.port.module.needs(self.0.spec.smem(), threads(self.0.tune)),
     order = Order::PerConfig,
-    source = self.port.source(self.tune, self.entry()),
+    source = self.0.port.source(self.0.tune, self.entry()),
     launches = gate_down_launches,
     load = gate_down_load,
-    load_key = self.spec.key(self.port.name, self.tune),
+    load_key = self.0.spec.key(self.0.port.name, self.0.tune),
 )]
-struct GateDown {
-    spec: GateDownSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct GateDown(Ported<GateDownSpec, Port, Tune>);
 
 impl GateDown {
     fn entry(&self) -> &'static str {
-        match (self.spec.bm, self.spec.bn) {
-            (4, 16) => self.port.entries[0],
-            (8, 16) => self.port.entries[1],
-            _ => self.port.entries[2],
+        match (self.0.spec.bm, self.0.spec.bn) {
+            (4, 16) => self.0.port.entries[0],
+            (8, 16) => self.0.port.entries[1],
+            _ => self.0.port.entries[2],
         }
     }
 }
@@ -123,8 +119,8 @@ fn gate_down_accepts(_: &GateDown, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn gate_down_load(k: &GateDown, _: usize) -> Option<Load> {
-    let s = &k.spec;
-    let th = threads(k.tune);
+    let s = &k.0.spec;
+    let th = threads(k.0.tune);
     let (n_tiles, m_tiles, total_z) = (s.n / s.bn, s.rows.div_ceil(s.bm), 2 * s.sk_h);
     let groups = n_tiles * total_z * m_tiles;
     let st_max = (s.w_a / 128).max(s.w_b / 128);
@@ -165,7 +161,7 @@ fn gate_down_load(k: &GateDown, _: usize) -> Option<Load> {
 }
 
 fn gate_down_launches(k: &GateDown, step: &Step) -> Vec<Launch> {
-    let s = &k.spec;
+    let s = &k.0.spec;
     let (n_tiles, m_tiles, total_z) = (s.n / s.bn, s.rows.div_ceil(s.bm), 2 * s.sk_h);
     let args = vec![
         step.read(0),
@@ -186,7 +182,7 @@ fn gate_down_launches(k: &GateDown, step: &Step) -> Vec<Launch> {
         Arg::count(s.off_b),
         Arg::count(s.sk_h),
     ];
-    let shape = Shape::grid((n_tiles * total_z, m_tiles), threads(k.tune));
+    let shape = Shape::grid((n_tiles * total_z, m_tiles), threads(k.0.tune));
     vec![Launch { args, shape }]
 }
 
@@ -336,7 +332,7 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         bn,
         sk_h,
     };
-    let draft = Draft::new(GateDown { spec, port, tune }, [a, b, w], rows * n)
+    let draft = Draft::new(GateDown(Ported::new(spec, port, tune)), [a, b, w], rows * n)
         .scratch(total_z * rows * (n + n_tiles))
         .counters(n_tiles * m_tiles);
     Some(Ok(vec![draft]))

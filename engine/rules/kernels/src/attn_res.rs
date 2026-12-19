@@ -3,7 +3,7 @@
 use crate::mean::{peel_mix_concat, strip_reshapes};
 use tessera_graph::{Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
-use tessera_lower::module::{LANES, Target};
+use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Kernel, Knobs, Launch, Load, Shape, Step, T, Term, Tree, load_key,
 };
@@ -76,45 +76,42 @@ fn pick_tune(port: &'static Port, knobs: &Knobs, target: &Target, width: usize) 
 /// Fused depth attention residual in one backend's file.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = self.port.names[self.pick()],
-    sizes = [self.spec.outer.most(), self.spec.queries, self.spec.prev, self.spec.width],
-    work = self.spec.work(),
+    name = self.0.port.names[self.pick()],
+    sizes = [self.0.spec.outer.most(), self.0.spec.queries, self.0.spec.prev, self.0.spec.width],
+    work = self.0.spec.work(),
     guess = GUESS * 0.5,
     order = Order::PerConfig,
-    accepts = self.spec.accepts(input, form),
+    accepts = self.0.spec.accepts(input, form),
     emits = form.name() == F32_FORM.name(),
-    needs = self.port.module.needs(self.group_bytes(), self.tune.warps() * LANES),
-    source = self.port.source(self.tune, self.port.entries[self.pick()]),
+    needs = self.0.port.module.needs(self.group_bytes(), self.0.tune.warps() * LANES),
+    source = self.0.port.source(self.0.tune, self.0.port.entries[self.pick()]),
     launches = attn_res_launches,
     load = attn_res_load,
-    load_key = load_key((self.spec.load_key(), self.port.names, self.tune)),
+    load_key = load_key((self.0.spec.load_key(), self.0.port.names, self.0.tune)),
     pdl,
 )]
-struct AttnRes {
-    spec: AttnResSpec,
-    port: &'static Port,
-    tune: Tune,
-}
+struct AttnRes(Ported<AttnResSpec, Port, Tune>);
 
 impl AttnRes {
     fn pick(&self) -> usize {
-        usize::from(self.spec.queries == 3)
+        usize::from(self.0.spec.queries == 3)
     }
 
     /// Aligned `red`, `rms_red`, and port query bytes.
     fn group_bytes(&self) -> usize {
-        let (queries, warps) = (self.spec.queries, self.tune.warps());
-        let raw = 4 * (warps * LANES * queries + warps) + self.port.query_bytes * queries;
+        let (queries, warps) = (self.0.spec.queries, self.0.tune.warps());
+        let raw = 4 * (warps * LANES * queries + warps) + self.0.port.query_bytes * queries;
         raw.next_multiple_of(16)
     }
 }
 
 fn attn_res_launches(k: &AttnRes, step: &Step) -> Vec<Launch> {
-    k.spec.launches(step, k.tune.warps() * LANES)
+    k.0.spec.launches(step, k.0.tune.warps() * LANES)
 }
 
 fn attn_res_load(k: &AttnRes, _: usize) -> Option<Load> {
-    k.spec.load(k.tune.warps() * LANES, k.group_bytes() as f64)
+    k.0.spec
+        .load(k.0.tune.warps() * LANES, k.group_bytes() as f64)
 }
 
 /// Drafts the fused kernel with `port`'s file.
@@ -122,7 +119,9 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let site = match_attn_res(tree, at, MAX_PREV, WIDE)?;
     let target = crate::plan_target(tree, site.outer.most());
     let tune = pick_tune(port, &tree.knobs, &target, site.width);
-    Some(Ok(site.drafts(|spec| AttnRes { spec, port, tune })))
+    Some(Ok(
+        site.drafts(|spec| AttnRes(Ported::new(spec, port, tune)))
+    ))
 }
 
 /// Backend-agnostic parameters for a fused depth-attention residual kernel.

@@ -83,6 +83,32 @@ pub const fn need<const N: usize>(mut defines: [Define; N], names: &[&str]) -> [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tune<const N: usize>(pub [Option<usize>; N]);
 
+/// A kernel spec with its port and tune.
+#[derive(Debug)]
+pub struct Ported<S, P: 'static, T> {
+    pub spec: S,
+    pub port: &'static P,
+    pub tune: T,
+}
+
+impl<S: Clone, P: 'static, T: Clone> Clone for Ported<S, P, T> {
+    fn clone(&self) -> Self {
+        Self {
+            spec: self.spec.clone(),
+            port: self.port,
+            tune: self.tune.clone(),
+        }
+    }
+}
+
+impl<S: Copy, P: 'static, T: Copy> Copy for Ported<S, P, T> {}
+
+impl<S, P: 'static, T> Ported<S, P, T> {
+    pub fn new(spec: S, port: &'static P, tune: T) -> Self {
+        Self { spec, port, tune }
+    }
+}
+
 /// The backend-neutral definition of one kernel module.
 #[derive(Clone, Copy, Debug)]
 pub struct Base {
