@@ -35,7 +35,16 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
     let form = named(name).unwrap();
     let wv: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.05).collect();
     let w = Tensor::f32(vec![n, k], form.roundtrip(&wv));
-    for (r, bf16) in [(1, false), (3, true), (8, false), (70, false), (130, true)] {
+    for (r, bf16) in [
+        (1, false),
+        (3, true),
+        (8, false),
+        (12, true),
+        (24, false),
+        (48, true),
+        (70, false),
+        (130, true),
+    ] {
         let xr: Vec<f32> = (0..r * k).map(|_| rng.draw()).collect();
         let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
         let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
