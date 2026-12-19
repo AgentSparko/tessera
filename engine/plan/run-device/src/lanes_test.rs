@@ -1,10 +1,11 @@
 use crate::lanes::LaneSync;
+use crate::tiny_test::kept_info;
 use tessera_graph::DType;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::kernels::{AllReduce, Map, Stage};
 use tessera_lower::{
-    ByBackend, Home, Keeping, KeptInfo, Kernel, KernelRef, Launch, Op, Selected, Slot, Source,
-    Step, Val, Value, assign,
+    ByBackend, Home, Keeping, Kernel, KernelRef, Launch, Op, Selected, Slot, Source, Step, Val,
+    Value, assign,
 };
 
 fn dummy(lane: u8, reads: Vec<Slot>, write: Slot) -> Step {
@@ -130,15 +131,7 @@ fn kept(index: u32, len: usize) -> Value {
         Home::Kept {
             index,
             room: len,
-            info: KeptInfo {
-                slots: 1,
-                context: 1,
-                width: len as u32,
-                page_rows: 0,
-                sparse: false,
-                interleaved: false,
-                replicated: false,
-            },
+            info: kept_info(1, 1, len as u32, 0),
         },
     )
 }

@@ -2,33 +2,12 @@ use super::fuse_ar::{
     bind_args, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
     check_narrow_step, direct_slot, slot_dead_after,
 };
+use super::replay_test::OneLaunch;
 use tessera_gpukit::launch::Bound;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::{AllReduce, Map, MapStage, ReduceScatter};
-use tessera_lower::{
-    Arg, ByBackend, Extent, Kernel, KernelRef, Launch, Needs, Output, Plan, Slot, Source, Step,
-};
+use tessera_lower::{Arg, Extent, KernelRef, Output, Plan, Slot, Step};
 use tessera_mem::DType;
-
-#[derive(Clone, Debug)]
-struct K(&'static str);
-
-impl Kernel for K {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-    fn source(&self) -> Source {
-        let text = ByBackend::from_fn(|_| "");
-        let entry = self.0;
-        Source::Fixed { text, entry }
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        vec![]
-    }
-    fn needs(&self) -> Needs {
-        Needs::text()
-    }
-}
 
 fn kr(k: &'static str, w: Slot) -> KernelRef {
     let len = w.len;
@@ -38,7 +17,7 @@ fn kr(k: &'static str, w: Slot) -> KernelRef {
     if k.is_empty() {
         KernelRef::new(ar)
     } else {
-        KernelRef::new(K(k))
+        KernelRef::new(OneLaunch(k))
     }
 }
 

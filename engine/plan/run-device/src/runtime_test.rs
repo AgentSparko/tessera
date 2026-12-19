@@ -1,8 +1,10 @@
 //! Occupancy attrs, scoped GraphKeys, targeted invalidation, overrides, caching and marks.
 
-mod common;
-
-use common::{CountTransport, TinyDevice, graphed, lock_ctx, settings, step_of};
+use crate::testing::{device, host};
+use crate::tiny_test::{
+    CountTransport, MockSum, SumLog, TinyDevice, kept_info, lock_ctx, make_plan, open_runner,
+    open_runner_with, rank_on, settings, step_of,
+};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::path::PathBuf;
@@ -10,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use tessera_codegen::ir::Body;
 use tessera_engine_comm::{Backed, HostPool};
 use tessera_engine_settings::ByBackend;
-use tessera_gpukit::device::{Device, KernelAttrs};
+use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
 use tessera_kv::Move;
 use tessera_lower::kernels::AllReduce;
@@ -20,9 +22,8 @@ use tessera_lower::{
 };
 use tessera_mem::DType;
 use tessera_run::{
-    Error as RunError, Grid, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run, Sum, sizer,
+    Error as RunError, Grid, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run, sizer,
 };
-use tessera_run_device::testing::{device, host};
 
 #[derive(Debug)]
 struct FixedKernel {
@@ -121,92 +122,13 @@ impl Grid for NoopGrid {
     }
 }
 
-type PauseLog = Arc<Mutex<(usize, usize)>>;
-type PauseFaults = Arc<Mutex<VecDeque<bool>>>;
-
-struct TinySum {
-    ctx: &'static TinyDevice,
-    running: bool,
-    log: PauseLog,
-    fail_pause: PauseFaults,
-}
-
-impl TinySum {
-    fn with_faults(ctx: &'static TinyDevice) -> (Self, PauseLog, PauseFaults) {
-        let (log, fail_pause) = (
-            Arc::new(Mutex::new((0, 0))),
-            Arc::new(Mutex::new(VecDeque::new())),
-        );
-        let sum = Self {
-            ctx,
-            running: false,
-            log: log.clone(),
-            fail_pause: fail_pause.clone(),
-        };
-        (sum, log, fail_pause)
-    }
-
-    fn set_running(&mut self, on: bool) {
-        if self.running != on {
-            self.running = on;
-            self.ctx.state().grid_running = on;
-            let mut log = self.log.lock().unwrap();
-            if on {
-                log.0 += 1;
-            } else {
-                log.1 += 1;
-            }
-        }
-    }
-}
-
-impl Drop for TinySum {
-    fn drop(&mut self) {
-        self.set_running(false);
-    }
-}
-
-impl Sum for TinySum {
-    fn sum(&mut self, _: u64, _: u64, len: usize, _: DType) -> Result<(), RunError> {
-        if len == 0 || !self.ctx.capturing() {
-            self.set_running(true);
-        }
-        Ok(())
-    }
-
-    fn capturable(&self) -> bool {
-        true
-    }
-
-    fn pause(&mut self) -> Result<(), RunError> {
-        if self.fail_pause.lock().unwrap().pop_front() == Some(true) {
-            self.ctx.state().events.push("pause_err".into());
-            return Err(RunError::Grid("pause failed".into()));
-        }
-        self.set_running(false);
-        self.ctx.state().events.push("pause_ok".into());
-        Ok(())
-    }
-}
-
 fn take_events(ctx: &TinyDevice) -> Vec<String> {
     std::mem::take(&mut ctx.state().events)
 }
 
 fn make_step(kernel: FixedKernel, buf: u32, len: usize) -> Step {
     let slot = Slot::floats(buf, len);
-    step_of(KernelRef::new(kernel), "test", slot, slot, 0)
-}
-
-fn make_plan(buffers: Vec<usize>, steps: Vec<Step>) -> Plan {
-    let zones = vec![0; buffers.len()];
-    Plan {
-        id: Plan::fresh(),
-        buffers,
-        zones,
-        steps,
-        ..Plan::default()
-    }
+    step_of(0, KernelRef::new(kernel), vec![slot], slot)
 }
 
 fn plain_kernel(name: &'static str, entry: &'static str, dim: Option<DimName>) -> FixedKernel {
@@ -240,35 +162,22 @@ fn one_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
     make_plan(vec![bytes], vec![step])
 }
 
-fn open_runner_with(plan: Plan, graphs: bool, kernels: Option<PathBuf>) -> Box<dyn Run> {
-    let mut runner = device::<TinyDevice>(plan, &settings(kernels)).unwrap();
-    runner.launching(graphed(graphs));
-    runner
-}
-
-fn open_runner(plan: Plan, graphs: bool) -> Box<dyn Run> {
-    open_runner_with(plan, graphs, None)
-}
-
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
+type PauseFaults = Arc<Mutex<VecDeque<bool>>>;
+
 fn open_rank(
     ctx: &'static TinyDevice,
     plan: Plan,
     kernels: Option<PathBuf>,
-) -> (Rank<CountTransport>, PauseLog, PauseFaults) {
-    let (sum, log, fails) = TinySum::with_faults(ctx);
-    let transport = CountTransport(Arc::new(Mutex::new(0)));
-    let mut rank =
-        tessera_run_device::testing::rank::<TinyDevice, _>(plan, &settings(kernels), transport)
-            .unwrap()
-            .with_grid(Some(Box::new(sum)))
-            .unwrap();
-    rank.launching(graphed(true));
+) -> (Rank<CountTransport>, Arc<Mutex<SumLog>>, PauseFaults) {
+    let (sum, log, _) = MockSum::new(ctx, true, true);
+    let fails = sum.fail_pause.clone();
+    let (rank, _) = rank_on(plan, kernels, Some(Box::new(sum)));
     (rank, log, fails)
 }
 
@@ -277,7 +186,7 @@ fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
     let (len, wire, bf16) = (16, DType::F32, false);
     let ar = KernelRef::new(AllReduce { len, wire, bf16 });
     let (read, write) = (Slot::floats(0, 16), Slot::floats(1, 16));
-    let s1 = step_of(ar, "all_reduce", read, write, 1);
+    let s1 = step_of(1, ar, vec![read], write);
     let mut plan = make_plan(buffers, vec![s0, s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan
@@ -466,6 +375,10 @@ fn override_pause_retry() {
         let s = ctx.counts();
         (s.2, s.3)
     };
+    let runs = || {
+        let l = log.lock().unwrap();
+        (l.starts, l.stops)
+    };
     // Edit file, fail pause once, retry without touching disk.
     let file = dir.join("pr_k.cu");
     std::fs::write(&file, "__global__ void pr_k() { /* edit */ }").unwrap();
@@ -473,14 +386,14 @@ fn override_pause_retry() {
     assert!(rank.submit(0..2).is_err());
     assert_eq!(cc(), (c0, cap0));
     rank.submit(0..2).unwrap();
-    assert_eq!((cc(), *log.lock().unwrap()), ((c0 + 1, cap0 + 1), (2, 1)));
+    assert_eq!((cc(), runs()), ((c0 + 1, cap0 + 1), (2, 1)));
     // Remove file, fail pause once, retry without touching disk.
     std::fs::remove_file(&file).unwrap();
     fails.lock().unwrap().push_back(true);
     assert!(rank.submit(0..2).is_err());
     assert_eq!(cc().1, cap0 + 1);
     rank.submit(0..2).unwrap();
-    assert_eq!((cc().1, *log.lock().unwrap()), (cap0 + 2, (3, 2)));
+    assert_eq!((cc().1, runs()), (cap0 + 2, (3, 2)));
     drop(rank);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -690,13 +603,9 @@ fn kv_slots() -> [Slot; 2] {
 /// A runner keeping K and V with `(sparse, replicated)` flags.
 fn kv_runner(flags: [(bool, bool); 2]) -> Box<dyn Run> {
     let info = |(sparse, replicated)| KeptInfo {
-        slots: 1,
-        context: 32,
-        width: 4,
-        page_rows: 16,
-        interleaved: false,
         sparse,
         replicated,
+        ..kept_info(1, 32, 4, 16)
     };
     let mut plan = make_plan(vec![512, 512], Vec::new());
     let [k, v] = kv_slots();
@@ -850,21 +759,16 @@ fn mapped_kept_evicts() {
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_kept_shrink() {
+    use tessera_gpukit::device::Device;
     use tessera_gpukit::metal::Context;
 
     const BIG: usize = 32 << 20;
     const SMALL: usize = 4 << 10;
     let src = "kernel void noop(device float* a [[buffer(0)]], device float* b [[buffer(1)]]) {}";
     let kernel = || FixedKernel {
-        name: "noop",
-        entry: "noop",
         source: src,
-        across: 1,
         threads: 1,
-        dyn_shared: 0,
-        resident: None,
-        dim: None,
-        made: false,
+        ..plain_kernel("noop", "noop", None)
     };
     let plan_of = |id: u64, kept_bytes: usize| {
         let mut plan = make_plan(vec![kept_bytes, 64], vec![make_step(kernel(), 0, 16)]);

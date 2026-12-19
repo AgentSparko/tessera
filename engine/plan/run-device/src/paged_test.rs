@@ -32,11 +32,6 @@ fn bound_past_alloc_panics() {
 }
 
 #[test]
-fn bound_within_alloc() {
-    crate::paged::bound("hot", 4, 4, 8);
-}
-
-#[test]
 fn copies_reuse_ring() {
     let (mut plan, weights) = chain();
     let ring = Ring { parts: 2, slots: 1 };

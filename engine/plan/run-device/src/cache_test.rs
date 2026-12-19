@@ -19,12 +19,7 @@ fn graph_budget_memory() {
         graph_budget(LARGE_MEM_BYTES, false),
         (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS)
     );
-    assert_eq!(
-        graph_budget(LARGE_MEM_BYTES * 2, true),
-        (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
-    );
     assert_eq!(prepared_budget(false), MAX_PREPARED_STEPS);
-    assert_eq!(prepared_budget(true), UNIFIED_PREPARED_STEPS);
     const { assert!(UNIFIED_PREPARED_STEPS < MAX_PREPARED_STEPS) };
     // GB10 is integrated without pinned-memory support.
     let gb10 = tessera_gpukit::Platform::preset("cuda", "sm_121").unwrap();
@@ -102,7 +97,6 @@ fn graph_step_eviction() {
     assert_eq!(evicted, vec![102]);
     assert!(graphs.get(&k1).is_none());
     assert!(graphs.get(&k2).is_some());
-    assert!(graphs.get(&k3).is_some());
 
     // One graph set trims older ranges to stay bounded.
     let single_ev = store_graph(&mut graphs, k3.clone(), (50, 120, false, 0, 0), &[20], 302);

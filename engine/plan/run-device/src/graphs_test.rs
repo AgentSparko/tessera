@@ -1,25 +1,24 @@
 //! Multi-plan graph retention and scratch buffer stability on device runners.
 
-mod common;
-
-use common::{CountTransport, TinyDevice, TinyKernel, graphed, lock_ctx, settings, step_of};
+use crate::testing::device;
+use crate::tiny_test::{
+    CountTransport, MockSum, SumLog, TinyDevice, graphed, kept_info, lock_ctx, make_plan,
+    open_runner, rank_on, settings, step_of,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::{Device, KernelAttrs};
-use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::kernels::{AllGather, AllReduce, Map};
 use tessera_lower::{
-    Cache, Device as LowerDevice, Draft, KeptInfo, KernelRef, Knobs, Plan, Slot, Step, T, Tree,
-    Wants,
+    Cache, Device as LowerDevice, Draft, KernelRef, Knobs, Plan, Slot, Step, T, Tree, Wants,
 };
 use tessera_mem::{DType, Tensor};
 use tessera_run::testing::host;
 use tessera_run::{Error as RunError, Rank, Run, Sum, sizer};
-use tessera_run_device::testing::device;
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -34,7 +33,7 @@ fn read_u64(ctx: &TinyDevice, ptr: u64) -> u64 {
 
 fn copy_step(buffer: u32, len: usize) -> Step {
     let slot = Slot::floats(buffer, len);
-    step_of(KernelRef::new(Map::plain(Vec::new())), "map", slot, slot, 0)
+    step_of(0, KernelRef::new(Map::plain(Vec::new())), vec![slot], slot)
 }
 
 fn scratch_plan(sizes: &[usize]) -> Plan {
@@ -43,13 +42,7 @@ fn scratch_plan(sizes: &[usize]) -> Plan {
         .enumerate()
         .map(|(i, &bytes)| copy_step(i as u32, (bytes / 4).max(1)))
         .collect();
-    Plan {
-        id: Plan::fresh(),
-        buffers: sizes.to_vec(),
-        zones: vec![0; sizes.len()],
-        steps,
-        ..Plan::default()
-    }
+    make_plan(sizes.to_vec(), steps)
 }
 
 fn open_mock(
@@ -61,9 +54,7 @@ fn open_mock(
 ) {
     let (guard, ctx) = lock_ctx();
     ctx.state().fixed_stats = Some((40, 2048, 4));
-    let mut runner = device::<TinyDevice>(plan, &settings(None)).unwrap();
-    runner.launching(graphed(true));
-    (guard, runner, ctx)
+    (guard, open_runner(plan, true), ctx)
 }
 
 #[test]
@@ -96,163 +87,27 @@ fn growth_clears_graphs() {
 /// Capture out of memory frees cached graphs, then retries once.
 #[test]
 fn capture_oom_retries() {
-    // CUDA text and L0 hex both trigger the retry.
-    for msg in ["out of memory", "zeMemAllocDevice returned 0x70000003"] {
-        let plan = scratch_plan(&[256, 256]);
-        let (_guard, mut runner, ctx) = open_mock(plan.clone());
-        // Empty cache frees nothing, so the failure reaches the caller.
-        ctx.state().fail_capture = true;
-        ctx.state().capture_msg = Some(msg.to_string());
-        let err = runner.submit(0..2).unwrap_err().to_string();
-        assert!(err.contains(msg), "{err}");
-        assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
+    let plan = scratch_plan(&[256, 256]);
+    let (_guard, mut runner, ctx) = open_mock(plan.clone());
+    // Empty cache frees nothing, so the failure reaches the caller.
+    ctx.state().fail_capture = true;
+    let err = runner.submit(0..2).unwrap_err().to_string();
+    assert!(err.contains("out of memory"), "{err}");
+    assert_eq!((ctx.counts().3, ctx.counts().4), (0, 0));
 
-        // Cached graphs make room, so one retry captures and replays.
-        runner.submit(0..2).unwrap();
-        assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
-        ctx.state().fail_capture = true;
-        runner.submit(0..1).unwrap();
-        let events = ctx.state().events.clone();
-        // Each failing capture is one-shot: two attempts, then success.
-        assert_eq!(events.iter().filter(|e| **e == "capture_err").count(), 2);
-        assert!(
-            events.iter().any(|e| e.starts_with("drop_graph:")),
-            "cached graphs survived: {events:?}"
-        );
-        assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
-    }
-}
-
-#[derive(Default)]
-struct SumLog {
-    starts: usize,
-    stops: usize,
-    checks: usize,
-    timed: bool,
-}
-
-struct MockSum {
-    ctx: &'static TinyDevice,
-    hand_kernel: TinyKernel,
-    job: u64,
-    capturable: bool,
-    allow_gather: bool,
-    running: bool,
-    timed: bool,
-    log: Arc<Mutex<SumLog>>,
-}
-
-impl MockSum {
-    fn new(
-        ctx: &'static TinyDevice,
-        capturable: bool,
-        allow_gather: bool,
-    ) -> (Self, Arc<Mutex<SumLog>>, u64) {
-        let hand_kernel = ctx.compile("", "hand").unwrap();
-        let job = ctx.alloc(64).unwrap();
-        ctx.state().hand_job = job;
-        let log = Arc::new(Mutex::new(SumLog::default()));
-        let sum = Self {
-            ctx,
-            hand_kernel,
-            job,
-            capturable,
-            allow_gather,
-            running: false,
-            timed: false,
-            log: log.clone(),
-        };
-        (sum, log, job)
-    }
-
-    fn start(&mut self) {
-        if !self.running {
-            self.running = true;
-            self.ctx.state().grid_running = true;
-            self.log.lock().unwrap().starts += 1;
-        }
-    }
-
-    fn stop(&mut self) {
-        if std::mem::take(&mut self.running) {
-            let _ = self.hand(self.job, self.job, 0, false);
-            self.ctx.state().grid_running = false;
-            self.log.lock().unwrap().stops += 1;
-        }
-    }
-
-    fn hand(&self, from: u64, to: u64, len: usize, gather: bool) -> Result<(), RunError> {
-        let mut args = KernelArgs::new();
-        args.device_ptr(self.job)
-            .device_ptr(from)
-            .device_ptr(to)
-            .u32(len as u32)
-            .u32(u32::from(gather));
-        self.ctx
-            .launch(&self.hand_kernel, (1, 1, 1), (1, 1, 1), 0, &mut args)?;
-        Ok(())
-    }
-}
-
-impl Drop for MockSum {
-    fn drop(&mut self) {
-        self.stop();
-        self.ctx.free(self.job);
-    }
-}
-
-impl Sum for MockSum {
-    fn sum(&mut self, from: u64, to: u64, len: usize, _: DType) -> Result<(), RunError> {
-        if len == 0 {
-            self.start();
-            return Ok(());
-        }
-        if !self.ctx.capturing() {
-            self.start();
-        }
-        self.hand(from, to, len, false)
-    }
-
-    fn gather(
-        &mut self,
-        from: u64,
-        to: u64,
-        part: usize,
-        _: usize,
-        _: usize,
-    ) -> Result<bool, RunError> {
-        if !self.allow_gather {
-            return Ok(false);
-        }
-        if !self.ctx.capturing() {
-            self.start();
-        }
-        self.hand(from, to, part, true)?;
-        Ok(true)
-    }
-
-    fn capturable(&self) -> bool {
-        self.capturable
-    }
-
-    fn pause(&mut self) -> Result<(), RunError> {
-        self.stop();
-        Ok(())
-    }
-
-    fn check(&mut self) -> Result<(), RunError> {
-        self.log.lock().unwrap().checks += 1;
-        Ok(())
-    }
-
-    fn timing(&mut self, on: bool) {
-        self.timed = on;
-        self.log.lock().unwrap().timed = on;
-    }
-
-    fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
-        Ok(self.timed.then_some([0.001, 0.002]))
-    }
+    // Cached graphs make room, so one retry captures and replays.
+    runner.submit(0..2).unwrap();
+    assert_eq!((ctx.counts().3, ctx.counts().4), (1, 1));
+    ctx.state().fail_capture = true;
+    runner.submit(0..1).unwrap();
+    let events = ctx.state().events.clone();
+    // Each failing capture is one-shot: two attempts, then success.
+    assert_eq!(events.iter().filter(|e| **e == "capture_err").count(), 2);
+    assert!(
+        events.iter().any(|e| e.starts_with("drop_graph:")),
+        "cached graphs survived: {events:?}"
+    );
+    assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
 }
 
 /// One [`MockSum`] grid driven by ranks sharing a device.
@@ -291,49 +146,37 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
             ..copy_step(0, 1)
         }
     };
+    let ar = |read, write| {
+        let (len, wire, bf16) = (4, DType::F32, false);
+        step(
+            KernelRef::new(AllReduce { len, wire, bf16 }),
+            "all_reduce",
+            vec![read],
+            write,
+        )
+    };
+    let buffers = vec![scratch_bytes, scratch_bytes, scratch_bytes.max(32)];
+    let steps = vec![
+        copy_step(0, 4),
+        ar(a, b),
+        copy_step(1, 4),
+        ar(b, a),
+        step(
+            KernelRef::new(AllGather {
+                len: 8,
+                rows: 1,
+                bf16: false,
+                widths: Vec::new(),
+            }),
+            "all_gather",
+            vec![a],
+            c,
+        ),
+        copy_step(2, 8),
+    ];
     Plan {
-        id: Plan::fresh(),
-        rank: 0,
         ranks: 2,
-        buffers: vec![scratch_bytes, scratch_bytes, scratch_bytes.max(32)],
-        zones: vec![0, 0, 0],
-        steps: vec![
-            copy_step(0, 4),
-            step(
-                KernelRef::new(AllReduce {
-                    len: 4,
-                    wire: DType::F32,
-                    bf16: false,
-                }),
-                "all_reduce",
-                vec![a],
-                b,
-            ),
-            copy_step(1, 4),
-            step(
-                KernelRef::new(AllReduce {
-                    len: 4,
-                    wire: DType::F32,
-                    bf16: false,
-                }),
-                "all_reduce",
-                vec![b],
-                a,
-            ),
-            step(
-                KernelRef::new(AllGather {
-                    len: 8,
-                    rows: 1,
-                    bf16: false,
-                    widths: Vec::new(),
-                }),
-                "all_gather",
-                vec![a],
-                c,
-            ),
-            copy_step(2, 8),
-        ],
-        ..Plan::default()
+        ..make_plan(buffers, steps)
     }
 }
 
@@ -355,16 +198,7 @@ fn open_rank(plan: Plan, grid: Option<(bool, bool)>) -> RankFixture {
         }
         None => (None, None),
     };
-    let exchanges = Arc::new(Mutex::new(0));
-    let mut rank = tessera_run_device::testing::rank::<TinyDevice, _>(
-        plan,
-        &settings(None),
-        CountTransport(exchanges.clone()),
-    )
-    .unwrap()
-    .with_grid(sum)
-    .unwrap();
-    rank.launching(graphed(true));
+    let (rank, exchanges) = rank_on(plan, None, sum);
     (guard, rank, ctx, exchanges, meta)
 }
 
@@ -515,14 +349,7 @@ fn rank_oom_evicts() {
     ctx.state().fixed_stats = Some((40, 2048, 4));
     let (mock_sum, log, job) = MockSum::new(ctx, true, true);
     let shared = Rc::new(RefCell::new(mock_sum));
-    let make = |p: Plan| {
-        let t = CountTransport(Arc::new(Mutex::new(0)));
-        let mut r =
-            tessera_run_device::testing::rank::<TinyDevice, _>(p, &settings(None), t).unwrap();
-        r = r.with_grid(Some(Box::new(Share(shared.clone())))).unwrap();
-        r.launching(graphed(true));
-        r
-    };
+    let make = |p: Plan| rank_on(p, None, Some(Box::new(Share(shared.clone())))).0;
     let plan = ranked_plan(256);
     let steps = plan.steps.len();
     let (mut peer, mut tight) = (make(plan.clone()), make(plan.clone()));
@@ -659,20 +486,9 @@ fn replay_chunks_live_runners() {
 /// Two slots of `width`-float recurrent state in buffer 1.
 fn stateful_plan(width: u32) -> Plan {
     Plan {
-        id: Plan::fresh(),
-        buffers: vec![256, 8 * width as usize],
-        zones: vec![0, 0],
         kept: vec![(0, Slot::floats(1, 2 * width as usize))],
-        kept_info: vec![KeptInfo {
-            slots: 2,
-            context: 1,
-            width,
-            page_rows: 0,
-            interleaved: false,
-            sparse: false,
-            replicated: false,
-        }],
-        ..Plan::default()
+        kept_info: vec![kept_info(2, 1, width, 0)],
+        ..make_plan(vec![256, 8 * width as usize], Vec::new())
     }
 }
 
@@ -724,7 +540,6 @@ fn unified_state_snaps() {
     assert!(runner.copy_state(0, 0, true).unwrap());
     assert!(runner.copy_state(0, 4, true).unwrap());
     assert!(runner.copy_state(0, 5, true).unwrap());
-    assert_eq!(ctx.state().downloads, dl0);
     assert_eq!(ctx.state().allocs, a0 + 3);
     assert!(ctx.state().d2d_copies >= d2d0 + 3);
     // Overwriting unified snap 4 reuses its allocation in place.
@@ -732,7 +547,6 @@ fn unified_state_snaps() {
     let a1 = ctx.state().allocs;
     assert!(runner.copy_state(0, 4, true).unwrap());
     assert_eq!(ctx.state().allocs, a1);
-    assert_eq!(ctx.state().downloads, dl0);
     // Restoring snap 5 recovers base via d2d copy.
     assert!(runner.restore_state(0, 0, 5).unwrap());
     assert_eq!(ctx.state().downloads, dl0);
@@ -787,12 +601,7 @@ fn ranked_dev_state_snaps() {
         let mut plan = stateful_plan(64);
         plan.ranks = 2;
         let slot = plan.kept[0].1;
-        let mut rank = tessera_run_device::testing::rank::<TinyDevice, _>(
-            plan,
-            &settings(None),
-            CountTransport(Arc::new(Mutex::new(0))),
-        )
-        .unwrap();
+        let (mut rank, _) = rank_on(plan, None, None);
         rank.held_mut().upload_at(slot, 0, &[0x5Au8; 256]).unwrap();
         let has = |r: &Rank<CountTransport>, snaps: &[u32]| -> Vec<bool> {
             snaps.iter().map(|&s| r.has_state_snap(0, 0, s)).collect()

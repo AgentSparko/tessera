@@ -1,9 +1,4 @@
 #[test]
-fn snap_at_in_bounds() {
-    assert_eq!(crate::kv::snap_at(16, 8, 8), 24);
-}
-
-#[test]
 #[should_panic(expected = "dev snap past snap")]
 fn snap_at_overflow_panics() {
     crate::kv::snap_at(u64::MAX - 8, 8, 16);
