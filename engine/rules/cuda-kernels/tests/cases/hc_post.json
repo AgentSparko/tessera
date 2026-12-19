@@ -366,7 +366,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.01},
     "spread": [],
-    "want": {"decline": "cuda_hc_post_norm_inject"}
+    "want": "fails"
   },
   {
     "name": "inject_wide_u32_declines",
@@ -574,7 +574,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 1.0},
     "spread": [],
-    "want": {"decline": "cuda_hc_post_norm"}
+    "want": "fails"
   },
   {
     "name": "rows_grid_declines",

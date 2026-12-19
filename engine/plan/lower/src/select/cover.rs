@@ -7,8 +7,8 @@ use crate::kernels::{AllGather, AllReduce, GatherRows, Narrow, ReduceScatter, Sc
 use crate::rule::{Draft, Read, Rule, ways};
 use crate::select::Home;
 use crate::tree::{T, Term, Tree};
+use crate::{Arg, Slot, Step};
 use crate::{Shape, Source};
-use crate::{Slot, Step};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::{Op, PathSeg, Stage};
@@ -895,6 +895,9 @@ pub(crate) fn grid_mismatch(d: &Draft, kind: ZoneKind) -> Option<String> {
     for launch in stand_in(d).launches() {
         if let Some(reason) = shape_mismatch(launch.shape) {
             return Some(reason);
+        }
+        if let Some(n) = launch.args.iter().find_map(Arg::too_wide) {
+            return Some(format!("count {n} does not fit the u32 argument"));
         }
     }
     None
