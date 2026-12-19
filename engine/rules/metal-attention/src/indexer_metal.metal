@@ -68,7 +68,36 @@ static inline IdxWindow idx_row_window(uint row, thread const IdxParams &p) {
     return w;
 }
 
-template <uint K_FMT, uint BK, uint STRIDE, typename T, typename T4>
+static inline void idx_tree_meta(
+    device const uint *meta,
+    uint row,
+    uint live_keys,
+    thread uint &base,
+    thread ulong &mask,
+    thread uint &to) {
+    ulong off = ulong(row) * 3ull;
+    base = meta[off];
+    ulong lo = ulong(meta[off + 1ull]);
+    ulong hi = ulong(meta[off + 2ull]);
+    mask = lo | (hi << 32u);
+    if (mask == 0ull) {
+        to = min(base, live_keys);
+    } else {
+        uint hi_bit = 64u - uint(clz(mask));
+        to = (base <= 0xFFFFFFFFu - hi_bit && base + hi_bit < live_keys)
+            ? (base + hi_bit)
+            : live_keys;
+    }
+}
+
+static inline bool idx_tree_vis(uint j, uint base, ulong mask, uint to) {
+    if (j >= to) return false;
+    if (j < base) return true;
+    uint off = j - base;
+    return (off < 64u) && (((mask >> off) & 1ull) != 0ull);
+}
+
+template <uint K_FMT, uint BK, uint STRIDE, typename T, typename T4, bool TREE = false>
 static inline void idx_load_k_tile(
     thread const IdxParams &p,
     uint slot,
@@ -78,7 +107,9 @@ static inline void idx_load_k_tile(
     uint j_lim,
     uint start_idx,
     uint step_idx,
-    threadgroup T *dst) {
+    threadgroup T *dst,
+    uint base = 0u,
+    ulong mask = 0ull) {
     uint q4_dim = p.dim >> 2u;
     uint tot_k = BK * q4_dim;
     for (uint idx = start_idx; idx < tot_k; idx += step_idx) {
@@ -86,7 +117,9 @@ static inline void idx_load_k_tile(
         uint q4 = idx - kr * q4_dim;
         uint j = j0 + kr;
         T4 kv = T4(0);
-        if (j >= from && j < to && j < j_lim) {
+        bool vis = TREE ? (j < j_lim && idx_tree_vis(j, base, mask, to))
+                        : (j >= from && j < to && j < j_lim);
+        if (vis) {
             uint krow = (p.ragged == 1u)
                 ? kv_kept_row(slot, j, p.kept_mode, p.kept_param, p.page_shift, p.page_mask, p.page_table)
                 : (slot * p.out_keys + j);
@@ -110,7 +143,7 @@ struct IdxSmem {
 };
 
 // Simdgroup-matrix Lightning Indexer scoring kernel.
-template <uint K_FMT, uint HQ, uint BK, uint STRIDE, typename T, typename T4, typename Mat8>
+template <uint K_FMT, uint HQ, uint BK, uint STRIDE, typename T, typename T4, typename Mat8, bool TREE = false>
 static inline void idx_mma_body(
     thread const IdxParams &p,
     uint3 tg,
@@ -121,10 +154,17 @@ static inline void idx_mma_body(
     uint j_end = min(j_begin + p.tile_keys, p.out_keys);
     if (row >= p.rows || j_begin >= j_end) return;
 
-    IdxWindow win = idx_row_window(row, p);
-    uint slot = win.slot;
-    uint from = win.from;
-    uint to = win.to;
+    uint slot = 0u, from = 0u, to = 0u, base = 0u;
+    ulong mask = 0ull;
+    if constexpr (TREE) {
+        idx_tree_meta(p.positions, row, p.live_keys, base, mask, to);
+        slot = (to > 0u) ? p.slots[row] : 0u;
+    } else {
+        IdxWindow win = idx_row_window(row, p);
+        slot = win.slot;
+        from = win.from;
+        to = win.to;
+    }
 
     ulong out_row = ulong(row) * p.out_keys;
     if (j_begin >= to || j_end <= from) {
@@ -177,7 +217,8 @@ static inline void idx_mma_body(
                 }
                 continue;
             }
-            idx_load_k_tile<K_FMT, BK, STRIDE, T, T4>(p, slot, j0, from, to, j_end, lane, 32u, k_mine);
+            idx_load_k_tile<K_FMT, BK, STRIDE, T, T4, TREE>(
+                p, slot, j0, from, to, j_end, lane, 32u, k_mine, base, mask);
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             float acc0 = 0.0f;
@@ -240,23 +281,23 @@ static inline void idx_mma_body(
                     }
                 } else {
                     if (k0 < j_end) {
-                        float v = (k0 >= from && k0 < to) ? acc0 : -INFINITY;
-                        kv_store1(p.out_buf, out_row + k0, v, p.out_fmt);
+                        bool vis = TREE ? idx_tree_vis(k0, base, mask, to) : (k0 >= from && k0 < to);
+                        kv_store1(p.out_buf, out_row + k0, vis ? acc0 : -INFINITY, p.out_fmt);
                     }
                     if (k1 < j_end) {
-                        float v = (k1 >= from && k1 < to) ? acc1 : -INFINITY;
-                        kv_store1(p.out_buf, out_row + k1, v, p.out_fmt);
+                        bool vis = TREE ? idx_tree_vis(k1, base, mask, to) : (k1 >= from && k1 < to);
+                        kv_store1(p.out_buf, out_row + k1, vis ? acc1 : -INFINITY, p.out_fmt);
                     }
                     if constexpr (BK == 16u) {
                         uint k2 = j0 + 8u + tile_col;
                         uint k3 = k2 + 1u;
                         if (k2 < j_end) {
-                            float v = (k2 >= from && k2 < to) ? acc2 : -INFINITY;
-                            kv_store1(p.out_buf, out_row + k2, v, p.out_fmt);
+                            bool vis = TREE ? idx_tree_vis(k2, base, mask, to) : (k2 >= from && k2 < to);
+                            kv_store1(p.out_buf, out_row + k2, vis ? acc2 : -INFINITY, p.out_fmt);
                         }
                         if (k3 < j_end) {
-                            float v = (k3 >= from && k3 < to) ? acc3 : -INFINITY;
-                            kv_store1(p.out_buf, out_row + k3, v, p.out_fmt);
+                            bool vis = TREE ? idx_tree_vis(k3, base, mask, to) : (k3 >= from && k3 < to);
+                            kv_store1(p.out_buf, out_row + k3, vis ? acc3 : -INFINITY, p.out_fmt);
                         }
                     }
                 }
@@ -271,8 +312,8 @@ static inline void idx_mma_body(
         uint span = j_end - j_begin;
         for (uint idx = tid; idx < span; idx += IDX_THREADS) {
             uint j = j_begin + idx;
-            float v = (j >= from && j < to) ? sm.acc_s[idx] : -INFINITY;
-            kv_store1(p.out_buf, out_row + j, v, p.out_fmt);
+            bool vis = TREE ? idx_tree_vis(j, base, mask, to) : (j >= from && j < to);
+            kv_store1(p.out_buf, out_row + j, vis ? sm.acc_s[idx] : -INFINITY, p.out_fmt);
         }
     }
 }
@@ -302,7 +343,7 @@ static inline void idx_mma_body(
     uint3 tg [[threadgroup_position_in_grid]],                                               \
     uint tid [[thread_index_in_threadgroup]]
 
-#define IDX_ENTRY(NAME, SMEM, BODY, FMT, P0, BK, STRIDE, T, T4, MAT)                         \
+#define IDX_ENTRY(NAME, SMEM, BODY, FMT, P0, BK, STRIDE, T, T4, MAT, TREE)                   \
     kernel void NAME(IDX_ARGS) {                                                             \
         threadgroup SMEM<P0, BK, STRIDE, T> sm;                                              \
         IdxParams p = {                                                                      \
@@ -311,18 +352,27 @@ static inline void idx_mma_body(
             past, back, ahead, flags & 3u, (flags >> 2u) & 1u, (flags >> 3u) & 1u,           \
             (flags >> 4u) & 3u, (flags >> 6u) & 3u, (flags >> 8u) & 3u,                      \
         };                                                                                   \
-        BODY<FMT, P0, BK, STRIDE, T, T4, MAT>(p, tg, tid, sm);                               \
+        BODY<FMT, P0, BK, STRIDE, T, T4, MAT, TREE>(p, tg, tid, sm);                         \
     }
 
-IDX_ENTRY(idx_128_f32, IdxSmem, idx_mma_body, KV_F32, 16u, 8u, 136u, float, float4, simdgroup_float8x8)
-IDX_ENTRY(idx_128_bf16, IdxSmem, idx_mma_body, KV_BF16, 32u, 16u, 136u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_128_f16, IdxSmem, idx_mma_body, KV_F16, 32u, 16u, 136u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_128_fp8, IdxSmem, idx_mma_body, KV_FP8, 32u, 16u, 136u, half, half4, simdgroup_half8x8)
+IDX_ENTRY(idx_128_f32, IdxSmem, idx_mma_body, KV_F32, 16u, 8u, 136u, float, float4, simdgroup_float8x8, false)
+IDX_ENTRY(idx_128_bf16, IdxSmem, idx_mma_body, KV_BF16, 32u, 16u, 136u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_128_f16, IdxSmem, idx_mma_body, KV_F16, 32u, 16u, 136u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_128_fp8, IdxSmem, idx_mma_body, KV_FP8, 32u, 16u, 136u, half, half4, simdgroup_half8x8, false)
 
-IDX_ENTRY(idx_256_f32, IdxSmem, idx_mma_body, KV_F32, 8u, 8u, 264u, float, float4, simdgroup_float8x8)
-IDX_ENTRY(idx_256_bf16, IdxSmem, idx_mma_body, KV_BF16, 16u, 8u, 264u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_256_f16, IdxSmem, idx_mma_body, KV_F16, 16u, 8u, 264u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_256_fp8, IdxSmem, idx_mma_body, KV_FP8, 16u, 8u, 264u, half, half4, simdgroup_half8x8)
+IDX_ENTRY(idx_256_f32, IdxSmem, idx_mma_body, KV_F32, 8u, 8u, 264u, float, float4, simdgroup_float8x8, false)
+IDX_ENTRY(idx_256_bf16, IdxSmem, idx_mma_body, KV_BF16, 16u, 8u, 264u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_256_f16, IdxSmem, idx_mma_body, KV_F16, 16u, 8u, 264u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_256_fp8, IdxSmem, idx_mma_body, KV_FP8, 16u, 8u, 264u, half, half4, simdgroup_half8x8, false)
+
+IDX_ENTRY(tidx_128_f32, IdxSmem, idx_mma_body, KV_F32, 16u, 8u, 136u, float, float4, simdgroup_float8x8, true)
+IDX_ENTRY(tidx_128_bf16, IdxSmem, idx_mma_body, KV_BF16, 32u, 16u, 136u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_128_f16, IdxSmem, idx_mma_body, KV_F16, 32u, 16u, 136u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_128_fp8, IdxSmem, idx_mma_body, KV_FP8, 32u, 16u, 136u, half, half4, simdgroup_half8x8, true)
+
+IDX_ENTRY(tidx_256_bf16, IdxSmem, idx_mma_body, KV_BF16, 16u, 8u, 264u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_256_f16, IdxSmem, idx_mma_body, KV_F16, 16u, 8u, 264u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_256_fp8, IdxSmem, idx_mma_body, KV_FP8, 16u, 8u, 264u, half, half4, simdgroup_half8x8, true)
 
 constant uint IDX_QT_MAX_Q = 16u;
 
@@ -330,8 +380,12 @@ struct IdxQtHdr {
     uint n_groups;
     uint min_from;
     uint max_to;
+    uint empty_mask;
     uint q_from[IDX_QT_MAX_Q];
     uint q_to[IDX_QT_MAX_Q];
+    uint q_base[IDX_QT_MAX_Q];
+    uint q_mlo[IDX_QT_MAX_Q];
+    uint q_mhi[IDX_QT_MAX_Q];
     uint grp_slot[IDX_QT_MAX_Q];
     uint grp_mask[IDX_QT_MAX_Q];
     uint grp_from[IDX_QT_MAX_Q];
@@ -346,6 +400,7 @@ struct IdxQtSmem {
     IdxQtHdr h;
 };
 
+template <bool TREE = false>
 static inline void idx_qt_finish_tile(
     simdgroup_float8x8 s0,
     simdgroup_float8x8 s1,
@@ -354,8 +409,7 @@ static inline void idx_qt_finish_tile(
     bool pack2,
     uint qi_base,
     uint g_mask,
-    threadgroup const uint *q_from,
-    threadgroup const uint *q_to,
+    threadgroup const IdxQtHdr &hdr,
     uint r0,
     uint out_keys,
     uint jk,
@@ -393,29 +447,35 @@ static inline void idx_qt_finish_tile(
     if (!writer) return;
     uint qi = qi_base + (pack2 ? (tile_row >> 2u) : 0u);
     if (((g_mask >> qi) & 1u) == 0u) return;
-    uint from = q_from[qi];
-    uint to = q_to[qi];
+    uint from = hdr.q_from[qi];
+    uint to = hdr.q_to[qi];
+    uint base = TREE ? hdr.q_base[qi] : 0u;
+    ulong mask = TREE ? (ulong(hdr.q_mlo[qi]) | (ulong(hdr.q_mhi[qi]) << 32u)) : 0ull;
     ulong out_row = ulong(r0 + qi) * out_keys;
     uint k0 = jk + tile_col;
     uint k1 = k0 + 1u;
     uint k2 = k0 + 8u;
     uint k3 = k2 + 1u;
     if (k0 < j_lim) {
-        kv_store1(out_buf, out_row + k0, (k0 >= from && k0 < to) ? a0 : -INFINITY, out_fmt);
+        bool vis = TREE ? idx_tree_vis(k0, base, mask, to) : (k0 >= from && k0 < to);
+        kv_store1(out_buf, out_row + k0, vis ? a0 : -INFINITY, out_fmt);
     }
     if (k1 < j_lim) {
-        kv_store1(out_buf, out_row + k1, (k1 >= from && k1 < to) ? a1 : -INFINITY, out_fmt);
+        bool vis = TREE ? idx_tree_vis(k1, base, mask, to) : (k1 >= from && k1 < to);
+        kv_store1(out_buf, out_row + k1, vis ? a1 : -INFINITY, out_fmt);
     }
     if (k2 < j_lim) {
-        kv_store1(out_buf, out_row + k2, (k2 >= from && k2 < to) ? a2 : -INFINITY, out_fmt);
+        bool vis = TREE ? idx_tree_vis(k2, base, mask, to) : (k2 >= from && k2 < to);
+        kv_store1(out_buf, out_row + k2, vis ? a2 : -INFINITY, out_fmt);
     }
     if (k3 < j_lim) {
-        kv_store1(out_buf, out_row + k3, (k3 >= from && k3 < to) ? a3 : -INFINITY, out_fmt);
+        bool vis = TREE ? idx_tree_vis(k3, base, mask, to) : (k3 >= from && k3 < to);
+        kv_store1(out_buf, out_row + k3, vis ? a3 : -INFINITY, out_fmt);
     }
 }
 
 // Query-tiled Metal MMA indexer sharing K tiles across rows.
-template <uint K_FMT, uint Q_TILES, uint BK, uint STRIDE, typename T, typename T4, typename Mat8>
+template <uint K_FMT, uint Q_TILES, uint BK, uint STRIDE, typename T, typename T4, typename Mat8, bool TREE = false>
 static inline void idx_qt_mma_body(
     thread const IdxParams &p,
     uint3 tg,
@@ -435,13 +495,32 @@ static inline void idx_qt_mma_body(
         uint min_from = p.out_keys;
         uint max_to = 0u;
         uint ng = 0u;
+        uint empty_mask = 0u;
         for (uint i = 0u; i < nr; i++) {
-            IdxWindow win = idx_row_window(r0 + i, p);
-            uint slot = win.slot;
-            uint from = win.from;
-            uint to = win.to;
-            sm.h.q_from[i] = from;
-            sm.h.q_to[i] = to;
+            uint slot = 0u, from = 0u, to = 0u;
+            if constexpr (TREE) {
+                uint base = 0u;
+                ulong mask = 0ull;
+                idx_tree_meta(p.positions, r0 + i, p.live_keys, base, mask, to);
+                sm.h.q_base[i] = base;
+                sm.h.q_mlo[i] = uint(mask);
+                sm.h.q_mhi[i] = uint(mask >> 32u);
+                sm.h.q_from[i] = 0u;
+                sm.h.q_to[i] = to;
+                if (to == 0u) {
+                    empty_mask |= (1u << i);
+                    continue;
+                }
+                slot = p.slots[r0 + i];
+                from = 0u;
+            } else {
+                IdxWindow win = idx_row_window(r0 + i, p);
+                slot = win.slot;
+                from = win.from;
+                to = win.to;
+                sm.h.q_from[i] = from;
+                sm.h.q_to[i] = to;
+            }
             if (from < min_from) min_from = from;
             if (to > max_to) max_to = to;
             uint g = 0u;
@@ -463,6 +542,7 @@ static inline void idx_qt_mma_body(
         sm.h.n_groups = ng;
         sm.h.min_from = min_from;
         sm.h.max_to = max_to;
+        sm.h.empty_mask = empty_mask;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -475,6 +555,21 @@ static inline void idx_qt_mma_body(
             kv_store1(p.out_buf, ulong(r0 + qi) * p.out_keys + j, -INFINITY, p.out_fmt);
         }
         return;
+    }
+
+    if constexpr (TREE) {
+        uint em = sm.h.empty_mask;
+        if (em != 0u) {
+            uint span = j_end - j_begin;
+            for (uint qi = 0u; qi < nr; qi++) {
+                if (((em >> qi) & 1u) != 0u) {
+                    ulong out_row = ulong(r0 + qi) * p.out_keys;
+                    for (uint idx = tid; idx < span; idx += IDX_THREADS) {
+                        kv_store1(p.out_buf, out_row + j_begin + idx, -INFINITY, p.out_fmt);
+                    }
+                }
+            }
+        }
     }
 
     if (tid < Q_ROWS) {
@@ -561,14 +656,14 @@ static inline void idx_qt_mma_body(
                             simdgroup_multiply_accumulate(s11, qa1, kb1, s11);
                         }
                     }
-                    idx_qt_finish_tile(
+                    idx_qt_finish_tile<TREE>(
                         s00, s01, sm.w_s[q_base0 + tile_row], p.heads, pack2,
-                        q_base0 / h_stride, g_mask, sm.h.q_from, sm.h.q_to,
+                        q_base0 / h_stride, g_mask, sm.h,
                         r0, p.out_keys, jk, j_lim, tile_row, tile_col, p.out_fmt, p.out_buf);
                     if constexpr (Q_TILES == 2u) {
-                        idx_qt_finish_tile(
+                        idx_qt_finish_tile<TREE>(
                             s10, s11, sm.w_s[q_base0 + 8u + tile_row], p.heads, pack2,
-                            (q_base0 + 8u) / h_stride, g_mask, sm.h.q_from, sm.h.q_to,
+                            (q_base0 + 8u) / h_stride, g_mask, sm.h,
                             r0, p.out_keys, jk, j_lim, tile_row, tile_col, p.out_fmt, p.out_buf);
                     }
                 }
@@ -578,7 +673,12 @@ static inline void idx_qt_mma_body(
     }
 }
 
-IDX_ENTRY(idx_qt_128_f32, IdxQtSmem, idx_qt_mma_body, KV_F32, 1u, 16u, 136u, float, float4, simdgroup_float8x8)
-IDX_ENTRY(idx_qt_128_bf16, IdxQtSmem, idx_qt_mma_body, KV_BF16, 2u, 32u, 136u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_qt_128_f16, IdxQtSmem, idx_qt_mma_body, KV_F16, 2u, 32u, 136u, half, half4, simdgroup_half8x8)
-IDX_ENTRY(idx_qt_128_fp8, IdxQtSmem, idx_qt_mma_body, KV_FP8, 2u, 32u, 136u, half, half4, simdgroup_half8x8)
+IDX_ENTRY(idx_qt_128_f32, IdxQtSmem, idx_qt_mma_body, KV_F32, 1u, 16u, 136u, float, float4, simdgroup_float8x8, false)
+IDX_ENTRY(idx_qt_128_bf16, IdxQtSmem, idx_qt_mma_body, KV_BF16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_qt_128_f16, IdxQtSmem, idx_qt_mma_body, KV_F16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, false)
+IDX_ENTRY(idx_qt_128_fp8, IdxQtSmem, idx_qt_mma_body, KV_FP8, 2u, 32u, 136u, half, half4, simdgroup_half8x8, false)
+
+IDX_ENTRY(tidx_qt_128_f32, IdxQtSmem, idx_qt_mma_body, KV_F32, 1u, 16u, 136u, float, float4, simdgroup_float8x8, true)
+IDX_ENTRY(tidx_qt_128_bf16, IdxQtSmem, idx_qt_mma_body, KV_BF16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_qt_128_f16, IdxQtSmem, idx_qt_mma_body, KV_F16, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)
+IDX_ENTRY(tidx_qt_128_fp8, IdxQtSmem, idx_qt_mma_body, KV_FP8, 2u, 32u, 136u, half, half4, simdgroup_half8x8, true)

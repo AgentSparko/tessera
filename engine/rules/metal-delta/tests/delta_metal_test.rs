@@ -650,3 +650,275 @@ fn conv_rms_commit() {
     let x1 = mk(1);
     run_batch(&mut st, &mut run, vec![7], vec![29], x1);
 }
+
+fn tree_hh_graph(seqs: u64, dims: [u64; 4], hh: u32, vec_dec: bool) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Heads, dims[0]),
+        Dim::fixed(KvHeads, dims[1]),
+        Dim::fixed(HeadDim, dims[2]),
+        Dim::fixed(Hidden, dims[3]),
+        Dim::bounded(Rows, 64),
+    ]);
+    let f = |sh: Vec<DimExpr>| port(Role::Tokens, TensorType::new(sh, DType::F32));
+    let id = |r| port(r, TensorType::new([Rows], DType::U32));
+    let (k_sh, v_sh, b_sh) = if hh == 1 {
+        (
+            vec![Rows.into(), KvHeads.into(), HeadDim.into()],
+            vec![Rows.into(), Heads.into(), Hidden.into()],
+            vec![Rows.into(), Heads.into()],
+        )
+    } else {
+        let h = DimExpr::Const(u64::from(hh));
+        (
+            vec![Rows.into(), KvHeads.into(), h.clone(), HeadDim.into()],
+            vec![Rows.into(), Heads.into(), h.clone(), Hidden.into()],
+            vec![Rows.into(), Heads.into(), h],
+        )
+    };
+    let d_sh = if vec_dec {
+        vec![Rows.into(), Heads.into(), HeadDim.into()]
+    } else {
+        vec![Rows.into(), Heads.into()]
+    };
+    let e = m.entry_many(
+        EntryKind::Step,
+        &[
+            f(vec![Rows.into(), KvHeads.into(), HeadDim.into()]),
+            f(k_sh),
+            f(v_sh),
+            f(d_sh),
+            f(b_sh),
+            id(Role::Slots),
+            id(Role::Positions),
+            id(Role::TreeParents),
+        ],
+    );
+    let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let out = m.delta_tree_hh(
+        (dims[2] as f32).recip(),
+        hh,
+        &kept,
+        [&e[0], &e[1], &e[2]],
+        [&e[3], &e[4]],
+        [&e[5], &e[6], &e[7]],
+    );
+    m.finish([(Role::Logits, &out)])
+}
+
+fn tree_conv_graph(seqs: u64, width: u64, taps: u64, mode: u8) -> Graph {
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, seqs),
+        Dim::fixed(Hidden, width),
+        Dim::bounded(Rows, 64),
+    ]);
+    let id = |r| port(r, TensorType::new([Rows], DType::U32));
+    let [x, slots, pos, par] = m.entry(
+        EntryKind::Step,
+        [
+            port(Role::Tokens, TensorType::new([Rows, Hidden], DType::F32)),
+            id(Role::Slots),
+            id(Role::Positions),
+            id(Role::TreeParents),
+        ],
+    );
+    let mut path = vec![PathSeg::Field("taps".into())];
+    let w = Taps::declare(&m, &mut path, &[width.into(), taps.into()]);
+    let st = m.kept(TensorType::new(
+        vec![Seqs.into(), DimExpr::Const(taps - 1), Hidden.into()],
+        DType::F32,
+    ));
+    let y = x.conv_tree_rows(&w, 1, &st, [&slots, &pos, &par]);
+    let out = match mode {
+        0 => y,
+        4 => y.act(tessera_graph::Act::Silu),
+        _ => y
+            .act(tessera_graph::Act::Silu)
+            .reshape(vec![Rows.into(), (width / 128).into(), 128u64.into()])
+            .rms(1e-6 / 128.0)
+            .scale(128.0f32.sqrt().recip()),
+    };
+    m.finish([(Role::Logits, &out)])
+}
+
+#[test]
+fn tree_delta_conv_metal() {
+    let m5 = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
+    let g_hh3 = tree_hh_graph(4, [24, 24, 128, 64], 3, false);
+    for (knob, want) in [
+        ("", "tdh_tree_sg4"),
+        ("tree_delta_hh_metal:sgs=8", "tdh_tree_sg8"),
+    ] {
+        let d = if knob.is_empty() {
+            m5.clone()
+        } else {
+            tuned(&m5, &[knob])
+        };
+        let p = lower(&g_hh3, 0, &[(Seqs, 4), (Rows, 16)], &d).unwrap();
+        assert!(has(&p, "tree_delta_hh_metal"));
+        assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == want));
+    }
+    for (w, mode, want) in [
+        (3072u64, 5u8, "tcm_tree_v4"),
+        (4608, 4, "tcm_tree_v4"),
+        (1, 0, "tcm_tree_s1"),
+    ] {
+        let g = tree_conv_graph(4, w, 4, mode);
+        let p = lower(&g, 0, &[(Seqs, 4), (Rows, 16)], &m5).unwrap();
+        assert!(p.steps.len() == 1 && has(&p, "tree_conv_metal"));
+        assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == want));
+    }
+
+    let Some(settings) = metal() else { return };
+    let mut draws = Noise(409);
+    let bf_pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let u32s = |v: &[u32]| Tensor::u32(vec![v.len()], v.to_vec());
+    let pack = |sh: Vec<usize>, xs: Vec<f32>, bf: bool| {
+        let pk = bf.then(|| BF16_FORM.pack(&xs));
+        let rt = Tensor::f32(
+            sh.clone(),
+            pk.as_ref().map_or(xs, |p| BF16_FORM.unpack_all(p)),
+        );
+        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
+        (dt, rt)
+    };
+    let sl0 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, u32::MAX, 0, 0];
+    let po0 = [0, 1, 2, 3, 4, 5, 6, 1, 0, 1, 0, 2, 7];
+    let pa0 = [u32::MAX, 0, 1, 2, 3, 4, 5, 0, u32::MAX, 8, u32::MAX, 1, 6];
+    let sl1 = [0, 0, 0, 1, 1];
+    let po1 = [8, 9, 9, 2, 3];
+    let pa1 = [u32::MAX, 0, 0, u32::MAX, 3];
+    let batches: [(&[u32], &[u32], &[u32]); 2] = [(&sl0, &po0, &pa0), (&sl1, &po1, &pa1)];
+
+    for ([h, kh, dk, dv], hh, vd, bf, tol) in [
+        ([4u64, 4, 128, 64], 3u32, false, false, 3e-4f32),
+        ([4, 4, 128, 64], 3, false, true, 2e-2),
+        ([4, 2, 64, 32], 1, true, false, 3e-4),
+        ([4, 4, 16, 8], 3, false, false, 3e-4),
+    ] {
+        let gr = tree_hh_graph(3, [h, kh, dk, dv], hh, vd);
+        let g = if bf {
+            retyped(gr.clone(), DType::Bf16, DType::Bf16)
+        } else {
+            gr.clone()
+        };
+        let dev = if bf {
+            Device::guess(&settings).pinned(bf_pins.clone())
+        } else {
+            Device::guess(&settings)
+        };
+        let (mut st, mut run) = (Store::default(), None);
+        let mut mk_in = |sl: &[u32], po: &[u32], pa: &[u32]| {
+            let n = sl.len();
+            let mut mk = |sh: Vec<usize>, f: fn(f32) -> f32| {
+                let xs = (0..sh.iter().product()).map(|_| f(draws.draw())).collect();
+                pack(sh, xs, bf)
+            };
+            let (hu, khu, dku, dvu, m) = (
+                h as usize,
+                kh as usize,
+                dk as usize,
+                dv as usize,
+                hh as usize,
+            );
+            let k_sh = if m == 1 {
+                vec![n, khu, dku]
+            } else {
+                vec![n, khu, m, dku]
+            };
+            let v_sh = if m == 1 {
+                vec![n, hu, dvu]
+            } else {
+                vec![n, hu, m, dvu]
+            };
+            let d_sh = if vd { vec![n, hu, dku] } else { vec![n, hu] };
+            let b_sh = if m == 1 { vec![n, hu] } else { vec![n, hu, m] };
+            let (q, qr) = mk(vec![n, khu, dku], |x| x * 0.5);
+            let (k, kr) = mk(k_sh, |x| x * 0.1);
+            let (v, vr) = mk(v_sh, |x| x * 0.5);
+            let (dg, dgr) = mk(d_sh, |x| -0.05 - 0.15 * x.abs());
+            let (b, br) = mk(b_sh, |x| 0.05 + 0.1 * x.abs());
+            let [ts, tp, tpa] = [u32s(sl), u32s(po), u32s(pa)];
+            (
+                [q, k, v, dg, b, ts.clone(), tp.clone(), tpa.clone()],
+                [qr, kr, vr, dgr, br, ts, tp, tpa],
+            )
+        };
+        for (sl, po, pa) in batches {
+            let (di, ri) = mk_in(sl, po, pa);
+            let want = run_kept(&gr, &[], &mut st, 0, &ri).unwrap().remove(0);
+            let plan = lower(&g, 0, &[(Seqs, 3), (Rows, sl.len() as u64)], &dev).unwrap();
+            assert!(has(&plan, "tree_delta_hh_metal"));
+            let gf = to_f32(&advance(&mut run, plan, &settings, None, &di).remove(0));
+            let (off, cos) = diff_cos(&gf, want.floats().unwrap());
+            assert!(gf.iter().all(|x| x.is_finite()) && off < tol && cos > 0.999);
+        }
+        if !bf && hh == 3 && dk == 128 {
+            let (di, ri) = mk_in(&sl1, &po1, &pa1);
+            let pw = run_kept(&gr, &[], &mut st.clone(), 0, &ri)
+                .unwrap()
+                .remove(0);
+            let pk = lower(&g, 0, &[(Seqs, 3), (Rows, 5), (PEEK, 1)], &dev).unwrap();
+            let r = run.as_mut().unwrap();
+            r.replan(&pk).unwrap();
+            for c in [0u32, 2] {
+                r.bind(COMMIT, c);
+                let out = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
+                assert!(diff_cos(out.floats().unwrap(), pw.floats().unwrap()).0 < tol);
+            }
+        }
+    }
+
+    for (w, mode, bf, tol) in [
+        (512u64, 5u8, false, 1e-4f32),
+        (512, 5, true, 3e-2),
+        (64, 4, false, 1e-4),
+        (3, 0, false, 1e-4),
+    ] {
+        let gr = tree_conv_graph(3, w, 4, mode);
+        let mut g = gr.clone();
+        if bf {
+            g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+            for n in g.nodes.iter_mut().filter(|n| n.ty.dtype == DType::F32) {
+                n.ty.dtype = DType::Bf16;
+            }
+        }
+        let (dw, rw) = pack(
+            vec![w as usize, 4],
+            draws.tensor(vec![w as usize, 4]).floats().unwrap().to_vec(),
+            bf,
+        );
+        let dev = if bf {
+            Device::guess(&settings).pinned(bf_pins.clone())
+        } else {
+            Device::guess(&settings)
+        };
+        let (mut st, mut run) = (Store::default(), None);
+        for (sl, po, pa) in batches {
+            let n = sl.len();
+            let (dx, rx) = pack(
+                vec![n, w as usize],
+                draws.tensor(vec![n, w as usize]).floats().unwrap().to_vec(),
+                bf,
+            );
+            let [ts, tp, tpa] = [u32s(sl), u32s(po), u32s(pa)];
+            let want = run_kept(
+                &gr,
+                std::slice::from_ref(&rw),
+                &mut st,
+                0,
+                &[rx, ts.clone(), tp.clone(), tpa.clone()],
+            )
+            .unwrap()
+            .remove(0);
+            let plan = lower(&g, 0, &[(Seqs, 3), (Rows, n as u64)], &dev).unwrap();
+            assert!(has(&plan, "tree_conv_metal"));
+            let gf = to_f32(
+                &advance(&mut run, plan, &settings, Some(&dw), &[dx, ts, tp, tpa]).remove(0),
+            );
+            assert!(diff_cos(&gf, want.floats().unwrap()).0 < tol);
+        }
+    }
+}
