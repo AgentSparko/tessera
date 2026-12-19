@@ -6,7 +6,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Kernel, Launch, Load, Needs, Shape, Share, Source, Step, T, Term, Tree, UNPROVEN,
 };
@@ -349,5 +349,116 @@ impl<B: PickedReduceBackend> Kernel for PickedReduce<B> {
 
     fn load_key(&self) -> Option<u64> {
         Some(B::load_key(&self.site, self.ks))
+    }
+}
+
+/// Backend hooks for routed expert tile-grouping kernels.
+pub trait PickGroupBackend: Copy + fmt::Debug + Send + Sync + 'static {
+    const NAME: &'static str;
+    const THREADS: usize;
+    const EMITS: &'static str;
+    const GUESS: f64 = UNPROVEN;
+    const SHARED: bool = false;
+    const PDL: bool = false;
+
+    fn sizes(rows: usize, count: usize, bm: usize) -> Vec<usize> {
+        vec![rows, count, bm]
+    }
+    fn shape() -> Option<Shape> {
+        None
+    }
+    fn needs() -> Needs;
+    fn source() -> Source;
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load>;
+    fn load_key(_: usize, _: usize, _: usize, _: usize) -> Option<u64> {
+        None
+    }
+}
+
+/// Groups routed row indices by expert into work tiles.
+#[derive(Clone, Copy, Debug)]
+pub struct PickGroup<B: PickGroupBackend> {
+    pub rows: usize,
+    pub count: usize,
+    pub first: usize,
+    pub bm: usize,
+    _backend: PhantomData<B>,
+}
+
+impl<B: PickGroupBackend> PickGroup<B> {
+    pub fn new(rows: usize, count: usize, first: usize, bm: usize) -> Self {
+        Self {
+            rows,
+            count,
+            first,
+            bm,
+            _backend: PhantomData,
+        }
+    }
+}
+
+impl<B: PickGroupBackend> Kernel for PickGroup<B> {
+    fn name(&self) -> &'static str {
+        B::NAME
+    }
+
+    fn sizes(&self) -> Vec<usize> {
+        B::sizes(self.rows, self.count, self.bm)
+    }
+
+    fn work(&self, _: usize) -> f64 {
+        (self.rows + self.count) as f64
+    }
+
+    fn guess(&self) -> f64 {
+        B::GUESS
+    }
+
+    fn accepts(&self, _: usize, form: &dyn Stored) -> bool {
+        form.name() == "u32"
+    }
+
+    fn emits(&self, form: &dyn Stored) -> bool {
+        form.name() == B::EMITS
+    }
+
+    fn needs(&self) -> Needs {
+        B::needs()
+    }
+
+    fn order(&self) -> Order {
+        Order::PerConfig
+    }
+
+    fn source(&self) -> Source {
+        B::source()
+    }
+
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        group_launch(
+            step,
+            [self.rows, self.count, self.first, self.bm],
+            B::THREADS,
+        )
+    }
+
+    fn shape(&self) -> Option<Shape> {
+        B::shape()
+    }
+
+    fn load(&self, _: usize) -> Option<Load> {
+        B::load(self.rows, self.count, self.bm)
+    }
+
+    fn load_key(&self) -> Option<u64> {
+        B::load_key(self.rows, self.count, self.first, self.bm)
+    }
+
+    fn shared(&self) -> bool {
+        B::SHARED
+    }
+
+    fn pdl(&self) -> bool {
+        B::PDL
     }
 }

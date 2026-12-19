@@ -10,11 +10,11 @@ use crate::trellis_tensor::{
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
-use tessera_linear::trellis_form::{elem, max_tiles};
+use tessera_linear::trellis_form::{PickGroup, PickGroupBackend, elem, max_tiles};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
-use tessera_lower::sites::{Coded, group_launch, group_load};
+use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half, parse_mix_half};
 
@@ -657,45 +657,32 @@ fn why(tree: &Tree, at: T) -> Option<String> {
 
 tessera_lower::rule!("trellis_metal", propose, why = why, lacks = LACKS);
 
-/// Groups routed row indices by expert into work tiles.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "picked_metal_group",
-    sizes = [self.rows, self.count, self.bm],
-    work = self.rows + self.count,
-    guess = GUESS,
-    accepts = form.name() == "u32",
-    emits = tessera_linear::f32_only,
-    needs = Needs::metal(THREADS, GROUP_SMEM),
-    order = Order::PerConfig,
-    source = fixed("tm_pick_group"),
-    launches = pick_group_launches,
-    load = pick_group_load,
-)]
-pub(crate) struct MetalPickGroup {
-    pub(crate) rows: usize,
-    pub(crate) count: usize,
-    pub(crate) first: usize,
-    pub(crate) bm: usize,
-}
+#[derive(Clone, Copy, Debug)]
+struct MetalGroupBackend;
 
-fn pick_group_load(g: &MetalPickGroup, _: usize) -> Option<Load> {
-    let tiles = max_tiles(g.rows, g.count, g.bm);
-    Some(group_load(g.rows, tiles, THREADS, GROUP_SMEM))
-}
+impl PickGroupBackend for MetalGroupBackend {
+    const NAME: &'static str = "picked_metal_group";
+    const THREADS: usize = THREADS;
+    const EMITS: &'static str = "f32";
+    const GUESS: f64 = GUESS;
 
-fn pick_group_launches(g: &MetalPickGroup, step: &Step) -> Vec<Launch> {
-    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
+    fn needs() -> Needs {
+        Needs::metal(THREADS, GROUP_SMEM)
+    }
+
+    fn source() -> Source {
+        fixed("tm_pick_group")
+    }
+
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
+        let tiles = max_tiles(rows, count, bm);
+        Some(group_load(rows, tiles, THREADS, GROUP_SMEM))
+    }
 }
 
 /// Grouping draft over the routed ids at `ids`.
 pub fn group_draft(rows: usize, count: usize, first: usize, bm: usize, ids: Read) -> Draft {
-    let group = MetalPickGroup {
-        rows,
-        count,
-        first,
-        bm,
-    };
+    let group = PickGroup::<MetalGroupBackend>::new(rows, count, first, bm);
     Draft::new(group, [ids], 1 + 3 * max_tiles(rows, count, bm) + rows)
 }
 

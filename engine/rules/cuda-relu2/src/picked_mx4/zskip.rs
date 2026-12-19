@@ -209,12 +209,7 @@ pub(super) fn propose(
     let mut drafts = Vec::with_capacity(3);
     let mut r = [site.x, site.w, site.ids, m.gates].map(Read::Node);
     if let Some((_, mlen)) = grp {
-        let g = Pmx4Group {
-            rows: site.rows,
-            count,
-            first,
-            bm: GRP_BM,
-        };
+        let g = Pmx4Group::new(site.rows, count, first, GRP_BM);
         drafts.push(Draft::new(g, [Read::Node(site.ids)], mlen));
         (r[2], r[3]) = (Read::Node(m.gates), Read::Draft(0));
     }

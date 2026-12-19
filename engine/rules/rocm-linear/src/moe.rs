@@ -5,10 +5,12 @@ use tessera_cuda_rocm_trellis::{DOT_CUH, match_mix};
 use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
-use tessera_linear::trellis_form::{PickedReduce, PickedReduceBackend};
+use tessera_linear::trellis_form::{
+    PickGroup, PickGroupBackend, PickedReduce, PickedReduceBackend,
+};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::sites::{Coded, group_launch, group_load};
+use tessera_lower::sites::{Coded, group_load};
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };
@@ -654,52 +656,34 @@ fn split_drafts(
     drafts
 }
 
-/// Groups routed row indices by expert into WMMA work tiles.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "rocm_picked_group",
-    sizes = [self.rows, self.count, self.bm],
-    work = self.rows + self.count,
-    accepts = group_accepts,
-    emits = f32_only,
-    needs = rocm_needs(GROUP_SMEM, THREADS, false),
-    order = Order::PerConfig,
-    source = Source::rocm(rocm_moe_source(), "rocm_pick_group"),
-    launches = pick_group_launches,
-    load = pick_group_load,
-    shared,
-    unproven,
-)]
-struct RocmPickGroup {
-    rows: usize,
-    count: usize,
-    first: usize,
-    bm: usize,
-}
+#[derive(Clone, Copy, Debug)]
+struct RocmGroupBackend;
 
-fn group_accepts(_: &RocmPickGroup, _: usize, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
+impl PickGroupBackend for RocmGroupBackend {
+    const NAME: &'static str = "rocm_picked_group";
+    const THREADS: usize = THREADS;
+    const EMITS: &'static str = "f32";
+    const SHARED: bool = true;
 
-fn pick_group_load(g: &RocmPickGroup, _: usize) -> Option<Load> {
-    let tiles = max_pick_tiles(g.rows, g.count, g.bm);
-    let mut load = group_load(g.rows, tiles, THREADS, GROUP_SMEM);
-    load.written = (4 * meta_len(g.rows, g.count, g.bm)) as f64;
-    Some(load)
-}
+    fn needs() -> Needs {
+        rocm_needs(GROUP_SMEM, THREADS, false)
+    }
 
-fn pick_group_launches(g: &RocmPickGroup, step: &Step) -> Vec<Launch> {
-    group_launch(step, [g.rows, g.count, g.first, g.bm], THREADS)
+    fn source() -> Source {
+        Source::rocm(rocm_moe_source(), "rocm_pick_group")
+    }
+
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
+        let tiles = max_pick_tiles(rows, count, bm);
+        let mut load = group_load(rows, tiles, THREADS, GROUP_SMEM);
+        load.written = (4 * meta_len(rows, count, bm)) as f64;
+        Some(load)
+    }
 }
 
 /// Groups routed rows into tiles of `bm` rows.
 pub(crate) fn group_draft_raw(rows: usize, count: usize, first: usize, ids: T, bm: usize) -> Draft {
-    let group = RocmPickGroup {
-        rows,
-        count,
-        first,
-        bm,
-    };
+    let group = PickGroup::<RocmGroupBackend>::new(rows, count, first, bm);
     Draft::new(group, [Read::Node(ids)], meta_len(rows, count, bm))
 }
 

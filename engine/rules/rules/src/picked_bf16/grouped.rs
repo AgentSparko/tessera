@@ -5,10 +5,11 @@ use super::{
 };
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
+use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites;
 use tessera_lower::{
-    Arg, Draft, GUESS, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, load_key,
+    Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, load_key,
 };
 
 const SORT_THREADS: usize = 256;
@@ -29,59 +30,53 @@ pub(crate) fn tile_layout(rows: usize, count: usize, bm: usize) -> Option<(usize
     Some((max_tiles, words))
 }
 
-/// Single-CTA expert grouper shared across MoE projections via CSE.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "cuda_picked_mxfp8_group",
-    sizes = [self.rows, self.count],
-    work = self.rows + self.count,
-    accepts = form.name() == "u32",
-    emits = form.name() == "u32",
-    needs = needs(Backend::Cuda, SORT_SMEM, SORT_THREADS),
-    order = Order::PerConfig,
-    source = picked_bf16_source_with("cuda_picked_mxfp8_group", []),
-    launches = group_launches,
-    shape = Shape::grid((1, 1), SORT_THREADS),
-    load = group_load,
-    load_key = load_key((self.rows, self.count, self.first, self.bm)),
-    unproven,
-)]
-struct CudaPickedMx8Group {
-    rows: usize,
-    count: usize,
-    first: usize,
-    bm: usize,
-}
+#[derive(Clone, Copy, Debug)]
+struct CudaMx8GroupBackend;
 
-fn group_launches(k: &CudaPickedMx8Group, step: &Step) -> Vec<Launch> {
-    let counts = [k.rows, k.count, k.first, k.bm];
-    vec![Launch {
-        args: [step.read(0), step.out()]
-            .into_iter()
-            .chain(counts.into_iter().map(Arg::count))
-            .collect(),
-        shape: Shape::grid((1, 1), SORT_THREADS),
-    }]
-}
+impl PickGroupBackend for CudaMx8GroupBackend {
+    const NAME: &'static str = "cuda_picked_mxfp8_group";
+    const THREADS: usize = SORT_THREADS;
+    const EMITS: &'static str = "u32";
 
-fn group_load(k: &CudaPickedMx8Group, _: usize) -> Option<Load> {
-    let (_, words) = tile_layout(k.rows, k.count, k.bm)?;
-    Some(Load {
-        threads: SORT_THREADS,
-        group: SORT_THREADS,
-        trips: (k.rows.div_ceil(SORT_THREADS) + k.count.div_ceil(SORT_THREADS)).max(1) as f64,
-        trip: Ops {
-            int: 8.0,
-            loads: 2.0,
-            width: 4.0,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        reads: vec![(4 * k.rows) as f64],
-        written: (4 * words) as f64,
-        flight: 64.0,
-        group_bytes: SORT_SMEM as f64,
-    })
+    fn sizes(rows: usize, count: usize, _: usize) -> Vec<usize> {
+        vec![rows, count]
+    }
+
+    fn shape() -> Option<Shape> {
+        Some(Shape::grid((1, 1), SORT_THREADS))
+    }
+
+    fn needs() -> Needs {
+        needs(Backend::Cuda, SORT_SMEM, SORT_THREADS)
+    }
+
+    fn source() -> Source {
+        picked_bf16_source_with("cuda_picked_mxfp8_group", [])
+    }
+
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
+        let (_, words) = tile_layout(rows, count, bm)?;
+        Some(Load {
+            threads: SORT_THREADS,
+            group: SORT_THREADS,
+            trips: (rows.div_ceil(SORT_THREADS) + count.div_ceil(SORT_THREADS)).max(1) as f64,
+            trip: Ops {
+                int: 8.0,
+                loads: 2.0,
+                width: 4.0,
+                fresh: 1.0,
+                ..Ops::default()
+            },
+            reads: vec![(4 * rows) as f64],
+            written: (4 * words) as f64,
+            flight: 64.0,
+            group_bytes: SORT_SMEM as f64,
+        })
+    }
+
+    fn load_key(rows: usize, count: usize, first: usize, bm: usize) -> Option<u64> {
+        Some(load_key((rows, count, first, bm)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -278,12 +273,7 @@ pub(crate) fn make_grouped_draft(
     let fused = kind == PickKind::Swiglu;
     let rn = if fused { 1 } else { tune.grp_rn() };
     let first = pick.first.unwrap_or(0);
-    let group = CudaPickedMx8Group {
-        rows: site.m,
-        count: pick.count,
-        first,
-        bm: GRP_BM,
-    };
+    let group = PickGroup::<CudaMx8GroupBackend>::new(site.m, pick.count, first, GRP_BM);
     let flags = u8::from(x_bf16) | (u8::from(y_bf16) << 1) | (u8::from(fused) << 2);
     let cfg = GrpCfg {
         dims: [

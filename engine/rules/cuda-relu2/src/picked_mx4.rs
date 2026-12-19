@@ -5,10 +5,11 @@ mod zskip;
 use crate::grouped_mx4::{match_mix, match_mx4_pick, match_swiglu_pair};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
+use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Ops, Read, Shape, Source, Step, T, Tree, load_key,
-    plan_target,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+    load_key, plan_target,
 };
 
 const KERNEL: &str = concat!(
@@ -83,14 +84,6 @@ fn group_sizes(rows: usize, count: usize, bm: usize) -> Option<(usize, usize)> {
     Some((tiles, words))
 }
 
-fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == "u32"
-}
-
-fn u32_in<K>(_: &K, input: usize, form: &dyn Stored) -> bool {
-    input == 0 && form.name() == "u32"
-}
-
 fn mx4_ops(float: f64) -> Ops {
     Ops {
         float,
@@ -104,49 +97,48 @@ fn mx4_ops(float: f64) -> Ops {
     }
 }
 
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "ds41_pmx4_group",
-    sizes = [self.rows, self.count, self.bm],
-    work = self.rows + self.count,
-    accepts = u32_in,
-    emits = u32_only,
-    needs = needs(Backend::Cuda, SORT_SMEM, SORT_THREADS),
-    order = Order::PerConfig,
-    source = pmx4_src_with("ds41_pmx4_group", [("PMX4_KIND", 1)]),
-    launches = grp_meta_launches,
-    shape = Shape::grid((1, 1), SORT_THREADS),
-    load = grp_meta_load,
-    load_key = load_key((self.rows, self.count, self.first, self.bm)),
-    shared,
-    pdl,
-    unproven,
-)]
-struct Pmx4Group {
-    rows: usize,
-    count: usize,
-    first: usize,
-    bm: usize,
+#[derive(Clone, Copy, Debug)]
+struct Pmx4GroupBackend;
+
+impl PickGroupBackend for Pmx4GroupBackend {
+    const NAME: &'static str = "ds41_pmx4_group";
+    const THREADS: usize = SORT_THREADS;
+    const EMITS: &'static str = "u32";
+    const SHARED: bool = true;
+    const PDL: bool = true;
+
+    fn shape() -> Option<Shape> {
+        Some(Shape::grid((1, 1), SORT_THREADS))
+    }
+
+    fn needs() -> Needs {
+        needs(Backend::Cuda, SORT_SMEM, SORT_THREADS)
+    }
+
+    fn source() -> Source {
+        pmx4_src_with("ds41_pmx4_group", [("PMX4_KIND", 1)])
+    }
+
+    fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
+        let (_, words) = group_sizes(rows, count, bm)?;
+        Some(Load {
+            threads: SORT_THREADS,
+            group: SORT_THREADS,
+            trips: rows.div_ceil(SORT_THREADS).max(1) as f64,
+            reads: vec![(4 * rows) as f64],
+            written: (4 * words) as f64,
+            flight: 64.0,
+            group_bytes: SORT_SMEM as f64,
+            ..Load::default()
+        })
+    }
+
+    fn load_key(rows: usize, count: usize, first: usize, bm: usize) -> Option<u64> {
+        Some(load_key((rows, count, first, bm)))
+    }
 }
 
-fn grp_meta_launches(g: &Pmx4Group, step: &Step) -> Vec<Launch> {
-    let counts = [g.rows, g.count, g.first, g.bm];
-    vec![Launch::plain(step, &counts, g.shape().expect("grid"))]
-}
-
-fn grp_meta_load(g: &Pmx4Group, _: usize) -> Option<Load> {
-    let (_, words) = group_sizes(g.rows, g.count, g.bm)?;
-    Some(Load {
-        threads: SORT_THREADS,
-        group: SORT_THREADS,
-        trips: g.rows.div_ceil(SORT_THREADS).max(1) as f64,
-        reads: vec![(4 * g.rows) as f64],
-        written: (4 * words) as f64,
-        flight: 64.0,
-        group_bytes: SORT_SMEM as f64,
-        ..Load::default()
-    })
-}
+type Pmx4Group = PickGroup<Pmx4GroupBackend>;
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -570,12 +562,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
-        let group = Pmx4Group {
-            rows: gs.rows,
-            count,
-            first,
-            bm,
-        };
+        let group = Pmx4Group::new(gs.rows, count, first, bm);
         let kern = Pmx4Gu {
             grouped: true,
             tc,
@@ -674,12 +661,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
-        let group = Pmx4Group {
-            rows: site.rows,
-            count,
-            first,
-            bm,
-        };
+        let group = Pmx4Group::new(site.rows, count, first, bm);
         let kern = Pmx4DownGrp {
             tc,
             x_rows: m.x_rows,
