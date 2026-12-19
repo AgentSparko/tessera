@@ -66,7 +66,10 @@ pub(crate) fn dense_source(book: u32, bm: usize, a8: u32) -> Source {
         32 => 1,
         _ => 2,
     };
-    source(SET[row][(book as usize).min(5)])
+    let Some(&entry) = SET[row].get(book as usize) else {
+        panic!("no dense tensor-op entry for trellis book {book}");
+    };
+    source(entry)
 }
 
 fn source(entry: &'static str) -> Source {
