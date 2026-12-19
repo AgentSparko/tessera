@@ -1,14 +1,17 @@
 //! RDNA 3/3.5 ROCm picked trellis matmul for MoE experts.
 
-use crate::{plan_target, reduce_accepts, rocm_source};
+use crate::{plan_target, rocm_source};
 use tessera_cuda_rocm_trellis::{DOT_CUH, match_mix};
 use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
+use tessera_linear::trellis_form::{PickedReduce, PickedReduceBackend};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::{Coded, group_launch, group_load};
-use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+};
 use tessera_mem::trellis::{parse_form, parse_form_half, parse_mix_half};
 
 /// Parses ROCm-supported picked trellis forms as `(2*k, book)`.
@@ -602,71 +605,29 @@ fn prep_launches(p: &RocmPickPrep, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
-/// Sums split-K picked partials and applies the rotated epilogue.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "rocm_picked_reduce",
-    sizes = [self.site.rows, self.site.n, self.ks],
-    work = self.site.rows * self.site.n * self.ks,
-    accepts = reduce_accepts,
-    emits = self.site.emits(form),
-    needs = rocm_needs(0, 32, false),
-    order = Order::PerConfig,
-    source = moe_src("ROCM_MOE_RED_WAVES", self.min_blocks, "rocm_pick_reduce"),
-    launches = reduce_launches,
-    load = reduce_load,
-    load_key = tile_key(&self.site, 0, self.ks),
-    unproven,
-)]
-struct RocmPickReduce {
-    site: Coded,
-    ks: usize,
-    min_blocks: Option<usize>,
-}
+#[derive(Clone, Copy, Debug)]
+struct RocmReduce;
 
-fn reduce_load(r: &RocmPickReduce, _: usize) -> Option<Load> {
-    let s = r.site;
-    let out = s.rows * s.n;
-    let mut reads = vec![(4 * r.ks * out) as f64, (4 * s.rows) as f64];
-    if s.turned {
-        reads.push((4 * out) as f64);
-    }
-    post_reads(&s, &mut reads);
-    Some(Load {
-        threads: (s.n / BLOCK) * s.rows * 32,
-        group: 32,
-        trips: r.ks as f64,
-        reads,
-        written: (4 * out) as f64,
-        flight: 256.0,
-        ..Load::default()
-    })
-}
+impl PickedReduceBackend for RocmReduce {
+    const NAME: &'static str = "rocm_picked_reduce";
+    const FLIGHT: f64 = 256.0;
+    const BF16_IO: bool = false;
 
-fn reduce_launches(r: &RocmPickReduce, step: &Step) -> Vec<Launch> {
-    let s = r.site;
-    let shape = Shape::Grid {
-        across: s.n / BLOCK,
-        down: s.rows,
-        threads: 32,
-    };
-    let extra = step.read(if s.has_extra() {
-        2 + usize::from(s.turned)
-    } else {
-        0
-    });
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        s.read_sv(step, 2),
-        extra,
-        step.out(),
-    ];
-    for c in [s.rows, s.n, s.count, s.first, r.ks, usize::from(s.turned)] {
-        args.push(Arg::count(c));
+    fn needs() -> Needs {
+        rocm_needs(0, 32, false)
     }
-    args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
-    vec![Launch { args, shape }]
+
+    fn accepts(_: &Coded, input: usize, form: &dyn Stored) -> bool {
+        form.name() == if input == 1 { "u32" } else { "f32" }
+    }
+
+    fn source(_: &Coded, min_blocks: Option<usize>) -> Source {
+        moe_src("ROCM_MOE_RED_WAVES", min_blocks, "rocm_pick_reduce")
+    }
+
+    fn load_key(site: &Coded, ks: usize) -> u64 {
+        tile_key(site, 0, ks)
+    }
 }
 
 /// Adds a reduce of the `ks` partials of draft `part`.
@@ -688,11 +649,7 @@ fn split_drafts(
     if site.has_extra() {
         red_reads.push(Read::Node(reads[5]));
     }
-    let reduce = RocmPickReduce {
-        site: *site,
-        ks,
-        min_blocks: red_min_blocks,
-    };
+    let reduce = PickedReduce::<RocmReduce>::new(*site, ks, red_min_blocks);
     drafts.push(Draft::new(reduce, red_reads, site.rows * site.n));
     drafts
 }

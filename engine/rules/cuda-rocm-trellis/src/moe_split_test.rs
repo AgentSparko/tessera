@@ -1,6 +1,7 @@
 use super::moe_split::{
-    DecodeKnobs, PickedTrellisReduce, PickedTrellisSplit, pre_entry_row, reduce_load, split_load,
+    DecodeKnobs, PickedTrellisReduce, PickedTrellisSplit, pre_entry_row, split_load,
 };
+use tessera_lower::Kernel;
 use tessera_lower::form::named;
 use tessera_lower::sites::Coded;
 
@@ -53,12 +54,7 @@ fn split_reduce_load_stages() {
         (4, &lt2.reads, lt2.written)
     );
     // Reduce reads partials, IDs, SV, and post extra.
-    let base = PickedTrellisReduce {
-        site: sk_u.site,
-        ks: 2,
-        min_blocks: None,
-    };
-    let red = |site| reduce_load(&PickedTrellisReduce { site, ..base }, 0).unwrap();
+    let red = |site| PickedTrellisReduce::new(site, 2, None).load(0).unwrap();
     let (r0, r2, r7) = (red(t0), red(t2), red(sample_site(true, 7, [true; 3])));
     assert_eq!((r0.reads.len(), r2.reads.len(), r7.reads.len()), (3, 4, 4));
     let (f32_b, bf_b) = ((4 * 8 * 1024) as f64, (2 * 8 * 1024) as f64);

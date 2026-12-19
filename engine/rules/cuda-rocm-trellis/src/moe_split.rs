@@ -6,11 +6,15 @@ use super::{DTR_SMEM, arg_bits, elem, is_k2_form, is_q7x, trellis_source_with};
 use crate::{Backend, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{allow_split_k, global_experts, is_batched};
+use tessera_linear::trellis_form::{
+    PickedReduce, PickedReduceBackend, allow_split_k, global_experts, is_batched,
+};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Knobs, Launch, Load, Read, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeKnobs {
@@ -344,94 +348,43 @@ pub(super) struct PickedTrellisSplit {
     pub(super) dk: DecodeKnobs,
 }
 
-fn reduce_source(k: &PickedTrellisReduce) -> Source {
-    let mut defs = vec![("PTR_ONLY_REDUCE", 1)];
-    if let Some(mb) = k.min_blocks {
-        defs.push(("PTR_RED_MIN_BLOCKS", mb as usize));
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CudaReduce;
+
+impl PickedReduceBackend for CudaReduce {
+    const NAME: &'static str = "picked_trellis_reduce";
+    const FLIGHT: f64 = 64.0;
+    const BF16_IO: bool = true;
+
+    fn needs() -> Needs {
+        needs(Backend::Cuda, 0, 32)
     }
-    let s = &k.site;
-    trellis_source_with("ptr_split_reduce", io_defs(defs, false, s.y_bf16, s.o_bf16))
-}
 
-fn reduce_accepts(k: &PickedTrellisReduce, input: usize, form: &dyn Stored) -> bool {
-    let s = &k.site;
-    let ex_idx = 2 + usize::from(s.turned);
-    match input {
-        0 => form.name() == "f32",
-        1 => form.name() == "u32",
-        2 if s.turned => form.name() == "f32",
-        i if i == ex_idx && s.has_extra() => x_accepts(s.o_bf16, form),
-        _ => false,
+    fn accepts(s: &Coded, input: usize, form: &dyn Stored) -> bool {
+        let ex_idx = 2 + usize::from(s.turned);
+        match input {
+            0 => form.name() == "f32",
+            1 => form.name() == "u32",
+            2 if s.turned => form.name() == "f32",
+            i if i == ex_idx && s.has_extra() => x_accepts(s.o_bf16, form),
+            _ => false,
+        }
+    }
+
+    fn source(s: &Coded, min_blocks: Option<usize>) -> Source {
+        let mut defs = vec![("PTR_ONLY_REDUCE", 1)];
+        if let Some(mb) = min_blocks {
+            defs.push(("PTR_RED_MIN_BLOCKS", mb));
+        }
+        trellis_source_with("ptr_split_reduce", io_defs(defs, false, s.y_bf16, s.o_bf16))
+    }
+
+    fn load_key(s: &Coded, ks: usize) -> u64 {
+        tessera_lower::load_key(([s.rows, s.n, ks], (s.turned, s.post, s.y_bf16, s.o_bf16)))
     }
 }
 
-pub(super) fn reduce_load(k: &PickedTrellisReduce, _: usize) -> Option<Load> {
-    let s = k.site;
-    let out = s.rows * s.n;
-    let y_bytes = elem(s.y_bf16) * out;
-    let o_bytes = elem(s.o_bf16);
-    let extra = match s.post {
-        1 => Some(o_bytes * s.n),
-        2 | 4 | 7 => Some(o_bytes * out),
-        _ => None,
-    };
-    let sv = s.turned.then_some(4 * out);
-    let reads = [Some(4 * out * k.ks), Some(4 * s.rows), sv, extra]
-        .into_iter()
-        .flatten()
-        .map(|b| b as f64)
-        .collect();
-    Some(Load {
-        threads: (s.n / BLOCK) * s.rows * 32,
-        group: 32,
-        trips: k.ks as f64,
-        reads,
-        written: y_bytes as f64,
-        flight: 64.0,
-        ..Load::default()
-    })
-}
-
-fn reduce_launches(k: &PickedTrellisReduce, step: &Step) -> Vec<Launch> {
-    let s = &k.site;
-    let turned = usize::from(s.turned);
-    let extra = usize::from(s.has_extra()) * (2 + turned);
-    let mut args = vec![
-        step.read(0),
-        step.read(1),
-        s.read_sv(step, 2),
-        step.read(extra),
-        step.out(),
-    ];
-    args.extend([s.rows, s.n, s.count, s.first, k.ks, turned].map(Arg::count));
-    args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
-    crate::one_launch(args, Shape::grid((s.n / BLOCK, s.rows), 32))
-}
-
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "picked_trellis_reduce",
-    sizes = [self.site.rows, self.site.n, self.ks],
-    work = self.site.rows * self.site.n * self.ks,
-    accepts = reduce_accepts,
-    emits = self.site.emits(form),
-    needs = needs(Backend::Cuda, 0, 32),
-    order = Order::PerConfig,
-    source = reduce_source(self),
-    launches = reduce_launches,
-    load = reduce_load,
-    load_key = tessera_lower::load_key((
-        [self.site.rows, self.site.n, self.ks],
-        (self.site.turned, self.site.post, self.site.y_bf16, self.site.o_bf16),
-    )),
-    unproven,
-)]
-/// Sums split-K picked trellis partials and applies the picked epilogue.
-pub(super) struct PickedTrellisReduce {
-    pub(super) site: Coded,
-    pub(super) ks: usize,
-    pub(super) min_blocks: Option<u32>,
-}
+pub(super) type PickedTrellisReduce = PickedReduce<CudaReduce>;
 
 fn make_split(
     tune: &PickedTune<'_>,
@@ -449,11 +402,7 @@ fn make_split(
         ks,
         dk: dk.for_split(),
     };
-    let reduce = PickedTrellisReduce {
-        site,
-        ks,
-        min_blocks: tune.reduce_min_blocks().map(|v| v as u32),
-    };
+    let reduce = PickedTrellisReduce::new(site, ks, tune.reduce_min_blocks());
     let mut split_reads = vec![
         Read::Node(reads[0]),
         Read::Node(reads[1]),

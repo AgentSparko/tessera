@@ -2,8 +2,14 @@
 
 use crate::Dense;
 use crate::io::BLOCK;
-use tessera_graph::{DimName, Op};
-use tessera_lower::{Compute, Share, T, Term, Tree};
+use std::fmt;
+use std::marker::PhantomData;
+use tessera_graph::{DimName, Op, Order};
+use tessera_lower::form::Load as Stored;
+use tessera_lower::sites::Coded;
+use tessera_lower::{
+    Arg, Compute, Kernel, Launch, Load, Needs, Shape, Share, Source, Step, T, Term, Tree, UNPROVEN,
+};
 
 /// Bytes of one `f32` or `bf16` element.
 pub fn elem(bf16: bool) -> usize {
@@ -225,4 +231,123 @@ pub fn batched_sk_cap(
 /// Whether ungrouped picked trellis split-K should run.
 pub fn allow_split_k(rows: usize, experts: usize, batched: bool, user_sk: bool) -> bool {
     user_sk || !batched || rows < experts.saturating_mul(2)
+}
+
+/// Backend hooks for split-K picked trellis reduce kernels.
+pub trait PickedReduceBackend: Copy + fmt::Debug + Send + Sync + 'static {
+    const NAME: &'static str;
+    const FLIGHT: f64;
+    const BF16_IO: bool;
+    fn needs() -> Needs;
+    fn accepts(site: &Coded, input: usize, form: &dyn Stored) -> bool;
+    fn source(site: &Coded, min_blocks: Option<usize>) -> Source;
+    fn load_key(site: &Coded, ks: usize) -> u64;
+}
+
+/// Sums split-K picked trellis partials and applies the epilogue.
+#[derive(Clone, Copy, Debug)]
+pub struct PickedReduce<B: PickedReduceBackend> {
+    pub site: Coded,
+    pub ks: usize,
+    pub min_blocks: Option<usize>,
+    _backend: PhantomData<B>,
+}
+
+impl<B: PickedReduceBackend> PickedReduce<B> {
+    pub fn new(site: Coded, ks: usize, min_blocks: Option<usize>) -> Self {
+        Self {
+            site,
+            ks,
+            min_blocks,
+            _backend: PhantomData,
+        }
+    }
+}
+
+impl<B: PickedReduceBackend> Kernel for PickedReduce<B> {
+    fn name(&self) -> &'static str {
+        B::NAME
+    }
+
+    fn sizes(&self) -> Vec<usize> {
+        vec![self.site.rows, self.site.n, self.ks]
+    }
+
+    fn work(&self, _: usize) -> f64 {
+        (self.site.rows * self.site.n * self.ks) as f64
+    }
+
+    fn guess(&self) -> f64 {
+        UNPROVEN
+    }
+
+    fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
+        B::accepts(&self.site, input, form)
+    }
+
+    fn emits(&self, form: &dyn Stored) -> bool {
+        self.site.emits(form)
+    }
+
+    fn needs(&self) -> Needs {
+        B::needs()
+    }
+
+    fn order(&self) -> Order {
+        Order::PerConfig
+    }
+
+    fn source(&self) -> Source {
+        B::source(&self.site, self.min_blocks)
+    }
+
+    fn launches(&self, step: &Step) -> Vec<Launch> {
+        let s = &self.site;
+        let turned = usize::from(s.turned);
+        let extra = usize::from(s.has_extra()) * (2 + turned);
+        let mut args = vec![
+            step.read(0),
+            step.read(1),
+            s.read_sv(step, 2),
+            step.read(extra),
+            step.out(),
+        ];
+        args.extend([s.rows, s.n, s.count, s.first, self.ks, turned].map(Arg::count));
+        args.extend([Arg::value(&s.post), Arg::value(&s.cap)]);
+        vec![Launch {
+            args,
+            shape: Shape::grid((s.n / BLOCK, s.rows), 32),
+        }]
+    }
+
+    fn load(&self, _: usize) -> Option<Load> {
+        let s = self.site;
+        let out = s.rows * s.n;
+        let y_bytes = elem(B::BF16_IO && s.y_bf16) * out;
+        let o_bytes = elem(B::BF16_IO && s.o_bf16);
+        let extra = match s.post {
+            1 => Some(o_bytes * s.n),
+            2 | 4 | 7 => Some(o_bytes * out),
+            _ => None,
+        };
+        let sv = s.turned.then_some(4 * out);
+        let reads = [Some(4 * out * self.ks), Some(4 * s.rows), sv, extra]
+            .into_iter()
+            .flatten()
+            .map(|b| b as f64)
+            .collect();
+        Some(Load {
+            threads: (s.n / BLOCK) * s.rows * 32,
+            group: 32,
+            trips: self.ks as f64,
+            reads,
+            written: y_bytes as f64,
+            flight: B::FLIGHT,
+            ..Load::default()
+        })
+    }
+
+    fn load_key(&self) -> Option<u64> {
+        Some(B::load_key(&self.site, self.ks))
+    }
 }
