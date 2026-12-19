@@ -7,6 +7,8 @@ mod trace;
 
 use cover::{Cover, EDGE, reads};
 use emit::Emit;
+pub(crate) use emit::qsa_kept_order;
+pub use emit::{QSA_SCREEN_TAG, qsa_screen_kept};
 pub use report::{Rejection, Report};
 use report::{finish_report, refusals, scan_cover};
 pub use trace::report_to;
@@ -193,6 +195,11 @@ pub(crate) fn select_with(
     .with_compute(device.compute);
     tree.config = device.config.clone();
     tree.chip = device.platform.arch.clone();
+    tree.is_cuda = device.platform.backend == "cuda";
+    tree.group_bytes = device.platform.limits.group_bytes;
+    tree.favored = device.favored().map(str::to_owned);
+    tree.barred = device.barred().to_vec();
+    tree.scoped = device.scoped.clone();
     tree.knobs = match explain {
         true => device
             .knobs
@@ -214,10 +221,13 @@ pub(crate) fn select_with(
     tree.kept_alloc_rows = device.kept_alloc_rows;
     tree.index_rows = device.index_rows;
     let labels = (device.scoped() || !g.regions.is_empty()).then(|| crate::recipe::labels(g));
-    if device.scoped()
-        && let Some(labels) = &labels
-    {
-        tree.computes = labels.iter().map(|l| device.compute_at(l)).collect();
+    if let Some(labels) = &labels {
+        if device.scoped() {
+            tree.computes = labels.iter().map(|l| device.compute_at(l)).collect();
+        }
+        if !device.scoped.is_empty() {
+            tree.labels = labels.clone();
+        }
     }
     let whole: Vec<&Rule> = rules
         .iter()

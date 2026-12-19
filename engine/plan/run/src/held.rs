@@ -522,9 +522,21 @@ impl Held {
         for &(index, slot) in &plan.kept {
             kept[slot.buffer as usize].push((index, slot.start()));
         }
+        let mut dropped_scr = false;
+        for &(index, _) in &plan.kept {
+            if index & tessera_lower::QSA_SCREEN_TAG == 0 {
+                let scr = tessera_lower::qsa_screen_kept(index);
+                if !plan.kept.iter().any(|&(id, _)| id == scr) && self.kept.remove(&scr).is_some() {
+                    dropped_scr = true;
+                }
+            }
+        }
+        if dropped_scr {
+            self.generation = self.generation.wrapping_add(1);
+        }
         let mut bound = Vec::with_capacity(count);
         let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
-        let mut replaced = false;
+        let mut replaced = dropped_scr;
         for (b, &bytes) in plan.buffers.iter().enumerate() {
             let zone = plan.zone(b as u32);
             let control = is_control(plan, b);

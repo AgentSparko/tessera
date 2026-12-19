@@ -339,7 +339,7 @@ impl Buffers<'_> {
                 items.push((value.zone, index, room, info, v));
             }
         }
-        items.sort_unstable();
+        items.sort_unstable_by_key(|x| (x.0, crate::select::qsa_kept_order(x.1), x.2, x.3, x.4));
         let mut arenas: BTreeMap<u32, (u32, usize)> = BTreeMap::new();
         for (zone, index, room, info, v) in items {
             let value = self.s.values[v];

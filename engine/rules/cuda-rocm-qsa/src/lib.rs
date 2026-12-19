@@ -7,6 +7,8 @@ mod indexer;
 #[cfg(test)]
 mod indexer_test;
 
+mod qsa_cert;
+
 use tessera_cuda_attention::{
     KeptSpan, MLA_COMMON_CUH, io_match, page_shift, parse_span, plain_io,
 };
@@ -404,7 +406,7 @@ fn qbatch_accepts(k: &FastQsaBatch, input: usize, form: &dyn Stored) -> bool {
         1 => io_match(k.bk_bf16, form),
         2 | 3 if !k.ragged => true,
         2 | 3 => form.name() == "u32",
-        4 if k.cached => form.name() == "f32",
+        4 | 5 if k.cached => form.name() == "f32",
         _ => false,
     }
 }
@@ -611,6 +613,15 @@ fn fits_u32(v: usize) -> bool {
     u32::try_from(v).is_ok()
 }
 
+/// Lowers `Op::Qsa` to CUDA key, score, and top-k kernels.
+pub(crate) fn qsa_mode_drafts(
+    tree: &Tree,
+    at: T,
+    tc_bf16: bool,
+) -> Option<Result<Vec<Draft>, String>> {
+    check_qsa_mode(tree, at, false, tc_bf16)
+}
+
 /// Lowers `Op::Qsa` to CUDA or ROCm kernels.
 fn check_qsa_mode(
     tree: &Tree,
@@ -666,10 +677,7 @@ fn check_qsa_mode(
     });
     let cached_bk =
         can_cache.filter(|_| dim <= QSA_KEY_DIM_MAX && span.kept.run(raw_context) >= compress);
-    if can_cache.is_some() && cached_bk.is_none() {
-        return None;
-    }
-    if all_blocks && cached_bk.is_none() {
+    if cached_bk.is_none() && (can_cache.is_some() || all_blocks) {
         return None;
     }
     if !all_blocks && block_topk > QSA_MAX_TOPK {
@@ -896,11 +904,14 @@ fn check_qsa_mode(
 }
 
 fn check_qsa(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
-    let mut out = match check_qsa_mode(tree, at, false, false)? {
+    if tree.qsa_cert_active(at) {
+        return None;
+    }
+    let mut out = match qsa_mode_drafts(tree, at, false)? {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    if let Some(Ok(tc)) = check_qsa_mode(tree, at, false, true) {
+    if let Some(Ok(tc)) = qsa_mode_drafts(tree, at, true) {
         let mut both: Vec<Draft> = tc.into_iter().map(|d| d.choice(0)).collect();
         both.extend(out.into_iter().map(|d| d.choice(1)));
         out = both;

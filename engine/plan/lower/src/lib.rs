@@ -30,8 +30,8 @@ pub use recipe::{
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
 pub use schedule::{peak, schedule, schedule_waves};
-pub use select::report_to;
 pub use select::{Home, Op, Report, Selected, Val, Value, select};
+pub use select::{QSA_SCREEN_TAG, qsa_screen_kept, report_to};
 pub use tessera_codegen::{Dialect, Precision, Terms, hip_tiles, ir, kept, prelude, terms};
 pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
@@ -49,12 +49,11 @@ pub use tessera_steps::{
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
-pub use tree::{
-    RING_CHUNK, T, Term, Tree, Wants, kept_row_widths, sliding_ring, sliding_ring_slack, yoco_tail,
-};
+pub use tree::{RING_CHUNK, T, Term, Tree, Wants, sliding_ring, sliding_ring_slack, yoco_tail};
 
 /// Pins: registered storage forms for a lowered graph.
 pub mod form {
+    pub(crate) use tessera_codegen::form::U8_FORM;
     pub use tessera_codegen::form::{
         BF16_FORM, F16_FORM, F32_FORM, FP8_FORM, INT4_FORM, INT4_G32_FORM, LOADS, Load, NVFP4_FORM,
         NVFP4_G16_FORM, U32_FORM, named,
@@ -318,3 +317,145 @@ mod wants {
         }
     }
 }
+
+mod qsa_cert {
+    use crate::tree::{T, Term, Tree, kept_flags};
+    use tessera_graph::{DimExpr, Graph, Op};
+
+    fn fixed_dim(g: &Graph, e: Option<&DimExpr>, w: u64) -> bool {
+        e.and_then(|e| e.poly(&g.dims).ok())
+            .and_then(|p| p.as_const())
+            == Some(w)
+    }
+
+    /// Sparse KV and dense index kept row widths.
+    pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
+        let (sparse, rings) = kept_flags(g, crate::RING_CHUNK);
+        let dim_max = |e: &DimExpr| {
+            let f = |n| g.dims.iter().find(|d| d.name == n).map(|d| d.size.max());
+            e.value(&g.dims, &f).unwrap_or(0) as usize
+        };
+        let mut cert_bk = vec![false; g.kept.len()];
+        for n in &g.nodes {
+            if let Op::Qsa(q) = &n.op
+                && let Some(bk) = q.block_cache
+                && (q.ragged, q.compress) == (true, 4)
+                && (1..=512).contains(&(q.budget / 4))
+                && fixed_dim(g, g.node(n.args[0]).ty.shape.0.get(1), 4)
+                && let Some(slot) = cert_bk.get_mut(bk as usize)
+            {
+                *slot = true;
+            }
+        }
+        let (mut kv_w, mut idx_w) = (0usize, 0usize);
+        for (i, ((k, is_sparse), ring)) in g.kept.iter().zip(sparse).zip(rings).enumerate() {
+            if ring.is_some() || k.shape.0.len() < 2 || !matches!(k.shape.0[1], DimExpr::Dim(_)) {
+                continue;
+            }
+            let w: usize = k.shape.0[2..].iter().map(dim_max).product();
+            if is_sparse {
+                kv_w = kv_w.saturating_add(w);
+            } else {
+                idx_w = idx_w.saturating_add(w + if cert_bk[i] && w == 32 { 25 } else { 0 });
+            }
+        }
+        (kv_w, idx_w)
+    }
+
+    impl<'a> Tree<'a> {
+        /// Whether `fast_qsa_cert` owns `at` across all buckets.
+        pub fn qsa_cert_active(&self, at: T) -> bool {
+            let node = self.node(at);
+            let Term::Op(Op::Qsa(op)) = node.term else {
+                return false;
+            };
+            let Some((_, lay, raw_ctx)) = op.block_cache.and_then(|bk| self.kept_layout(bk)) else {
+                return false;
+            };
+            let (mut sf, mut pk, mut sb) = (None, None, Vec::new());
+            if let Some(lbl) = self.labels.get(node.from.0 as usize) {
+                for s in self
+                    .scoped
+                    .iter()
+                    .filter(|s| crate::form::in_scope(&s.at, lbl))
+                {
+                    (sf, pk) = (s.favor.as_deref().or(sf), s.pick.as_deref().or(pk));
+                    sb.extend(s.barred.iter().map(String::as_str));
+                }
+            }
+            let bar = |n: &str| {
+                n.starts_with("fast_qsa_cert")
+                    || matches!(n, "fast_qsa_batch" | "fast_qsa_keys_inc")
+            };
+            let b_any = self.barred.iter().any(|b| bar(b)) || sb.iter().any(|&b| bar(b));
+            let (q, k, kn) = (node.args[0], node.args[1], node.args[2]);
+            let rows = self.node(q).shape.first().copied().unwrap_or(0);
+            let mb = self.node(k).extents[1].most() / 4;
+            let tgt = crate::plan_target(self, rows);
+            let max_rows = self
+                .knobs
+                .at("fast_qsa_cert", "max_rows", &tgt)
+                .unwrap_or(16);
+            let min_blocks = self
+                .knobs
+                .at("fast_qsa_cert", "min_blocks", &tgt)
+                .unwrap_or(16_384);
+            let pk_c = pk.is_some_and(|p| p.starts_with("fast_qsa_cert"))
+                && rows <= max_rows
+                && mb >= min_blocks;
+            let pk_o = matches!(
+                pk,
+                Some("qsa_keys" | "qsa_score" | "qsa_top" | "qsa_expand")
+                    | Some("fast_qsa_batch" | "fast_qsa_keys_inc")
+            );
+            let fav_o = matches!(self.favored.as_deref(), Some("fast_qsa" | "qsa"))
+                || matches!(sf, Some("fast_qsa" | "qsa"));
+            let off = !self.is_cuda
+                || self.compute_at(at) != crate::Compute::Bf16
+                || self.group_bytes < 33_840;
+            if off || b_any || pk_o || (!pk_c && fav_o) {
+                return false;
+            }
+            let fixed = |n: T, ax: usize, w: u64| {
+                fixed_dim(self.g, self.g.node(self.node(n).from).ty.shape.0.get(ax), w)
+            };
+            let max_pos = (self.node(k).extents[1].most().max(raw_ctx) / 4).saturating_sub(1) * 4;
+            let freq = if op.theta < 1.0 && op.rotary >= 2 {
+                (op.theta as f64).powf(-((op.rotary - 2) as f64) / op.rotary as f64)
+            } else {
+                1.0
+            };
+            let rope_ok = op.rotary <= 128
+                && op.rotary.is_multiple_of(2)
+                && (op.mrope.is_some()
+                    || op.rotary == 0
+                    || (op.theta > 0.0
+                        && op.theta.is_finite()
+                        && (max_pos as f64 * freq) <= 1_048_576.0));
+            let (qf, kf, knf) = (
+                self.node(q).form.name(),
+                self.node(k).form.name(),
+                self.node(kn).form.name(),
+            );
+            op.ragged
+                && rope_ok
+                && self.node(q).shape.first().copied().unwrap_or(0) > 0
+                && op.compress == 4
+                && (1..=512).contains(&(op.budget / 4))
+                && matches!(&self.node(k).term, Term::Op(Op::Append(_)))
+                && self.node(k).args[1..3] == node.args[3..5]
+                && matches!(&self.node(kn).term, Term::Leaf(crate::Home::Weight(_)))
+                && fixed(k, 2, 128)
+                && fixed(q, 1, 4)
+                && fixed(q, 2, 128)
+                && matches!(qf, "f32" | "bf16")
+                && matches!(knf, "f32" | "bf16")
+                && matches!(kf, "fp8" | "bf16")
+                && lay.run(raw_ctx) >= 4
+                && lay.page().is_none_or(|p| p >= 4 && p.is_multiple_of(4))
+                && (lay.page().is_some() || raw_ctx.is_multiple_of(4))
+                && crate::rules().iter().any(|r| r.name == "fast_qsa_cert")
+        }
+    }
+}
+pub use qsa_cert::kept_row_widths;

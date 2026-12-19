@@ -12,8 +12,8 @@ use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
 use crate::{Error, Size, Unsupported};
-pub(crate) use own::sliding_ring_window;
-pub use own::{kept_row_widths, sliding_ring, sliding_ring_slack};
+pub(crate) use own::{kept_flags, sliding_ring_window};
+pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::yoco_tail;
 use std::collections::HashMap;
 use tessera_codegen::kept::Layout;
@@ -127,6 +127,13 @@ pub struct Tree<'a> {
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
     pub knobs: Knobs,
+    /// Shared memory limit per thread group on the platform.
+    pub group_bytes: usize,
+    pub(crate) is_cuda: bool,
+    pub(crate) favored: Option<String>,
+    pub(crate) barred: Vec<String>,
+    pub(crate) scoped: Vec<crate::recipe::Scoped>,
+    pub(crate) labels: Vec<String>,
     /// The platform's architecture name, such as `sm_100`.
     pub chip: String,
     /// Threads per SIMD group on the platform.
@@ -336,7 +343,11 @@ impl<'a> Tree<'a> {
             roots.extend(pin::early_keeps(g, &full));
         } else if wants.0 != u32::MAX {
             // Keep every append a full launch would make.
-            roots.extend((0..g.nodes.len()).filter(|&i| full[i] && g.nodes[i].op.keeps()));
+            roots.extend((0..g.nodes.len()).filter(|&i| {
+                full[i]
+                    && (g.nodes[i].op.keeps()
+                        || matches!(g.nodes[i].op, Op::Qsa(q) if q.block_cache.is_some()))
+            }));
         }
         let needed = match wants.0 == u32::MAX {
             true => full.clone(),
@@ -383,6 +394,12 @@ impl<'a> Tree<'a> {
             compute: Compute::default(),
             computes: Vec::new(),
             knobs: Knobs::default(),
+            group_bytes: usize::MAX,
+            is_cuda: false,
+            favored: None,
+            barred: Vec::new(),
+            scoped: Vec::new(),
+            labels: Vec::new(),
             chip: String::new(),
             lanes: crate::module::LANES,
             tile_lanes: tessera_codegen::TILE_LANES,
@@ -799,7 +816,10 @@ impl<'a> Tree<'a> {
     }
     /// Whether `t` mutates kept rows or fixed state.
     pub fn appends(&self, t: T) -> bool {
-        matches!(&self.node(t).term, Term::Op(op) if op.keeps())
+        matches!(
+            &self.node(t).term,
+            Term::Op(op) if op.keeps() || matches!(op, Op::Qsa(q) if q.block_cache.is_some())
+        )
     }
     pub(crate) fn output(&self, t: T) -> bool {
         self.is_output[t.0 as usize]

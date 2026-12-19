@@ -41,7 +41,9 @@ fn assert_tc_selection(g: &Graph, ctx: u64, rows_list: &[u64]) {
             "sm_61", "sm_70", "sm_75", "sm_80", "sm_89", "sm_90", "sm_120", "sm_121",
         ];
         for arch in a {
-            let ex = cuda_dev(arch, Compute::Exact).pinned(pins.clone());
+            let ex = cuda_dev(arch, Compute::Exact)
+                .pinned(pins.clone())
+                .without("fast_qsa_cert");
             let want = if arch == "sm_61" { V2 } else { TC };
             assert_eq!(qsa_entry(g, &sz, &ex), V2);
             assert_eq!(qsa_entry(g, &sz, &ex.with_compute(Compute::Bf16)), want);
@@ -59,7 +61,11 @@ fn qsa_tc_selection() {
     assert_tc_selection(&long, 524_288, &[1, 8, 64]);
     // Shared timing or required favor without fp16_tile behaves cleanly.
     let pins = Pins::all(BF16_FORM).activations(BF16_FORM).kept(FP8_FORM);
-    let bf = |a| cuda_dev(a, Compute::Bf16).pinned(pins.clone());
+    let bf = |a| {
+        cuda_dev(a, Compute::Bf16)
+            .pinned(pins.clone())
+            .without("fast_qsa_cert")
+    };
     let sz = [(Seqs, 2), (Context, 524_288), (Rows, 1)];
     let mut dev = bf("sm_121");
     let scalar = lower(&long, 0, &sz, &dev.clone().with_compute(Compute::Exact)).unwrap();

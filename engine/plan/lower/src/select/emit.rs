@@ -14,6 +14,18 @@ use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
 
+pub const QSA_SCREEN_TAG: u32 = 0x4000_0000;
+
+/// Companion screen kept index for QSA `block_cache` slot `bk`.
+pub fn qsa_screen_kept(bk: u32) -> u32 {
+    debug_assert!(bk & QSA_SCREEN_TAG == 0);
+    bk | QSA_SCREEN_TAG
+}
+
+pub(crate) fn qsa_kept_order(i: u32) -> (u32, u8) {
+    (i & !QSA_SCREEN_TAG, u8::from(i & QSA_SCREEN_TAG != 0))
+}
+
 /// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
 pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);
 
@@ -243,23 +255,32 @@ impl<'a> Emit<'a> {
         if let Some(val) = self.kept.get(&index) {
             return Ok(*val);
         }
-        let (len, room, info, form, packed) = match tree.kept_layout(index) {
+        let screen_base = (index & QSA_SCREEN_TAG != 0).then_some(index & !QSA_SCREEN_TAG);
+        let lookup = screen_base.unwrap_or(index);
+        let (len, room, info, form, packed) = match tree.kept_layout(lookup) {
             Some((t, layout, context)) => {
                 let node = tree.node(t);
-                let (all, kept_form) = match &node.term {
-                    crate::Term::Op(
-                        tessera_graph::Op::GroupIndex(_)
-                        | tessera_graph::Op::Qsa(_)
-                        | tessera_graph::Op::Compact(_)
-                        | tessera_graph::Op::CacheComp(_),
-                    ) => {
-                        let sh = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
-                        (sh, tree.kept_row_form(index))
+                let (all, kept_form) = if let Some(bk) = screen_base {
+                    let mut sh = tree.fixed_kept(bk).ok_or(Unsupported::KeptRows)?;
+                    sh.truncate(2);
+                    sh.push(25);
+                    (sh, form::U8_FORM)
+                } else {
+                    match &node.term {
+                        crate::Term::Op(
+                            tessera_graph::Op::GroupIndex(_)
+                            | tessera_graph::Op::Qsa(_)
+                            | tessera_graph::Op::Compact(_)
+                            | tessera_graph::Op::CacheComp(_),
+                        ) => {
+                            let sh = tree.fixed_kept(lookup).ok_or(Unsupported::KeptRows)?;
+                            (sh, tree.kept_row_form(lookup))
+                        }
+                        _ => (node.shape.clone(), node.form),
                     }
-                    _ => (node.shape.clone(), node.form),
                 };
                 let width: usize = all[2..].iter().product();
-                let sparse = tree.is_sparse_kept(index);
+                let sparse = tree.is_sparse_kept(lookup);
                 let split = tree.index_rows.filter(|_| tree.has_sparse_kept());
                 let split_idx = !sparse && split.is_some();
                 let cap = match (split, sparse) {

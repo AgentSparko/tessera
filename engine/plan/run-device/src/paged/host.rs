@@ -132,6 +132,16 @@ impl<D: Device> HostKv<D> {
             shared,
             rejected,
         };
+        if out.shared.is_none() {
+            for (&index, &(off, pbytes)) in &out.by_index {
+                if index & tessera_lower::QSA_SCREEN_TAG != 0 {
+                    // SAFETY: `out.host` spans `out.bytes` covering `off..off + pages * pbytes`.
+                    unsafe {
+                        std::ptr::write_bytes((out.host as *mut u8).add(off), 0, out.pages * pbytes)
+                    };
+                }
+            }
+        }
         out.bind(plan);
         Some(out)
     }
@@ -139,10 +149,26 @@ impl<D: Device> HostKv<D> {
     /// Updates slot-to-device-pointer bindings for `plan`.
     pub(crate) fn bind(&mut self, plan: &Plan) {
         self.by_slot.clear();
+        let writable = self.shared.as_ref().is_none_or(|p| p.writes());
         for &(index, slot) in &plan.kept {
             if let Some(&(off, _)) = self.by_index.get(&index) {
                 self.by_slot
                     .insert((slot.buffer, slot.offset), self.dev + off as u64);
+            }
+            if writable && index & tessera_lower::QSA_SCREEN_TAG == 0 {
+                let scr = tessera_lower::qsa_screen_kept(index);
+                if !plan.kept.iter().any(|&(id, _)| id == scr)
+                    && let Some(&(off, pbytes)) = self.by_index.get(&scr)
+                {
+                    // SAFETY: `self.host` spans `self.bytes` covering `off..off + pages * pbytes`.
+                    unsafe {
+                        std::ptr::write_bytes(
+                            (self.host as *mut u8).add(off),
+                            0,
+                            self.pages * pbytes,
+                        )
+                    };
+                }
             }
         }
     }

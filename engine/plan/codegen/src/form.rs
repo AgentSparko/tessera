@@ -380,4 +380,4 @@ pub const INT4_G32_FORM: &dyn Load = &tessera_mem::block::INT4_G32;
 pub const NVFP4_FORM: &dyn Load = &tessera_mem::block::NVFP4;
 pub const NVFP4_G16_FORM: &dyn Load = &tessera_mem::block::NVFP4_G16;
 pub const U32_FORM: &dyn Load = &U32;
-pub(crate) const U8_FORM: &dyn Load = &U8;
+pub const U8_FORM: &dyn Load = &U8;

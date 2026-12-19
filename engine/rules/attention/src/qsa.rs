@@ -789,6 +789,9 @@ pub fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Draft::new(QsaKeys(s), rd, 1)
     };
     let (b, tk) = (s.blocks(), (s.op.budget / s.op.compress) as usize);
+    if cached_bk.is_some() && tree.qsa_cert_active(at) {
+        return None;
+    }
     let out = s.rows * s.op.picks() as usize;
     if b <= tk {
         let mut d: Vec<_> = cached_bk.into_iter().map(inc).collect();

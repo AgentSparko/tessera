@@ -22,5 +22,6 @@ tessera-linear = { workspace = true }
 tessera-rocm-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
