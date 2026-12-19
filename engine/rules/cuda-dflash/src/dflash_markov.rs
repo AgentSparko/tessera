@@ -307,6 +307,7 @@ fn dm_launches(k: &DSparkMarkov, step: &Step) -> Vec<Launch> {
             step.out(),
             Arg::count(d0),
             Arg::count(d1),
+            Arg::count(k.whole),
             Arg::count(usize::from(k.flags)),
         ]),
         Kind::Pack => {

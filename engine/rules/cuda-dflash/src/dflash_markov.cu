@@ -431,6 +431,7 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_winner(
     u32* __restrict__ out,
     u32 rows,
     u32 ranks,
+    u32 pad_bits,
     u32 flags) {
     const u32 p = blockIdx.x * DM_THREADS + threadIdx.x;
     if (p >= rows) {
@@ -451,6 +452,11 @@ extern "C" __global__ __launch_bounds__(DM_THREADS) void cuda_dspark_winner(
     u32 tok = 0u;
     if (best_r < ranks) {
         tok = dm_f2u(gathered[idx_base + best_r]);
+    } else if ((flags & 2u) != 0u) {
+        const float first = dm_maybe_bf16(gathered[idx_base], (flags & 8u) != 0u);
+        const float pad_v =
+            dm_maybe_bf16(first * 0.0f + __uint_as_float(pad_bits), (flags & 4u) != 0u);
+        tok = dm_f2u(pad_v);
     }
     out[p] = tok;
 }

@@ -211,7 +211,7 @@ fn match_step_add(tree: &Tree, x: T, picks: usize, width: usize) -> Option<StepA
 
 fn build_argmax(
     tree: &Tree,
-    x: T,
+    (x, x_sole): (T, bool),
     (rows, width, first, whole): (usize, usize, usize, usize),
     flags: u8,
     pair: bool,
@@ -224,6 +224,7 @@ fn build_argmax(
     let out_len = if pair { rows.checked_mul(2)? } else { rows };
     let reduce_kind = if pair { Kind::ReducePair } else { Kind::Reduce };
     if cfg.step_fuse
+        && x_sole
         && let Some((emb, w2, base_src, rank, n_steps, step_idx, sflags)) =
             match_step_add(tree, x, rows, width)
     {
@@ -342,12 +343,19 @@ fn unpad_val(tree: &Tree, t: T, idx_f: T) -> (T, Option<(T, f32)>) {
         return (t, None);
     };
     let mut p = *p;
-    for s in [Stage::Scale(1e10), Stage::Scale(-1e30), Stage::Max(0.0)] {
-        if tree.root(p) || !matches!(&tree.node(p).term, Term::Stage(st) if *st == s) {
+    for s in [Stage::Scale(1e10), Stage::Scale(-1e30)] {
+        if tree.root(p) || tree.node(p).term != Term::Stage(s) {
             return (t, None);
         }
         p = tree.node(p).args[0];
     }
+    if !tree.root(p) && tree.node(p).term == Term::Stage(Stage::Min(1.0)) {
+        p = tree.node(p).args[0];
+    }
+    if tree.root(p) || tree.node(p).term != Term::Stage(Stage::Max(0.0)) {
+        return (t, None);
+    }
+    p = tree.node(p).args[0];
     if !tree.root(p)
         && !tree.root(*raw)
         && let Term::Stage(Stage::Shift(b)) = tree.node(p).term
@@ -437,8 +445,21 @@ pub(crate) fn match_argmax_pair(
     {
         return None;
     }
+    let x_users = tree.users(x);
+    let x_sole = !tree.outputs.iter().any(|(o, _)| *o == x)
+        && x_users.len() == 2
+        && x_users.contains(&v_t)
+        && x_users.contains(&idx_t);
     let flags = pack_flags(&[form_bf16(tree.node(x).form)?, out_bf16]);
-    build_argmax(tree, x, (rows, width, first, whole), flags, true, cfg, tune)
+    build_argmax(
+        tree,
+        (x, x_sole),
+        (rows, width, first, whole),
+        flags,
+        true,
+        cfg,
+        tune,
+    )
 }
 
 /// Matches BF16 `TopK(1)` or Markov `base + emb @ w2` argmax.
@@ -466,18 +487,91 @@ pub(crate) fn match_argmax(
         return None;
     }
     let x_bf16 = form_bf16(tree.node(x).form)?;
-    if !x_bf16 && (!cfg.step_fuse || match_step_add(tree, x, rows, width).is_none()) {
+    let x_sole = !tree.outputs.iter().any(|(o, _)| *o == x) && tree.users(x) == [at];
+    if !x_bf16 && !(cfg.step_fuse && x_sole && match_step_add(tree, x, rows, width).is_some()) {
         return None;
     }
     build_argmax(
         tree,
-        x,
+        (x, x_sole),
         (rows, width, first, whole),
         u8::from(x_bf16),
         false,
         cfg,
         tune,
     )
+}
+
+type WinnerPad = (f32, bool, bool);
+
+/// Unwraps optional `Concat(all_idx_f, pad_col)` around gathered indices.
+fn unwrap_idx_ext(
+    tree: &Tree,
+    idx_in: T,
+    rows: usize,
+    ranks: usize,
+) -> Option<(T, Option<WinnerPad>)> {
+    let n = tree.node(idx_in);
+    if n.term != Term::Op(Op::View(View::Concat)) {
+        return Some((idx_in, None));
+    }
+    let [all_idx_f, pad_col] = n.args[..] else {
+        return None;
+    };
+    if n.shape != [rows, ranks + 1]
+        || tree.node(all_idx_f).form.name() != "f32"
+        || tree.node(all_idx_f).shape != [rows, ranks]
+        || tree.root(pad_col)
+    {
+        return None;
+    }
+    let pad_bf16 = form_bf16(tree.node(pad_col).form)?;
+    let Term::Stage(Stage::Shift(pad_id)) = tree.node(pad_col).term else {
+        return None;
+    };
+    let sc = tree.node(pad_col).args[0];
+    if tree.root(sc) || tree.node(sc).term != Term::Stage(Stage::Scale(0.0)) {
+        return None;
+    }
+    let first_idx = tree.node(sc).args[0];
+    let fn_ = tree.node(first_idx);
+    let Term::Op(Op::View(View::Slice {
+        axis: 1,
+        start,
+        len,
+    })) = &fn_.term
+    else {
+        return None;
+    };
+    if tree.root(first_idx)
+        || tree.eval(start)? != 0
+        || tree.eval(len)? != 1
+        || fn_.args[0] != all_idx_f
+    {
+        return None;
+    }
+    let first_bf16 = form_bf16(fn_.form)?;
+    let is_out = tree.outputs.iter().any(|(o, _)| *o == all_idx_f);
+    let users = tree.users(all_idx_f);
+    let only_pair =
+        !is_out && users.len() == 2 && users.contains(&idx_in) && users.contains(&first_idx);
+    only_pair.then_some((all_idx_f, Some((pad_id, pad_bf16, first_bf16))))
+}
+
+/// Peels reshapes, optionally allowing `t` to be a root.
+fn peel_inner_reshapes(tree: &Tree, mut t: T, skip_first: bool) -> Option<T> {
+    let mut first = skip_first;
+    while matches!(tree.node(t).term, Term::Op(Op::View(View::Reshape(_)))) {
+        if !first && tree.root(t) {
+            return None;
+        }
+        first = false;
+        t = tree.node(t).args[0];
+    }
+    if !first && tree.root(t) {
+        return None;
+    }
+    Some(t)
 }
 
 /// Matches `shard_topk_from` post-`AllGather` global winner extraction.
@@ -494,10 +588,10 @@ pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
     if tk.term != Term::Op(Op::Select(Select::Take)) || tk.form.name() != "f32" {
         return None;
     }
-    let [idx_flat, pick_t] = tk.args[..] else {
+    let [idx_in, pick_t] = tk.args[..] else {
         return None;
     };
-    if tree.root(pick_t) || tree.root(idx_flat) || tree.node(idx_flat).form.name() != "f32" {
+    if tree.root(pick_t) || tree.root(idx_in) || tree.node(idx_in).form.name() != "f32" {
         return None;
     }
     let sites::Top {
@@ -514,9 +608,10 @@ pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
     if ranks < 2 || whole != ranks || tree.elements(at) != rows {
         return None;
     }
-    let idx_sl = peel_reshapes(tree, idx_flat);
+    let (idx_flat, pad) = unwrap_idx_ext(tree, idx_in, rows, ranks)?;
+    let idx_sl = peel_inner_reshapes(tree, idx_flat, pad.is_some())?;
     let val_sl = peel_reshapes(tree, val_flat);
-    if tree.root(idx_sl) || tree.root(val_sl) {
+    if tree.root(val_sl) {
         return None;
     }
     let g_idx = match_slice1(tree, idx_sl, 1, 1)?;
@@ -544,13 +639,17 @@ pub(crate) fn match_winner(tree: &Tree, at: T, tune: base::Tune) -> Option<Vec<D
     if form_bf16(tree.node(val_flat).form) != Some(val_bf16) {
         return None;
     }
+    let (pad_bits, has_pad, pad_bf16, first_bf16) = match pad {
+        Some((id, pb, fb)) => (id.to_bits() as usize, true, pb, fb),
+        None => (0, false, false, false),
+    };
     let k = DSparkMarkov {
         kind: Kind::Winner,
         dims: [rows, ranks, 0, 0],
         first: 0,
-        whole: 0,
+        whole: pad_bits,
         n_reads: 1,
-        flags: u8::from(val_bf16),
+        flags: pack_flags(&[val_bf16, has_pad, pad_bf16, first_bf16]),
         p_tile: 0,
         tune,
     };
