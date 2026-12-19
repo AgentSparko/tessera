@@ -404,13 +404,13 @@ fn draft_multi_mx8(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let (ns, reads) = pack_group(Read::Draft(0), &group);
     let mx_tune = super::mx8::Mx8Tune::at(&tree.knobs, crate::plan_target(tree, first.m));
     let evict = mx_tune.evict().map(|v| v as u32);
-    let prep = Mxfp8Prep {
+    let prep = Mxfp8Prep(tessera_linear::io::PrepSpec {
         m: first.m,
         k: first.k,
         min_blocks: mx_tune.prep_min_blocks().map(|v| v as u32),
         evict,
         x_bf16: first.x_bf16,
-    };
+    });
     let kernel = FastMmMulti {
         evict,
         ..multi_kernel(&first, ns, group.len(), ks, y_bf16)

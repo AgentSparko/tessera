@@ -101,37 +101,31 @@ pub(super) fn mx8_defs(
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "fast_mm_mxfp8_prep",
-    sizes = [self.m, self.k],
-    work = self.m * self.k,
-    accepts = x_accepts(self.x_bf16, form),
+    sizes = [self.0.m, self.0.k],
+    work = self.0.m * self.0.k,
+    accepts = x_accepts(self.0.x_bf16, form),
     emits = f32_only,
     needs = mx8_prep_needs(),
     order = Order::PerConfig,
     source = mx8_source_with(
         "tessera_mm_mxfp8_prep",
         mx8_defs(
-            self.min_blocks.map(|v| ("MM_PREP_BLK", v)),
-            self.evict,
-            MxIo::from_flags(self.x_bf16, false),
+            self.0.min_blocks.map(|v| ("MM_PREP_BLK", v)),
+            self.0.evict,
+            MxIo::from_flags(self.0.x_bf16, false),
             MxIo::F32,
             MxIo::F32,
         ),
     ),
     launches = mx8_prep_launches,
-    shape = Shape::grid((mx8_prep_blocks(self.m, self.k, self.x_bf16), 1), 256),
+    shape = Shape::grid((mx8_prep_blocks(self.0.m, self.0.k, self.0.x_bf16), 1), 256),
     load = mx8_prep_load,
-    load_key = tessera_lower::load_key((self.m, self.k, self.min_blocks, self.evict, self.x_bf16)),
+    load_key = self.0.load_key(),
     shared,
     unproven,
     pdl,
 )]
-pub(super) struct Mxfp8Prep {
-    pub(super) m: usize,
-    pub(super) k: usize,
-    pub(super) min_blocks: Option<u32>,
-    pub(super) evict: Option<u32>,
-    pub(super) x_bf16: bool,
-}
+pub(super) struct Mxfp8Prep(pub(super) tessera_linear::io::PrepSpec);
 
 fn mx8_prep_needs() -> Needs {
     Needs {
@@ -141,22 +135,17 @@ fn mx8_prep_needs() -> Needs {
 }
 
 fn mx8_prep_load(p: &Mxfp8Prep, _: usize) -> Option<Load> {
-    let x_elem = if p.x_bf16 { 2 } else { 4 };
-    let mut load = Load {
-        threads: mx8_prep_blocks(p.m, p.k, p.x_bf16) * 256,
-        group: 256,
-        trips: 1.0,
-        reads: vec![(x_elem * p.m * p.k) as f64],
-        written: (4 * mxfp8_pre_len(p.m, p.k)) as f64,
-        flight: 512.0,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    Some(load)
+    let groups = mx8_prep_blocks(p.0.m, p.0.k, p.0.x_bf16);
+    p.0.load(groups, (4 * mxfp8_pre_len(p.0.m, p.0.k)) as f64)
 }
 
 fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
-    let args = vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)];
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::count(p.0.m),
+        Arg::count(p.0.k),
+    ];
     crate::one_launch(args, p.shape().expect("a grid"))
 }
 
@@ -380,13 +369,13 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
     let x_read = if site.x_mx8 {
         Read::Node(site.x)
     } else {
-        let prep = Mxfp8Prep {
+        let prep = Mxfp8Prep(tessera_linear::io::PrepSpec {
             m: site.m,
             k: site.k,
             min_blocks: site.prep_min_blocks,
             evict: site.evict,
             x_bf16: site.x_bf16,
-        };
+        });
         drafts.push(Draft::new(
             prep,
             [Read::Node(site.x)],

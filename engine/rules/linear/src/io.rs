@@ -4,10 +4,41 @@ use tessera_device::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out
 pub use tessera_device::mx8_code;
 use tessera_device::{Backend, needs};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Arg, Needs, Step};
+use tessera_lower::{Arg, Load, Needs, Step, load_key};
 
 pub const BLOCK: usize = 128;
 pub const THREADS: usize = 256;
+
+/// Shared activation quantization site for MXFP8 prep kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct PrepSpec {
+    pub m: usize,
+    pub k: usize,
+    pub x_bf16: bool,
+    pub evict: Option<u32>,
+    pub min_blocks: Option<u32>,
+}
+
+impl PrepSpec {
+    pub fn load(&self, groups: usize, written: f64) -> Option<Load> {
+        let x_elem = if self.x_bf16 { 2 } else { 4 };
+        let mut load = Load {
+            threads: groups * THREADS,
+            group: THREADS,
+            trips: 1.0,
+            reads: vec![(x_elem * self.m * self.k) as f64],
+            written,
+            flight: 512.0,
+            ..Load::default()
+        };
+        load.trip.fresh = 1.0;
+        Some(load)
+    }
+
+    pub fn load_key(&self) -> u64 {
+        load_key((self.m, self.k, self.x_bf16, self.evict, self.min_blocks))
+    }
+}
 
 /// ROCm source of a shared kernel. Prints as a flag.
 #[derive(Clone, Copy)]

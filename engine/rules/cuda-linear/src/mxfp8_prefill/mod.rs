@@ -13,7 +13,7 @@ use tessera_device::epilogue::{
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::{Op, Order};
-use tessera_linear::io::{epi_accepts, push_epi_reads, x_accepts};
+use tessera_linear::io::{PrepSpec, epi_accepts, push_epi_reads, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -327,34 +327,28 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "cuda_mm_mxfp8_prep",
-    sizes = [self.m, self.k],
-    work = (self.m as f64) * (self.k as f64),
-    accepts = x_accepts(self.x_bf16, form),
+    sizes = [self.0.m, self.0.k],
+    work = (self.0.m as f64) * (self.0.k as f64),
+    accepts = x_accepts(self.0.x_bf16, form),
     emits = f32_only,
     needs = Needs {
         mxfp8_tile: true,
         ..needs(Backend::Cuda, 128, 256)
     },
     order = Order::PerConfig,
-    source = prep_source(self),
+    source = prep_source(&self.0),
     launches = prep_launches,
-    shape = Shape::grid(prep_grid(self.m, self.k), 256),
+    shape = Shape::grid(prep_grid(self.0.m, self.0.k), 256),
     load = prep_load,
-    load_key = load_key((self.m, self.k, self.x_bf16, self.evict, self.min_blocks)),
+    load_key = self.0.load_key(),
     shared,
-    row_plan = Some(tessera_lower::RowPlan { rows: self.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
-    slice_rows = Some((tessera_lower::KernelRef::new(Self { m: rows, evict: if rows <= 512 { self.evict.or(Some(0)) } else { self.evict }, ..*self }), vec![pre_len(rows, self.k)])),
+    row_plan = Some(tessera_lower::RowPlan { rows: self.0.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = Some((tessera_lower::KernelRef::new(Self(PrepSpec { m: rows, evict: if rows <= 512 { self.0.evict.or(Some(0)) } else { self.0.evict }, ..self.0 })), vec![pre_len(rows, self.0.k)])),
     unproven,
 )]
-struct CudaMxfp8Prep {
-    m: usize,
-    k: usize,
-    x_bf16: bool,
-    evict: Option<u32>,
-    min_blocks: Option<u32>,
-}
+struct CudaMxfp8Prep(PrepSpec);
 
-fn prep_source(p: &CudaMxfp8Prep) -> Source {
+fn prep_source(p: &PrepSpec) -> Source {
     let defs = [
         p.evict.map(|v| ("CMX_EVICT", v as usize)),
         p.min_blocks.map(|v| ("CMX_PREP_MIN_BLK", v as usize)),
@@ -366,25 +360,17 @@ fn prep_source(p: &CudaMxfp8Prep) -> Source {
 }
 
 fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
-    vec![Launch::plain(step, &[p.m, p.k], p.shape().expect("a grid"))]
+    vec![Launch::plain(
+        step,
+        &[p.0.m, p.0.k],
+        p.shape().expect("a grid"),
+    )]
 }
 
 fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
-    let (gx, gy) = prep_grid(p.m, p.k);
-    let groups = gx * gy;
-    let x_elem = if p.x_bf16 { 2 } else { 4 };
+    let (gx, gy) = prep_grid(p.0.m, p.0.k);
     // Evict-first X loads keep quantized xq/xs L2-resident.
-    let mut load = Load {
-        threads: groups * 256,
-        group: 256,
-        trips: 1.0,
-        reads: vec![(x_elem * p.m * p.k) as f64],
-        written: 0.0,
-        flight: 512.0,
-        ..Load::default()
-    };
-    load.trip.fresh = 1.0;
-    Some(load)
+    p.0.load(gx * gy, 0.0)
 }
 
 /// Blackwell MXFP8 prefill matmul (256x128 3-stage or 128x128 occ=2).
@@ -613,13 +599,13 @@ pub fn prep_draft_for(
     evict: Option<u32>,
     min_blocks: Option<u32>,
 ) -> Draft {
-    let prep = CudaMxfp8Prep {
+    let prep = CudaMxfp8Prep(PrepSpec {
         m,
         k,
         x_bf16,
         evict,
         min_blocks,
-    };
+    });
     Draft::new(prep, [Read::Node(x)], pre_len(m, k))
 }
 
