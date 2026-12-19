@@ -85,19 +85,22 @@ static __device__ __forceinline__ void dtr_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
     const trellis::word_map& wm, float acc[NT][4]) {
 #if DTR_MX8
-    if constexpr (NT >= 2u) {
-        if (active_ti < NT) { trellis::blk_mma_mx8_b<K2, BOOK, NT, true, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
-    }
+    if constexpr (NT >= 2u) if (active_ti < NT) { trellis::blk_mma_mx8_b<K2, BOOK, NT, true, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti); return; }
     trellis::blk_mma_mx8_b<K2, BOOK, NT, false, PIPE_W>(wtiles, btab, j, lane, wm, acc);
     (void)active_ti;
 #else
     const u32* xb = btab + (lane << 1u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if constexpr (NT >= 2u) trellis::sm70_blk_mma_batched<K2, BOOK, NT, HALF ? 4u : 8u, true>(wtiles, xb, HALF ? 256u : 512u, j, active_ti, wm, acc);
+    else { (void)active_ti; trellis::blk_mma_b<K2, BOOK, NT>(wtiles, xb, 512u, j, wm, acc); }
+#else
     if constexpr (NT >= 2u) if (active_ti < NT) { dtr_mma_loop<K2, BOOK, NT, HALF, true>(wtiles, xb, j, active_ti, wm, acc); return; }
     (void)active_ti;
     if constexpr (HALF && K2 > 8u && BOOK == trellis::BOOK_MUL1_F16 && (NT == 8u || NT == 16u)) {
         dtr_mma_wide_pipe<K2, NT>(wtiles, xb, j, wm, acc);
     } else if constexpr (HALF) dtr_mma_loop<K2, BOOK, NT, true, false>(wtiles, xb, j, NT, wm, acc);
     else trellis::blk_mma_b<K2, BOOK, NT>(wtiles, xb, 512u, j, wm, acc);
+#endif
 #endif
 }
 #if !defined(PTR_PREFILL)

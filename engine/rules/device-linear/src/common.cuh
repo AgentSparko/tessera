@@ -146,6 +146,11 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
     const u16* wr = w + u64(n0 + g) * w_stride + (kp << 6);
     u32 xr = threadIdx.x >> 4, xc = (threadIdx.x & 15u) << 2, xw = (threadIdx.x & 15u) << 1;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    u32 qr = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
+    mma::Sm70Acc acc_q;
+    acc_q.zero();
+#endif
     uint4 cur0 = matmul::ld_nc4(wr + k_begin + (t << 3));
     uint4 cur1 = matmul::ld_nc4(wr + k_begin + 32u + (t << 3));
     for (u32 k0 = k_begin; k0 < k_end; k0 += BK) {
@@ -169,6 +174,23 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
             cur0 = matmul::ld_nc4(wr + k0 + BK + (t << 3));
             cur1 = matmul::ld_nc4(wr + k0 + BK + 32u + (t << 3));
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#pragma unroll
+        for (u32 ks_i = 0u; ks_i < 4u; ks_i++) {
+            u32 off = (ks_i << 3) + (qp << 1);
+            uint2 vh0 = *reinterpret_cast<const uint2*>(&sm.sxh[kp][qr][off]);
+            uint2 vh1 = *reinterpret_cast<const uint2*>(&sm.sxh[kp][qr + 8u][off]);
+            uint2 vb = *reinterpret_cast<const uint2*>(&sm.u.sw[warp][qr][off]);
+            u32 qah[4] = {vh0.x, vh0.y, vh1.x, vh1.y}, qb[2] = {vb.x, vb.y};
+            acc_q.mma_qp(qah, qb);
+#if !defined(X_BF16) && !defined(X_F16)
+            uint2 vl0 = *reinterpret_cast<const uint2*>(&sm.sxl[kp][qr][off]);
+            uint2 vl1 = *reinterpret_cast<const uint2*>(&sm.sxl[kp][qr + 8u][off]);
+            u32 qal[4] = {vl0.x, vl0.y, vl1.x, vl1.y};
+            acc_q.mma_qp(qal, qb);
+#endif
+        }
+#else
 #pragma unroll
         for (u32 ks_i = 0u; ks_i < 4u; ks_i++) {
             u32 off = (ks_i << 3) + t;
@@ -182,8 +204,12 @@ static __device__ __forceinline__ void fg_bf16_mm(const mma::x_t* x, const u16* 
             matmul::mma_bf16(acc, al, b);
 #endif
         }
+#endif
         prim::block_sync();
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    acc_q.flush_store(acc, lane);
+#endif
     if constexpr (KS == 2u) {
         if (kp == 1u) sm.u.red[wt][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
         prim::block_sync();
@@ -231,6 +257,25 @@ static __device__ __forceinline__ void fg_bf16_load_row(
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+static __device__ __forceinline__ void fg_bf16_load_row_qp(
+    const mma::x_t* xp, u32& ah0, u32& ah1, u32& al0, u32& al1) {
+#if defined(X_BF16) || defined(X_F16)
+    ah0 = *reinterpret_cast<const u32*>(xp);
+    ah1 = *reinterpret_cast<const u32*>(xp + 2u);
+#if !defined(X_F16)
+    ah0 = mma::bf16x2_to_f16x2(ah0);
+    ah1 = mma::bf16x2_to_f16x2(ah1);
+#endif
+    (void)al0;
+    (void)al1;
+#else
+    dl_hilo2(mma::load_x2(xp), ah0, al0);
+    dl_hilo2(mma::load_x2(xp + 2u), ah1, al1);
+#endif
+}
+#endif
+
 template <bool SPLIT>
 static __device__ __forceinline__ void fg_bf16_coal16(
     const mma::x_t* x, const u16* w, const mma::o_t* other, mma::y_t* out, u32 m,
@@ -248,12 +293,22 @@ static __device__ __forceinline__ void fg_bf16_coal16(
     u64 pol = fg_evict_pol();
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    u32 qr = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
+    mma::Sm70Acc acc0_q, acc1_q;
+    acc0_q.zero();
+    acc1_q.zero();
+#endif
     uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
     uint4 cur0 = v0 ? matmul::ld_evict4(wr + k_begin, pol) : z4;
     uint4 cur1 = v1 ? matmul::ld_evict4(wr + w_stride + k_begin, pol) : z4;
     uint4 cur2 = v2 ? matmul::ld_evict4(wr + 2ull * w_stride + k_begin, pol) : z4;
     uint4 cur3 = v3 ? matmul::ld_evict4(wr + 3ull * w_stride + k_begin, pol) : z4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    u32 row0 = r0 + qr, row1 = r0 + qr + 8u;
+#else
     u32 row0 = r0 + g, row1 = r0 + g + 8u;
+#endif
     for (u32 k0 = k_begin; k0 < k_end; k0 += 256u) {
         if (k0 > k_begin) prim::block_sync();
         *reinterpret_cast<uint4*>(&sm.sw[r_base][lane << 2]) = dl_bf16_u4(cur0);
@@ -268,6 +323,24 @@ static __device__ __forceinline__ void fg_bf16_coal16(
             cur2 = v2 ? matmul::ld_evict4(wn + 2ull * w_stride, pol) : z4;
             cur3 = v3 ? matmul::ld_evict4(wn + 3ull * w_stride, pol) : z4;
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#pragma unroll
+        for (u32 ki = 0u; ki < 4u; ki++) {
+            u32 off = (ki << 3) + (qp << 1), k_col = k0 + (warp << 6) + (ki << 4) + (qp << 2);
+            u32 qah[4] = {0u, 0u, 0u, 0u}, qal[4] = {0u, 0u, 0u, 0u};
+            if (row0 < m) fg_bf16_load_row_qp(x + u64(row0) * x_rs + k_col, qah[0], qah[1], qal[0], qal[1]);
+            if (row1 < m) fg_bf16_load_row_qp(x + u64(row1) * x_rs + k_col, qah[2], qah[3], qal[2], qal[3]);
+            uint2 vb0 = *reinterpret_cast<const uint2*>(&sm.sw[qr][w_off + off]);
+            uint2 vb1 = *reinterpret_cast<const uint2*>(&sm.sw[qr + 8u][w_off + off]);
+            u32 qb0[2] = {vb0.x, vb0.y}, qb1[2] = {vb1.x, vb1.y};
+            acc0_q.mma_qp(qah, qb0);
+            acc1_q.mma_qp(qah, qb1);
+#if !defined(X_BF16) && !defined(X_F16)
+            acc0_q.mma_qp(qal, qb0);
+            acc1_q.mma_qp(qal, qb1);
+#endif
+        }
+#else
 #pragma unroll
         for (u32 ki = 0u; ki < 4u; ki++) {
             u32 off = (ki << 3) + t, k_col = k0 + (warp << 6) + (ki << 4) + (t << 1);
@@ -283,7 +356,12 @@ static __device__ __forceinline__ void fg_bf16_coal16(
             matmul::mma_bf16(acc1, al, b1);
 #endif
         }
+#endif
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    acc0_q.flush_store(acc0, lane);
+    acc1_q.flush_store(acc1, lane);
+#endif
     prim::block_sync();
     u32 c0 = t << 1;
     sm.red[warp][g][c0] = acc0[0];

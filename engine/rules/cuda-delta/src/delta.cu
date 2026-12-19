@@ -13,7 +13,9 @@ TESSERA_FN u32 cdl_warp_min(u32 v) {
     for (u32 off = 16u; off > 0u; off >>= 1u) v = min(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
     return v;
 }
+template <u32 J_WARP = 4u>
 TESSERA_FN float cdl_sum(float x) {
+    if constexpr (J_WARP <= 2u) x += __shfl_xor_sync(0xFFFFFFFFu, x, 2);
     x += __shfl_xor_sync(0xFFFFFFFFu, x, 4); x += __shfl_xor_sync(0xFFFFFFFFu, x, 8);
     return x + __shfl_xor_sync(0xFFFFFFFFu, x, 16);
 }
@@ -38,73 +40,109 @@ TESSERA_FN float4 cdl_ld4(const float* p, u64 off, bool bf) {
 }
 template <u32 N>
 TESSERA_FN CdlVec<N> cdl_ldv(const float* p, u64 off, bool bf) {
-    if (!bf) return *reinterpret_cast<const CdlVec<N>*>(p + off);
-    CdlVec<N> out;
-    if constexpr (N == 4u) {
-        float4 f = cdl_ld4(p, off, true);
-        out.v[0] = f.x; out.v[1] = f.y; out.v[2] = f.z; out.v[3] = f.w;
+    if constexpr (N == 1u) {
+        CdlVec<1u> out;
+        out.v[0] = cdl_ld1(p, off, bf);
+        return out;
     } else {
-        u32 r = *reinterpret_cast<const u32*>(reinterpret_cast<const u16*>(p) + off);
-        out.v[0] = __uint_as_float(r << 16u); out.v[1] = __uint_as_float(r & 0xFFFF0000u);
+        if (!bf) return *reinterpret_cast<const CdlVec<N>*>(p + off);
+        CdlVec<N> out;
+        if constexpr (N == 4u) {
+            float4 f = cdl_ld4(p, off, true);
+            out.v[0] = f.x; out.v[1] = f.y; out.v[2] = f.z; out.v[3] = f.w;
+        } else {
+            u32 r = *reinterpret_cast<const u32*>(reinterpret_cast<const u16*>(p) + off);
+            out.v[0] = __uint_as_float(r << 16u); out.v[1] = __uint_as_float(r & 0xFFFF0000u);
+        }
+        return out;
     }
-    return out;
 }
 template <u32 N>
 TESSERA_FN void cdl_stv(float* p, u64 off, CdlVec<N> val, bool bf) {
-    if (!bf) { *reinterpret_cast<CdlVec<N>*>(p + off) = val; return; }
-    if constexpr (N == 4u) {
-        *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + off) =
-            make_uint2(prim::to_bf16x2(val.v[0], val.v[1]), prim::to_bf16x2(val.v[2], val.v[3]));
+    if constexpr (N == 1u) {
+        if (!bf) p[off] = val.v[0];
+        else reinterpret_cast<u16*>(p)[off] = prim::to_bf16(val.v[0]);
+        return;
     } else {
-        *reinterpret_cast<u32*>(reinterpret_cast<u16*>(p) + off) =
-            prim::to_bf16x2(val.v[0], val.v[1]);
+        if (!bf) { *reinterpret_cast<CdlVec<N>*>(p + off) = val; return; }
+        if constexpr (N == 4u) {
+            *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + off) =
+                make_uint2(prim::to_bf16x2(val.v[0], val.v[1]), prim::to_bf16x2(val.v[2], val.v[3]));
+        } else {
+            *reinterpret_cast<u32*>(reinterpret_cast<u16*>(p) + off) =
+                prim::to_bf16x2(val.v[0], val.v[1]);
+        }
     }
 }
 
 // One F32 delta or SSM step over I_PER rows.
-template <u32 I_PER, u32 N, bool ERASE, bool HAS_BF16 = false>
+template <u32 I_PER, u32 N, bool ERASE, bool HAS_BF16 = false, u32 J_WARP = 4u>
 TESSERA_FN CdlVec<N> cdl_step(
     CdlVec<N> st[I_PER], const float* kr, const float* qr, u64 kq_off,
     bool bf_k, bool bf_q, CdlVec<N> vin, float fade, float beta, float scale) {
-    CdlVec<N> chg;
-    if constexpr (ERASE) {
-        CdlVec<N> a0 = {}, a1 = {};
+    if constexpr (I_PER == 8u && N == 1u && ERASE && !HAS_BF16) {
+        (void)bf_k; (void)bf_q;
+        float4 k0 = cdl_ld4(kr, kq_off, false), k1 = cdl_ld4(kr, kq_off + 4u, false);
+#pragma unroll
+        for (u32 g = 0u; g < 8u; g++) st[g].v[0] *= fade;
+        float a0 = fmaf(st[0].v[0], k0.x, fmaf(st[1].v[0], k0.y,
+                       fmaf(st[4].v[0], k1.x, st[5].v[0] * k1.y)));
+        float a1 = fmaf(st[2].v[0], k0.z, fmaf(st[3].v[0], k0.w,
+                       fmaf(st[6].v[0], k1.z, st[7].v[0] * k1.w)));
+        float chg = (vin.v[0] - cdl_sum<J_WARP>(a0 + a1)) * beta;
+        float4 q0 = cdl_ld4(qr, kq_off, false), q1 = cdl_ld4(qr, kq_off + 4u, false);
+        st[0].v[0] = fmaf(k0.x, chg, st[0].v[0]); st[1].v[0] = fmaf(k0.y, chg, st[1].v[0]);
+        st[2].v[0] = fmaf(k0.z, chg, st[2].v[0]); st[3].v[0] = fmaf(k0.w, chg, st[3].v[0]);
+        st[4].v[0] = fmaf(k1.x, chg, st[4].v[0]); st[5].v[0] = fmaf(k1.y, chg, st[5].v[0]);
+        st[6].v[0] = fmaf(k1.z, chg, st[6].v[0]); st[7].v[0] = fmaf(k1.w, chg, st[7].v[0]);
+        float o0 = fmaf(st[0].v[0], q0.x, fmaf(st[1].v[0], q0.y,
+                       fmaf(st[4].v[0], q1.x, st[5].v[0] * q1.y)));
+        float o1 = fmaf(st[2].v[0], q0.z, fmaf(st[3].v[0], q0.w,
+                       fmaf(st[6].v[0], q1.z, st[7].v[0] * q1.w)));
+        CdlVec<1u> out;
+        out.v[0] = cdl_sum<J_WARP>(o0 + o1) * scale;
+        return out;
+    } else {
+        CdlVec<N> chg;
+        if constexpr (ERASE) {
+            CdlVec<N> a0 = {}, a1 = {};
+#pragma unroll
+            for (u32 g = 0u; g < I_PER; g += 4u) {
+                float4 k4 = cdl_ld4(kr, kq_off + g, HAS_BF16 && bf_k);
+#pragma unroll
+                for (u32 n = 0u; n < N; n++) {
+                    st[g].v[n] *= fade; st[g + 1u].v[n] *= fade;
+                    st[g + 2u].v[n] *= fade; st[g + 3u].v[n] *= fade;
+                    a0.v[n] = fmaf(st[g].v[n], k4.x, fmaf(st[g + 1u].v[n], k4.y, a0.v[n]));
+                    a1.v[n] = fmaf(st[g + 2u].v[n], k4.z, fmaf(st[g + 3u].v[n], k4.w, a1.v[n]));
+                }
+            }
+#pragma unroll
+            for (u32 n = 0u; n < N; n++) chg.v[n] = (vin.v[n] - cdl_sum<J_WARP>(a0.v[n] + a1.v[n])) * beta;
+        } else {
+#pragma unroll
+            for (u32 n = 0u; n < N; n++) chg.v[n] = vin.v[n] * beta;
+        }
+        CdlVec<N> o0 = {}, o1 = {};
 #pragma unroll
         for (u32 g = 0u; g < I_PER; g += 4u) {
             float4 k4 = cdl_ld4(kr, kq_off + g, HAS_BF16 && bf_k);
+            float4 q4 = cdl_ld4(qr, kq_off + g, HAS_BF16 && bf_q);
 #pragma unroll
             for (u32 n = 0u; n < N; n++) {
-                st[g].v[n] *= fade; st[g + 1u].v[n] *= fade;
-                st[g + 2u].v[n] *= fade; st[g + 3u].v[n] *= fade;
-                a0.v[n] = fmaf(st[g].v[n], k4.x, fmaf(st[g + 1u].v[n], k4.y, a0.v[n]));
-                a1.v[n] = fmaf(st[g + 2u].v[n], k4.z, fmaf(st[g + 3u].v[n], k4.w, a1.v[n]));
+                st[g].v[n] = fmaf(k4.x, chg.v[n], ERASE ? st[g].v[n] : st[g].v[n] * fade);
+                st[g + 1u].v[n] = fmaf(k4.y, chg.v[n], ERASE ? st[g + 1u].v[n] : st[g + 1u].v[n] * fade);
+                st[g + 2u].v[n] = fmaf(k4.z, chg.v[n], ERASE ? st[g + 2u].v[n] : st[g + 2u].v[n] * fade);
+                st[g + 3u].v[n] = fmaf(k4.w, chg.v[n], ERASE ? st[g + 3u].v[n] : st[g + 3u].v[n] * fade);
+                o0.v[n] = fmaf(st[g].v[n], q4.x, fmaf(st[g + 1u].v[n], q4.y, o0.v[n]));
+                o1.v[n] = fmaf(st[g + 2u].v[n], q4.z, fmaf(st[g + 3u].v[n], q4.w, o1.v[n]));
             }
         }
 #pragma unroll
-        for (u32 n = 0u; n < N; n++) chg.v[n] = (vin.v[n] - cdl_sum(a0.v[n] + a1.v[n])) * beta;
-    } else {
-#pragma unroll
-        for (u32 n = 0u; n < N; n++) chg.v[n] = vin.v[n] * beta;
+        for (u32 n = 0u; n < N; n++)
+            o0.v[n] = ERASE ? cdl_sum<J_WARP>(o0.v[n] + o1.v[n]) * scale : cdl_sum<J_WARP>(o0.v[n] + o1.v[n]);
+        return o0;
     }
-    CdlVec<N> o0 = {}, o1 = {};
-#pragma unroll
-    for (u32 g = 0u; g < I_PER; g += 4u) {
-        float4 k4 = cdl_ld4(kr, kq_off + g, HAS_BF16 && bf_k);
-        float4 q4 = cdl_ld4(qr, kq_off + g, HAS_BF16 && bf_q);
-#pragma unroll
-        for (u32 n = 0u; n < N; n++) {
-            st[g].v[n] = fmaf(k4.x, chg.v[n], ERASE ? st[g].v[n] : st[g].v[n] * fade);
-            st[g + 1u].v[n] = fmaf(k4.y, chg.v[n], ERASE ? st[g + 1u].v[n] : st[g + 1u].v[n] * fade);
-            st[g + 2u].v[n] = fmaf(k4.z, chg.v[n], ERASE ? st[g + 2u].v[n] : st[g + 2u].v[n] * fade);
-            st[g + 3u].v[n] = fmaf(k4.w, chg.v[n], ERASE ? st[g + 3u].v[n] : st[g + 3u].v[n] * fade);
-            o0.v[n] = fmaf(st[g].v[n], q4.x, fmaf(st[g + 1u].v[n], q4.y, o0.v[n]));
-            o1.v[n] = fmaf(st[g + 2u].v[n], q4.z, fmaf(st[g + 3u].v[n], q4.w, o1.v[n]));
-        }
-    }
-#pragma unroll
-    for (u32 n = 0u; n < N; n++)
-        o0.v[n] = ERASE ? cdl_sum(o0.v[n] + o1.v[n]) * scale : cdl_sum(o0.v[n] + o1.v[n]);
-    return o0;
 }
 
 template <u32 I_PER, typename V> TESSERA_FN void cdl_zero(V st[I_PER]) {
@@ -144,12 +182,12 @@ TESSERA_FN void cdl_stage(
 }
 
 // Unified F32/BF16 coalesced decode and multi-chunk recurrence body.
-template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE, bool ERASE, bool HAS_BF16 = false>
+template <u32 DK, u32 CHUNK, u32 VEC, bool SINGLE_PASS, bool ONE, bool ERASE, bool HAS_BF16 = false, u32 J_WARP = 4u>
 TESSERA_FN void cdl_run(
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store) {
-    constexpr u32 I_PER = DK / 8u, TILE_W = VEC * 16u;
+    constexpr u32 I_PARTS = 32u / J_WARP, I_PER = DK / I_PARTS, TILE_W = VEC * J_WARP * 4u;
     u32 commit = store & 1u, io = HAS_BF16 ? (store >> 1u) : 0u;
     bool bf_v = HAS_BF16 && ((io & 4u) != 0u), bf_o = HAS_BF16 && ((io & 32u) != 0u);
     __shared__ CdlSmem<DK, CHUNK> sm;
@@ -170,8 +208,8 @@ TESSERA_FN void cdl_run(
         if (cursor >= rows) return;
     }
 
-    u32 kh = h / (heads / kv_heads), j_sub = lane & 3u, i_part = lane >> 2u;
-    u32 i_base = i_part * I_PER, j_col = j_tile * TILE_W + sg * (VEC * 4u) + j_sub * VEC;
+    u32 kh = h / (heads / kv_heads), j_sub = lane & (J_WARP - 1u), i_part = lane / J_WARP;
+    u32 i_base = i_part * I_PER, j_col = j_tile * TILE_W + sg * (VEC * J_WARP) + j_sub * VEC;
     bool active = (j_col < width);
     u64 tile_off = (u64(sh) * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
 
@@ -187,7 +225,7 @@ TESSERA_FN void cdl_run(
         V vin = cdl_ldv<VEC>(v, vo, bf_v);
         float fade = expf(cdl_ld1(decay, u64(h), HAS_BF16 && ((io & 8u) != 0u)));
         float beta = cdl_ld1(rate, u64(h), HAS_BF16 && ((io & 16u) != 0u));
-        last = cdl_step<I_PER, VEC, ERASE, HAS_BF16>(
+        last = cdl_step<I_PER, VEC, ERASE, HAS_BF16, J_WARP>(
             st, k, q, kq, (io & 2u) != 0u, (io & 1u) != 0u, vin, fade, beta, scale);
         if (i_part == 0u) cdl_stv<VEC>(out, vo, last, bf_o);
         if (commit) cdl_store<I_PER>(st, keep + tile_off, width);
@@ -225,7 +263,7 @@ TESSERA_FN void cdl_run(
                 u64 vo = u64(sm.r[c] * heads + h) * u64(width) + u64(j_col);
                 if (pos != prev) {
                     V vin = cdl_ldv<VEC>(v, vo, bf_v);
-                    last = cdl_step<I_PER, VEC, ERASE, false>(
+                    last = cdl_step<I_PER, VEC, ERASE, false, J_WARP>(
                         st, &sm.k[c][i_base], &sm.q[c][i_base], 0ull, false, false,
                         vin, sm.fade[c], sm.rate[c], scale);
                     prev = pos;
@@ -462,17 +500,20 @@ TESSERA_FN void dwy_seq_chunk(
     const u32* slots, const u32* positions, const float* state, float* out, float* keep,        \
     float scale, u32 seqs, u32 heads, u32 kv_heads, u32 width, u32 rows, u32 store
 
-#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE, ER, BF)                                       \
+#define CDL_ENTRY_JW(NAME, MG, DK, CH, VL, DEC, ONE, ER, BF, JW)                                \
 extern "C" __global__ __launch_bounds__(CDL_THREADS, MG) void NAME(CDL_PARAMS) {                \
-    TESSERA_PDL(); cdl_run<DK, CH, VL, DEC, ONE, ER, BF>(                                       \
+    TESSERA_PDL(); cdl_run<DK, CH, VL, DEC, ONE, ER, BF, JW>(                                   \
         q, k, v, decay, rate, slots, positions, state, out, keep,                               \
         scale, seqs, heads, kv_heads, width, rows, store);                                      \
 }
+#define CDL_ENTRY(NAME, MG, DK, CH, VL, DEC, ONE, ER, BF)                                       \
+    CDL_ENTRY_JW(NAME, MG, DK, CH, VL, DEC, ONE, ER, BF, 4u)
 
 CDL_ENTRY(cuda_delta_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true, true, false)
 CDL_ENTRY(cuda_delta_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false, true, false)
 CDL_ENTRY(cuda_delta_wide128, CDL_DEC_GROUPS, 128u, 16u, 4u, false, false, true, false)
 CDL_ENTRY(cuda_delta_128, CDL_C128_GROUPS, 128u, 8u, 2u, false, false, true, false)
+CDL_ENTRY_JW(cuda_delta_128_n8, CDL_C128_GROUPS, 128u, 8u, 1u, false, false, true, false, 2u)
 CDL_ENTRY(cuda_delta_64, CDL_C64_GROUPS, 64u, 8u, 2u, false, false, true, false)
 CDL_ENTRY(cuda_ssm_one128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, true, false, false)
 CDL_ENTRY(cuda_ssm_dec128, CDL_DEC_GROUPS, 128u, 16u, 4u, true, false, false, false)

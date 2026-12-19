@@ -70,20 +70,21 @@ fn dec_col_tile(mr: usize, w_q8: bool) -> usize {
 }
 
 fn up_mix_threads(k: &HcUpMix) -> usize {
-    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true).is_some()) {
+    if k.w_q8 && (k.rocm_r16 || dec_mr(k.rows, flag_bf16(k.flags, 0), true, false).is_some()) {
         ROCM_Q8_DEC_THREADS
     } else {
         THREADS
     }
 }
 
-fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool) -> Option<usize> {
-    if w_q8 {
+fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool, sm70: bool) -> Option<usize> {
+    if w_q8 || sm70 {
         return match rows {
             1 => Some(1),
             2 => Some(2),
             3..=4 => Some(4),
             5..=8 => Some(8),
+            9..=16 if !w_q8 && down_bf16 => Some(16),
             _ => None,
         };
     }
@@ -109,7 +110,7 @@ fn dec_mr(rows: usize, down_bf16: bool, w_q8: bool) -> Option<usize> {
     source = hc_up_mix_source(self),
     launches = hc_up_mix_launches,
     load = hc_up_mix_load,
-    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.rocm_r16, self.tune, (self.rocm, self.rocm_waves, self.rocm_pf))),
+    load_key = load_key((self.rows, self.hidden, self.k, self.flags, self.w_q8, self.rocm_r16, self.tune, (self.rocm, self.sm70, self.rocm_waves, self.rocm_pf))),
     pdl,
 )]
 struct HcUpMix {
@@ -122,12 +123,13 @@ struct HcUpMix {
     rocm_r16: bool,
     tune: Option<base::Tune>,
     rocm: bool,
+    sm70: bool,
     rocm_waves: Option<usize>,
     rocm_pf: RocmPfTune,
 }
 
 fn hc_up_mix_needs(k: &HcUpMix) -> Needs {
-    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8);
+    let dec = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70);
     let smem = match (k.rocm_r16, dec, k.rocm, k.w_q8) {
         (true, _, true, true) => ROCM_Q8_R16_SMEM,
         (false, Some(_), true, true) => ROCM_Q8_DEC_SMEM,
@@ -163,7 +165,7 @@ fn rocm_source(k: &HcUpMix, sym: &'static str) -> Source {
 fn hc_up_mix_source(k: &HcUpMix) -> Source {
     let down_bf16 = flag_bf16(k.flags, 0);
     if k.w_q8 {
-        let dec = dec_mr(k.rows, down_bf16, true);
+        let dec = dec_mr(k.rows, down_bf16, true, false);
         let sym = if k.rocm_r16 {
             if down_bf16 {
                 "rocm_hc_up_mix_q8_r16x16_bf16"
@@ -186,12 +188,16 @@ fn hc_up_mix_source(k: &HcUpMix) -> Source {
         };
         return rocm_source(k, sym);
     }
-    let dec = dec_mr(k.rows, down_bf16, false);
+    let dec = dec_mr(k.rows, down_bf16, false, k.sm70);
     let sym = match (dec, down_bf16) {
         (Some(1), true) => "cuda_hc_up_mix_dec_bf16_m1",
+        (Some(2), true) => "cuda_hc_up_mix_dec_bf16_m2",
+        (Some(4), true) => "cuda_hc_up_mix_dec_bf16_m4",
         (Some(8), true) => "cuda_hc_up_mix_dec_bf16_m8",
         (Some(_), true) => "cuda_hc_up_mix_dec_bf16_m16",
         (Some(1), false) => "cuda_hc_up_mix_dec_f32_m1",
+        (Some(2), false) => "cuda_hc_up_mix_dec_f32_m2",
+        (Some(4), false) => "cuda_hc_up_mix_dec_f32_m4",
         (Some(_), false) => "cuda_hc_up_mix_dec_f32_m8",
         (None, true) => "cuda_hc_up_mix_bf16",
         (None, false) => "cuda_hc_up_mix_f32",
@@ -218,7 +224,7 @@ fn hc_up_mix_emits(k: &HcUpMix, f: &dyn Stored) -> bool {
 fn hc_up_mix_launches(k: &HcUpMix, step: &Step) -> Vec<Launch> {
     let (across, down) = if k.rocm_r16 {
         (k.hidden / 16, k.rows.div_ceil(16))
-    } else if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8) {
+    } else if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70) {
         (k.hidden / dec_col_tile(mr, k.w_q8), 1)
     } else {
         (k.hidden / 32, k.rows.div_ceil(64))
@@ -271,7 +277,7 @@ fn hc_up_mix_load(k: &HcUpMix, _: usize) -> Option<Load> {
             },
         });
     }
-    if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8) {
+    if let Some(mr) = dec_mr(k.rows, flag_bf16(k.flags, 0), k.w_q8, k.sm70) {
         let tile = dec_col_tile(mr, k.w_q8);
         let groups = k.hidden / tile;
         let dec_trips = if k.w_q8 || mr == 1 {
@@ -339,7 +345,8 @@ struct Site {
 /// The kernel for `site`, if one fits.
 fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     let ([rows, hidden, k], [d_bf16, h_bf16, o_bf16]) = (site.sizes, site.bf16);
-    if !rocm && dec_mr(rows, d_bf16, false).is_none() && !d_bf16 && !site.tiled {
+    let sm70 = !rocm && tree.chip == "sm_70";
+    if !rocm && dec_mr(rows, d_bf16, false, sm70).is_none() && !d_bf16 && !site.tiled {
         return None;
     }
     let flags = u8::from(d_bf16) | (u8::from(h_bf16) << 1) | (u8::from(o_bf16) << 2);
@@ -347,7 +354,7 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
     let (tune, rocm_waves, rocm_r16, rocm_pf) = if rocm {
         let rt = RocmTune::at(&tree.knobs, target);
         let r16 = site.w_q8 && rows >= rt.wmma_min_m() && rows <= rt.wmma_max_m();
-        let prefill = !r16 && dec_mr(rows, d_bf16, site.w_q8).is_none();
+        let prefill = !r16 && dec_mr(rows, d_bf16, site.w_q8, false).is_none();
         let pf = RocmPfTune {
             nt_hn: if prefill { rt.nt_hn() } else { DEF_NT_HN },
             fast_sig: rt.fast_sig(),
@@ -371,6 +378,7 @@ fn fused(tree: &Tree, site: &Site, rocm: bool) -> Option<Draft> {
         rocm_r16,
         tune,
         rocm,
+        sm70,
         rocm_waves,
         rocm_pf,
     };

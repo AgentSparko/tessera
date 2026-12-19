@@ -125,6 +125,36 @@ static __device__ __forceinline__ float gqa_fmax(float a, float b) {
 
 static __device__ __forceinline__ void gqa_fp8_pv_half(
     float acc_e[4], float acc_o[4], const u32 p16[16][16], u32 g, u32 t, const u32 r[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    (void)g; (void)t;
+    u32 lane = threadIdx.x & 31u, qr = mma::sm70_qp_r(lane), qp = mma::sm70_qp_id(lane);
+    u32 qa[2][4];
+#pragma unroll
+    for (u32 k = 0u; k < 2u; k++) {
+        u32 po = (k << 3u) + (qp << 1u);
+        qa[k][0] = p16[qr][po]; qa[k][1] = p16[qr][po + 1u];
+        qa[k][2] = p16[qr + 8u][po]; qa[k][3] = p16[qr + 8u][po + 1u];
+    }
+    mma::Sm70Acc acc_q;
+    acc_q.zero();
+#pragma unroll
+    for (u32 k = 0u; k < 2u; k++) {
+        u32 xe = __byte_perm(r[k << 1u], r[(k << 1u) | 1u], 0x6420u);
+        u32 be[2] = {attn_e4m3_f16x2(u16(xe)), attn_e4m3_f16x2(u16(xe >> 16u))}, qbe[2];
+        mma::sm70_prep_b(be, qbe, lane);
+        acc_q.mma_qp(qa[k], qbe);
+    }
+    acc_q.flush_add(acc_e, lane);
+    acc_q.zero();
+#pragma unroll
+    for (u32 k = 0u; k < 2u; k++) {
+        u32 xo = __byte_perm(r[k << 1u], r[(k << 1u) | 1u], 0x7531u);
+        u32 bo[2] = {attn_e4m3_f16x2(u16(xo)), attn_e4m3_f16x2(u16(xo >> 16u))}, qbo[2];
+        mma::sm70_prep_b(bo, qbo, lane);
+        acc_q.mma_qp(qa[k], qbo);
+    }
+    acc_q.flush_add(acc_o, lane);
+#else
 #pragma unroll
     for (u32 k = 0u; k < 2u; k++) {
         u32 po = k << 3u;
@@ -136,6 +166,7 @@ static __device__ __forceinline__ void gqa_fp8_pv_half(
         u32 bo[2] = {attn_e4m3_f16x2(u16(xo)), attn_e4m3_f16x2(u16(xo >> 16u))};
         attn_mma<false>(acc_o, ap, bo);
     }
+#endif
 }
 
 static __device__ __forceinline__ u32 gqa_e2m1x2_f16x2(u32 byte) {
@@ -416,6 +447,13 @@ static __device__ __forceinline__ void gqa256_fp8_body(
             qf[ks][1] = attn_pack2<false>(f1[ks].x * iq1, f1[ks].y * iq1);
             qf[ks][2] = attn_pack2<false>(f0[ks].z * iq0, f0[ks].w * iq0);
             qf[ks][3] = attn_pack2<false>(f1[ks].z * iq1, f1[ks].w * iq1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            if constexpr (!NVFP4) {
+                u32 qa[4];
+                mma::sm70_prep_a(qf[ks], qa, lane);
+                qf[ks][0] = qa[0]; qf[ks][1] = qa[1]; qf[ks][2] = qa[2]; qf[ks][3] = qa[3];
+            }
+#endif
         }
     }
     prim::block_sync();
@@ -523,11 +561,23 @@ static __device__ __forceinline__ void gqa256_fp8_body(
                 float s[4] = {};
                 uint4 kv = *reinterpret_cast<const uint4*>(&sm.k_u8[k_r0 + (kt << 3u)][k_sw]);
                 u32 kw[4] = {kv.x, kv.y, kv.z, kv.w};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                mma::Sm70Acc sq;
+                sq.zero();
+#pragma unroll
+                for (u32 ks = 0u; ks < 4u; ks++) {
+                    u32 c[2] = {attn_e4m3_f16x2(u16(kw[ks])), attn_e4m3_f16x2(u16(kw[ks] >> 16u))}, qb[2];
+                    mma::sm70_prep_b(c, qb, lane);
+                    sq.mma_qp(qf[ks], qb);
+                }
+                sq.flush_store(s, lane);
+#else
 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ks++) {
                     u32 c[2] = {attn_e4m3_f16x2(u16(kw[ks])), attn_e4m3_f16x2(u16(kw[ks] >> 16u))};
                     attn_mma<false>(s, qf[ks], c);
                 }
+#endif
                 u32 sc2 = ((wg << 3u) + (kt << 2u) + t) ^ s_xor_w;
                 *reinterpret_cast<float2*>(&sm.sv.s[g][wl][sc2 << 1u]) = make_float2(s[0], s[1]);
                 *reinterpret_cast<float2*>(&sm.sv.s[g + 8u][wl][sc2 << 1u]) = make_float2(s[2], s[3]);

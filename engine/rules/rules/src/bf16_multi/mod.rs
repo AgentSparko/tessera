@@ -28,8 +28,10 @@ tessera_lower::knob_table! {
     narrow_warps = 4, knob 1..=16;
     narrow_warps = 8, chip "sm_121";
     narrow_max_n = 512, knob 0..=(u32::MAX as u64);
+    narrow_max_n = 1024, chip "sm_70";
     narrow_max_n = u32::MAX as usize, chip "sm_121";
     swiglu_narrow_max_n = 0, knob 0..=(u32::MAX as u64);
+    swiglu_narrow_max_n = 1024, chip "sm_70";
     swiglu_narrow_max_n = u32::MAX as usize, chip "sm_121";
     narrow_min_k = 1024, knob 256..=131072;
     narrow_min_trips = 1, knob 1..=16;

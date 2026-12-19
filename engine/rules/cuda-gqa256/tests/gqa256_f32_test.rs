@@ -12,7 +12,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_kv::Move;
 use tessera_lower::{
     Arg, Cache, Compute, Device, Extent, Pins, Settings,
-    form::{BF16_FORM, F32_FORM, Load},
+    form::{BF16_FORM, F32_FORM, FP8_FORM, Load},
     kept, lower,
 };
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step};
@@ -573,6 +573,46 @@ fn check_same_channel_cancel(settings: &tessera_lower::Settings) {
     }
 }
 
+fn check_fp8_predecode(settings: &tessera_lower::Settings) {
+    let g = ragged_gqa256_graph(1, 32, 20, 24, 2, 32, false);
+    let mut seed = 0x51a7_9f03_2211_4c6du64;
+    let slots = vec![0u32; 20];
+    let pos: Vec<u32> = (0..20).collect();
+    let mut ids = make_ids(&pos, 32, 32);
+    for r in [3usize, 11, 19] {
+        ids[r * 32 + 2] = SKIP;
+        ids[r * 32 + 13] = SKIP;
+    }
+    let mut draw = |shape: Vec<usize>| {
+        let n = shape.iter().product();
+        Tensor::f32(shape, draw_f32(n, &mut seed))
+    };
+    let qkv = [
+        draw(vec![20, 24, 256]),
+        draw(vec![20, 2, 256]),
+        draw(vec![20, 2, 256]),
+    ];
+    let ins = common::pack_feeds(qkv, ids, slots, pos, 32);
+    let sizes = [(Seqs, 1), (Context, 32), (Rows, 20)];
+    let mut dev0 = exact_dev(settings, FP8_FORM);
+    dev0.knobs
+        .parse("fast_gqa256_f32_attend:min_groups=1")
+        .unwrap();
+    dev0.knobs
+        .parse("fast_gqa256_f32_attend:fp8_predecode=0")
+        .unwrap();
+    let mut dev1 = exact_dev(settings, FP8_FORM);
+    dev1.knobs
+        .parse("fast_gqa256_f32_attend:min_groups=1")
+        .unwrap();
+    dev1.knobs
+        .parse("fast_gqa256_f32_attend:fp8_predecode=1")
+        .unwrap();
+    let want = run_f32(settings, &dev0, &g, &sizes, &ins);
+    let got = run_f32(settings, &dev1, &g, &sizes, &ins);
+    assert_out("fp8_predecode", &got, &want, 1.0e-6);
+}
+
 #[test]
 fn gqa256_f32_edges() {
     for settings in cuda_runs() {
@@ -583,5 +623,6 @@ fn gqa256_f32_edges() {
         check_same_channel_cancel(&settings);
         check_split_pool(&settings);
         check_bucketed_rows(&settings);
+        check_fp8_predecode(&settings);
     }
 }

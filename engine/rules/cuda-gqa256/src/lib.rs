@@ -58,6 +58,8 @@ tessera_lower::knob_table! {
     kernel "fast_gqa256_f32_attend" as ExactTune;
     min_blocks, knob 1..=4, unset;
     min_groups = GQA256_F32_MIN_GROUPS, knob 1..=2048;
+    fp8_predecode = 0, knob 0..=1;
+    fp8_predecode = 1, chip "sm_70";
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +75,7 @@ struct GqaKnobs {
     min_groups: usize,
     reduce_min_blocks: Option<usize>,
     fp8_mma: bool,
+    fp8_predecode: bool,
     bf16_kv_l1: bool,
 }
 
@@ -93,6 +96,7 @@ impl GqaKnobs {
                 min_groups: t.min_groups(),
                 reduce_min_blocks: None,
                 fp8_mma: false,
+                fp8_predecode: t.fp8_predecode() != 0,
                 bf16_kv_l1: false,
             }
         } else {
@@ -109,6 +113,7 @@ impl GqaKnobs {
                 min_groups: 1,
                 reduce_min_blocks: t.reduce_min_blocks(),
                 fp8_mma: t.fp8_mma() != 0,
+                fp8_predecode: false,
                 bf16_kv_l1: t.bf16_kv_l1() != 0,
             }
         }
@@ -176,7 +181,7 @@ fn gqa256_fixed(
     source = gqa256_attn_source(self),
     launches = gqa256_launches,
     load = gqa256_load,
-    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.kv_l1, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
+    load_key = tessera_lower::load_key(((self.exact, self.rows, self.queries, self.heads, self.kv_heads, self.keys, self.context), (self.kept.name(), self.is_index, self.picks, self.ragged, self.has_sinks, self.scale.to_bits()), (self.window, self.splits, self.min_blocks, self.fp8_mma, self.fp8_predecode, self.kv_l1, self.x_bf16, self.y_bf16, self.kv_form.name(), self.entry))),
     unproven,
 )]
 struct FastGqa256 {
@@ -197,6 +202,7 @@ struct FastGqa256 {
     splits: usize,
     min_blocks: Option<u32>,
     fp8_mma: bool,
+    fp8_predecode: bool,
     kv_l1: bool,
     x_bf16: bool,
     y_bf16: bool,
@@ -227,6 +233,7 @@ impl FastGqa256 {
             (false, "fp8") => GQA256_FP8_SMEM,
             (false, "nvfp4_g16") => GQA256_NVFP4_SMEM,
             (false, _) => GQA256_SMEM,
+            (true, "fp8") if self.fp8_predecode => GQA256_F32_SMEM,
             (true, "fp8") => GQA256_F32_FP8_SMEM,
             (true, _) => GQA256_F32_SMEM,
         }
@@ -270,6 +277,9 @@ fn gqa256_attn_source(k: &FastGqa256) -> Source {
         .collect();
     if k.fp8_mma {
         defs.push(("GQA256_FP8_MMA", 1));
+    }
+    if k.fp8_predecode {
+        defs.push(("GQA256_F32_FP8_PREDECODE", 1));
     }
     if k.kv_l1 {
         defs.push(("ATTN_CP_CA", 1));
@@ -578,6 +588,7 @@ fn check_gqa256_mode(tree: &Tree, at: T, exact: bool) -> Option<Result<Vec<Draft
         splits,
         min_blocks,
         fp8_mma: !exact && kv_form.name() == "fp8" && tune.fp8_mma,
+        fp8_predecode: exact && kv_form.name() == "fp8" && tune.fp8_predecode,
         kv_l1: is_bf16 && tune.bf16_kv_l1,
         x_bf16,
         y_bf16: attend_y_bf16,

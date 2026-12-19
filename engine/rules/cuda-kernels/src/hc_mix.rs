@@ -28,6 +28,9 @@ kernel_file! {
         hcm_groups: HCM_GROUPS = 2, knob 1..=2;
         hcm_dec_groups: HCM_DEC_GROUPS = 2, knob 1..=5;
     }
+    entries {
+        hcm_dec_groups = 4, chip "sm_70";
+    }
 }
 
 /// Fused CUDA HyperConn down and inject projections.

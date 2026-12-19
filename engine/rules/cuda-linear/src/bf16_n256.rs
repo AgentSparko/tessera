@@ -44,6 +44,7 @@ tessera_kernel_registry::knob_table! {
     target_groups = TARGET_GROUPS, knob 1..=1024;
     red_min_blocks, knob 1..=6, unset;
     stages = 3, knob 2..=3;
+    stages = 2, chip "sm_70";
     stages = 2, chip "sm_121";
 }
 

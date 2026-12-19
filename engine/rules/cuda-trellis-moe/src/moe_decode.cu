@@ -33,6 +33,35 @@ constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void dec_mma_sm70(
+    const u32* wtiles, const u32* xb, u32 j, u32 lane, bool compact,
+    const trellis::word_map& wm, float acc[1][4]) {
+    constexpr u32 TW = trellis::tile_words_b<K2, BOOK>;
+    u32 boff = (lane & 4u) | ((lane >> 3u) & 1u);
+    trellis::Sm70Acc t;
+    t.zero();
+TESSERA_SM70_U1
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 fa[4], qa[4], qb[2] = {0u, 0u};
+        trellis::decode_tile_b<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
+        trellis::sm70_prep_a(fa, qa, lane);
+        if (compact) {
+            if ((lane & 19u) == 0u) {
+                const u32* bp = xb + u * 8u + boff;
+                qb[0] = bp[0];
+                qb[1] = bp[2];
+            }
+        } else {
+            trellis::sm70_btab_b(xb, u * 64u, lane, qb);
+        }
+        t.mma_qp(qa, qb);
+    }
+    t.flush_add(acc[0], lane);
+}
+#endif
+
 template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ void dec_mma_compact(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, const trellis::word_map& wm,
@@ -341,8 +370,12 @@ static __device__ __forceinline__ void dec_fc1_body(
                     gb += sG;
                     trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                dec_mma_sm70<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, c_one, wm, acc);
+#else
                 if (c_one) dec_mma_compact<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, wm, acc);
                 else trellis::blk_mma_b<K2, BOOK, 1u>(sm.k.wtiles[buf], xb, nb * 512u, j, wm, acc);
+#endif
                 xb += c_one ? 64u : 512u;
                 buf ^= 1u;
             }
@@ -624,8 +657,12 @@ template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ void dec_down_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, bool grouped,
     const trellis::word_map& wm, float acc[1][4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    dec_mma_sm70<K2, BOOK>(wtiles, grouped ? (btab + (lane << 1u)) : btab, j, lane, !grouped, wm, acc);
+#else
     if (grouped) trellis::blk_mma_b<K2, BOOK, 1u>(wtiles, btab + (lane << 1u), 512u, j, wm, acc);
     else dec_mma_compact<K2, BOOK>(wtiles, btab, j, lane, wm, acc);
+#endif
 }
 
 static __device__ __forceinline__ void dec_down_epilogue(

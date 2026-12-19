@@ -216,6 +216,67 @@ TESSERA_SM70_U1
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+template <u32 K, u32 BOOK>
+TESSERA_FN void sm70_blk_mma1(
+    const u32* wtiles, const u32* xb, u32 j, const word_map& wm, float acc[4]) {
+    constexpr u32 TW = tile_words_b<K, BOOK>;
+    u32 lane = threadIdx.x & 31u;
+    Sm70Acc t;
+    t.zero();
+TESSERA_SM70_U1
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 fa[4], qa[4], qb[2];
+        decode_tile_b<K, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
+        sm70_prep_a(fa, qa, lane);
+        sm70_btab_b(xb, u * 64u, lane, qb);
+        t.mma_qp(qa, qb);
+    }
+    t.flush_add(acc, lane);
+}
+
+template <u32 K, u32 BOOK, u32 NT, u32 U_MAX, bool CHECK>
+TESSERA_FN void sm70_blk_mma_batched(const u32* wtiles, const u32* xb, u32 xts, u32 j,
+                                     u32 active_ti, const word_map& wm, float (*acc)[4]) {
+    constexpr u32 TW = tile_words_b<K, BOOK>;
+    u32 lane = threadIdx.x & 31u;
+TESSERA_SM70_U1
+    for (u32 u0 = 0u; u0 < U_MAX; u0 += 4u) {
+        u32 qa[4][4];
+#pragma unroll
+        for (u32 du = 0u; du < 4u; du++) {
+            u32 fa[4];
+            decode_tile_b<K, BOOK>(wtiles + ((u0 + du) * 8u + j) * TW, wm, fa);
+            sm70_prep_a(fa, qa[du], lane);
+        }
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if constexpr (CHECK) { if (ti >= active_ti) break; }
+            Sm70Acc t;
+            t.zero();
+#pragma unroll
+            for (u32 du = 0u; du < 4u; du++) {
+                u32 qb[2];
+                sm70_btab_b(xb, ti * xts + (u0 + du) * 64u, lane, qb);
+                t.mma_qp(qa[du], qb);
+            }
+            t.flush_add(acc[ti], lane);
+        }
+    }
+}
+
+template <u32 K, u32 BOOK, u32 NT>
+TESSERA_FN void blk_mma_b(const u32* wtiles, const u32* xb, u32 xts, u32 j, const word_map& wm,
+                          float (*acc)[4]) {
+    if constexpr (NT == 1u) {
+        (void)xts;
+        sm70_blk_mma1<K, BOOK>(wtiles, xb, j, wm, acc[0]);
+    } else {
+        sm70_blk_mma_batched<K, BOOK, NT, 8u, false>(wtiles, xb, xts, j, NT, wm, acc);
+    }
+}
+#endif
+
 template <u32 K, u32 BOOK, u32 NT, typename Acc>
 TESSERA_FN void blk_mma_b(const u32* wtiles, const u32* xb, u32 xts, u32 j, const word_map& wm,
                           Acc* acc) {
