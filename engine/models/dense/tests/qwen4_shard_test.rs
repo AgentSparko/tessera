@@ -404,7 +404,7 @@ fn bf16_store_forms() {
         Tensor::u32(vec![4], vec![2, 0, 0, 0]),
         Tensor::u32(vec![4], vec![2, 3, 4, 5]),
         Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
+        Tensor::u32(vec![4, 3], [0, 63, 0].repeat(4)),
         Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
         Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
         Tensor::u32(vec![6], vec![0; 6]),
@@ -657,12 +657,17 @@ fn rotated_cfg() -> dflash::Config {
     rot_cfg
 }
 
-fn toy_feeds(tap_w: usize) -> Vec<Tensor> {
+fn toy_feeds(g: &Graph, tap_w: usize) -> Vec<Tensor> {
+    let attend = if g.entries[0].inputs[3].role == Role::Allowed {
+        Tensor::u32(vec![4, 3], [0u32, 63, 0].repeat(4))
+    } else {
+        Tensor::u32(vec![4], vec![5; 4])
+    };
     vec![
         Tensor::u32(vec![4], vec![2, 0, 0, 0]),
         Tensor::u32(vec![4], vec![2, 3, 4, 5]),
         Tensor::u32(vec![4], vec![0; 4]),
-        Tensor::u32(vec![4], vec![5; 4]),
+        attend,
         Tensor::f32(vec![2, tap_w], vec![0.1; 2 * tap_w]),
         Tensor::u32(vec![6], vec![0, 1, 2, 3, 4, 5]),
         Tensor::u32(vec![6], vec![0; 6]),
@@ -677,7 +682,7 @@ fn verify_local_topk(g: &Graph, seed: u64, k: usize, selector: bool) {
         .wired(DType::F32);
     let (vocab, tap_w) = (dim_max(g, Vocab), dim_max(g, Embedding));
     let w = weights(g, &mut Noise(seed));
-    let feeds = toy_feeds(tap_w);
+    let feeds = toy_feeds(g, tap_w);
     let (want, got) = check_sharded_head(g, &sharded, &w, &feeds);
     assert_close(&got[1], &want[1], 1e-3);
     let wants = match selector {
@@ -724,7 +729,7 @@ fn dflash_tp2_parity() {
     let d4_vocab = dim_max(&d4_g, Vocab);
     let d4_tap_w = dim_max(&d4_g, Embedding);
     let d4_w = weights(&d4_g, &mut Noise(79));
-    let d4_feeds = toy_feeds(d4_tap_w);
+    let d4_feeds = toy_feeds(&d4_g, d4_tap_w);
     let (d4_want, d4_got) = check_sharded_head(&d4_g, &d4_sharded, &d4_w, &d4_feeds);
     assert_close(&d4_got[1], &d4_want[1], 1e-3);
     let d4_gathers = plan_gathers(
@@ -839,7 +844,7 @@ fn rotated_hadamard_guard() {
     }
     let tap_w = dim_max(&rot_g, Embedding);
     let w = weights(&rot_g, &mut Noise(83));
-    let feeds = toy_feeds(tap_w);
+    let feeds = toy_feeds(&rot_g, tap_w);
     let want = run(&rot_g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, 4).unwrap();
     assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
@@ -860,7 +865,7 @@ fn dflash_tp3_ragged() {
         let sharded = sh.graph.wired(DType::F32);
         let tap_w = dim_max(&g, Embedding);
         let w = weights(&g, &mut Noise(91));
-        let feeds = toy_feeds(tap_w);
+        let feeds = toy_feeds(&g, tap_w);
         let want = run(&g, &w, 0, &feeds).unwrap();
         let got = run_ranks(&sharded, &w, 0, &feeds, 3).unwrap();
         assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
@@ -904,7 +909,7 @@ fn kfly_bridge_weights_replicated() {
         assert_eq!(w.ty.placement, Placement::Replicated, "{name}");
     }
     let sharded = sh.graph.wired(DType::F32);
-    let feeds = toy_feeds(dim_max(&g, Embedding));
+    let feeds = toy_feeds(&g, dim_max(&g, Embedding));
     let w = weights(&g, &mut Noise(97));
     let want = run(&g, &w, 0, &feeds).unwrap();
     let got = run_ranks(&sharded, &w, 0, &feeds, 2).unwrap();

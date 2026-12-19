@@ -251,6 +251,7 @@ pub struct Drafter {
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
+    pub(crate) attend_tree: bool,
     pub(crate) selector_k: Option<usize>,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
@@ -473,6 +474,12 @@ impl Drafter {
         let ttt = TttState::new(ttt_cfg, ttt_out, has_markov, core.slots);
         let beam = BeamState::new(beam_cfg, beam_out, has_cached);
         let d2t = D2tMap::new(&core.graph);
+        let attend_tree = core
+            .graph
+            .entries
+            .first()
+            .and_then(|e| e.inputs.get(3))
+            .is_some_and(|p| p.role == Role::Allowed);
         Ok(Self {
             core,
             block,
@@ -480,6 +487,7 @@ impl Drafter {
             tap_width,
             mask_token,
             causal: false,
+            attend_tree,
             selector_k,
             has_conf,
             has_markov,
@@ -499,6 +507,31 @@ impl Drafter {
             overlap: crate::overlap::OverlapState::default(),
             d2t,
         })
+    }
+
+    /// Encodes upper key bound `<= max_key` as tree meta.
+    pub(crate) fn block_end_meta(max_key: u32) -> [u32; 3] {
+        let end = max_key.saturating_add(1);
+        if end >= 64 {
+            [end - 64, u32::MAX, u32::MAX]
+        } else {
+            let mask = (1u64 << end) - 1;
+            [0, mask as u32, (mask >> 32) as u32]
+        }
+    }
+
+    /// Builds port-3 attention bounds for `attend_rows` or `attend_tree_rows`.
+    pub(crate) fn attend_bound_tensor(&self, bounds: Vec<u32>) -> Tensor {
+        if self.attend_tree {
+            let rows = bounds.len();
+            let mut meta = Vec::with_capacity(rows * 3);
+            for max_key in bounds {
+                meta.extend_from_slice(&Self::block_end_meta(max_key));
+            }
+            Tensor::u32(vec![rows, 3], meta)
+        } else {
+            Tensor::u32(vec![bounds.len()], bounds)
+        }
     }
 
     /// Sets whether draft block queries attend causally within the block.
@@ -898,7 +931,7 @@ impl Drafter {
             Some(Tensor::u32(vec![total_blk], block_tokens)),
             Some(Tensor::u32(vec![total_blk], block_pos)),
             Some(Tensor::u32(vec![total_blk], block_slots)),
-            Some(Tensor::u32(vec![total_blk], attend_pos)),
+            Some(self.attend_bound_tensor(attend_pos)),
             tap_tensor,
             Some(Tensor::u32(vec![kv_len], kv_pos)),
             Some(Tensor::u32(vec![kv_len], kv_slots)),

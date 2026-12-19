@@ -117,12 +117,17 @@ struct Ports {
     anchor_ids: Option<Tensor>,
 }
 
+fn noncausal_swa(c: &Config) -> bool {
+    !c.causal && c.sliding_window.is_some()
+}
+
 fn entry_ports(
     m: &Model,
     block: u64,
     host_embed: bool,
     with_ctx: bool,
     want_anchor: bool,
+    attend_tree: bool,
 ) -> Ports {
     let blk: DimExpr = Picks * block;
     let kv: DimExpr = if with_ctx {
@@ -130,11 +135,16 @@ fn entry_ports(
     } else {
         blk.clone()
     };
+    let attend_port = if attend_tree {
+        port(Role::Allowed, vec![blk.clone(), 3u64.into()], DType::U32)
+    } else {
+        port(Role::Positions, vec![blk.clone()], DType::U32)
+    };
     let mut ports = vec![
         port(Role::Tokens, vec![blk.clone()], DType::U32),
         port(Role::Positions, vec![blk.clone()], DType::U32),
         port(Role::Slots, vec![blk.clone()], DType::U32),
-        port(Role::Positions, vec![blk.clone()], DType::U32),
+        attend_port,
     ];
     if with_ctx {
         ports.push(port(
@@ -206,17 +216,30 @@ fn attention<N: HeadNorm, D: Dense>(
     let by = [&p.kv_slots, &p.kv_pos];
     let (k, v) = (k.append(keys, by), v.append(values, by));
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-    let mask = match c.sliding_window {
-        Some(w) => Mask::Back(w - 1),
-        None => Mask::Causal,
+    let attn = match (c.sliding_window, c.causal) {
+        (Some(w), false) => m.attend_tree_rows(
+            Mask::Back(w - 1),
+            scale,
+            [&q, &k, &v],
+            [&p.block_slots, &p.block_pos],
+            [None, None],
+            &p.attend_pos,
+        ),
+        (Some(w), true) => m.attend_rows(
+            Mask::Back(w - 1),
+            scale,
+            [&q, &k, &v],
+            [&p.block_slots, &p.attend_pos],
+            None,
+        ),
+        (None, _) => m.attend_rows(
+            Mask::Causal,
+            scale,
+            [&q, &k, &v],
+            [&p.block_slots, &p.attend_pos],
+            None,
+        ),
     };
-    let attn = m.attend_rows(
-        mask,
-        scale,
-        [&q, &k, &v],
-        [&p.block_slots, &p.attend_pos],
-        None,
-    );
     l.o.apply(&attn.reshape(vec![blk, Heads * HeadDim]))
 }
 
@@ -765,7 +788,8 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     let kfly_ad = c
         .kfly_tap_ffn
         .map(|_| KflyTapAdapter::declare(&m, c.target_layers.len()));
-    let p0 = entry_ports(&m, c.block_size, host_embed, true, want_anchor);
+    let attend_tree = noncausal_swa(c);
+    let p0 = entry_ports(&m, c.block_size, host_embed, true, want_anchor, attend_tree);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let kept: Vec<Cache> = layers
         .iter()
@@ -893,7 +917,14 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
     if !c.causal {
         return g0;
     }
-    let p1 = entry_ports(&m, c.block_size, host_embed, false, want_anchor);
+    let p1 = entry_ports(
+        &m,
+        c.block_size,
+        host_embed,
+        false,
+        want_anchor,
+        attend_tree,
+    );
     let _ = run_pass(&p1, None);
     let ctx_ports = [
         port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),

@@ -126,6 +126,7 @@ impl crate::Drafter {
             | (u64::from(self.has_conf) << 1)
             | (u64::from(self.has_markov) << 2)
             | (u64::from(self.has_logits) << 3)
+            | (u64::from(self.attend_tree) << 4)
             | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8);
         (
             &self.core,

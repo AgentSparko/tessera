@@ -422,7 +422,7 @@ impl Drafter {
                 Some(Tensor::u32(vec![self.block], block_tokens)),
                 Some(Tensor::u32(vec![self.block], block_pos.clone())),
                 Some(Tensor::u32(vec![self.block], block_slots.clone())),
-                Some(Tensor::u32(vec![self.block], attend_pos)),
+                Some(self.attend_bound_tensor(attend_pos)),
                 Some(Tensor::u32(vec![self.block], block_pos)),
                 Some(Tensor::u32(vec![self.block], block_slots)),
             ]);

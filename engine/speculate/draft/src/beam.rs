@@ -154,7 +154,7 @@ impl Drafter {
             t(toks),
             t(pos.clone()),
             t(slots.clone()),
-            t(attend),
+            Some(self.attend_bound_tensor(attend)),
             t(pos),
             t(slots),
         ]);
@@ -323,7 +323,7 @@ impl Drafter {
                 t(inp.toks),
                 t(p.clone()),
                 t(s.clone()),
-                t(p.clone()),
+                Some(self.attend_bound_tensor(p.clone())),
                 t(p),
                 t(s),
             ]);
