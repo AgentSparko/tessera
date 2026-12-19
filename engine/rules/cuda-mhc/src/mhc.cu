@@ -685,12 +685,13 @@ extern "C" __global__ __launch_bounds__(MHC_SINKHORN_THREADS) void tessera_mhc_w
 #endif
 
 namespace {
+template <u32 R = 32u>
 TESSERA_FN void pr_init_tables(
     const void* post, const void* comb_t, u32 r0, u32 rows, float scale_post, u32 fused,
     u32 sh_iters, float sh_eps, u32 sh_stride, u32 sh_off, u32 pb, u32 cb, u32 tid,
-    float (&sm_c)[32][16], float (&sm_p)[32][4]) {
+    float (&sm_c)[R][16], float (&sm_p)[R][4]) {
     u32 gid = tid >> 4u, local = tid & 15u;
-    for (u32 it = 0u; it < 4u; it++) {
+    for (u32 it = 0u; it < (R >> 3u); it++) {
         u32 rl = (it << 3u) + gid, gr = r0 + rl;
         if (sh_iters > 0u) {
             float v = (gr < rows) ? mhc_load_f(comb_t, u64(gr) * u64(sh_stride) + u64(sh_off) + local, cb) : 0.0f;
@@ -701,9 +702,11 @@ TESSERA_FN void pr_init_tables(
         }
     }
     u32 rl = tid >> 2u, pi = tid & 3u, gr = r0 + rl;
-    u64 p_base = (fused != 0u) ? (u64(gr) * 24ull + 4ull) : (u64(gr) * 4ull);
-    float pv = (gr < rows) ? mhc_load_f(post, p_base + pi, pb) : 0.0f;
-    sm_p[rl][pi] = (fused != 0u) ? (scale_post * mhc_sig(pv)) : pv;
+    if (rl < R) {
+        u64 p_base = (fused != 0u) ? (u64(gr) * 24ull + 4ull) : (u64(gr) * 4ull);
+        float pv = (gr < rows) ? mhc_load_f(post, p_base + pi, pb) : 0.0f;
+        sm_p[rl][pi] = (fused != 0u) ? (scale_post * mhc_sig(pv)) : pv;
+    }
 }
 TESSERA_FN void pr_load_sw4(u32 (&sw)[4][24][32], const void* wp, u32 k, u32 dim, u32 kb, u32 tid) {
     u32 t_s = tid >> 6u, t_l = tid & 63u;
@@ -729,13 +732,13 @@ TESSERA_FN void pr_load_sw4(u32 (&sw)[4][24][32], const void* wp, u32 k, u32 dim
     matmul::cp_commit();
 #endif
 }
-template <bool PRE = false>
+template <bool PRE = false, u32 R = 32u>
 TESSERA_FN void pr_mix_chunk(
     const u16* hyper, const u16* y, u16* out_hyper, u32 r0, u32 rows, u32 dim, u32 kb, u32 tid,
-    const float (&sm_c)[32][16], const float (&sm_p)[32][4], u32 (&sx)[4][32][32],
-    const float (&sm_pre)[PRE ? 32 : 1][4], u16* out_pre, float& pss0, float& pss1) {
+    const float (&sm_c)[R][16], const float (&sm_p)[R][4], u32 (&sx)[4][R][32],
+    const float (&sm_pre)[PRE ? R : 1][4], u16* out_pre, float& pss0, float& pss1) {
 #pragma unroll
-    for (u32 i = 0u; i < 2u; i++) {
+    for (u32 i = 0u; i < (R >> 4u); i++) {
         u32 idx = tid + (i << 7u), r = idx >> 3u, c4 = idx & 7u, gr = r0 + r, col = kb + (c4 << 3u);
         u32 swz = (c4 ^ (r & 7u)) << 2u;
         if (gr < rows) {
@@ -744,7 +747,7 @@ TESSERA_FN void pr_mix_chunk(
             u16* op = out_hyper + u64(gr) * 4ull * u64(dim) + u64(col);
             const float* pr = PRE ? sm_pre[PRE ? r : 0u] : nullptr;
             u16* opp = PRE ? (out_pre + u64(gr) * u64(dim) + u64(col)) : nullptr;
-            float ss = mhc_mix8<true, PRE>(hp, yp, op, u64(dim), sm_c[r], sm_p[r], &sx[0][r][swz], 32u * 32u, pr, opp);
+            float ss = mhc_mix8<true, PRE>(hp, yp, op, u64(dim), sm_c[r], sm_p[r], &sx[0][r][swz], R * 32u, pr, opp);
             if constexpr (PRE) {
                 if (i == 0u) pss0 += ss;
                 else pss1 += ss;
@@ -756,16 +759,22 @@ TESSERA_FN void pr_mix_chunk(
         }
     }
 }
-TESSERA_FN void pr_norm_store8(u16* p, float4 gl, float4 gh, float inv) {
-    uint4 vu = mhc_ld_u4(p);
+TESSERA_FN void pr_norm_write(u16* p, uint4 vu, float4 gl, float4 gh, float inv) {
     float4 vl = mhc_u2_f4(vu.x, vu.y), vh = mhc_u2_f4(vu.z, vu.w);
     uint2 lo = mhc_f4_u2(make_float4(vl.x * inv * gl.x, vl.y * inv * gl.y, vl.z * inv * gl.z, vl.w * inv * gl.w));
     uint2 hi = mhc_f4_u2(make_float4(vh.x * inv * gh.x, vh.y * inv * gh.y, vh.z * inv * gh.z, vh.w * inv * gh.w));
     mhc_st_u4(p, make_uint4(lo.x, lo.y, hi.x, hi.y));
 }
+TESSERA_FN void pr_norm_pair(
+    u16* p0, u16* p1, bool ok0, bool ok1, float4 gl, float4 gh, float inv0, float inv1) {
+    uint4 u0 = ok0 ? mhc_ld_u4(p0) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 u1 = ok1 ? mhc_ld_u4(p1) : make_uint4(0u, 0u, 0u, 0u);
+    if (ok0) pr_norm_write(p0, u0, gl, gh, inv0);
+    if (ok1) pr_norm_write(p1, u1, gl, gh, inv1);
+}
 }  // namespace
 
-template <bool SK, bool PRE = false>
+template <bool SK, bool PRE = false, u32 R = 32u>
 static __device__ __forceinline__ void mhc_post_rms_body(
     const void* hyper, const void* y, const void* post, const void* comb_t,
     const void* w, const void* scale, const void* base, void* out_proj, void* out_hyper,
@@ -773,119 +782,149 @@ static __device__ __forceinline__ void mhc_post_rms_body(
     u32 sh_iters, float sh_eps, u32 sh_stride, u32 sh_off, float rms_eps, u32 mask,
     const void* pre_sc = nullptr, const void* pre_gain = nullptr, void* out_pre = nullptr,
     float pre_hc_eps = 0.0f, float pre_norm_eps = 0.0f, u32 pre_stride = 0u) {
-    u32 r_tile = blockIdx.x, sp = SK ? blockIdx.y : 0u, r0 = r_tile << 5u;
-    if (r0 >= rows || (SK && sp >= ks)) return;
-    __shared__ alignas(16) float sm_c[32][16];
-    __shared__ alignas(16) float sm_p[32][4];
-    __shared__ alignas(16) float sm_pre[PRE ? 32 : 1][4];
-    __shared__ alignas(16) u32 sx[4][32][32];
+    u32 n_tiles = (rows + (R - 1u)) / R, sp = SK ? blockIdx.y : 0u;
+    if (blockIdx.x >= n_tiles || (SK && sp >= ks)) return;
+    __shared__ alignas(16) float sm_c[R][16];
+    __shared__ alignas(16) float sm_p[R][4];
+    __shared__ alignas(16) float sm_pre[PRE ? R : 1][4];
+    __shared__ alignas(16) u32 sx[4][R][32];
     __shared__ alignas(16) u32 sw[4][24][32];
     __shared__ u32 is_last;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, tg = lane & 3u;
     u32 warp_r = warp & 1u, warp_s = warp >> 1u;
     u32 pb = (mask >> 2u) & 1u, cb = (mask >> 3u) & 1u;
     u32 sc_b = (mask >> 4u) & 1u, bs_b = (mask >> 5u) & 1u, ob = (mask >> 6u) & 1u;
-    pr_init_tables(post, comb_t, r0, rows, scale_post, fused, sh_iters, sh_eps, sh_stride, sh_off, pb, cb, tid, sm_c, sm_p);
-    if constexpr (PRE) {
-        u32 rl = tid >> 2u, pi = tid & 3u, gr = r0 + rl;
-        float pv = (gr < rows) ? mhc_load_f(pre_sc, u64(gr) * u64(pre_stride) + pi, (mask >> 7u) & 1u) : 0.0f;
-        sm_pre[rl][pi] = mhc_sig(pv) + pre_hc_eps;
-    }
-    __syncthreads();
     const u16* hp = static_cast<const u16*>(hyper);
     const u16* yp = static_cast<const u16*>(y);
     u16* ohp = static_cast<u16*>(out_hyper);
     u16* opp = static_cast<u16*>(out_pre);
-    u32 k = dim << 2u, r_lo = (warp_r << 4u) + g, r_hi = r_lo + 8u, s0 = warp_s << 1u;
+    u32 k = dim << 2u, r_lo = (R == 16u) ? g : ((warp_r << 4u) + g), r_hi = r_lo + 8u, s0 = warp_s << 1u;
     u32 total = dim >> 6u;
     u32 c0 = SK ? ((total * sp) / ks) : 0u, c1 = SK ? ((total * (sp + 1u)) / ks) : total;
-    float acc[3][4] = {};
-    float sq_lo = 0.0f, sq_hi = 0.0f, pss0 = 0.0f, pss1 = 0.0f;
-    for (u32 ci = c0; ci < c1; ci++) {
-        u32 kb = ci << 6u;
-        pr_load_sw4(sw, w, k, dim, kb, tid);
-        pr_mix_chunk<PRE>(hp, yp, ohp, r0, rows, dim, kb, tid, sm_c, sm_p, sx, sm_pre, opp, pss0, pss1);
-#if !defined(MHC_W_F32)
-        matmul::cp_wait0();
-#endif
+    u32 r_step = PRE ? gridDim.x : n_tiles;
+    for (u32 r_tile = blockIdx.x; r_tile < n_tiles; r_tile += r_step) {
+        u32 r0 = r_tile * R;
+        pr_init_tables<R>(post, comb_t, r0, rows, scale_post, fused, sh_iters, sh_eps, sh_stride, sh_off, pb, cb, tid, sm_c, sm_p);
+        if constexpr (PRE) {
+            u32 rl = tid >> 2u, pi = tid & 3u, gr = r0 + rl;
+            if (rl < R) {
+                float pv = (gr < rows) ? mhc_load_f(pre_sc, u64(gr) * u64(pre_stride) + pi, (mask >> 7u) & 1u) : 0.0f;
+                sm_pre[rl][pi] = mhc_sig(pv) + pre_hc_eps;
+            }
+        }
         __syncthreads();
-        mhc_rms_mma_k64(sx[s0], sw[s0], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi, g << 2u);
-        mhc_rms_mma_k64(sx[s0 + 1u], sw[s0 + 1u], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi, g << 2u);
-        if (ci + 1u < c1) __syncthreads();
-    }
-    float* rb = reinterpret_cast<float*>(&sx[2][warp_r << 4u][0]);
-    if (warp_s != 0u) {
-#pragma unroll
-        for (u32 nt = 0u; nt < 3u; nt++)
-#pragma unroll
-            for (u32 j = 0u; j < 4u; j++) rb[(nt * 4u + j) * 32u + lane] = acc[nt][j];
-        rb[12u * 32u + lane] = sq_lo;
-        rb[13u * 32u + lane] = sq_hi;
-    }
-    __syncthreads();
-    if constexpr (!SK) {
-        if (warp_s == 0u) {
+        float acc[3][4] = {};
+        float sq_lo = 0.0f, sq_hi = 0.0f, pss0 = 0.0f, pss1 = 0.0f;
+        for (u32 ci = c0; ci < c1; ci++) {
+            u32 kb = ci << 6u;
+            pr_load_sw4(sw, w, k, dim, kb, tid);
+            pr_mix_chunk<PRE, R>(hp, yp, ohp, r0, rows, dim, kb, tid, sm_c, sm_p, sx, sm_pre, opp, pss0, pss1);
+#if !defined(MHC_W_F32)
+            matmul::cp_wait0();
+#endif
+            __syncthreads();
+            if constexpr (R == 16u) {
+                mhc_rms_mma_k64(sx[warp], sw[warp], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi, g << 2u);
+            } else {
+                mhc_rms_mma_k64(sx[s0], sw[s0], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi, g << 2u);
+                mhc_rms_mma_k64(sx[s0 + 1u], sw[s0 + 1u], r_lo, r_hi, g, tg, acc, sq_lo, sq_hi, g << 2u);
+            }
+            if (ci + 1u < c1) __syncthreads();
+        }
+        float* rb = reinterpret_cast<float*>(&sx[(R == 16u) ? warp : 2u][(R == 16u) ? 0u : (warp_r << 4u)][0]);
+        if ((R == 16u) ? (warp != 0u) : (warp_s != 0u)) {
 #pragma unroll
             for (u32 nt = 0u; nt < 3u; nt++)
 #pragma unroll
-                for (u32 j = 0u; j < 4u; j++) acc[nt][j] += rb[(nt * 4u + j) * 32u + lane];
-            sq_lo += rb[12u * 32u + lane];
-            sq_hi += rb[13u * 32u + lane];
-            mhc_rms_epilogue(acc, sq_lo, sq_hi, k, rms_eps, r0 + r_lo, r0 + r_hi, rows, tg, scale, base, out_proj, sc_b, bs_b, ob);
+                for (u32 j = 0u; j < 4u; j++) rb[(nt * 4u + j) * 32u + lane] = acc[nt][j];
+            rb[12u * 32u + lane] = sq_lo;
+            rb[13u * 32u + lane] = sq_hi;
         }
-        if constexpr (PRE) {
-            for (u32 o = 1u; o < 8u; o <<= 1u) {
-                pss0 += __shfl_xor_sync(0xFFFFFFFFu, pss0, o);
-                pss1 += __shfl_xor_sync(0xFFFFFFFFu, pss1, o);
+        __syncthreads();
+        if constexpr (!SK) {
+            if ((R == 16u) ? (warp == 0u) : (warp_s == 0u)) {
+                if constexpr (R == 16u) {
+#pragma unroll
+                    for (u32 w_i = 1u; w_i < 4u; w_i++) {
+                        const float* rw = reinterpret_cast<const float*>(&sx[w_i][0][0]);
+#pragma unroll
+                        for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+                            for (u32 j = 0u; j < 4u; j++) acc[nt][j] += rw[(nt * 4u + j) * 32u + lane];
+                        sq_lo += rw[12u * 32u + lane];
+                        sq_hi += rw[13u * 32u + lane];
+                    }
+                } else {
+#pragma unroll
+                    for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+                        for (u32 j = 0u; j < 4u; j++) acc[nt][j] += rb[(nt * 4u + j) * 32u + lane];
+                    sq_lo += rb[12u * 32u + lane];
+                    sq_hi += rb[13u * 32u + lane];
+                }
+                mhc_rms_epilogue(acc, sq_lo, sq_hi, k, rms_eps, r0 + r_lo, r0 + r_hi, rows, tg, scale, base, out_proj, sc_b, bs_b, ob);
             }
-            float inv0 = rsqrtf(pss0 / float(dim) + pre_norm_eps);
-            float inv1 = rsqrtf(pss1 / float(dim) + pre_norm_eps);
-            u32 gr0 = r0 + (tid >> 3u), gr1 = gr0 + 16u, c4 = tid & 7u, pre_gb = (mask >> 8u) & 1u;
-            for (u32 ci = total; ci-- > 0u;) {
-                u32 col = (ci << 6u) + (c4 << 3u);
-                float4 gl = mhc_load4(pre_gain, u64(col), pre_gb);
-                float4 gh = mhc_load4(pre_gain, u64(col + 4u), pre_gb);
-                if (gr0 < rows) pr_norm_store8(opp + u64(gr0) * u64(dim) + u64(col), gl, gh, inv0);
-                if (gr1 < rows) pr_norm_store8(opp + u64(gr1) * u64(dim) + u64(col), gl, gh, inv1);
+            if constexpr (PRE) {
+                for (u32 o = 1u; o < 8u; o <<= 1u) {
+                    pss0 += __shfl_xor_sync(0xFFFFFFFFu, pss0, o);
+                    if constexpr (R == 32u) pss1 += __shfl_xor_sync(0xFFFFFFFFu, pss1, o);
+                }
+                float inv0 = rsqrtf(pss0 / float(dim) + pre_norm_eps);
+                float inv1 = (R == 32u) ? rsqrtf(pss1 / float(dim) + pre_norm_eps) : 0.0f;
+                u32 gr0 = r0 + (tid >> 3u), gr1 = gr0 + 16u, c4 = tid & 7u, pre_gb = (mask >> 8u) & 1u;
+                for (u32 ci = total; ci-- > 0u;) {
+                    u32 col = (ci << 6u) + (c4 << 3u);
+                    float4 gl, gh;
+                    if (pre_gb != 0u) {
+                        uint4 gu = *reinterpret_cast<const uint4*>(static_cast<const u16*>(pre_gain) + col);
+                        gl = mhc_u2_f4(gu.x, gu.y); gh = mhc_u2_f4(gu.z, gu.w);
+                    } else {
+                        gl = mhc_load4(pre_gain, u64(col), 0u);
+                        gh = mhc_load4(pre_gain, u64(col + 4u), 0u);
+                    }
+                    pr_norm_pair(opp + u64(gr0) * u64(dim) + u64(col), opp + u64(gr1) * u64(dim) + u64(col),
+                                 gr0 < rows, (R == 32u) && (gr1 < rows), gl, gh, inv0, inv1);
+                }
+                if (r_tile + r_step < n_tiles) __syncthreads();
             }
+            continue;
         }
-        return;
-    }
-    u32 t64 = (warp_r << 5u) + lane;
-    if (warp_s == 0u) {
-        u64 bp = (u64(r_tile) * u64(ks) + u64(sp)) * 896ull;
+        u32 t64 = (warp_r << 5u) + lane;
+        if (warp_s == 0u) {
+            u64 bp = (u64(r_tile) * u64(ks) + u64(sp)) * 896ull;
+#pragma unroll
+            for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++)
+                    part[bp + u64((nt * 4u + j) << 6u) + t64] = acc[nt][j] + rb[(nt * 4u + j) * 32u + lane];
+            part[bp + 768ull + t64] = sq_lo + rb[12u * 32u + lane];
+            part[bp + 832ull + t64] = sq_hi + rb[13u * 32u + lane];
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0u) {
+            u32 done = prim::fetch_add_gpu(cnt + r_tile, 1u) + 1u;
+            is_last = (done == ks) ? 1u : 0u;
+            if (is_last) prim::store_relaxed_gpu(cnt + r_tile, 0u);
+        }
+        __syncthreads();
+        if (!is_last || warp_s != 0u) return;
 #pragma unroll
         for (u32 nt = 0u; nt < 3u; nt++)
 #pragma unroll
-            for (u32 j = 0u; j < 4u; j++)
-                part[bp + u64((nt * 4u + j) << 6u) + t64] = acc[nt][j] + rb[(nt * 4u + j) * 32u + lane];
-        part[bp + 768ull + t64] = sq_lo + rb[12u * 32u + lane];
-        part[bp + 832ull + t64] = sq_hi + rb[13u * 32u + lane];
+            for (u32 j = 0u; j < 4u; j++) acc[nt][j] = 0.0f;
+        sq_lo = 0.0f; sq_hi = 0.0f;
+        for (u32 s = 0u; s < ks; s++) {
+            u64 sp_b = (u64(r_tile) * u64(ks) + u64(s)) * 896ull;
+#pragma unroll
+            for (u32 nt = 0u; nt < 3u; nt++)
+#pragma unroll
+                for (u32 j = 0u; j < 4u; j++) acc[nt][j] += __ldcg(part + sp_b + u64((nt * 4u + j) << 6u) + t64);
+            sq_lo += __ldcg(part + sp_b + 768ull + t64);
+            sq_hi += __ldcg(part + sp_b + 832ull + t64);
+        }
+        mhc_rms_epilogue(acc, sq_lo, sq_hi, k, rms_eps, r0 + r_lo, r0 + r_hi, rows, tg, scale, base, out_proj, sc_b, bs_b, ob);
     }
-    __threadfence();
-    __syncthreads();
-    if (tid == 0u) {
-        u32 done = prim::fetch_add_gpu(cnt + r_tile, 1u) + 1u;
-        is_last = (done == ks) ? 1u : 0u;
-        if (is_last) prim::store_relaxed_gpu(cnt + r_tile, 0u);
-    }
-    __syncthreads();
-    if (!is_last || warp_s != 0u) return;
-#pragma unroll
-    for (u32 nt = 0u; nt < 3u; nt++)
-#pragma unroll
-        for (u32 j = 0u; j < 4u; j++) acc[nt][j] = 0.0f;
-    sq_lo = 0.0f; sq_hi = 0.0f;
-    for (u32 s = 0u; s < ks; s++) {
-        u64 sp_b = (u64(r_tile) * u64(ks) + u64(s)) * 896ull;
-#pragma unroll
-        for (u32 nt = 0u; nt < 3u; nt++)
-#pragma unroll
-            for (u32 j = 0u; j < 4u; j++) acc[nt][j] += __ldcg(part + sp_b + u64((nt * 4u + j) << 6u) + t64);
-        sq_lo += __ldcg(part + sp_b + 768ull + t64);
-        sq_hi += __ldcg(part + sp_b + 832ull + t64);
-    }
-    mhc_rms_epilogue(acc, sq_lo, sq_hi, k, rms_eps, r0 + r_lo, r0 + r_hi, rows, tg, scale, base, out_proj, sc_b, bs_b, ob);
 }
 
 // Single-pass 4-stream post-mix, RMSNorm, and 24-col BF16 projection.
@@ -921,10 +960,19 @@ extern "C" __global__ MHC_POST_RMS_BOUNDS void tessera_mhc_prms_pre(
     u32 sh_stride, u32 sh_off, float rms_eps, float pre_hc_eps, float pre_norm_eps,
     u32 pre_stride, u32 mask) {
     TESSERA_PDL();
-    mhc_post_rms_body<false, true>(hyper, y, post, comb_t, w, scale, base, out_proj, out_hyper,
-                                   nullptr, nullptr, rows, dim, 1u, scale_post, fused, sh_iters,
-                                   sh_eps, sh_stride, sh_off, rms_eps, mask, pre_sc, pre_gain,
-                                   out_pre, pre_hc_eps, pre_norm_eps, pre_stride);
+#if defined(MHC_PRE_R16)
+    mhc_post_rms_body<false, true, 16u>(
+        hyper, y, post, comb_t, w, scale, base, out_proj, out_hyper,
+        nullptr, nullptr, rows, dim, 1u, scale_post, fused, sh_iters,
+        sh_eps, sh_stride, sh_off, rms_eps, mask, pre_sc, pre_gain,
+        out_pre, pre_hc_eps, pre_norm_eps, pre_stride);
+#else
+    mhc_post_rms_body<false, true, 32u>(
+        hyper, y, post, comb_t, w, scale, base, out_proj, out_hyper,
+        nullptr, nullptr, rows, dim, 1u, scale_post, fused, sh_iters,
+        sh_eps, sh_stride, sh_off, rms_eps, mask, pre_sc, pre_gain,
+        out_pre, pre_hc_eps, pre_norm_eps, pre_stride);
+#endif
 }
 #endif
 #endif
