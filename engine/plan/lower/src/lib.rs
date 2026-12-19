@@ -62,6 +62,11 @@ pub mod form {
     pub use tessera_kernel_registry::form::*;
 }
 
+/// Accepts only f32 outputs.
+pub fn f32_only<K>(_: &K, form: &dyn form::Load) -> bool {
+    form.name() == "f32"
+}
+
 /// Sliding-ring chunk cap from `kv:ring_chunk`, defaulting to `RING_CHUNK`.
 pub fn ring_chunk_cap(knobs: &Knobs) -> usize {
     knobs.get("kv", "ring_chunk").unwrap_or(RING_CHUNK).max(1)

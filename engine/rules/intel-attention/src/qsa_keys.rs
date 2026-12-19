@@ -349,4 +349,4 @@ pub(crate) fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(drafts)
 }
 
-tessera_device::device_rule!(INTEL_LACKS, "qsa_keys", propose);
+tessera_lower::rule!("qsa_keys", propose, lacks = INTEL_LACKS);

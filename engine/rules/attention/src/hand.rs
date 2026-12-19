@@ -1,11 +1,10 @@
 //! Ragged recurrence kernels that a backend writes by hand.
 
-use tessera_device::f32_only;
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Keeping, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
-    T, Term, Tree, load_key, sites,
+    T, Term, Tree, f32_only, load_key, sites,
 };
 
 /// Conv threads per group for prefill, then for decode.

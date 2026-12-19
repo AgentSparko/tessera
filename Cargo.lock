@@ -2158,7 +2158,6 @@ version = "0.1.0"
 dependencies = [
  "tessera-codegen",
  "tessera-cuda-delta",
- "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-host",
@@ -3223,7 +3222,6 @@ name = "tessera-intel-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-intel-attention",

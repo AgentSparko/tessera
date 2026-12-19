@@ -149,7 +149,7 @@ fn intel_needs(bytes: usize, bf16_tile: bool) -> Needs {
     work = self.0.rows * self.0.blocks * self.0.heads * self.0.dim,
     guess = GUESS,
     accepts = score_accepts,
-    emits = tessera_device::f32_only,
+    emits = tessera_lower::f32_only,
     needs = intel_needs(
         if self.0.wide {
             0
@@ -492,5 +492,5 @@ fn propose_xmx(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     propose_mode(tree, at, true)
 }
 
-tessera_device::device_rule!(INTEL_LACKS, "qsa_intel", propose);
-tessera_device::device_rule!(INTEL_LACKS, "qsa_intel_xmx", propose_xmx);
+tessera_lower::rule!("qsa_intel", propose, lacks = INTEL_LACKS);
+tessera_lower::rule!("qsa_intel_xmx", propose_xmx, lacks = INTEL_LACKS);

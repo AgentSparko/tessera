@@ -73,10 +73,7 @@ macro_rules! rocm_rule {
     };
 }
 
-/// Accepts only f32 outputs.
-pub fn f32_only<K>(_: &K, form: &dyn tessera_lower::form::Load) -> bool {
-    form.name() == "f32"
-}
+pub use tessera_lower::f32_only;
 
 /// The kernel define that selects signed-byte weight codes.
 pub fn mx8_code(form: &dyn tessera_lower::form::Load) -> Option<(&'static str, usize)> {

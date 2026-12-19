@@ -18,7 +18,6 @@ testutil = [
 
 [dependencies]
 tessera-attention = { workspace = true }
-tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-gpukit = { workspace = true, optional = true }
 tessera-interp = { workspace = true, optional = true }
