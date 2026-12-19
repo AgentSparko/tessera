@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.8.11](https://github.com/kindlingai/tessera/compare/v0.8.10...v0.8.11) (2026-12-19)
+
+
+### Features
+
+* **recipe,cli:** support peer-to-peer weights and opt-out/seeding controls ([#3766](https://github.com/kindlingai/tessera/issues/3766)) ([fb69e5b](https://github.com/kindlingai/tessera/commit/fb69e5be398c0a02ae1b99546b61c15e95f0db8c))
+
+
+### Bug Fixes
+
+* **bundle-draft:** make speculate_ds41_e2e speculate regardless of timing ([#3752](https://github.com/kindlingai/tessera/issues/3752)) ([4215fe2](https://github.com/kindlingai/tessera/commit/4215fe2c06e0fe91e6c5141566457caa7d38c0c4))
+* **bundle:** serialize ASR stream tests that read global counters ([#3770](https://github.com/kindlingai/tessera/issues/3770)) ([12600f6](https://github.com/kindlingai/tessera/commit/12600f6825fde165636c9e031377a21b8516c839))
+* **comm:** make sockets_zero_threads hold on slow and macOS runners ([#3763](https://github.com/kindlingai/tessera/issues/3763)) ([9515b10](https://github.com/kindlingai/tessera/commit/9515b103eeb9723d1a2c0e1b6b8def5dfcb6079b))
+* **draft:** skip target_vocab content hashes in header-only snapshots ([#3754](https://github.com/kindlingai/tessera/issues/3754)) ([4e11417](https://github.com/kindlingai/tessera/commit/4e114178cec471178dda3a258075f6f49d894003))
+* **models-dense:** expect fast_mla_attend for MLA INT4 on CUDA ([#3769](https://github.com/kindlingai/tessera/issues/3769)) ([09a05ef](https://github.com/kindlingai/tessera/commit/09a05ef2befc16809ce67006615217ec4490d598))
+* **speculate:** end DFlash and DFly exact tails at the last sent token ([#3741](https://github.com/kindlingai/tessera/issues/3741)) ([fc32f2c](https://github.com/kindlingai/tessera/commit/fc32f2cb819468af0de44fc61d45bd502937c1aa))
+
+
+### Performance
+
+* **cuda-ds41:** switch 64-head DualAttend to 8-warp in-register softmax ([#3743](https://github.com/kindlingai/tessera/issues/3743)) ([eec2793](https://github.com/kindlingai/tessera/commit/eec2793a91c07b8df3fae4a14d01ed4b72c02006))
+* **cuda-fitq:** add grouped MoE Tensor-Core u8*s8 m16n8k32 MMA prefill ([#3760](https://github.com/kindlingai/tessera/issues/3760)) ([a3e5f26](https://github.com/kindlingai/tessera/commit/a3e5f269cf523eb5ee51090b106e85c1305a51b3))
+* **cuda-fitq:** add shared Tensor-Core u8*s8 m16n8k32 MMA prefill ([#3753](https://github.com/kindlingai/tessera/issues/3753)) ([25bef80](https://github.com/kindlingai/tessera/commit/25bef80aeae1bfea7a8af5b144477476deb7f010))
+* **cuda-fitq:** use 1-pass warp-register Hadamard in prep and rot_out ([#3765](https://github.com/kindlingai/tessera/issues/3765)) ([e393275](https://github.com/kindlingai/tessera/commit/e3932752cf4035456754b769c47d424b720540f6))
+* **graph:** own token-embedding rows before owned attention ([#3757](https://github.com/kindlingai/tessera/issues/3757)) ([bbc8bf2](https://github.com/kindlingai/tessera/commit/bbc8bf2d854b48f6a3bbe5ad1423d573b0bd6826))
+* **run-device:** default cuda_l2_persist:mib to 0 on sm_121 ([#3758](https://github.com/kindlingai/tessera/issues/3758)) ([5c4a697](https://github.com/kindlingai/tessera/commit/5c4a6970b5056fed844b0b70d3575ab14de76ca5))
+
 ## [0.8.10](https://github.com/kindlingai/tessera/compare/v0.8.9...v0.8.10) (2026-12-18)
 
 
