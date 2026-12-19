@@ -126,38 +126,6 @@ fn dmix_bn256_parity() {
         "ds41_mx4_dmix_sq_f32"
     ));
 
-    let mut dev_bn96 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &["cuda_grouped_mx4:dmix_res=0"]);
-    let p_bn96 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
-    let st_bn96 = p_bn96
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
-        .unwrap();
-    assert_eq!(st_bn96.kernel.needs().dynamic_shared, 77_568);
-    dev_bn96 = mx4::with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=2"]);
-    let p_s3 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
-    let st_s3 = p_s3
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96s3")
-        .unwrap();
-    assert_eq!(st_s3.kernel.needs().dynamic_shared, 97_536);
-    assert!(mx4::has_entry(
-        &lower(
-            &mx4::moe_down_graph(256, [16, 6, 640, 576], 10.0),
-            0,
-            &[(Rows, 256)],
-            &dev_bn96
-        )
-        .unwrap(),
-        "ds41_mx4_guq_bn96"
-    ));
-    dev_bn96 = mx4::with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=0"]);
-    assert!(mx4::has_entry(
-        &lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap(),
-        "ds41_mx4_gu_q"
-    ));
-
     mx4::with_cuda(|cplat, run_plan| {
         let mut rng = Noise(0xE012_2560);
         for (rows, hid, bf16, evict, add_b, bn256) in [
@@ -202,6 +170,47 @@ fn dmix_bn256_parity() {
                 &format!("r={rows} h={hid} e={evict}"),
             );
         }
+    });
+}
+
+#[test]
+fn gu_bn96_parity() {
+    let mx4 = named("mxfp4").unwrap();
+    let g_wide = mx4::moe_down_graph(320, [16, 6, 2048, 576], 10.0);
+    let mut dev_bn96 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &["cuda_grouped_mx4:dmix_res=0"]);
+    let p_bn96 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
+    let st_bn96 = p_bn96
+        .steps
+        .iter()
+        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96")
+        .unwrap();
+    assert_eq!(st_bn96.kernel.needs().dynamic_shared, 77_568);
+    dev_bn96 = mx4::with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=2"]);
+    let p_s3 = lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap();
+    let st_s3 = p_s3
+        .steps
+        .iter()
+        .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96s3")
+        .unwrap();
+    assert_eq!(st_s3.kernel.needs().dynamic_shared, 97_536);
+    assert!(mx4::has_entry(
+        &lower(
+            &mx4::moe_down_graph(256, [16, 6, 640, 576], 10.0),
+            0,
+            &[(Rows, 256)],
+            &dev_bn96
+        )
+        .unwrap(),
+        "ds41_mx4_guq_bn96"
+    ));
+    dev_bn96 = mx4::with_knobs(dev_bn96, &["cuda_grouped_mx4:gu_bn96=0"]);
+    assert!(mx4::has_entry(
+        &lower(&g_wide, 0, &[(Rows, 256)], &dev_bn96).unwrap(),
+        "ds41_mx4_gu_q"
+    ));
+
+    mx4::with_cuda(|cplat, run_plan| {
+        let mut rng = Noise(0xE012_2561);
         for (rows, hid, bf16, mode) in [
             (192usize, 512u64, true, 1),
             (251, 640, false, 1),
@@ -578,7 +587,7 @@ fn dmix_inplace_parity() {
     );
     mx4::with_cuda(|cplat, run_plan| {
         let mut rng = Noise(0xF007_55AA);
-        for res in [0u32, 1, 2] {
+        for res in [0u32, 1, 2, 3] {
             let kr = format!("cuda_grouped_mx4:dmix_res={res}");
             let dc = mx4::mx4_dev(
                 &cplat,
@@ -602,29 +611,44 @@ fn dmix_inplace_parity() {
 
 #[test]
 fn dmix_res2_parity() {
-    let (mx4, k2) = (named("mxfp4").unwrap(), "cuda_grouped_mx4:dmix_res=2");
+    let (mx4, k2, k3) = (
+        named("mxfp4").unwrap(),
+        "cuda_grouped_mx4:dmix_res=2",
+        "cuda_grouped_mx4:dmix_res=3",
+    );
     let d2 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &[k2]);
+    let d3 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &[k3]);
     let chk = |g, d, e| assert!(mx4::has_entry(&lower(&g, 0, &[(Rows, 256)], d).unwrap(), e));
     let mg = |r, ex, h, f| mx4::moe_down_graph(r, [ex, 6, h, f], 10.0);
     let g = mg(512, 16, 2048, 576);
-    let pl = lower(&g, 0, &[(Rows, 256)], &d2).unwrap();
-    let st = pl
-        .steps
-        .iter()
-        .find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256_sq")
-        .unwrap();
-    assert_eq!(
-        (
-            st.kernel.needs().dynamic_shared,
-            st.kernel.needs().group_threads
-        ),
-        (96_768, 512)
-    );
+    for (d, ent, want) in [
+        (&d2, "ds41_mx4_dmr256_sq", (96_768usize, 512usize)),
+        (&d3, "ds41_mx4_dmr128_sq", (49_152, 256)),
+    ] {
+        let pl = lower(&g, 0, &[(Rows, 256)], d).unwrap();
+        let st = pl
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry() == ent)
+            .unwrap();
+        assert_eq!(
+            (
+                st.kernel.needs().dynamic_shared,
+                st.kernel.needs().group_threads
+            ),
+            want
+        );
+    }
     let dr = mx4::with_knobs(d2.clone(), &["cuda_grouped_mx4:routed_ffn=0"]);
+    let dr3 = mx4::with_knobs(d3.clone(), &["cuda_grouped_mx4:routed_ffn=0"]);
     let df = mx4::with_knobs(sm121_dev(mx4, F32_FORM), &[k2]);
+    let df3 = mx4::with_knobs(sm121_dev(mx4, F32_FORM), &[k3]);
     chk(g.clone(), &dr, "ds41_mx4_dmr256_bf16");
-    chk(g, &df, "ds41_mx4_dmres_sq_f32");
+    chk(g.clone(), &dr3, "ds41_mx4_dmr128_bf16");
+    chk(g.clone(), &df, "ds41_mx4_dmres_sq_f32");
+    chk(g, &df3, "ds41_mx4_dmres_sq_f32");
     chk(mg(512, 16, 384, 576), &d2, "ds41_mx4_dmres_sq_bf16");
+    chk(mg(512, 16, 384, 576), &d3, "ds41_mx4_dmr128_sq");
     let pk = lower(&mg(512, 16, 256, 640), 0, &[(Rows, 256)], &d2).unwrap();
     assert!(
         !mx4::has_entry(&pk, "ds41_mx4_dmr256_sq")
@@ -632,18 +656,22 @@ fn dmix_res2_parity() {
     );
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0xD256_5120), mx4::io_pins(mx4, true));
-        for (r, h, f, add_b, hot, rt, gn, ent) in [
-            (400, 256, 256, false, true, 1, 2, "ds41_mx4_dmr256_sq"),
-            (96, 512, 576, true, false, 1, 1, "ds41_mx4_dmr256_sq"),
-            (64, 256, 576, false, true, 0, 1, "ds41_mx4_dmr256_bf16"),
+        for (res, r, h, f, add_b, hot, rt, gn, ent) in [
+            (2, 400, 256, 256, false, true, 1, 2, "ds41_mx4_dmr256_sq"),
+            (2, 96, 512, 576, true, false, 1, 1, "ds41_mx4_dmr256_sq"),
+            (2, 64, 256, 576, false, true, 0, 1, "ds41_mx4_dmr256_bf16"),
+            (3, 400, 384, 256, false, true, 1, 4, "ds41_mx4_dmr128_sq"),
+            (3, 96, 512, 576, true, false, 1, 2, "ds41_mx4_dmr128_sq"),
+            (3, 64, 256, 576, false, true, 0, 3, "ds41_mx4_dmr128_bf16"),
         ] {
             let mut gx = mg(r, 8, h, f);
             if add_b {
                 gx = mx4::with_bias_out(gx, h);
             }
+            let kms = format!("cuda_grouped_mx4:dmix_res={res}");
             let kr = format!("cuda_grouped_mx4:routed_ffn={rt}");
             let kg = format!("cuda_grouped_mx4:dmix_gn={gn}");
-            let dc = mx4::mx4_dev(&cp, pins.clone(), &[k2, &kr, &kg]);
+            let dc = mx4::mx4_dev(&cp, pins.clone(), &[&kms, &kr, &kg]);
             let plan = lower(&gx, 0, &[(Rows, r)], &dc).unwrap();
             assert!(mx4::has_entry(&plan, ent));
             let c = moe_cfg([r as usize, 8, 6, h as usize, f as usize], true, add_b, hot);
@@ -653,7 +681,7 @@ fn dmix_res2_parity() {
                 mx4,
                 &mut rng,
                 c,
-                &format!("r={r} rt={rt}"),
+                &format!("res={res} r={r} rt={rt}"),
             );
         }
     });

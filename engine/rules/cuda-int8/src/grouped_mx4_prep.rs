@@ -23,6 +23,7 @@ pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
 pub(crate) const SMEM_RES256: usize = 96_768;
+pub(crate) const SMEM_RES128: usize = 49_152;
 pub(crate) const BN_WIDE384: usize = 384;
 const WIDE_MIN_X_ROWS: usize = 256;
 const SMEM_WIDE_M64_N256: usize = 66_368;
@@ -79,6 +80,10 @@ pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static 
 
 pub(crate) fn dmres_entry(mode: u8, sorted: bool, planar: bool, out_f32: bool) -> &'static str {
     match (mode, sorted, planar, out_f32) {
+        (3, false, true, _) => "ds41_mx4_dmr128p_bf16",
+        (3, true, true, _) => "ds41_mx4_dmr128p_sq",
+        (3, false, false, _) => "ds41_mx4_dmr128_bf16",
+        (3, true, false, _) => "ds41_mx4_dmr128_sq",
         (2, false, true, _) => "ds41_mx4_dmr256p_bf16",
         (2, true, true, _) => "ds41_mx4_dmr256p_sq",
         (2, false, false, _) => "ds41_mx4_dmr256_bf16",
@@ -700,4 +705,36 @@ pub(crate) fn match_clamped_relu2_pick(tree: &Tree, at: T, n_align: usize) -> Op
         clamp_bits,
         flags,
     })
+}
+
+pub(crate) fn peel_up_clamp(tree: &Tree, node: T, lim: f32) -> Option<T> {
+    let eps = 1e-6;
+    let n1 = tree.node(node);
+    match n1.term {
+        Term::Stage(Stage::Max(lo)) if (lo + lim).abs() <= eps => {
+            let mid = n1.args[0];
+            if tree.root(mid) {
+                return None;
+            }
+            match tree.node(mid).term {
+                Term::Stage(Stage::Min(hi)) if (hi - lim).abs() <= eps => {
+                    Some(tree.node(mid).args[0])
+                }
+                _ => None,
+            }
+        }
+        Term::Stage(Stage::Min(hi)) if (hi - lim).abs() <= eps => {
+            let mid = n1.args[0];
+            if tree.root(mid) {
+                return None;
+            }
+            match tree.node(mid).term {
+                Term::Stage(Stage::Max(lo)) if (lo + lim).abs() <= eps => {
+                    Some(tree.node(mid).args[0])
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
