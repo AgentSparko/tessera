@@ -383,6 +383,7 @@ pub(super) fn check_lowering(
         return Ok(());
     }
     let chunk = engine.chunk(o.max_batch_rows);
+    engine.set_prefill_chunk(o.max_batch_rows);
     if show {
         let fell = phase(&o.progress, "check lowering", |_| {
             let mut fell = false;

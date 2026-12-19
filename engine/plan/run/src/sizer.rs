@@ -19,7 +19,7 @@ use tessera_mem::View;
 pub struct Sizes {
     pub weights: u64,
     pub kept: u64,
-    /// Scratch, in power-of-two allocations.
+    /// Scratch, rounded with the runtime's stepped allocator.
     pub scratch: u64,
     /// The largest weight, which a load may copy.
     pub largest: u64,
@@ -576,7 +576,7 @@ where
 struct Counter {
     tracked: Arc<Mutex<Tracked>>,
     at: usize,
-    scratch: HashMap<u32, Vec<u64>>,
+    scratch: HashMap<(u32, bool), Vec<u64>>,
     /// Held weight bytes across base and staged alternate plans.
     held_weights: u64,
     /// Largest single weight slot across base and staged plans.
@@ -618,20 +618,19 @@ impl Counter {
             owned[s.buffer as usize] = 2;
         }
         let mut sizes = Sizes::default();
-        let mut seen: HashMap<u32, usize> = HashMap::new();
+        let mut seen: HashMap<(u32, bool), usize> = HashMap::new();
         for (b, (&bytes, kind)) in plan.buffers.iter().zip(owned).enumerate() {
-            let bytes = bytes as u64;
             match kind {
-                1 => sizes.weights += bytes,
-                2 => sizes.kept += bytes,
+                1 => sizes.weights += bytes as u64,
+                2 => sizes.kept += bytes as u64,
                 _ => {
-                    let zone = plan.zone(b as u32);
-                    let slot = seen.entry(zone).or_insert(0);
-                    let held = self.scratch.entry(zone).or_default();
+                    let key = (plan.zone(b as u32), crate::held::is_control(plan, b));
+                    let slot = seen.entry(key).or_insert(0);
+                    let held = self.scratch.entry(key).or_default();
                     if held.len() <= *slot {
                         held.push(0);
                     }
-                    let want = bytes.max(4).next_power_of_two();
+                    let want = crate::held::scratch_size(bytes) as u64;
                     held[*slot] = held[*slot].max(want);
                     *slot += 1;
                 }

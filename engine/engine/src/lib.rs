@@ -211,6 +211,8 @@ pub struct Engine {
     zigzag_ratio: usize,
     /// Max rows per launch when sliding KV rings are active.
     ring_chunk: usize,
+    /// Caller-requested prefill chunk override, if any.
+    prefill_chunk: Option<usize>,
     /// Max tokens past a boundary before sliding rings wrap.
     ring_slack: usize,
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
@@ -470,6 +472,7 @@ impl Engine {
             recurrent,
             zigzag_ratio,
             ring_chunk,
+            prefill_chunk: None,
             ring_slack,
             yoco_tail,
             verified: None,
@@ -485,6 +488,11 @@ impl Engine {
         };
         engine.check_bounded_layout()?;
         Ok(engine)
+    }
+
+    /// Records the caller's prefill chunk override for context warming.
+    pub fn set_prefill_chunk(&mut self, chunk: Option<usize>) {
+        self.prefill_chunk = chunk;
     }
 
     /// Whether slots carry state that a kept prefix cannot restore.

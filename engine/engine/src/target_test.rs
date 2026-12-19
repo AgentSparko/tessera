@@ -270,4 +270,52 @@ fn warm_deep_contexts() {
         (e.used_attn, e.stateful, e.zigzag_ratio) = (true, st, r);
         assert_eq!(e.can_zigzag(), w == 1);
     }
+
+    // Active chunks and non-pow2 contexts expand to self.context.
+    for (ctx, chunk, want) in [
+        (
+            196_608usize,
+            512usize,
+            &[512, 4096, 8192, 16384, 32768, 65536, 131_072, 196_608][..],
+        ),
+        (
+            458_752,
+            256,
+            &[
+                256, 4096, 8192, 16384, 32768, 65536, 131_072, 262_144, 458_752,
+            ][..],
+        ),
+    ] {
+        let (g, _) = crate::testing::toy_decoder(2, ctx as u64, 0);
+        let mut e =
+            Engine::open(g, ctx, &Recipe::default(), &tessera_run::testing::host()).unwrap();
+        e.set_prefill_chunk(Some(chunk));
+        assert_eq!(e.warm_contexts(chunk, true, chunk), want);
+        assert_eq!(e.warm_contexts(1, false, 1).last().copied(), Some(ctx));
+    }
+
+    // Sizer matches Held stepped scratch rounding past 256 MiB.
+    let a = tessera_lower::Plan {
+        inputs: vec![tessera_lower::Slot::floats(0, 16)],
+        buffers: vec![64, 300 << 20],
+        ..Default::default()
+    };
+    let b = tessera_lower::Plan {
+        inputs: vec![
+            tessera_lower::Slot::floats(0, 16),
+            tessera_lower::Slot::floats(1, 16),
+        ],
+        buffers: vec![64, 64, 300 << 20],
+        ..Default::default()
+    };
+    let host = tessera_run::testing::host();
+    let guard = tessera_run::sizer::sizing();
+    let mut sizer_run = tessera_run::open(a.clone(), &host).unwrap();
+    sizer_run.replan(&b).unwrap();
+    let sized = guard.sized().scratch;
+    drop((sizer_run, guard));
+    let mut real = tessera_run::open(a, &host).unwrap();
+    real.replan(&b).unwrap();
+    assert_eq!(sized, real.held().total());
+    assert_eq!(sized, 128 + (320 << 20));
 }

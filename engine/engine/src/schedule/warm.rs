@@ -39,34 +39,56 @@ impl Engine {
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
-        const DEEP: &[usize] = &[
-            4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
-        ];
         let mut out = vec![context];
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
+        let chunk_b = prefill && rows == self.chunk(self.prefill_chunk);
         let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
         let tail_b = rows == tessera_engine_hooks::EXACT_TAIL_SPLIT;
         let period_b = !prefill && period > 1 && rows == period;
         let expand = if prefill {
-            (rows >= 1024 || yoco_b || tail_b) && context <= rows
+            (rows >= 1024 || chunk_b || yoco_b || tail_b) && context <= rows
         } else {
             context <= 2048
         };
         if expand {
-            let list: &[usize] = match (
-                prefill,
-                rows >= 4096 || yoco_b || tail_b,
-                rows == 1 || period_b,
-            ) {
-                (true, true, _) | (false, _, true) => DEEP,
-                (true, false, _) => &DEEP[..7],
-                (false, _, false) => &[8192, 32768, 65536],
-            };
             let cur =
                 context.max(tessera_engine_hooks::context_bucket(context, self.context) as usize);
-            for &deep in list {
-                if deep <= self.context && deep > cur && !out.contains(&deep) {
-                    out.push(deep);
+            let full = if prefill {
+                rows >= 4096 || chunk_b || yoco_b || tail_b
+            } else {
+                rows == 1 || period_b
+            };
+            if full {
+                let mut deep = 4096usize;
+                while deep <= self.context {
+                    if deep > cur && !out.contains(&deep) {
+                        out.push(deep);
+                    }
+                    let Some(next) = deep.checked_mul(2) else {
+                        break;
+                    };
+                    deep = next;
+                }
+                if self.context > cur.max(2048) && !out.contains(&self.context) {
+                    out.push(self.context);
+                }
+            } else if prefill {
+                for deep in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
+                    if deep <= self.context && deep > cur && !out.contains(&deep) {
+                        out.push(deep);
+                    }
+                }
+                if self.context <= 262_144
+                    && self.context > cur.max(2048)
+                    && !out.contains(&self.context)
+                {
+                    out.push(self.context);
+                }
+            } else {
+                for deep in [8192, 32768, 65536] {
+                    if deep <= self.context && deep > cur && !out.contains(&deep) {
+                        out.push(deep);
+                    }
                 }
             }
         }
