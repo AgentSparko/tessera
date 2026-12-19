@@ -2,6 +2,53 @@
 
 using namespace metal;
 
+static inline ushort slot_to_bf16(float val) {
+    uint bits = as_type<uint>(val);
+    bool nonfinite = (bits & 0x7F800000u) == 0x7F800000u;
+    uint quiet = ((bits & 0x007FFFFFu) != 0u) ? 0x0040u : 0u;
+    uint rounded = (bits + 0x7FFFu + ((bits >> 16u) & 1u)) >> 16u;
+    return ushort(nonfinite ? ((bits >> 16u) | quiet) : rounded);
+}
+
+static inline float slot_load1(device const uchar *p, ulong off, uint bf) {
+    return bf ? as_type<float>(uint(((device const ushort *)p)[off]) << 16u)
+              : ((device const float *)p)[off];
+}
+
+static inline float2 slot_load2(device const uchar *p, ulong off, uint bf) {
+    if (bf) {
+        ushort2 raw = *(device const ushort2 *)(p + (off << 1u));
+        return as_type<float2>(uint2(raw) << 16u);
+    }
+    return *(device const float2 *)(p + (off << 2u));
+}
+
+static inline float4 slot_load4(device const uchar *p, ulong off, uint bf) {
+    if (bf) {
+        ushort4 raw = *(device const ushort4 *)(p + (off << 1u));
+        return as_type<float4>(uint4(raw) << 16u);
+    }
+    return *(device const float4 *)(p + (off << 2u));
+}
+
+static inline void slot_store1(device uchar *p, ulong off, float v, uint bf) {
+    if (bf) {
+        *(device ushort *)(p + (off << 1u)) = slot_to_bf16(v);
+    } else {
+        *(device float *)(p + (off << 2u)) = v;
+    }
+}
+
+static inline void slot_store4(device uchar *p, ulong off, float4 v, uint bf) {
+    if (bf) {
+        *(device ushort4 *)(p + (off << 1u)) = ushort4(
+            slot_to_bf16(v.x), slot_to_bf16(v.y),
+            slot_to_bf16(v.z), slot_to_bf16(v.w));
+    } else {
+        *(device float4 *)(p + (off << 2u)) = v;
+    }
+}
+
 static inline uint slot_first_row(
     device const uint *slots,
     uint s,
@@ -114,7 +161,8 @@ struct SlotTile {
 static inline bool slot_begin_tile(
     device const uint *slots, uint seqs, uint heads, uint kv_heads, uint width, uint rows,
     uint dk, uint i_per, uint i_shift, uint v_stride, uint v_tile_w,
-    uint tg_x, uint tid, uint threads, threadgroup uint *first_sg, thread SlotTile &t) {
+    uint tg_x, uint tid, uint threads, threadgroup uint *first_sg, thread SlotTile &t,
+    uint sg_cols = 8u) {
     uint j_tiles = (width + v_tile_w - 1u) / v_tile_w;
     uint j_tile = tg_x % j_tiles;
     uint sh = tg_x / j_tiles;
@@ -128,7 +176,7 @@ static inline bool slot_begin_tile(
     t.kh = t.h / (heads / kv_heads);
     t.i_part = t.lane >> i_shift;
     t.i_base = t.i_part * i_per;
-    uint j_base = j_tile * v_tile_w + t.sg * 8u;
+    uint j_base = j_tile * v_tile_w + t.sg * sg_cols;
     t.j_col = j_base + (t.lane & ((1u << i_shift) - 1u)) * v_stride;
     t.active_j = ((i_shift == 2u) ? j_base : t.j_col) < width;
     t.state_base = ulong(sh) * ulong(dk) * ulong(width);
@@ -163,7 +211,7 @@ static inline bool slot_begin_tile(
                         slot_load_state<I_PER>(                                                    \
                             state, (TILE).state_base, (TILE).i_base, width, (TILE).j_col, true, S);\
                     }                                                                              \
-                    ulong vo = ulong(r * heads + (TILE).h) * ulong(width) + ulong((TILE).j_col);   \
+                    ulong vo = (ulong(r) * ulong(heads) + ulong((TILE).h)) * ulong(width) + ulong((TILE).j_col); \
                     if (pos != prev) {                                                             \
                         last_v = (STEP_EXPR);                                                      \
                         prev = pos;                                                                \

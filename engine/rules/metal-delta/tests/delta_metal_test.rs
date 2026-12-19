@@ -4,13 +4,13 @@ use tessera_attention as _;
 use tessera_kernels as _;
 use tessera_metal_delta as _;
 use tessera_rule_cases::testing::metal::{advance, apple, metal};
-use tessera_rule_cases::testing::{has_step as has, m4_pro};
+use tessera_rule_cases::testing::{diff_cos, has_step as has, m4_pro, retyped, to_f32, tuned};
 
 use tessera_graph::DimName::{HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, Role, Shape};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, Load};
-use tessera_lower::{Device, Pins, lower};
+use tessera_lower::{COMMIT, Device, PEEK, Pins, Source, lower};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::ragged_delta;
 use tessera_testkit::{Noise, delta_inputs, max_abs_diff};
@@ -293,15 +293,19 @@ fn conv_sconv_modes() {
     }
 }
 
-fn kda_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4]) -> Graph {
-    let m = Model::new(vec![
-        Dim::bounded(Rows, 64),
+fn step_model(seqs: u64, [h, kh, dk, dv]: [u64; 4], max_rows: u64) -> Model {
+    Model::new(vec![
+        Dim::bounded(Rows, max_rows),
         Dim::fixed(Seqs, seqs),
         Dim::fixed(Heads, h),
         Dim::fixed(KvHeads, kh),
         Dim::fixed(HeadDim, dk),
         Dim::fixed(Hidden, dv),
-    ]);
+    ])
+}
+
+fn kda_graph(seqs: u64, dims: [u64; 4]) -> Graph {
+    let m = step_model(seqs, dims, 64);
     let p = |role, dims: Shape, dtype| Port {
         role,
         ty: TensorType::new(dims, dtype),
@@ -321,7 +325,7 @@ fn kda_graph(seqs: u64, [h, kh, dk, dv]: [u64; 4]) -> Graph {
     );
     let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
     let out = m.delta_rows(
-        (dk as f32).recip(),
+        (dims[2] as f32).recip(),
         &kept,
         [&x[0], &x[1], &x[2]],
         [&x[3], &x[4]],
@@ -390,6 +394,171 @@ fn kda_metal_matches() {
             assert!(got_f.iter().all(|v| v.is_finite()), "non-finite dk={dk}");
             let off = max_abs_diff(got_f, want[0].floats().unwrap());
             assert!(off < tol, "dk={dk} n={n} {knob}: off {off:e}");
+        }
+    }
+}
+
+fn hh_graph(seqs: u64, dims: [u64; 4], hh: u32) -> Graph {
+    let m = step_model(seqs, dims, 2048);
+    let [r, he, ke, de, ve] = [Rows, Heads, KvHeads, HeadDim, Hidden].map(DimExpr::from);
+    let hd = DimExpr::from(u64::from(hh));
+    let tk = |sh: Vec<DimExpr>| port(Role::Tokens, TensorType::new(sh, DType::F32));
+    let id = |role| port(role, TensorType::new([Rows], DType::U32));
+    let e = m.entry(
+        EntryKind::Step,
+        [
+            tk(vec![r.clone(), ke.clone(), de.clone()]),
+            tk(vec![r.clone(), ke, hd.clone(), de]),
+            tk(vec![r.clone(), he.clone(), hd.clone(), ve]),
+            tk(vec![r.clone(), he.clone()]),
+            tk(vec![r, he, hd]),
+            id(Role::Slots),
+            id(Role::Positions),
+        ],
+    );
+    let kept = m.kept(TensorType::new([Seqs, Heads, HeadDim, Hidden], DType::F32));
+    let out = m.delta_householder_rows(
+        (dims[2] as f32).recip(),
+        hh,
+        &kept,
+        [&e[0], &e[1], &e[2]],
+        [&e[3], &e[4]],
+        [&e[5], &e[6]],
+    );
+    m.finish([(Role::Logits, &out)])
+}
+
+fn hh_inputs(
+    [h, kh, dk, dv, hh]: [usize; 5],
+    [slots, pos]: [&[u32]; 2],
+    bf: bool,
+    draws: &mut Noise,
+) -> ([Tensor; 7], [Tensor; 7]) {
+    let n = slots.len();
+    let mut mk = |sh: Vec<usize>, f: fn(f32) -> f32| {
+        let xs: Vec<f32> = (0..sh.iter().product()).map(|_| f(draws.draw())).collect();
+        let pk = bf.then(|| BF16_FORM.pack(&xs));
+        let rt = Tensor::f32(
+            sh.clone(),
+            pk.as_ref().map_or(xs, |p| BF16_FORM.unpack_all(p)),
+        );
+        let dt = pk.map_or_else(|| rt.clone(), |p| Tensor::from_bytes(sh, DType::Bf16, &p));
+        (dt, rt)
+    };
+    let (q, qr) = mk(vec![n, kh, dk], |x| x * 0.5);
+    let (k, kr) = mk(vec![n, kh, hh, dk], |x| x * 0.1);
+    let (v, vr) = mk(vec![n, h, hh, dv], |x| x * 0.5);
+    let (g, gr) = mk(vec![n, h], |x| -0.05 - 0.15 * x.abs());
+    let (b, br) = mk(vec![n, h, hh], |x| 0.05 + 0.1 * x.abs());
+    let [ts, tp] = [slots, pos].map(|x| Tensor::u32(vec![n], x.into()));
+    (
+        [q, k, v, g, b, ts.clone(), tp.clone()],
+        [qr, kr, vr, gr, br, ts, tp],
+    )
+}
+
+#[test]
+fn delta_hh_metal_matches() {
+    let dev = Device::guess(&host()).on(apple("applegpu_g17d", "M5", 80, 1228e9));
+    let (g_m5, g64) = (
+        hh_graph(4, [24, 24, 128, 64], 3),
+        hh_graph(4, [4, 2, 64, 32], 2),
+    );
+    for (g, r, k, w) in [
+        (&g_m5, 1, "", "mdh_one_128"),
+        (&g_m5, 16, "", "mdh_rec_v1_128"),
+        (&g_m5, 512, "", "mdh_rec_v1_128"),
+        (&g_m5, 256, "delta_hh_metal:rec_v1=0", "mdh_rec_128"),
+        (&g_m5, 1, "delta_hh_metal:one_row=0", "mdh_rec_v1_128"),
+        (&g64, 1, "", "mdh_one_64"),
+        (&g64, 64, "", "mdh_rec_64"),
+    ] {
+        let d = if k.is_empty() {
+            dev.clone()
+        } else {
+            tuned(&dev, &[k])
+        };
+        let p = lower(g, 0, &[(Seqs, 4), (Rows, r)], &d).unwrap();
+        assert!(has(&p, "delta_hh_metal_rows"));
+        assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == w));
+    }
+
+    let Some(settings) = metal() else { return };
+    let mut draws = Noise(211);
+    let bf_pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let seq = |n: u32, m: u32, b: u32| -> (Vec<u32>, Vec<u32>) {
+        (
+            (0..n).map(|i| i % m).collect(),
+            (0..n).map(|i| b + i / m).collect(),
+        )
+    };
+    let batches = [
+        (vec![0], vec![0]),
+        (
+            vec![0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1],
+            vec![8, 8, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4],
+        ),
+        seq(64, 3, 5),
+        (vec![0; 512], (30..542).collect()),
+        seq(8, 2, 542),
+    ];
+    for ([h, kh, dk, dv], hh, bf, knob, tol) in [
+        ([4u64, 4, 128, 64], 3u32, false, "", 3e-4f32),
+        ([4, 4, 128, 64], 3, true, "", 2e-2),
+        ([4, 2, 128, 64], 3, false, "delta_hh_metal:rec_v1=0", 3e-4),
+        ([4, 2, 64, 32], 2, false, "", 3e-4),
+    ] {
+        let gr = hh_graph(3, [h, kh, dk, dv], hh);
+        let g = if bf {
+            retyped(gr.clone(), DType::Bf16, DType::Bf16)
+        } else {
+            gr.clone()
+        };
+        let base = Device::guess(&settings);
+        let mut dev = if bf {
+            base.clone().pinned(bf_pins.clone())
+        } else {
+            base.clone()
+        };
+        if !knob.is_empty() {
+            dev = tuned(&dev, &[knob]);
+        }
+        let port_dev = base.without("delta_hh_metal_rows");
+        let check_port = !bf && dk == 128 && knob.is_empty();
+        let (mut store, mut runner, mut port_run) = (Store::default(), None, None);
+        let dm = [h, kh, dk, dv, hh as u64].map(|v| v as usize);
+        for (slots, pos) in &batches {
+            let n = slots.len() as u64;
+            let (di, ri) = hh_inputs(dm, [slots, pos], bf, &mut draws);
+            let want = run_kept(&gr, &[], &mut store, 0, &ri).unwrap().remove(0);
+            let plan = lower(&g, 0, &[(Seqs, 3), (Rows, n)], &dev).unwrap();
+            assert!(has(&plan, "delta_hh_metal_rows"), "dk={dk} n={n} {knob}");
+            let gf = to_f32(&advance(&mut runner, plan, &settings, None, &di).remove(0));
+            let (off, cos) = diff_cos(&gf, want.floats().unwrap());
+            assert!(gf.iter().all(|x| x.is_finite()) && off < tol && cos > 0.999);
+            if check_port {
+                let pp = lower(&gr, 0, &[(Seqs, 3), (Rows, n)], &port_dev).unwrap();
+                assert!(has(&pp, "delta_rows"));
+                let pg = advance(&mut port_run, pp, &settings, None, &ri).remove(0);
+                let (poff, pcos) = diff_cos(&gf, pg.floats().unwrap());
+                assert!(poff < tol && pcos > 0.9999);
+            }
+        }
+        if check_port {
+            let pk = lower(&g, 0, &[(Seqs, 3), (Rows, 4), (PEEK, 1)], &dev).unwrap();
+            let (di, ri) = hh_inputs(dm, [&[0; 4], &[546, 547, 548, 549]], false, &mut draws);
+            let pw = run_kept(&gr, &[], &mut store.clone(), 0, &ri)
+                .unwrap()
+                .remove(0);
+            let r = runner.as_mut().unwrap();
+            r.replan(&pk).unwrap();
+            for c in [0u32, 2] {
+                r.bind(COMMIT, c);
+                let out = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
+                assert!(diff_cos(out.floats().unwrap(), pw.floats().unwrap()).0 < tol);
+            }
         }
     }
 }

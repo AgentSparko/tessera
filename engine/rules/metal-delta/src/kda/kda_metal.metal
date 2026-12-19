@@ -1,37 +1,5 @@
 constant uint KDA_CHUNK = 16u;
 
-static inline ushort kda_f32_to_bf16(float x) {
-    uint u = as_type<uint>(x);
-    uint rnd = 0x7FFFu + ((u >> 16u) & 1u);
-    return ushort((u + rnd) >> 16u);
-}
-
-static inline float kda_load1(device const uchar *p, ulong off, uint is_bf16) {
-    if (is_bf16) {
-        ushort bits = *(device const ushort *)(p + (off << 1u));
-        return as_type<float>(uint(bits) << 16u);
-    }
-    return *(device const float *)(p + (off << 2u));
-}
-
-static inline float4 kda_load4(device const uchar *p, ulong off, uint is_bf16) {
-    if (is_bf16) {
-        ushort4 raw = *(device const ushort4 *)(p + (off << 1u));
-        return as_type<float4>(uint4(raw) << 16u);
-    }
-    return *(device const float4 *)(p + (off << 2u));
-}
-
-static inline void kda_store4(device uchar *p, ulong off, float4 v, uint is_bf16) {
-    if (is_bf16) {
-        *(device ushort4 *)(p + (off << 1u)) = ushort4(
-            kda_f32_to_bf16(v.x), kda_f32_to_bf16(v.y),
-            kda_f32_to_bf16(v.z), kda_f32_to_bf16(v.w));
-    } else {
-        *(device float4 *)(p + (off << 2u)) = v;
-    }
-}
-
 static inline float4 kda_group_sum(float4 x) {
     x += simd_shuffle_xor(x, ushort(2u));
     x += simd_shuffle_xor(x, ushort(4u));
@@ -114,7 +82,7 @@ static inline void kda_stage_chunk(
     threadgroup KdaSmem<DK> &sm) {
     constexpr uint DK4 = DK / 4u;
     if (tid < cnt) {
-        sm.rate[tid] = kda_load1(rate, ulong(sm.r[tid]) * ulong(heads) + ulong(h), (bf16_mask >> 4u) & 1u);
+        sm.rate[tid] = slot_load1(rate, ulong(sm.r[tid]) * ulong(heads) + ulong(h), (bf16_mask >> 4u) & 1u);
     }
     if (lane < DK4) {
         uint qb = bf16_mask & 1u, kb = (bf16_mask >> 1u) & 1u, db = (bf16_mask >> 3u) & 1u;
@@ -122,9 +90,9 @@ static inline void kda_stage_chunk(
             uint rr = sm.r[c];
             ulong kq_off = ulong(rr * kv_heads + kh) * ulong(DK) + ulong(lane * 4u);
             ulong dec_off = ulong(rr * heads + h) * ulong(DK) + ulong(lane * 4u);
-            *(threadgroup float4 *)(&sm.k[c][lane * 4u]) = kda_load4(k, kq_off, kb);
-            *(threadgroup float4 *)(&sm.q[c][lane * 4u]) = kda_load4(q, kq_off, qb);
-            *(threadgroup float4 *)(&sm.g[c][lane * 4u]) = exp(kda_load4(decay, dec_off, db));
+            *(threadgroup float4 *)(&sm.k[c][lane * 4u]) = slot_load4(k, kq_off, kb);
+            *(threadgroup float4 *)(&sm.q[c][lane * 4u]) = slot_load4(q, kq_off, qb);
+            *(threadgroup float4 *)(&sm.g[c][lane * 4u]) = exp(slot_load4(decay, dec_off, db));
         }
     }
 }
@@ -171,8 +139,8 @@ static inline void kda_rows_body(
             sgs, sm)),
         (kda_step<I_PER>(
             S, &sm.k[c][t.i_base], &sm.q[c][t.i_base], &sm.g[c][t.i_base],
-            kda_load4(v, vo, v_bf16), sm.rate[c], scale)),
-        kda_store4(out, vo, last_v, o_bf16));
+            slot_load4(v, vo, v_bf16), sm.rate[c], scale)),
+        slot_store4(out, vo, last_v, o_bf16));
 }
 
 #define KDA_ROWS_ENTRY(NAME, DK)                                                   \

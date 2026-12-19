@@ -1,5 +1,6 @@
 //! Native Metal vector-decay KDA recurrence kernel.
 
+use crate::{io_match, plain_bf16};
 use tessera_graph::Order;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
@@ -18,18 +19,6 @@ const GUESS: f64 = 1.0e-13;
 tessera_lower::knob_table! {
     kernel "kda_metal";
     v_split, knob 1..=8, dynamic;
-}
-
-fn plain_bf16(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "f32" => Some(false),
-        "bf16" => Some(true),
-        _ => None,
-    }
-}
-
-fn io_match(bf16: bool, form: &dyn Stored) -> bool {
-    form.name() == if bf16 { "bf16" } else { "f32" }
 }
 
 fn default_v_split(d: &sites::Delta) -> usize {
