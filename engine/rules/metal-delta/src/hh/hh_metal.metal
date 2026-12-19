@@ -35,7 +35,8 @@ static inline float4 mdh_token_hh(
     thread float4 S[DK / 32u],
     device const uchar *q, device const uchar *k, device const uchar *v,
     device const uchar *rate, ulong k_base, ulong q_off, ulong h_base,
-    uint width, uint i_base, uint j_col, uint hh, float fade, float scale, uint io) {
+    uint width, uint i_base, uint j_col, uint hh, float fade, float scale, uint io,
+    uint skip_out) {
     constexpr uint I_PER = DK / 32u;
     uint qb = io & 1u, kb = (io >> 1u) & 1u, vb = (io >> 2u) & 1u, bb = (io >> 4u) & 1u;
     #pragma unroll
@@ -53,6 +54,7 @@ static inline float4 mdh_token_hh(
         #pragma unroll
         for (uint u = 0u; u < I_PER; u++) S[u] = fma(float4(kv[u]), chg, S[u]);
     }
+    if (skip_out != 0u) return float4(0.0f);
     float qv[I_PER];
     mdh_load_v<I_PER>(q, q_off, qb, qv);
     float4 o = float4(0.0f);
@@ -73,7 +75,10 @@ static inline void mdh_one_body(
     uint j_tiles = (width + 15u) >> 4u;
     uint j_tile = tg_x % j_tiles;
     uint sh = tg_x / j_tiles;
-    uint s = sh / heads, h = sh % heads;
+    uint commit = store & 1u, io = (store >> 1u) & 63u;
+    uint skip_out = (store >> 7u) & 1u, packed = (store >> 8u) & 1u, hh = store >> 9u;
+    uint h = sh % heads;
+    uint s = slot_resolve(slots, seqs, rows, sh / heads, packed);
     if (s >= seqs || rows == 0u || slots[0] != s) return;
 
     uint sg = tid >> 5u, lane = tid & 31u;
@@ -81,11 +86,10 @@ static inline void mdh_one_body(
     uint j_col = j_tile * 16u + col_g * 4u;
     bool active_j = (j_col < width);
     uint i_base = ((sg << 3u) | row_in_sg) * I_PER;
-    uint commit = store & 1u, io = (store >> 1u) & 63u, hh = store >> 8u;
     uint qb = io & 1u, kb = (io >> 1u) & 1u, vb = (io >> 2u) & 1u;
     uint db = (io >> 3u) & 1u, bb = (io >> 4u) & 1u, ob = (io >> 5u) & 1u;
     uint kh = h / (heads / kv_heads);
-    ulong st_base = ulong(sh) * ulong(DK) * ulong(width);
+    ulong st_base = ulong(s * heads + h) * ulong(DK) * ulong(width);
 
     float4 S[I_PER];
     float fade = exp(slot_load1(decay, ulong(h), db));
@@ -121,22 +125,24 @@ static inline void mdh_one_body(
         }
     }
 
-    uint obuf = hh & 1u;
-    float4 o = float4(0.0f);
-    if (active_j) {
-        ulong q_off = ulong(kh) * ulong(DK) + ulong(i_base);
-        float qv[I_PER];
-        mdh_load_v<I_PER>(q, q_off, qb, qv);
-        #pragma unroll
-        for (uint u = 0u; u < I_PER; u++) o = fma(S[u], float4(qv[u]), o);
-    }
-    o = mdh_sg8_sum(o);
-    if (row_in_sg == 0u) red[obuf][sg][col_g] = o;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u && row_in_sg == 0u && active_j) {
-        float4 y = (red[obuf][0][col_g] + red[obuf][1][col_g]
-            + red[obuf][2][col_g] + red[obuf][3][col_g]) * scale;
-        slot_store4(out, ulong(h) * ulong(width) + ulong(j_col), y, ob);
+    if (!skip_out) {
+        uint obuf = hh & 1u;
+        float4 o = float4(0.0f);
+        if (active_j) {
+            ulong q_off = ulong(kh) * ulong(DK) + ulong(i_base);
+            float qv[I_PER];
+            mdh_load_v<I_PER>(q, q_off, qb, qv);
+            #pragma unroll
+            for (uint u = 0u; u < I_PER; u++) o = fma(S[u], float4(qv[u]), o);
+        }
+        o = mdh_sg8_sum(o);
+        if (row_in_sg == 0u) red[obuf][sg][col_g] = o;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u && row_in_sg == 0u && active_j) {
+            float4 y = (red[obuf][0][col_g] + red[obuf][1][col_g]
+                + red[obuf][2][col_g] + red[obuf][3][col_g]) * scale;
+            slot_store4(out, ulong(h) * ulong(width) + ulong(j_col), y, ob);
+        }
     }
     if (commit && active_j) slot_store_state<I_PER>(keep, st_base, i_base, width, j_col, S);
 }
@@ -171,21 +177,23 @@ kernel void mdh_rec_v1_128(
     uint j_tiles = (width + 7u) >> 3u;
     uint j_tile = tg_x % j_tiles;
     uint sh = tg_x / j_tiles;
-    uint s = sh / heads, h = sh % heads;
+    uint commit = store & 1u, io = (store >> 1u) & 63u;
+    uint skip_out = (store >> 7u) & 1u, packed = (store >> 8u) & 1u, hh = store >> 9u;
+    uint h = sh % heads;
+    uint s = slot_resolve(slots, seqs, rows, sh / heads, packed);
     if (s >= seqs || rows == 0u) return;
 
     uint sg = tid >> 5u, lane = tid & 31u;
     uint cursor = slot_first_row(slots, s, rows, tid, 256u, sg, lane, 8u, sm.first_sg);
     if (cursor >= rows) return;
 
-    uint commit = store & 1u, io = (store >> 1u) & 63u, hh = store >> 8u;
     uint qb = io & 1u, kb = (io >> 1u) & 1u, vb = (io >> 2u) & 1u;
     uint db = (io >> 3u) & 1u, bb = (io >> 4u) & 1u, ob = (io >> 5u) & 1u;
     uint kh = h / (heads / kv_heads);
     uint j_base = j_tile * 8u, j_col = j_base + sg;
     bool active_j = (j_col < width);
     uint i_base = lane * 4u;
-    ulong st_base = ulong(sh) * 128ull * ulong(width);
+    ulong st_base = ulong(s * heads + h) * 128ull * ulong(width);
     uint max_toks = min(8u, MDH_V1_STEPS / hh);
 
     // Precompute step-to-token maps once outside the chunk loop.
@@ -276,12 +284,12 @@ kernel void mdh_rec_v1_128(
                     S[0] *= fade; S[1] *= fade; S[2] *= fade; S[3] *= fade;
                     uint st0 = c * hh;
                     ulong q_off = (ulong(r) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(i_base);
-                    float4 q4;
+                    float4 q4 = float4(0.0f);
                     if (hh == 3u) {
                         float4 k0 = *(threadgroup const float4 *)(&sm.k[st0][i_base]);
                         float4 k1 = *(threadgroup const float4 *)(&sm.k[st0 + 1u][i_base]);
                         float4 k2 = *(threadgroup const float4 *)(&sm.k[st0 + 2u][i_base]);
-                        q4 = slot_load4(q, q_off, qb);
+                        if (!skip_out) q4 = slot_load4(q, q_off, qb);
                         mdh_v1_hh_step(S, k0, sm.v[st0][sg], sm.beta[st0]);
                         mdh_v1_hh_step(S, k1, sm.v[st0 + 1u][sg], sm.beta[st0 + 1u]);
                         mdh_v1_hh_step(S, k2, sm.v[st0 + 2u][sg], sm.beta[st0 + 2u]);
@@ -290,14 +298,16 @@ kernel void mdh_rec_v1_128(
                             float4 k4 = *(threadgroup const float4 *)(&sm.k[st0 + step][i_base]);
                             mdh_v1_hh_step(S, k4, sm.v[st0 + step][sg], sm.beta[st0 + step]);
                         }
-                        q4 = slot_load4(q, q_off, qb);
+                        if (!skip_out) q4 = slot_load4(q, q_off, qb);
                     }
-                    float o = fma(S[0], q4.x, fma(S[1], q4.y, fma(S[2], q4.z, S[3] * q4.w)));
-                    last_v = simd_sum(o) * scale;
+                    if (!skip_out) {
+                        float o = fma(S[0], q4.x, fma(S[1], q4.y, fma(S[2], q4.z, S[3] * q4.w)));
+                        last_v = simd_sum(o) * scale;
+                    }
                     prev = pos;
                     has_prev = true;
                 }
-                if (lane == 0u) {
+                if (!skip_out && lane == 0u) {
                     slot_store1(
                         out, (ulong(r) * ulong(heads) + ulong(h)) * ulong(width) + ulong(j_col),
                         last_v, ob);
@@ -331,13 +341,14 @@ static inline void mdh_rec_body(
     uint store, uint tg_x, uint tid, uint threads, threadgroup MdhRecSmem &sm) {
     constexpr uint I_PER = DK / 32u;
     uint sgs = threads >> 5u;
+    bool write_keep = (store & 1u) != 0u;
+    uint io = (store >> 1u) & 63u, skip_out = (store >> 7u) & 1u;
+    uint packed = (store >> 8u) & 1u, hh = store >> 9u;
     SlotTile t;
     if (!slot_begin_tile(
             slots, seqs, heads, kv_heads, width, rows, DK, I_PER, 0u, 4u, sgs * 4u,
-            tg_x, tid, threads, sm.first_sg, t, 4u)) return;
+            tg_x, tid, threads, sm.first_sg, t, 4u, packed)) return;
 
-    bool write_keep = (store & 1u) != 0u;
-    uint io = (store >> 1u) & 63u, hh = store >> 8u;
     uint db = (io >> 3u) & 1u, ob = (io >> 5u) & 1u;
 
     SLOT_SCAN_LOOP(
@@ -353,8 +364,8 @@ static inline void mdh_rec_body(
             (ulong(r) * ulong(kv_heads) + ulong(t.kh)) * ulong(hh),
             (ulong(r) * ulong(kv_heads) + ulong(t.kh)) * ulong(DK) + ulong(t.i_base),
             (ulong(r) * ulong(heads) + ulong(t.h)) * ulong(hh),
-            width, t.i_base, t.j_col, hh, sm.fade[c], scale, io)),
-        slot_store4(out, vo, last_v, ob));
+            width, t.i_base, t.j_col, hh, sm.fade[c], scale, io, skip_out)),
+        if (!skip_out) slot_store4(out, vo, last_v, ob));
 }
 
 #define MDH_ONE_ENTRY(NAME, DK)                                                   \

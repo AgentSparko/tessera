@@ -189,7 +189,12 @@ fn conv_graph(seqs: u64, width: u64, taps: u64, dilation: u64, max_rows: u64, mo
         1 => x.add(&y).scale(0.5),
         2 => h_opt.unwrap().add(&x.add(&y).scale(0.5)),
         3 => y.add(&x.add(&y).scale(0.5)),
-        _ => y.act(tessera_graph::Act::Silu),
+        4 => y.act(tessera_graph::Act::Silu),
+        _ => y
+            .act(tessera_graph::Act::Silu)
+            .reshape(vec![Rows.into(), (width / 128).into(), 128u64.into()])
+            .rms(1e-6 / 128.0)
+            .scale(128.0f32.sqrt().recip()),
     };
     m.finish([(Role::Logits, &out)])
 }
@@ -561,4 +566,87 @@ fn delta_hh_metal_matches() {
             }
         }
     }
+}
+
+#[test]
+fn conv_rms_commit() {
+    use tessera_lower::Shape::Grid;
+    let pins = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let dev = Device::guess(&host())
+        .on(apple("applegpu_g17d", "M5", 80, 1228e9))
+        .pinned(pins.clone());
+    let bf16 = |mut g: Graph| {
+        g.entries[0].inputs[0].ty.dtype = DType::Bf16;
+        g.nodes
+            .iter_mut()
+            .filter(|n| n.ty.dtype == DType::F32)
+            .for_each(|n| n.ty.dtype = DType::Bf16);
+        g
+    };
+    let g_k = bf16(conv_graph(16, 72 * 128, 4, 1, 64, 5));
+    let grid = |p: &tessera_lower::Plan, i: usize| p.steps[i].kernel.launches(&p.steps[i])[0].shape;
+    for (r, w) in [(1u64, 1usize), (4, 4), (32, 2)] {
+        let p = lower(&g_k, 0, &[(Seqs, 16), (Rows, r)], &dev).unwrap();
+        assert!(p.steps.len() == 1 && matches!(grid(&p, 0), Grid { down, .. } if down == w));
+    }
+    let pk = lower(&g_k, 0, &[(Seqs, 16), (Rows, 4), (PEEK, 1)], &dev).unwrap();
+    assert!(pk.steps.len() == 2 && matches!(grid(&pk, 1), Grid { down: 4, .. }));
+    let g_hh = hh_graph(16, [24, 24, 128, 64], 3);
+    for (r, w) in [(1u64, 96usize), (4, 768)] {
+        let p = lower(&g_hh, 0, &[(Seqs, 16), (Rows, r)], &dev).unwrap();
+        assert!(matches!(grid(&p, 0), Grid { across, .. } if across == w));
+    }
+    let Some(s) = metal() else { return };
+    let (mut draws, mut st, mut run) = (Noise(317), Store::default(), None);
+    let g = conv_graph(16, 512, 4, 1, 64, 5);
+    let g_bf = bf16(g.clone());
+    let w_pk = BF16_FORM.pack(draws.tensor(vec![512, 4]).floats().unwrap());
+    let w_rt = [Tensor::f32(vec![512, 4], BF16_FORM.unpack_all(&w_pk))];
+    let w_bf = Tensor::from_bytes(vec![512, 4], DType::Bf16, &w_pk);
+    let mdev = Device::guess(&s).pinned(pins);
+    let u32s = |v: Vec<u32>| Tensor::u32(vec![v.len()], v);
+    let mut mk = |n: usize| {
+        let pk = BF16_FORM.pack(&(0..n * 512).map(|_| draws.draw()).collect::<Vec<_>>());
+        let xb = Tensor::from_bytes(vec![n, 512], DType::Bf16, &pk);
+        (xb, Tensor::f32(vec![n, 512], BF16_FORM.unpack_all(&pk)))
+    };
+    let run_batch = |st: &mut Store, run: &mut _, sl: Vec<u32>, po: Vec<u32>, (xb, xr)| {
+        let (n, ts, tp) = (sl.len(), u32s(sl), u32s(po));
+        let w = run_kept(&g, &w_rt, st, 0, &[xr, ts.clone(), tp.clone()])
+            .unwrap()
+            .remove(0);
+        let p = lower(&g_bf, 0, &[(Seqs, 16), (Rows, n as u64)], &mdev).unwrap();
+        let got = to_f32(&advance(run, p, &s, Some(&w_bf), &[xb, ts, tp]).remove(0));
+        let (off, cos) = diff_cos(&got, w.floats().unwrap());
+        assert!(off < 3e-2 && cos > 0.999, "n={n} off={off:e} cos={cos}");
+    };
+    for (sl, po) in [
+        (vec![7; 24], (0..24).collect()),
+        (vec![7], vec![24]),
+        (vec![7, 2, 7, 11], vec![25, 0, 26, 0]),
+    ] {
+        let x = mk(sl.len());
+        run_batch(&mut st, &mut run, sl, po, x);
+    }
+    let ((xb4, xr4), ts4, tp4) = (mk(4), u32s(vec![7; 4]), u32s(vec![27, 28, 29, 30]));
+    let r = run.as_mut().unwrap();
+    r.replan(&lower(&g_bf, 0, &[(Seqs, 16), (Rows, 4), (PEEK, 1)], &mdev).unwrap())
+        .unwrap();
+    for c in [0u32, 2] {
+        r.bind(COMMIT, c);
+        let _ = r.run(&[xb4.view(), ts4.view(), tp4.view()]).unwrap();
+    }
+    let xr2 = Tensor::f32(vec![2, 512], xr4.floats().unwrap()[..1024].to_vec());
+    let _ = run_kept(
+        &g,
+        &w_rt,
+        &mut st,
+        0,
+        &[xr2, u32s(vec![7; 2]), u32s(vec![27, 28])],
+    )
+    .unwrap();
+    let x1 = mk(1);
+    run_batch(&mut st, &mut run, vec![7], vec![29], x1);
 }

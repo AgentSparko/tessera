@@ -49,6 +49,25 @@ static inline void slot_store4(device uchar *p, ulong off, float4 v, uint bf) {
     }
 }
 
+static inline float4 slot_round_bf16_4(float4 v) {
+    ushort4 b = ushort4(
+        slot_to_bf16(v.x), slot_to_bf16(v.y),
+        slot_to_bf16(v.z), slot_to_bf16(v.w));
+    return as_type<float4>(uint4(b) << 16u);
+}
+
+static inline uint slot_resolve(
+    device const uint *slots, uint seqs, uint rows, uint idx, uint packed) {
+    if (packed == 0u) return (idx < seqs) ? idx : seqs;
+    if (idx >= rows) return seqs;
+    uint s = slots[idx];
+    if (s >= seqs) return seqs;
+    for (uint p = 0u; p < idx; p++) {
+        if (slots[p] == s) return seqs;
+    }
+    return s;
+}
+
 static inline uint slot_first_row(
     device const uint *slots,
     uint s,
@@ -162,11 +181,11 @@ static inline bool slot_begin_tile(
     device const uint *slots, uint seqs, uint heads, uint kv_heads, uint width, uint rows,
     uint dk, uint i_per, uint i_shift, uint v_stride, uint v_tile_w,
     uint tg_x, uint tid, uint threads, threadgroup uint *first_sg, thread SlotTile &t,
-    uint sg_cols = 8u) {
+    uint sg_cols = 8u, uint packed = 0u) {
     uint j_tiles = (width + v_tile_w - 1u) / v_tile_w;
     uint j_tile = tg_x % j_tiles;
     uint sh = tg_x / j_tiles;
-    t.s = sh / heads;
+    t.s = slot_resolve(slots, seqs, rows, sh / heads, packed);
     t.h = sh % heads;
     if (t.s >= seqs || rows == 0u) return false;
     t.sg = tid >> 5u;
@@ -179,7 +198,7 @@ static inline bool slot_begin_tile(
     uint j_base = j_tile * v_tile_w + t.sg * sg_cols;
     t.j_col = j_base + (t.lane & ((1u << i_shift) - 1u)) * v_stride;
     t.active_j = ((i_shift == 2u) ? j_base : t.j_col) < width;
-    t.state_base = ulong(sh) * ulong(dk) * ulong(width);
+    t.state_base = ulong(t.s * heads + t.h) * ulong(dk) * ulong(width);
     return true;
 }
 

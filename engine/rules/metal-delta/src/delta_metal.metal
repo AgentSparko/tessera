@@ -352,7 +352,7 @@ static inline float4 cm_step(
 
 template <uint MT>
 static inline void cm_build_hist(
-    device const float *x,
+    device const uchar *x,
     device const uint *slots,
     device const uint *positions,
     device const float *state,
@@ -361,6 +361,7 @@ static inline void cm_build_hist(
     uint c0,
     uint width,
     uint hist_len,
+    uint x_bf16,
     bool include_cur,
     thread float4 hist[MT],
     thread uint &eff_r) {
@@ -397,7 +398,7 @@ static inline void cm_build_hist(
 
     for (uint k = 0u; k < have_hist; k++) {
         uint rr = rec_r[skip + k];
-        hist[hist_len - 1u - k] = *(device const float4 *)(x + ulong(rr) * ulong(width) + ulong(c0));
+        hist[hist_len - 1u - k] = slot_load4(x, ulong(rr) * ulong(width) + ulong(c0), x_bf16);
     }
     uint need = hist_len - have_hist;
     if (need > 0u) {
@@ -412,11 +413,39 @@ static inline void cm_build_hist(
     }
 }
 
+static inline float4 cm_silu4(float4 v) {
+    return v / (1.0f + exp(-v));
+}
+
 static inline float4 cm_post(
-    float4 last4, float4 cur, device const float *res, ulong at, uint post_mode, float post_scale) {
-    if (post_mode == 3u) return last4 / (1.0f + exp(-last4));
-    float4 val = (post_mode > 0u) ? ((cur + last4) * post_scale) : last4;
-    if (post_mode == 2u) val += *(device const float4 *)(res + at);
+    float4 last4, float4 cur, device const uchar *res, ulong at,
+    uint post_mode, float post_scale, float eps, uint rms_dim, uint io) {
+    if (post_mode == 0u) return last4;
+    if ((io & 8u) != 0u) last4 = slot_round_bf16_4(last4);
+    if (post_mode == 4u) return cm_silu4(last4);
+    if (post_mode == 3u) {
+        float4 y = cm_silu4(last4);
+        if ((io & 16u) != 0u) y = slot_round_bf16_4(y);
+        return y + slot_load4(res, at, (io >> 1u) & 1u);
+    }
+    if (post_mode == 5u) {
+        float4 y = cm_silu4(last4);
+        if ((io & 16u) != 0u) y = slot_round_bf16_4(y);
+        float ss = dot(y, y);
+        for (uint off = rms_dim >> 3u; off > 0u; off >>= 1u) {
+            ss += simd_shuffle_xor(ss, ushort(off));
+        }
+        y *= rsqrt(ss / float(rms_dim) + eps);
+        if ((io & 32u) != 0u) y = slot_round_bf16_4(y);
+        return (post_scale != 1.0f) ? (y * post_scale) : y;
+    }
+    float4 val = cur + last4;
+    if ((io & 16u) != 0u) val = slot_round_bf16_4(val);
+    val *= post_scale;
+    if (post_mode == 2u) {
+        if ((io & 32u) != 0u) val = slot_round_bf16_4(val);
+        val += slot_load4(res, at, (io >> 1u) & 1u);
+    }
     return val;
 }
 
@@ -463,8 +492,8 @@ static inline void cm_scan_hist(
 }
 
 static inline void cm_fill_h4(
-    device const float *x, device const float *state, uint s, uint c0, uint width,
-    bool include_cur, threadgroup const CmHistMeta &sm,
+    device const uchar *x, device const float *state, uint s, uint c0, uint width,
+    uint x_bf16, bool include_cur, threadgroup const CmHistMeta &sm,
     thread float4 &h0, thread float4 &h1, thread float4 &h2) {
     uint skip = include_cur ? 0u : 1u;
     uint have = sm.flags & 3u, need = 3u - have;
@@ -472,31 +501,56 @@ static inline void cm_fill_h4(
     bool hz = (sm.flags & 4u) != 0u;
     h0 = (0u < need)
         ? (hz ? float4(0.0f) : *(device const float4 *)(state + sbase + ulong(have) * ulong(width)))
-        : *(device const float4 *)(x + ulong(sm.rec_r[skip + 2u]) * ulong(width) + ulong(c0));
+        : slot_load4(x, ulong(sm.rec_r[skip + 2u]) * ulong(width) + ulong(c0), x_bf16);
     h1 = (1u < need)
         ? (hz ? float4(0.0f) : *(device const float4 *)(state + sbase + ulong(1u + have) * ulong(width)))
-        : *(device const float4 *)(x + ulong(sm.rec_r[skip + 1u]) * ulong(width) + ulong(c0));
+        : slot_load4(x, ulong(sm.rec_r[skip + 1u]) * ulong(width) + ulong(c0), x_bf16);
     h2 = (2u < need)
         ? (hz ? float4(0.0f) : *(device const float4 *)(state + sbase + ulong(2u + have) * ulong(width)))
-        : *(device const float4 *)(x + ulong(sm.rec_r[skip + 0u]) * ulong(width) + ulong(c0));
+        : slot_load4(x, ulong(sm.rec_r[skip + 0u]) * ulong(width) + ulong(c0), x_bf16);
 }
 
 // Scalar-register fast path for taps=4, dilation=1.
 static inline void cm_t4_body(
-    device const float *x, device const uchar *w_raw,
+    device const uchar *x, device const uchar *w_raw,
     device const uint *slots, device const uint *positions,
-    device const float *state, device const float *res,
-    device float *out, device float *keep,
-    uint seqs, uint width, uint rows, uint mode, uint w_bf16,
-    uint post_mode, float post_scale, uint write_keep,
+    device const float *state, device const uchar *res,
+    device uchar *out, device float *keep,
+    uint seqs, uint width, uint rows, uint mode, uint flags,
+    float post_scale, float eps,
     uint2 tg, uint tid, uint tg_threads,
     threadgroup int tg_last_sg[8], threadgroup CmHistMeta &sm) {
     uint c0 = (tg.x * tg_threads + tid) * 4u;
     if (rows == 0u) return;
+    uint io = flags & 63u, x_bf16 = io & 1u, out_bf16 = (io >> 2u) & 1u;
+    uint w_bf16 = (flags >> 6u) & 1u, packed = (flags >> 7u) & 1u;
+    uint write_keep = (flags >> 8u) & 1u;
+    uint rms_dim = (flags >> 9u) & 255u, post_mode = (flags >> 17u) & 7u;
 
     if (mode == 2u) {
-        uint s = tg.y;
+        uint s = slot_resolve(slots, seqs, rows, tg.y, packed);
         if (s >= seqs || c0 >= width) return;
+        if (rows == 1u) {
+            if (slots[0] != s) return;
+            float4 tw[4];
+            cm_load_taps<4u>(w_raw, c0, 4u, w_bf16, tw);
+            ulong sbase = ulong(s) * 3ull * ulong(width) + ulong(c0);
+            float4 h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
+            if (positions[0] != 0u) {
+                h0 = *(device const float4 *)(state + sbase);
+                h1 = *(device const float4 *)(state + sbase + ulong(width));
+                h2 = *(device const float4 *)(state + sbase + ulong(2u) * ulong(width));
+            }
+            float4 cur = slot_load4(x, ulong(c0), x_bf16);
+            float4 y = cm_step4(cur, h0, h1, h2, tw[0], tw[1], tw[2], tw[3]);
+            slot_store4(out, ulong(c0), cm_post(y, cur, res, ulong(c0), post_mode, post_scale, eps, rms_dim, io), out_bf16);
+            if (write_keep) {
+                *(device float4 *)(keep + sbase) = h0;
+                *(device float4 *)(keep + sbase + ulong(width)) = h1;
+                *(device float4 *)(keep + sbase + ulong(2u) * ulong(width)) = h2;
+            }
+            return;
+        }
         bool any = false;
         for (uint r = 0u; r < rows; r++) {
             if (slots[r] == s) { any = true; break; }
@@ -527,13 +581,13 @@ static inline void cm_t4_body(
             ulong at = ulong(r) * ulong(width) + ulong(c0);
             float4 cur = 0.0f;
             if (pos != prev) {
-                cur = *(device const float4 *)(x + at);
+                cur = slot_load4(x, at, x_bf16);
                 last4 = cm_step4(cur, h0, h1, h2, tw0, tw1, tw2, tw3);
                 prev = pos;
-            } else if (post_mode > 0u) {
-                cur = *(device const float4 *)(x + at);
+            } else if (post_mode == 1u || post_mode == 2u) {
+                cur = slot_load4(x, at, x_bf16);
             }
-            *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+            slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
         }
         if (write_keep && loaded) {
             *(device float4 *)(keep + sbase) = h0;
@@ -570,17 +624,19 @@ static inline void cm_t4_body(
         if (sm.fast_slot < seqs) {
             if (!active) return;
             float4 h0, h1, h2;
-            cm_fill_h4(x, state, sm.fast_slot, c0, width, false, sm, h0, h1, h2);
+            cm_fill_h4(x, state, sm.fast_slot, c0, width, x_bf16, false, sm, h0, h1, h2);
             ulong at = ulong(r0) * ulong(width) + ulong(c0);
-            float4 eff_cur = *(device const float4 *)(x + ulong(sm.eff_r) * ulong(width) + ulong(c0));
+            float4 eff_cur = slot_load4(x, ulong(sm.eff_r) * ulong(width) + ulong(c0), x_bf16);
             float4 last4 = cm_step4(eff_cur, h0, h1, h2, tw0, tw1, tw2, tw3);
-            float4 cur = (sm.eff_r == r0 || post_mode == 0u) ? eff_cur : *(device const float4 *)(x + at);
-            *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+            float4 cur = (sm.eff_r == r0 || (post_mode != 1u && post_mode != 2u))
+                ? eff_cur
+                : slot_load4(x, at, x_bf16);
+            slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
             for (uint r = r0 + 1u; r < r1; r++) {
                 at += ulong(width);
-                float4 c = *(device const float4 *)(x + at);
+                float4 c = slot_load4(x, at, x_bf16);
                 float4 y = cm_step4(c, h0, h1, h2, tw0, tw1, tw2, tw3);
-                *(device float4 *)(out + at) = cm_post(y, c, res, at, post_mode, post_scale);
+                slot_store4(out, at, cm_post(y, c, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
             }
             return;
         }
@@ -596,11 +652,13 @@ static inline void cm_t4_body(
                 if (tid == 0u) cm_scan_hist(slots, positions, s, r, false, sm);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (active) {
-                    cm_fill_h4(x, state, s, c0, width, false, sm, h0, h1, h2);
-                    float4 eff_cur = *(device const float4 *)(x + ulong(sm.eff_r) * ulong(width) + ulong(c0));
+                    cm_fill_h4(x, state, s, c0, width, x_bf16, false, sm, h0, h1, h2);
+                    float4 eff_cur = slot_load4(x, ulong(sm.eff_r) * ulong(width) + ulong(c0), x_bf16);
                     last4 = cm_step4(eff_cur, h0, h1, h2, tw0, tw1, tw2, tw3);
-                    float4 cur = (sm.eff_r == r || post_mode == 0u) ? eff_cur : *(device const float4 *)(x + at);
-                    *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+                    float4 cur = (sm.eff_r == r || (post_mode != 1u && post_mode != 2u))
+                        ? eff_cur
+                        : slot_load4(x, at, x_bf16);
+                    slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
                 }
                 prev = pos; cur_s = s;
                 if (r + 1u < r1) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -609,12 +667,12 @@ static inline void cm_t4_body(
                     if (pos == 0u && prev != 0u) { h0 = 0.0f; h1 = 0.0f; h2 = 0.0f; }
                     float4 cur = 0.0f;
                     if (pos != prev) {
-                        cur = *(device const float4 *)(x + at);
+                        cur = slot_load4(x, at, x_bf16);
                         last4 = cm_step4(cur, h0, h1, h2, tw0, tw1, tw2, tw3);
-                    } else if (post_mode > 0u) {
-                        cur = *(device const float4 *)(x + at);
+                    } else if (post_mode == 1u || post_mode == 2u) {
+                        cur = slot_load4(x, at, x_bf16);
                     }
-                    *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+                    slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
                 }
                 prev = pos;
             }
@@ -623,8 +681,22 @@ static inline void cm_t4_body(
     }
 
     if (!write_keep) return;
-    uint s = tg.y;
+    uint s = slot_resolve(slots, seqs, rows, tg.y, packed);
     if (s >= seqs) return;
+    if (rows == 1u) {
+        if (c0 >= width || slots[0] != s) return;
+        ulong sbase = ulong(s) * 3ull * ulong(width) + ulong(c0);
+        float4 cur = slot_load4(x, ulong(c0), x_bf16);
+        float4 h0 = 0.0f, h1 = 0.0f;
+        if (positions[0] != 0u) {
+            h0 = *(device const float4 *)(state + sbase + ulong(width));
+            h1 = *(device const float4 *)(state + sbase + ulong(2u) * ulong(width));
+        }
+        *(device float4 *)(keep + sbase) = h0;
+        *(device float4 *)(keep + sbase + ulong(width)) = h1;
+        *(device float4 *)(keep + sbase + ulong(2u) * ulong(width)) = cur;
+        return;
+    }
     int my_last = -1;
     for (int r = int(rows) - 1 - int(tid); r >= 0; r -= int(tg_threads)) {
         if (slots[r] == s) { my_last = r; break; }
@@ -641,7 +713,7 @@ static inline void cm_t4_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (c0 >= width) return;
     float4 h0, h1, h2;
-    cm_fill_h4(x, state, s, c0, width, true, sm, h0, h1, h2);
+    cm_fill_h4(x, state, s, c0, width, x_bf16, true, sm, h0, h1, h2);
     ulong sbase = ulong(s) * 3ull * ulong(width) + ulong(c0);
     *(device float4 *)(keep + sbase) = h0;
     *(device float4 *)(keep + sbase + ulong(width)) = h1;
@@ -650,30 +722,30 @@ static inline void cm_t4_body(
 
 template <uint MT>
 static inline void cm_emit_step(
-    device const float *x, device const float *res, device float *out,
+    device const uchar *x, device const uchar *res, device uchar *out,
     ulong at, uint pos, thread uint &prev, thread float4 hist[MT],
     const thread float4 tw[MT], uint taps, uint dilation, uint hist_len,
-    uint post_mode, float post_scale, thread float4 &last4) {
+    uint post_mode, float post_scale, float eps, uint rms_dim, uint io, thread float4 &last4) {
     float4 cur = float4(0.0f);
     if (pos != prev) {
-        cur = *(device const float4 *)(x + at);
+        cur = slot_load4(x, at, io & 1u);
         last4 = cm_step<MT>(cur, hist, tw, taps, dilation, hist_len);
         prev = pos;
     } else if (post_mode == 1u || post_mode == 2u) {
-        cur = *(device const float4 *)(x + at);
+        cur = slot_load4(x, at, io & 1u);
     }
-    *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+    slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), (io >> 2u) & 1u);
 }
 
 template <uint MT>
 static inline void cm_conv_body(
-    device const float *x,
+    device const uchar *x,
     device const uchar *w_raw,
     device const uint *slots,
     device const uint *positions,
     device const float *state,
-    device const float *res,
-    device float *out,
+    device const uchar *res,
+    device uchar *out,
     device float *keep,
     uint seqs,
     uint width,
@@ -681,10 +753,9 @@ static inline void cm_conv_body(
     uint dilation,
     uint rows,
     uint mode,
-    uint w_bf16,
-    uint post_mode,
+    uint flags,
     float post_scale,
-    uint write_keep,
+    float eps,
     uint2 tg,
     uint tid,
     uint tg_threads,
@@ -694,7 +765,7 @@ static inline void cm_conv_body(
         if (taps == 4u && dilation == 1u) {
             cm_t4_body(
                 x, w_raw, slots, positions, state, res, out, keep, seqs, width,
-                rows, mode, w_bf16, post_mode, post_scale, write_keep,
+                rows, mode, flags, post_scale, eps,
                 tg, tid, tg_threads, tg_last_sg, sm);
             return;
         }
@@ -702,9 +773,13 @@ static inline void cm_conv_body(
     uint hist_len = (taps - 1u) * dilation;
     uint c0 = (tg.x * tg_threads + tid) * 4u;
     if (rows == 0u) return;
+    uint io = flags & 63u, x_bf16 = io & 1u, out_bf16 = (io >> 2u) & 1u;
+    uint w_bf16 = (flags >> 6u) & 1u, packed = (flags >> 7u) & 1u;
+    uint write_keep = (flags >> 8u) & 1u;
+    uint rms_dim = (flags >> 9u) & 255u, post_mode = (flags >> 17u) & 7u;
 
     if (mode == 2u) {
-        uint s = tg.y;
+        uint s = slot_resolve(slots, seqs, rows, tg.y, packed);
         if (s >= seqs || c0 >= width) return;
         bool any = false;
         for (uint r = 0u; r < rows; r++) {
@@ -742,7 +817,7 @@ static inline void cm_conv_body(
             ulong at = ulong(r) * ulong(width) + ulong(c0);
             cm_emit_step<MT>(
                 x, res, out, at, pos, prev, hist, tw, taps, dilation, hist_len,
-                post_mode, post_scale, last4);
+                post_mode, post_scale, eps, rms_dim, io, last4);
         }
         if (write_keep && loaded) {
             for (uint k = 0u; k < hist_len; k++) {
@@ -773,13 +848,13 @@ static inline void cm_conv_body(
             ulong at = ulong(r) * ulong(width) + ulong(c0);
             if (s != cur_s) {
                 uint eff_r = r;
-                cm_build_hist<MT>(x, slots, positions, state, s, r, c0, width, hist_len, false, hist, eff_r);
-                float4 eff_cur = *(device const float4 *)(x + ulong(eff_r) * ulong(width) + ulong(c0));
+                cm_build_hist<MT>(x, slots, positions, state, s, r, c0, width, hist_len, x_bf16, false, hist, eff_r);
+                float4 eff_cur = slot_load4(x, ulong(eff_r) * ulong(width) + ulong(c0), x_bf16);
                 last4 = cm_step<MT>(eff_cur, hist, tw, taps, dilation, hist_len);
-                float4 cur = (eff_r == r || post_mode == 0u || post_mode == 3u)
+                float4 cur = (eff_r == r || (post_mode != 1u && post_mode != 2u))
                     ? eff_cur
-                    : *(device const float4 *)(x + at);
-                *(device float4 *)(out + at) = cm_post(last4, cur, res, at, post_mode, post_scale);
+                    : slot_load4(x, at, x_bf16);
+                slot_store4(out, at, cm_post(last4, cur, res, at, post_mode, post_scale, eps, rms_dim, io), out_bf16);
                 prev = pos;
                 cur_s = s;
             } else {
@@ -788,7 +863,7 @@ static inline void cm_conv_body(
                 }
                 cm_emit_step<MT>(
                     x, res, out, at, pos, prev, hist, tw, taps, dilation, hist_len,
-                    post_mode, post_scale, last4);
+                    post_mode, post_scale, eps, rms_dim, io, last4);
             }
         }
         return;
@@ -796,7 +871,7 @@ static inline void cm_conv_body(
 
     if (!write_keep) return;
     // Mode 1 writes each slot's final kept history.
-    uint s = tg.y;
+    uint s = slot_resolve(slots, seqs, rows, tg.y, packed);
     if (s >= seqs) return;
     int my_last = -1;
     for (int r = int(rows) - 1 - int(tid); r >= 0; r -= int(tg_threads)) {
@@ -815,7 +890,7 @@ static inline void cm_conv_body(
 
     float4 hist[MT];
     uint eff_r = uint(r_last);
-    cm_build_hist<MT>(x, slots, positions, state, s, uint(r_last), c0, width, hist_len, true, hist, eff_r);
+    cm_build_hist<MT>(x, slots, positions, state, s, uint(r_last), c0, width, hist_len, x_bf16, true, hist, eff_r);
     ulong sbase = ulong(s) * ulong(hist_len) * ulong(width) + ulong(c0);
     for (uint k = 0u; k < hist_len; k++) {
         *(device float4 *)(keep + sbase + ulong(k) * ulong(width)) = hist[k];
@@ -824,13 +899,13 @@ static inline void cm_conv_body(
 
 #define CM_CONV_ENTRY(NAME, MT)                                                    \
 kernel void NAME(                                                                  \
-    device const float *x [[buffer(0)]],                                           \
+    device const uchar *x [[buffer(0)]],                                           \
     device const uchar *w_raw [[buffer(1)]],                                       \
     device const uint *slots [[buffer(2)]],                                        \
     device const uint *positions [[buffer(3)]],                                    \
     device const float *state [[buffer(4)]],                                       \
-    device const float *res [[buffer(5)]],                                         \
-    device float *out [[buffer(6)]],                                               \
+    device const uchar *res [[buffer(5)]],                                         \
+    device uchar *out [[buffer(6)]],                                               \
     device float *keep [[buffer(7)]],                                              \
     constant uint &seqs [[buffer(8)]],                                             \
     constant uint &width [[buffer(9)]],                                            \
@@ -838,10 +913,9 @@ kernel void NAME(                                                               
     constant uint &dilation [[buffer(11)]],                                        \
     constant uint &rows [[buffer(12)]],                                            \
     constant uint &mode [[buffer(13)]],                                            \
-    constant uint &w_bf16 [[buffer(14)]],                                          \
-    constant uint &post_mode [[buffer(15)]],                                       \
-    constant float &post_scale [[buffer(16)]],                                     \
-    constant uint &write_keep [[buffer(17)]],                                      \
+    constant uint &flags [[buffer(14)]],                                           \
+    constant float &post_scale [[buffer(15)]],                                     \
+    constant float &eps [[buffer(16)]],                                            \
     uint2 tg [[threadgroup_position_in_grid]],                                     \
     uint tid [[thread_index_in_threadgroup]],                                      \
     uint2 tg_threads [[threads_per_threadgroup]]) {                                \
@@ -849,7 +923,7 @@ kernel void NAME(                                                               
     threadgroup CmHistMeta sm;                                                     \
     cm_conv_body<MT>(                                                              \
         x, w_raw, slots, positions, state, res, out, keep, seqs, width, taps,      \
-        dilation, rows, mode, w_bf16, post_mode, post_scale, write_keep,           \
+        dilation, rows, mode, flags, post_scale, eps,                              \
         tg, tid, tg_threads.x, tg_last_sg, sm);                                    \
 }
 

@@ -144,9 +144,14 @@ fn hh_commit(k: &MetalDeltaHh) -> Option<KernelRef> {
 
 fn hh_launches(k: &MetalDeltaHh, step: &Step) -> Vec<Launch> {
     let d = &k.site;
+    let active_slots = d.rows.most().min(d.seqs);
+    let packed = active_slots < d.seqs;
+    let skip_out = k.keeping == Keeping::Commits;
     let store = usize::from(k.keeping != Keeping::Peeks)
         | (usize::from(k.io_flags) << 1)
-        | (d.householder << 8);
+        | (usize::from(skip_out) << 7)
+        | (usize::from(packed) << 8)
+        | (d.householder << 9);
     let mut args: Vec<Arg> = (0..8).map(|i| step.read(i)).collect();
     args.extend([
         step.out(),
@@ -160,7 +165,7 @@ fn hh_launches(k: &MetalDeltaHh, step: &Step) -> Vec<Launch> {
         Arg::count(store),
     ]);
     let cols = k.mode.v_tile(k.dec_sgs);
-    let across = (d.seqs * d.heads * d.width.div_ceil(cols)).max(1);
+    let across = (active_slots * d.heads * d.width.div_ceil(cols)).max(1);
     vec![Launch {
         args,
         shape: Shape::Grid {
@@ -186,7 +191,7 @@ fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: sites::Delta = tree.site(at)?;
-    if site.vector_decay || site.householder <= 1 || site.householder > (u32::MAX >> 8) as usize {
+    if site.vector_decay || site.householder <= 1 || site.householder > (u32::MAX >> 9) as usize {
         return None;
     }
     let (idx, [slots, positions]) = site.state?;

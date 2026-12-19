@@ -2,6 +2,7 @@
 
 use tessera_lower::form::Load as Stored;
 
+mod conv;
 mod delta_metal;
 mod hh;
 mod kda;
