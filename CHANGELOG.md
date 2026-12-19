@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.13](https://github.com/kindlingai/tessera/compare/v0.8.12...v0.8.13) (2026-12-19)
+
+
+### Features
+
+* **mistral5:** load pruned routed experts and pair FP8 qscale weights ([#3922](https://github.com/kindlingai/tessera/issues/3922)) ([ff97984](https://github.com/kindlingai/tessera/commit/ff97984123bb9b6cc71b1984cf659d9dee3b7aed))
+
+
+### Performance
+
+* **cuda-attention:** add sm_120 qt_wave and store_cs tuning for fast_indexer ([#3911](https://github.com/kindlingai/tessera/issues/3911)) ([455589e](https://github.com/kindlingai/tessera/commit/455589e583b47124da88027c45b7b9d3f139167f))
+* **cuda-int8:** cache epilogue token and gate in SMEM for dmr128/256 ([#3917](https://github.com/kindlingai/tessera/issues/3917)) ([ba99b5e](https://github.com/kindlingai/tessera/commit/ba99b5e6198e3d7967446158a0349f34cdbbb259))
+* **cuda-kernels:** add sm_120 row-mode tuning for fast_top_k ([#3910](https://github.com/kindlingai/tessera/issues/3910)) ([13ee120](https://github.com/kindlingai/tessera/commit/13ee120cd2ae9f14fcce9bc0ddb853b39ed04364))
+* **cuda-trellis:** raise sm_120 trellis_pre_sk target to 752 and max_base to 512 ([#3909](https://github.com/kindlingai/tessera/issues/3909)) ([fc03af5](https://github.com/kindlingai/tessera/commit/fc03af580a1a1152b760408cab319c3351530923))
+* **rules:** set sm_120 cuda_gdn_ab warps to 16 and min_blocks to 2 ([#3914](https://github.com/kindlingai/tessera/issues/3914)) ([fee4bef](https://github.com/kindlingai/tessera/commit/fee4bef2d3068ec1a2d81e421271524584fc37d2))
+
 ## [0.8.12](https://github.com/kindlingai/tessera/compare/v0.8.11...v0.8.12) (2026-12-19)
 
 
