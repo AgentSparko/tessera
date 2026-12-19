@@ -37,6 +37,12 @@ tessera_lower::knob_table! {
     row_wide_min_width = 0, knob 0..=1_048_576;
     row_wide_max_rows = 0, knob 0..=1024;
     row_full_min_width = 0, knob 0..=1_048_576;
+    min_width = 2048, chip "sm_120";
+    min_row_width = 2048, chip "sm_120";
+    min_row_rows = 1, chip "sm_120";
+    row_max_width = 12_288, chip "sm_120";
+    mid_row_max_width = 16_384, chip "sm_120";
+    row_wide_max_rows = 96, chip "sm_120";
     small_target_ctas = 64, chip "sm_121";
     target_splits = 16, chip "sm_121";
     min_width = 2048, chip "sm_121";

@@ -26,7 +26,7 @@
     "calls": [],
     "gain": {"inputs": 1.0, "weights": 1.0},
     "spread": [],
-    "want": {"pick": {"kernel": "fast_top_k_row", "entry": "tessera_topk_row"}},
+    "want": {"pick": {"kernel": "fast_top_k_row_wide", "entry": "tessera_topk_row_wide"}},
     "tol": {"abs": 1e-05, "peak": 0.0}
   },
   {
@@ -62,7 +62,7 @@
     "name": "wide_narrow_declines",
     "graph": {"wide_top_k": {"max_rows": 256, "max_width": 8192, "top_k": 2048}},
     "sizes": {"Rows": 256, "Context": 8192},
-    "platform": {"mock": {"backend": "cuda", "arch": "sm_120", "name": "NVIDIA RTX PRO 6000", "units": 188, "bandwidth": 1800000000000.0, "group_bytes": 32768}},
+    "platform": {"mock": {"backend": "cuda", "arch": "sm_90", "name": "NVIDIA H100", "units": 132, "bandwidth": 3350000000000.0, "group_bytes": 32768}},
     "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
     "compute": "exact",
     "knobs": [],
