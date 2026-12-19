@@ -1,4 +1,4 @@
-use crate::arx::{LaneSync, single_lane_for};
+use crate::arx::{LaneSync, single_lane_for, single_relay_lane, tail_offset};
 use crate::fabric::{Channel, Fabric, Port, Wiring};
 use crate::verbs_lane::can_split_wiring;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,6 +118,11 @@ fn single_lane_covers_lanes() {
             assert!(per_lane[0] > 0 && per_lane[1] > 0);
             assert_eq!(per_lane[0] + per_lane[1], ranks - 1);
         }
+    }
+    assert_eq!([0, 1, 8, 9].map(tail_offset), [0, 8, 8, 16]);
+    for r in 0..4usize {
+        let (n, l) = ((r + 1) % 4, single_relay_lane(r, (r + 1) % 4, 4, 2));
+        assert!(l < 2 && l != single_lane_for(r, n, 4, 2) && single_relay_lane(r, n, 4, 1) == 0);
     }
 }
 

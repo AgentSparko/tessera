@@ -202,8 +202,8 @@ fn collective_chip_scoping() {
         sum_chunk(16384, DType::F32, 4, true, arx_b.two_shot_bytes),
     );
     assert_eq!(
-        use_single_lane(true, 64 << 10, arx_a.single_lane_bytes),
-        use_single_lane(true, 64 << 10, arx_b.single_lane_bytes),
+        use_single_lane(64 << 10, arx_a.single_lane_bytes),
+        use_single_lane(64 << 10, arx_b.single_lane_bytes),
     );
     assert_eq!(
         use_pipe_gather(DType::Bf16, 64 << 10, arx_a.pipe_gather_bytes),

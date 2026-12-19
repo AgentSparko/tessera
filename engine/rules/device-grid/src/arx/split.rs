@@ -199,8 +199,7 @@ where
             .ok_or_else(|| Error::Plan("arx split sum byte size overflow".into()))?;
         let n = u32::try_from(op.len).map_err(|_| Error::Plan("arx split sum too long".into()))?;
         let wbytes = wire_bytes(op.wire, op.len);
-        let single =
-            !self.direct_stage && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single = !self.direct_stage && use_single_lane(wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -273,9 +272,8 @@ where
                 None => return Ok(false),
             },
         };
-        let single = !use_two
-            && !self.direct_stage
-            && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single =
+            !use_two && !self.direct_stage && use_single_lane(wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {

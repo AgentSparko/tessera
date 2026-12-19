@@ -37,7 +37,7 @@ const WORK_WORDS: usize = 7;
 
 /// Scatter piece op posted by the GPU.
 const MODE_SCATTER_PIECE: u64 = 3;
-/// Single-lane full send op for small mesh collectives.
+/// Single-lane full send op for small collectives.
 const MODE_FULL_SINGLE: u64 = 5;
 /// Ring reduce-scatter hop 1 to paired neighbor.
 const MODE_RS_RING_HOP1: u64 = 6;
@@ -382,6 +382,7 @@ struct RelayWork {
     lo: usize,
     hi: usize,
     scatter: bool,
+    single: bool,
 }
 
 struct RingHop {
@@ -448,7 +449,12 @@ fn post_ring_rs(
     )
 }
 
-/// Assigns a balanced RDMA lane for single-lane mesh traffic.
+/// Returns the 8-byte-aligned inline tail offset for `len`.
+pub(crate) fn tail_offset(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+/// Assigns a balanced RDMA lane for single-lane traffic.
 pub fn single_lane_for(rank: usize, peer: usize, ranks: usize, lanes: usize) -> usize {
     if lanes <= 1 || ranks < 2 {
         return 0;
@@ -461,6 +467,14 @@ pub fn single_lane_for(rank: usize, peer: usize, ranks: usize, lanes: usize) -> 
     let rem = dist - full - 1;
     let off = rem + usize::from(lanes.is_multiple_of(2) && rem >= lanes / 2);
     (rank + lanes - (off % lanes)) % lanes
+}
+
+/// Picks the relay lane distinct from own send to `next`.
+pub(crate) fn single_relay_lane(rank: usize, next: usize, ranks: usize, lanes: usize) -> usize {
+    if lanes <= 1 {
+        return 0;
+    }
+    (single_lane_for(rank, next, ranks, lanes) + 1) % lanes
 }
 
 fn drain_direct(engine: &Engine, inflight: &mut VecDeque<(u64, u128)>) -> Result<(), Error> {
@@ -514,7 +528,7 @@ fn post_work(
         return Err(Error::Link("arx direct send offset out of bounds".into()));
     }
     let send_base = if direct { slice } else { par * SEND_BYTES + lo };
-    let tail_off = (len + 7) & !7;
+    let tail_off = tail_offset(len);
     if single {
         engine.regions[0]
             .word((send_base + tail_off) / 8)
@@ -586,6 +600,7 @@ fn post_work(
         lo,
         hi,
         scatter,
+        single,
     }))
 }
 
@@ -618,14 +633,33 @@ fn proxy_loop(
                     true => (rank, to, prev),
                     false => (prev, to, prev),
                 };
-                if !engine.arrived(src_peer, flag) {
+                let len = item.hi.saturating_sub(item.lo);
+                let tail_off = tail_offset(len);
+                let src_slot = engine.slot(par, src_peer) + item.lo;
+                let ready = if item.single {
+                    engine.regions[1]
+                        .word((src_slot + tail_off) / 8)
+                        .load(Ordering::Acquire)
+                        == flag ^ TAIL_TAG
+                } else {
+                    engine.arrived(src_peer, flag)
+                };
+                if !ready {
                     break;
                 }
                 pending.pop_front();
-                let src_slot = engine.slot(par, src_peer) + item.lo;
                 let dst_slot = engine.slot(par, dst_peer) + item.lo;
-                let len = item.hi.saturating_sub(item.lo);
-                engine.post(out_ch, (1, src_slot), len, dst_slot, dst_peer, flag)?;
+                if item.single {
+                    let lane = single_relay_lane(
+                        rank as usize,
+                        next as usize,
+                        engine.ranks as usize,
+                        engine.lanes,
+                    );
+                    engine.post_lane_raw(out_ch, lane, (1, src_slot), tail_off + 8, dst_slot)?;
+                } else {
+                    engine.post(out_ch, (1, src_slot), len, dst_slot, dst_peer, flag)?;
+                }
                 pace.worked();
             }
         }
@@ -743,7 +777,7 @@ fn post_work_lane(
     }
     let send_base = if direct { slice } else { par * SEND_BYTES + lo };
     if single {
-        let tail_off = (len + 7) & !7;
+        let tail_off = tail_offset(len);
         if worker.lane() == 0 {
             worker
                 .region(0)

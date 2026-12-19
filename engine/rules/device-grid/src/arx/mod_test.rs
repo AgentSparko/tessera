@@ -186,9 +186,8 @@ fn arx_threshold_knobs() {
 
     // Default dispatch behavior around exact boundaries.
     let sl4 = def.single_lane_bytes(|| default_single_lane(4, 1, sl_def));
-    assert!(use_single_lane(true, SINGLE_LANE_BYTES, sl4));
-    assert!(!use_single_lane(true, SINGLE_LANE_BYTES + 1, sl4));
-    assert!(!use_single_lane(false, 1024, sl4));
+    assert!(use_single_lane(SINGLE_LANE_BYTES, sl4));
+    assert!(!use_single_lane(SINGLE_LANE_BYTES + 1, sl4));
     assert!(use_single_cta(SINGLE_CTA_BYTES, def.single_cta_bytes()));
     assert!(!use_single_cta(
         SINGLE_CTA_BYTES + 1,
@@ -216,8 +215,8 @@ fn arx_threshold_knobs() {
     assert_eq!(ov_sl, 65536);
     assert_eq!(ov.single_cta_bytes(), 65536);
     assert_eq!(ov.pipe_gather_bytes(), 262144);
-    assert!(!use_single_lane(true, SINGLE_LANE_BYTES, ov_sl));
-    assert!(use_single_lane(true, 65536, ov_sl));
+    assert!(!use_single_lane(SINGLE_LANE_BYTES, ov_sl));
+    assert!(use_single_lane(65536, ov_sl));
     assert!(use_single_cta(65536, ov.single_cta_bytes()));
     assert!(!use_single_cta(65537, ov.single_cta_bytes()));
     assert!(use_pipe_gather(
@@ -238,7 +237,6 @@ fn arx_threshold_knobs() {
     zero_knobs.parse("arx_sum:pipe_gather_bytes=0").unwrap();
     let zero = Tune::of(&zero_knobs);
     assert!(!use_single_lane(
-        true,
         1,
         zero.single_lane_bytes(|| default_single_lane(4, 1, sl_def))
     ));
@@ -247,9 +245,9 @@ fn arx_threshold_knobs() {
 
     // Inline completion trailer must still fit inside `ArxLink::SLOT_BYTES`.
     let high = 128usize << 20;
-    assert!(use_single_lane(true, ArxLink::SLOT_BYTES - 8, high));
-    assert!(!use_single_lane(true, ArxLink::SLOT_BYTES - 7, high));
-    assert!(!use_single_lane(true, ArxLink::SLOT_BYTES, high));
+    assert!(use_single_lane(ArxLink::SLOT_BYTES - 8, high));
+    assert!(!use_single_lane(ArxLink::SLOT_BYTES - 7, high));
+    assert!(!use_single_lane(ArxLink::SLOT_BYTES, high));
 
     // Multi-rail and two-rank thresholds override uneven defaults group-wide.
     let mut rail = Knobs::default();

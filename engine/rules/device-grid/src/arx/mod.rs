@@ -34,7 +34,7 @@ pub fn split_source() -> &'static str {
 const THREADS: u32 = 256;
 /// Byte threshold switching from one-shot to two-shot RS/AG.
 pub(crate) const TWO_SHOT_BYTES: usize = 512 << 10;
-/// Single-lane inline-tail threshold for small one-shot mesh sums.
+/// Single-lane inline-tail threshold for small one-shot collectives.
 pub(crate) const SINGLE_LANE_BYTES: usize = 128 << 10;
 /// Multi-rail single-lane threshold when peers do not divide lanes evenly.
 pub(crate) const MULTI_LANE_BYTES: usize = 16 << 10;
@@ -236,13 +236,13 @@ pub(crate) fn sum_chunk(
     (step, use_two)
 }
 
-/// Whether one-shot mesh traffic uses the single-lane inline-tail path.
-pub(crate) fn use_single_lane(mesh: bool, bytes: usize, single_lane_bytes: usize) -> bool {
+/// Whether one-shot traffic uses the single-lane inline-tail path.
+pub(crate) fn use_single_lane(bytes: usize, single_lane_bytes: usize) -> bool {
     let fits = bytes
         .checked_next_multiple_of(8)
         .and_then(|tail| tail.checked_add(8))
         .is_some_and(|total| total <= ArxLink::SLOT_BYTES);
-    mesh && fits && bytes <= single_lane_bytes
+    fits && bytes <= single_lane_bytes
 }
 
 /// Whether one-shot traffic fits in a single CTA.
@@ -456,9 +456,7 @@ where
         let mut args = self.base_args();
         args.u64(op.from).u64(op.to).u32(n);
         let wbytes = wire_bytes(op.wire, op.len);
-        let single = !self.direct_stage
-            && !two
-            && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+        let single = !self.direct_stage && !two && use_single_lane(wbytes, self.single_lane_bytes);
         let lanes = if single {
             self.mem.lanes | LANES_SINGLE_BIT
         } else {
@@ -575,7 +573,7 @@ where
             let f = from + (r0 * width * elem_bytes) as u64;
             let t = to + (r0 * cols * elem_bytes) as u64;
             let bytes = r_cnt * width * elem_bytes;
-            let single = use_single_lane(self.mem.mesh, bytes, self.single_lane_bytes);
+            let single = use_single_lane(bytes, self.single_lane_bytes);
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
@@ -662,7 +660,8 @@ where
             let f = from + (r0 * my_width * elem_bytes) as u64;
             let t = to + (r0 * cols * elem_bytes) as u64;
             let max_bytes = r_cnt * max_width * elem_bytes;
-            let single = use_single_lane(self.mem.mesh, max_bytes, self.single_lane_bytes);
+            // Ring uneven gathers pad sends beyond peer tail.
+            let single = self.mem.mesh && use_single_lane(max_bytes, self.single_lane_bytes);
             let lanes = self.mem.lanes | ring_bit | if single { LANES_SINGLE_BIT } else { 0 };
             let mut args = self.base_args();
             args.u64(f).u64(t).u32(r_cnt as u32);
@@ -762,8 +761,7 @@ where
                 && n.is_multiple_of(part_align)
                 && use_pipe_gather(wire, n * ranks, self.pipe_gather_bytes);
             let wbytes = wire_bytes(wire, n);
-            let single =
-                !use_pipe && use_single_lane(self.mem.mesh, wbytes, self.single_lane_bytes);
+            let single = !use_pipe && use_single_lane(wbytes, self.single_lane_bytes);
             let lanes = if single {
                 self.mem.lanes | LANES_SINGLE_BIT
             } else {
