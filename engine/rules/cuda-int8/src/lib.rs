@@ -51,12 +51,16 @@ tessera_lower::knob_table! {
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
     small_max_rows = 64, knob 0..=4096;
+    small_max_rows = 512, chip "sm_120";
     small_warps = 4, knob 1..=4;
     small_splits = 0, knob 0..=16;
-    small_wave_ctas = 96, knob 0..=512;
+    small_wave_ctas = 96, knob 0..=2048;
+    small_wave_ctas = 384, chip "sm_120";
     small_max_splits = 4, knob 1..=16;
+    small_max_splits = 8, chip "sm_120";
     small_blk = 1, knob 1..=8;
     swizzle = 8, knob 1..=64;
+    swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
     pipe_min_rows = 129, knob 1..=4096;
     pipe_min_rows = 1, chip "sm_121";
@@ -339,7 +343,7 @@ fn stage_aligned(group: usize) -> bool {
 }
 
 /// Picks split-K count for small-M tiles to fill GPU waves.
-fn pick_small_splits(n: usize, k: usize, warps: usize, tune: Tune) -> usize {
+fn pick_small_splits(m: usize, n: usize, k: usize, warps: usize, tune: Tune) -> usize {
     let chunks = k.div_ceil(STAGE);
     if chunks <= 1 {
         return 1;
@@ -352,8 +356,8 @@ fn pick_small_splits(n: usize, k: usize, warps: usize, tune: Tune) -> usize {
     if wave == 0 {
         return 1;
     }
-    let across = n.div_ceil(warps * 16);
-    (wave / across).clamp(1, tune.small_max_splits().min(chunks))
+    let base = n.div_ceil(warps * 16) * m.div_ceil(small_mt(m));
+    (wave / base).clamp(1, tune.small_max_splits().min(chunks))
 }
 
 /// Picks split-K count for decode GEMV to fill GPU waves.
@@ -417,7 +421,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             base_rn
         };
         let ks = match mode {
-            Mode::Small => pick_small_splits(site.n, site.k, warps, tune),
+            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, tune),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
