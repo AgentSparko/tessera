@@ -33,6 +33,17 @@ pub struct Classified {
     pub class: String,
 }
 
+/// Input to `syntheticMachine` in `resolve.js`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Synthetic {
+    pub backend: String,
+    pub device_arch: String,
+    pub memory_gib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares_host_memory: Option<bool>,
+}
+
 /// Optional user overrides fed to the v2 resolver.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ask {
@@ -90,15 +101,24 @@ pub struct Output {
     pub recipe: Option<Recipe>,
 }
 
-/// Computes `ram_step` and `class` via `resolve.js`.
-pub fn classify(machine: &Machine) -> Result<Classified, Error> {
+fn call_js<I: Serialize, O: for<'de> Deserialize<'de>>(name: &str, input: &I) -> Result<O, Error> {
     let mut script = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default())
         .map_err(|e| Error::V2(e.to_string()))?;
-    let input = serde_json::to_value(machine).map_err(|e| Error::V2(e.to_string()))?;
+    let input = serde_json::to_value(input).map_err(|e| Error::V2(e.to_string()))?;
     let out = script
-        .call("classifyMachine", &input, &mut [])
+        .call(name, &input, &mut [])
         .map_err(|e| Error::V2(e.to_string()))?;
     serde_json::from_value(out).map_err(|e| Error::V2(e.to_string()))
+}
+
+/// Computes `ram_step` and `class` via `resolve.js`.
+pub fn classify(machine: &Machine) -> Result<Classified, Error> {
+    call_js("classifyMachine", machine)
+}
+
+/// Builds a [`Machine`] from a backend and memory size.
+pub fn synthetic_machine(spec: &Synthetic) -> Result<Machine, Error> {
+    call_js("syntheticMachine", spec)
 }
 
 /// Opens a local `model.json` file or directory if present.

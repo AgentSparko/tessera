@@ -177,13 +177,17 @@ pub(crate) fn v2_machine(
     nodes: Option<u32>,
     fabric: Option<String>,
     bundle: Option<&Bundle>,
-) -> v2::Machine {
+) -> Result<v2::Machine, tessera_recipe::Error> {
     let want_backend = bundle.and_then(|b| b.spec_backend.as_deref());
     let switched = want_backend.is_some_and(|b| b != specs.backend);
     let backend = want_backend.unwrap_or(&specs.backend).to_string();
-    let shares = match switched {
-        true => matches!(backend.as_str(), "metal" | "host"),
-        false => specs.integrated,
+    let synth = match switched {
+        true => Some(synthetic(&backend, "", None, specs.host[0])?),
+        false => None,
+    };
+    let shares = match &synth {
+        Some(s) => s.shares_host_memory,
+        None => specs.integrated,
     };
     let device_arch = match switched {
         true => String::new(),
@@ -197,11 +201,11 @@ pub(crate) fn v2_machine(
         .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
         .unwrap_or(1)
         .max(1);
-    let (dev_mem, room) = match (switched, shares) {
-        (true, true) => (specs.host[0], synthetic_room(&backend, specs.host[0])),
+    let (dev_mem, room) = match synth {
+        Some(s) if s.shares_host_memory => (s.device_memory_bytes, s.room_bytes),
         _ => (specs.memory, crate::size::room(specs)),
     };
-    v2::Machine {
+    Ok(v2::Machine {
         backend,
         device_arch,
         device,
@@ -213,15 +217,23 @@ pub(crate) fn v2_machine(
         room_bytes: room,
         host_room_bytes: specs.host[1],
         tesserax: release().map(String::from),
-    }
+    })
 }
 
-/// Synthetic working-set room for an overridden unified-memory backend.
-pub(crate) fn synthetic_room(backend: &str, host_bytes: u64) -> u64 {
-    match backend {
-        "metal" => (host_bytes / 4) * 3,
-        _ => host_bytes,
-    }
+/// A machine for `backend` with `bytes` of memory, from `resolve.js`.
+pub(crate) fn synthetic(
+    backend: &str,
+    arch: &str,
+    shares: Option<bool>,
+    bytes: u64,
+) -> Result<v2::Machine, tessera_recipe::Error> {
+    let spec = v2::Synthetic {
+        backend: backend.into(),
+        device_arch: arch.into(),
+        memory_gib: bytes as f64 / (1u64 << 30) as f64,
+        shares_host_memory: shares,
+    };
+    v2::synthetic_machine(&spec)
 }
 
 /// Architecture matched against `kindlingai/recipes` entries.
@@ -701,7 +713,7 @@ impl Source {
             }
             Some(OpenedRecipe::V2(state)) => {
                 let specs = crate::size::specs(&tessera_frontend_settings::read());
-                let m = v2_machine(&specs, None, None, Some(&state.bundle));
+                let m = v2_machine(&specs, None, None, Some(&state.bundle))?;
                 let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask)?;
                 (out.recipe, None, Some(*state))
             }
@@ -751,7 +763,7 @@ impl Source {
             peers_count(rest),
             fabric_flag(rest),
             Some(&state.bundle),
-        );
+        )?;
         let rest_slots = flag_value(rest, "--slots").and_then(|s| s.parse::<u32>().ok());
         let rest_kv = flag_value(rest, "--kv-dtype");
         let manual_ctx = rest

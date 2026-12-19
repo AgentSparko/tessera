@@ -37,6 +37,12 @@ fn resolve_vectors() {
             assert!(ns.iter().any(|n| n["kind"] == *k), "{id}: {k}");
         }
     }
+    for v in doc["synthetic_machines"].as_array().unwrap() {
+        let spec: crate::v2::Synthetic = serde_json::from_value(v["input"].clone()).unwrap();
+        let want: crate::v2::Machine = serde_json::from_value(v["expect"].clone()).unwrap();
+        let got = crate::v2::synthetic_machine(&spec).unwrap();
+        assert_eq!(got, want, "{}", v["id"]);
+    }
     let bad = json!({"model": {"schema": "2.1.0", "kind": "model", "model": {"id": "x"}, "variants": []}, "overlays": [], "machine": {"backend": "cuda"}, "ask": {}});
     let err = s.call("resolve", &bad, &mut []).unwrap_err().to_string();
     assert!(err.contains("newer resolver"), "{err}");

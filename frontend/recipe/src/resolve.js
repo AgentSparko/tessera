@@ -112,6 +112,40 @@ function assertSchemaVersion(doc, label) {
   }
 }
 
+// Device architectures with no separate device memory.
+const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
+
+/** Builds a machine from a backend and a memory size in GiB. */
+export function syntheticMachine(spec) {
+  if (!isObj(spec) || typeof spec.backend !== "string" || !spec.backend) {
+    throw new Error("machine: backend is required");
+  }
+  const gib = spec.memory_gib;
+  if (typeof gib !== "number" || !Number.isFinite(gib) || gib < 0) {
+    throw new Error(`machine: invalid memory_gib ${JSON.stringify(gib)}`);
+  }
+  const backend = spec.backend;
+  const shares =
+    typeof spec.shares_host_memory === "boolean"
+      ? spec.shares_host_memory
+      : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
+  const bytes = Math.round(gib * GIB);
+  const room = shares && backend === "metal" ? Math.floor(bytes / 4) * 3 : bytes;
+  return {
+    backend,
+    device_arch: spec.device_arch ?? "",
+    device: "",
+    nodes: 1,
+    fabric: null,
+    shares_host_memory: shares,
+    device_memory_bytes: bytes,
+    host_memory_bytes: bytes,
+    room_bytes: room,
+    host_room_bytes: bytes,
+    tesserax: null,
+  };
+}
+
 /** Computes nearest `ram_step` (GiB) and canonical `class` string for a machine. */
 export function classifyMachine(machine) {
   if (!isObj(machine) || typeof machine.backend !== "string" || !machine.backend) {

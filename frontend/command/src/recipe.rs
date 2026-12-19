@@ -1,6 +1,7 @@
 //! `recipe`: inspect a recipe's profiles and print its effective configuration.
 
-use crate::source::{OpenedRecipe, Origin, Stop, open_any, synthetic_room, v2_machine};
+use crate::size::Specs;
+use crate::source::{OpenedRecipe, Origin, Stop, open_any, synthetic, v2_machine};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use tessera_recipe::v2::{self, Ask, Bundle, Output};
@@ -78,20 +79,34 @@ fn build_host(args: &RecipeCmd) -> Host {
     host
 }
 
-fn build_v2_machine(args: &RecipeCmd, bundle: &Bundle) -> v2::Machine {
-    let settings = tessera_frontend_settings::read();
-    let specs = crate::size::specs(&settings);
-    let mut m = v2_machine(&specs, None, None, Some(bundle));
-    if let Some(b) = &args.backend
-        && *b != m.backend
-    {
-        m.backend = b.clone();
-        m.device_arch = String::new();
-        m.device = String::new();
-        m.shares_host_memory = matches!(b.as_str(), "metal" | "host");
+fn build_v2_machine(
+    args: &RecipeCmd,
+    bundle: &Bundle,
+) -> Result<v2::Machine, tessera_recipe::Error> {
+    let specs = crate::size::specs(&tessera_frontend_settings::read());
+    machine_from(&specs, args, bundle)
+}
+
+pub(crate) fn machine_from(
+    specs: &Specs,
+    args: &RecipeCmd,
+    bundle: &Bundle,
+) -> Result<v2::Machine, tessera_recipe::Error> {
+    let mut m = v2_machine(specs, None, None, Some(bundle))?;
+    let switch = args.backend.as_ref().filter(|b| **b != m.backend);
+    if switch.is_some() || m.backend != specs.backend {
+        if let Some(b) = switch {
+            m.backend = b.clone();
+            m.device_arch = String::new();
+            m.device = String::new();
+        }
+        // With `--integrated`, the backend alone sets the default.
+        let arch = args.arch.as_deref().filter(|_| args.integrated.is_none());
+        let s = synthetic(&m.backend, arch.unwrap_or(""), None, m.host_memory_bytes)?;
+        m.shares_host_memory = s.shares_host_memory;
         if args.vram_gib.is_none() && args.host_gib.is_none() && m.shares_host_memory {
-            m.device_memory_bytes = m.host_memory_bytes;
-            m.room_bytes = synthetic_room(&m.backend, m.host_memory_bytes);
+            m.device_memory_bytes = s.device_memory_bytes;
+            m.room_bytes = s.room_bytes;
         }
     }
     if let Some(a) = &args.arch {
@@ -114,8 +129,9 @@ fn build_v2_machine(args: &RecipeCmd, bundle: &Bundle) -> v2::Machine {
         m.host_memory_bytes = bytes;
         m.host_room_bytes = bytes;
         if m.shares_host_memory && args.vram_gib.is_none() {
-            m.device_memory_bytes = bytes;
-            m.room_bytes = synthetic_room(&m.backend, bytes);
+            let s = synthetic(&m.backend, &m.device_arch, Some(true), bytes)?;
+            m.device_memory_bytes = s.device_memory_bytes;
+            m.room_bytes = s.room_bytes;
         }
     }
     if let Some(v) = args.vram_gib {
@@ -123,7 +139,7 @@ fn build_v2_machine(args: &RecipeCmd, bundle: &Bundle) -> v2::Machine {
         m.device_memory_bytes = bytes;
         m.room_bytes = bytes;
     }
-    m
+    Ok(m)
 }
 
 impl Run<Option<Origin>> for RecipeCmd {
@@ -135,7 +151,7 @@ impl Run<Option<Origin>> for RecipeCmd {
                 render(&recipe, profile.as_deref(), &host, self.list, self.json)?
             }
             Some(OpenedRecipe::V2(state)) => {
-                let machine = build_v2_machine(&self, &state.bundle);
+                let machine = build_v2_machine(&self, &state.bundle)?;
                 let mut ask = state.ask;
                 if let Some(s) = self.slots {
                     ask.slots = Some(s);
