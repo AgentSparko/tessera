@@ -782,7 +782,15 @@ fn pf_batched_bm() {
     let mut off = dev.clone();
     let ks = ["picked_trellis_decode:batch_sk_lo=0", "picked_trellis_decode:batch_sk_hi=0"];
     set_knobs(&mut off, ks);
-    assert!(sk(&dev, 1, 1) > 1 && sk(&dev, 16, 16) == 1 && sk(&off, 16, 16) == sk(&dev, 1, 16));
+    let mut single = dev.clone();
+    set_knobs(&mut single, ["picked_trellis_decode:sk_cap_rows=0"]);
+    assert!(
+        sk(&dev, 1, 1) > 1
+            && sk(&dev, 1, 16) == 1
+            && sk(&dev, 16, 16) == 1
+            && sk(&single, 1, 16) == sk(&off, 16, 16)
+            && sk(&off, 1, 16) > 1
+    );
 }
 #[test]
 fn pf_wg2_select() {

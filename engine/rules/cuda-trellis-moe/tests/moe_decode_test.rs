@@ -181,7 +181,11 @@ fn decode_moe_selection() {
         let blk = dims[2] / 128;
         let max_slots = (m as usize * dims[1]).min(dims[0]);
         let wide = (dims[3] / 128) * 2 * max_slots > 800;
-        let sk = blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }));
+        let sk = if m >= 2 {
+            1
+        } else {
+            blk.div_ceil(blk.div_ceil(if wide { 6 } else { 8 }))
+        };
         let want = (dims[3] / 128) * 2 * sk;
         assert_eq!(grid(&p, "picked_trellis_dec_fc1").1, want);
     }

@@ -68,6 +68,7 @@ tessera_lower::knob_table! {
     evict, knob 0..=1, unset;
     batch_sk_lo = 768, knob 0..=16384;
     batch_sk_hi = 1536, knob 0..=32768;
+    sk_cap_rows = 0, knob 0..=U32_MOST;
     chunk, knob 1..=4, unset;
     compact_chunk, knob 1..=8, unset;
     k3_min_blocks, knob 1..=16, unset;
@@ -87,6 +88,7 @@ tessera_lower::knob_table! {
     group_min_rows = 2, chip "sm_121";
     fc1_split_k = 8, chip "sm_121";
     fc1_split_k_wide = 6, chip "sm_121";
+    sk_cap_rows = 2, chip "sm_121";
     wide_min_blocks = 2, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
@@ -710,9 +712,10 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         &["fc1_split_k", "fc1_split_k_wide"],
         &tgt,
     );
+    let cap_sk = is_batched(tree) || (tune.sk_cap_rows() > 0 && m.rows >= tune.sk_cap_rows());
     let sk = batched_sk_cap(
         [m.gate.n, local_rows, m.down.count, max_slots, 2],
-        [is_batched(tree), u],
+        [cap_sk, u],
         knob_sk,
         [tune.batch_sk_lo(), tune.batch_sk_hi()],
     );
