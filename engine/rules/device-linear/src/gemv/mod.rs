@@ -141,6 +141,7 @@ macro_rules! warp_entries {
 }
 
 const MXFP8_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8");
+const MXFP8P_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_mxfp8p");
 const INT4_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4");
 const INT4_K256_ENTRIES: [[&str; 4]; 16] = warp_entries!("tessera_gemv_int4_k256");
 
@@ -192,17 +193,30 @@ fn spec(k: &FastGemv) -> Spec {
             n,
             trip(4, 4, 2, if x_bf16 { 24 } else { 32 }),
         ),
-        (false, Mxfp8) => (
-            warped_entry("tessera_gemv_mxfp8", &MXFP8_ENTRIES, warps, x_bf16, y_bf16),
-            "fast_gemv_mxfp8",
-            1024 * 4 + warps * 268 * 4,
-            n.div_ceil(warps),
-            Ops {
-                shared: 3.0,
-                e4m3: 32.0,
-                ..trip(40, 48, 3, 48)
-            },
-        ),
+        (false, Mxfp8) => {
+            let planar = k.form.name() == "mxfp8p";
+            let (base, tab) = if planar {
+                ("tessera_gemv_mxfp8p", &MXFP8P_ENTRIES)
+            } else {
+                ("tessera_gemv_mxfp8", &MXFP8_ENTRIES)
+            };
+            let smem = if planar {
+                1024 * 4
+            } else {
+                1024 * 4 + warps * 268 * 4
+            };
+            (
+                warped_entry(base, tab, warps, x_bf16, y_bf16),
+                "fast_gemv_mxfp8",
+                smem,
+                n.div_ceil(warps),
+                Ops {
+                    shared: 3.0,
+                    e4m3: 32.0,
+                    ..trip(40, 48, 3, 48)
+                },
+            )
+        }
         (false, Int4) => {
             const NM: [&str; 3] = [
                 "fast_gemv_rocmfp4",
@@ -405,6 +419,7 @@ fn gemv_source(k: &FastGemv) -> Source {
         ("Y_BF16", k.y_bf16.then_some(1)),
         ("RMS_EPS_BITS", k.rms_eps.map(f32::to_bits)),
         ("GEMV_EARLY", k.early.then_some(1)),
+        ("GEMV_PLANAR", (k.form.name() == "mxfp8p").then_some(1)),
     ] {
         if let Some(v) = val {
             defs.push((name, v as usize));
@@ -518,8 +533,8 @@ fn cuda_kind(tree: &Tree, mat: T, n: usize, k: usize) -> Option<Result<GemvPick,
         // A part trip leaves warp lanes idle: lanes is faster.
         "bf16" if k.is_multiple_of(8) => return None,
         "bf16" => return Some(Err(format!("k={k} is not a multiple of 8 for bf16"))),
-        "mxfp8" | "mxint8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
-        f @ ("mxfp8" | "mxint8") => {
+        "mxfp8" | "mxfp8p" | "mxint8" if k.is_multiple_of(128) => GemvKind::Mxfp8,
+        f @ ("mxfp8" | "mxfp8p" | "mxint8") => {
             return Some(Err(format!("k={k} is not a multiple of 128 for {f}")));
         }
         f @ ("int4_g32" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2") => {

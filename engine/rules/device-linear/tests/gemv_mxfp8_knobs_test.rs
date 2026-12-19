@@ -191,7 +191,7 @@ fn mxfp8_knobs_parity() {
         (768, 256, false, true, 1, 1, 1, 8); (256, 128, true, true, 4, 0, 2, 2);
         (1024, 256, false, true, 4, 0, 1, 4); (128, 37, false, false, 4, 1, 2, 4);
         (384, 37, true, false, 1, 0, 1, 2); (896, 37, false, true, 2, 1, 0, 4);
-        (2688, 257, true, true, 8, 1, 2, 4)
+        (2688, 257, true, true, 8, 1, 2, 4); (512, 256, true, false, 8, 1, 0, 4)
     ] {
         let sp = [
             format!("fast_gemv_mxfp8:warps={w}"),
@@ -201,6 +201,12 @@ fn mxfp8_knobs_parity() {
         ];
         let (nm, _) = check_parity((&set, &plat), mxfp8, &sp, (k, n, 1, xb, yb), &mut rng);
         assert_eq!(nm, "fast_gemv_mxfp8");
+        if k.is_multiple_of(512) {
+            let planar = named("mxfp8p").unwrap();
+            let (pnm, pent) = check_parity((&set, &plat), planar, &sp, (k, n, 1, xb, yb), &mut rng);
+            assert_eq!(pnm, "fast_gemv_mxfp8");
+            assert!(pent.starts_with("tessera_gemv_mxfp8p"), "entry={pent}");
+        }
     }
 }
 #[test]

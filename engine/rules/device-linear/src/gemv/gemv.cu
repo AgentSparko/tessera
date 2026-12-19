@@ -201,12 +201,13 @@ extern "C" __global__ __launch_bounds__(GEMV_BF16_WARPS * 32, GEMV_BF16_BLK) voi
         mma::store_y(out, row, dl_gemv_act(s, mode, a, b, other, row));
     }
 }
-static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8,
-                                                     float4 xv, u32 step, u32 lane) {
-    u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
-    u32 eb = sm_u8[b_off];
-    float sc = __uint_as_float(eb == 0u ? 0x00400000u : (eb << 23));
-    u32 qw = matmul::unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
+// E8M0 scale byte `eb` as a float.
+static __device__ __forceinline__ float fg_e8m0(u32 eb) {
+    return __uint_as_float(eb == 0u ? 0x00400000u : (eb == 0xFFu ? 0x7fc00000u : (eb << 23)));
+}
+
+// Four codes `qw` under scale `sc`, against `xv`.
+static __device__ __forceinline__ float fg_mxfp8_dot4(float acc, float sc, u32 qw, float4 xv) {
     u32 h0 = mma::w8x2_to_f16x2(static_cast<u16>(qw));
     u32 h1 = mma::w8x2_to_f16x2(static_cast<u16>(qw >> 16));
     float d = fmaf(mma::f16_to_f32(h0 & 0xFFFFu), xv.x,
@@ -214,6 +215,14 @@ static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u3
                         fmaf(mma::f16_to_f32(h1 & 0xFFFFu), xv.z,
                              mma::f16_to_f32(h1 >> 16) * xv.w)));
     return fmaf(sc, d, acc);
+}
+
+static __device__ __forceinline__ float fg_mxfp8_dot(float acc, const u32* sm_u32, const u8* sm_u8,
+                                                     float4 xv, u32 step, u32 lane) {
+    u32 b_off = ((step << 2) + (lane >> 3)) * 33u;
+    float sc = fg_e8m0(sm_u8[b_off]);
+    u32 qw = matmul::unaligned_u32(sm_u32, b_off + 1u + ((lane & 7u) << 2));
+    return fg_mxfp8_dot4(acc, sc, qw, xv);
 }
 
 template <u32 STEPS, u32 UNROLL = STEPS>
@@ -413,6 +422,92 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
         }
     }
 }
+#if defined(GEMV_PLANAR)
+static __device__ __forceinline__ u32 fg_mxfp8p_ld1(const void* p, u64 pol) {
+    u32 v;
+#if GEMV_MXFP8_LOAD == 1
+    (void)pol;
+    asm("ld.global.cs.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#elif GEMV_MXFP8_LOAD == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(p), "l"(pol));
+#else
+    (void)pol;
+    asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(v) : "l"(p));
+#endif
+    return v;
+}
+
+// MXFP8P rows: codes, then scales after every code.
+template <u32 BLK_WARPS>
+__device__ __forceinline__ void fg_gemv_planar(const mma::x_t* x, const u8* w,
+                                               const float* other, mma::y_t* out, u32 n, u32 k,
+                                               u32 mode, float a, float b) {
+    constexpr u32 BLK_THREADS = BLK_WARPS * 32u;
+    constexpr bool USE_PREFETCH = (GEMV_MXFP8_PREFETCH != 0);
+    __shared__ __align__(16) u32 x_h[1024];
+    u32 lane = threadIdx.x & 31u, row = blockIdx.x * BLK_WARPS + (threadIdx.x >> 5);
+    bool live = row < n;
+    u32 chunks = (k >> 10) + ((k & 1023u) != 0u);
+    const u8* cp = w + 128u + u64(row) * u64(k) + (lane << 2);
+    const u8* sp =
+        w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w)) + u64(row) * u64(k >> 5) + (lane >> 3);
+    u64 pol = (GEMV_MXFP8_LOAD == 2) ? fg_evict_pol() : 0ull;
+    u32 q[8] = {}, e[8] = {};
+    auto steps_at = [&](u32 ch) -> u32 {
+        u64 rem = u64(k) - (u64(ch) << 10);
+        return rem < 1024ull ? u32(rem >> 7) : 8u;
+    };
+    auto load = [&](u32 ch) {
+        u32 steps = steps_at(ch);
+#pragma unroll
+        for (u32 s = 0u; s < 8u; s++) {
+            if (s < steps) {
+                q[s] = fg_mxfp8p_ld1(cp + (u64(ch) << 10) + (s << 7), pol);
+                e[s] = __ldg(sp + (u64(ch) << 5) + (s << 2));
+            }
+        }
+    };
+    float acc = 0.0f;
+    if (USE_PREFETCH && GEMV_EARLY && live && chunks > 0u) load(0u);
+    TESSERA_PDL();
+    if (USE_PREFETCH && !GEMV_EARLY && live && chunks > 0u) load(0u);
+    const float* x_f = reinterpret_cast<const float*>(x_h);
+    for (u32 ch = 0u; ch < chunks; ch++) {
+        u32 steps = steps_at(ch);
+        fg_stage_chunk<BLK_THREADS>(x_h, x, ch << 10, steps << 5);
+        if (live) {
+            u32 cq[8] = {}, ce[8] = {};
+            if constexpr (USE_PREFETCH) {
+#pragma unroll
+                for (u32 s = 0u; s < 8u; s++) {
+                    if (s < steps) cq[s] = q[s], ce[s] = e[s];
+                }
+                if (ch + 1u < chunks) load(ch + 1u);
+            } else {
+                load(ch);
+#pragma unroll
+                for (u32 s = 0u; s < 8u; s++) {
+                    if (s < steps) cq[s] = q[s], ce[s] = e[s];
+                }
+            }
+#pragma unroll GEMV_MXFP8_UNROLL
+            for (u32 s = 0u; s < 8u; s++) {
+                if (s < steps) {
+                    acc = fg_mxfp8_dot4(acc, fg_e8m0(ce[s]), cq[s],
+                                        *reinterpret_cast<const float4*>(x_f + (s << 7) + (lane << 2)));
+                }
+            }
+        }
+        if constexpr (BLK_THREADS > 32u) prim::block_sync();
+    }
+    if (live) {
+        float s0 = matmul::warp_sum(acc);
+        if (lane == 0u) mma::store_y(out, row, dl_gemv_act(s0, mode, a, b, other, row));
+    }
+}
+#endif
+
 #define GEMV_CAT2(a, b) a##b
 #define GEMV_CAT(a, b) GEMV_CAT2(a, b)
 #if defined(X_BF16) && defined(Y_BF16)
@@ -424,10 +519,17 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 #else
 #define GEMV_IO_TAG _f32_f32
 #endif
-#if GEMV_MXFP8_WARPS == 8
-#define GEMV_MXFP8_ENTRY tessera_gemv_mxfp8
+#if defined(GEMV_PLANAR)
+#define GEMV_MXFP8_BASE tessera_gemv_mxfp8p
+#define GEMV_MXFP8_WBASE tessera_gemv_mxfp8p_w
 #else
-#define GEMV_MXFP8_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_mxfp8_w, GEMV_MXFP8_WARPS), GEMV_IO_TAG)
+#define GEMV_MXFP8_BASE tessera_gemv_mxfp8
+#define GEMV_MXFP8_WBASE tessera_gemv_mxfp8_w
+#endif
+#if GEMV_MXFP8_WARPS == 8
+#define GEMV_MXFP8_ENTRY GEMV_MXFP8_BASE
+#else
+#define GEMV_MXFP8_ENTRY GEMV_CAT(GEMV_CAT(GEMV_MXFP8_WBASE, GEMV_MXFP8_WARPS), GEMV_IO_TAG)
 #endif
 #if defined(GEMV_INT4_K256)
 #define GEMV_INT4_ENTRY GEMV_CAT(GEMV_CAT(tessera_gemv_int4_k256_w, GEMV_INT4_WARPS), GEMV_IO_TAG)
@@ -439,7 +541,11 @@ __device__ __forceinline__ void fg_gemv_blk(const mma::x_t* x, const u8* w,
 
 extern "C" __global__ __launch_bounds__(GEMV_MXFP8_WARPS * 32, GEMV_MXFP8_BLK) void GEMV_MXFP8_ENTRY(
     const mma::x_t* x, const u8* w, const float* other, mma::y_t* out, u32 n, u32 k, u32 mode, float a, float b) {
+#if defined(GEMV_PLANAR)
+    fg_gemv_planar<GEMV_MXFP8_WARPS>(x, w, other, out, n, k, mode, a, b);
+#else
     fg_gemv_blk<false, GEMV_MXFP8_WARPS>(x, w, other, out, n, k, mode, a, b);
+#endif
 }
 extern "C" __global__ __launch_bounds__(GEMV_INT4_WARPS * 32, GEMV_INT4_BLK) void GEMV_INT4_ENTRY(
     const mma::x_t* x, const u8* w, const float* other, mma::y_t* out, u32 n, u32 k, u32 mode, float a, float b) {
