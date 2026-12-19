@@ -320,10 +320,11 @@ fn tx_splits(
     threads: usize,
     cfg: MmKnobs<'_>,
 ) -> usize {
-    let steps = (site.k / bk).max(1);
+    // A forced split holds even past the step count.
     if let Some(forced) = cfg.tx_splits() {
-        return forced.min(steps).max(1);
+        return forced;
     }
+    let steps = (site.k / bk).max(1);
     if site.m > cfg.tx_split_max_rows() || site.k < cfg.tx_split_min_k() {
         return 1;
     }

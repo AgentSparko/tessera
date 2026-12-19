@@ -9,7 +9,7 @@ use tessera_lower::kernels::MapStage;
 use tessera_lower::names;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Term, Tree, sites,
+    Term, Tree, plan_target, sites,
 };
 
 /// Tile rows, columns and depth.
@@ -30,22 +30,28 @@ const GATE2_SMEM: usize = 2 * (BLOCK_32X64.0 + 2 * BLOCK_32X64.1) * STRIDE;
 const CAT_RMS_SMEM: usize = 2 * (BLOCK_32X64.0 + BLOCK_32X64.1) * STRIDE + 64 * 4;
 /// Row blocks in one band when `x` outweighs `w`.
 const BAND: usize = 8;
-const MIN_ROWS: usize = 32;
-const SMALL_M_MIN: usize = 7;
-const WIDE_N_M_MIN: usize = 4;
-const WIDE_N_MIN: usize = 8192;
-const SMALL_M_TILE_MAX: usize = 16;
-const SMALL_M_MIN_N: usize = 1024;
-const SMALL_M_MIN_K: usize = 256;
 const SMALL_GATE_MAX_M: usize = 8;
 const SMALL_GATE_SUB: usize = 4;
 const SMALL_GATE_COLS: usize = THREADS / SMALL_GATE_SUB;
 const SMALL_GATE_K_TILE: usize = 128;
-const CAT_RMS_MIN_ROWS: usize = 512;
-const THIN_MIN_ROWS: usize = 16;
 const THIN_MAX_N: usize = 8;
 const THIN_SPLIT_MAX_M: usize = 256;
 pub(crate) const LACKS: &[Backend] = Backend::Metal.others();
+
+tessera_lower::knob_table! {
+    kernel "tiled_metal";
+    min_rows = 32, knob 1..=4096;
+    small_m_min = 7, knob 1..=4096;
+    small_m_min_n = 1024, knob 1..=1_048_576;
+    small_m_min_k = 256, knob 1..=1_048_576;
+    wide_n_m_min = 4, knob 1..=4096;
+    wide_n_min = 8192, knob 1..=1_048_576;
+    small_tile_max_rows = 16, knob 1..=4096;
+    t64x32_min_rows = 512, knob 1..=1_048_576;
+    t64x64_min_tiles = 64, knob 1..=1_048_576;
+    cat_rms_min_rows = 512, knob 1..=1_048_576;
+    thin_min_rows = 16, knob 1..=1_048_576;
+}
 const SOURCE: &str = concat!(
     include_str!("dense.metal"),
     "\n",
@@ -64,15 +70,15 @@ enum TileKind {
 }
 
 impl TileKind {
-    fn pick(m: usize, n: usize) -> Self {
-        if m < SMALL_M_TILE_MAX {
+    fn pick(m: usize, n: usize, tune: Tune<'_>) -> Self {
+        let tiles_64 = m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1);
+        if m < tune.small_tile_max_rows() {
             Self::T8x64
         } else if n <= BLOCK_32X32.1 {
             Self::T32x32
-        } else if m >= 512 && n > BLOCK_32X64.1 && n <= 128 {
+        } else if m >= tune.t64x32_min_rows() && n > BLOCK_32X64.1 && n <= 128 {
             Self::T64x32
-        } else if m >= BLOCK_64X64.0 && m.div_ceil(BLOCK_64X64.0) * n.div_ceil(BLOCK_64X64.1) >= 64
-        {
+        } else if m >= BLOCK_64X64.0 && tiles_64 >= tune.t64x64_min_tiles() {
             Self::T64x64
         } else {
             Self::T32x64
@@ -672,7 +678,8 @@ fn push_cat_drafts(
         emu: !tessera_lower::metal_native_bf16(&tree.chip),
     };
     drafts.push(Draft::new(cat, vec![Read::Node(a), Read::Node(b), reads[1]], outputs).choice(1));
-    if product.n > BLOCK_32X64.1 || product.m < CAT_RMS_MIN_ROWS {
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
+    if product.n > BLOCK_32X64.1 || product.m < tune.cat_rms_min_rows() {
         return;
     }
     let Some((xa, eps_a)) = peel_rms(tree, a) else {
@@ -817,9 +824,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
+    let tune = Tune::at(&tree.knobs, plan_target(tree, product.m));
+    let min_rows = tune.min_rows();
     let w_form = product.form.name();
     let thin_ok = (w_form == F32_FORM.name() || w_form == BF16_FORM.name())
-        && product.m >= THIN_MIN_ROWS
+        && product.m >= tune.thin_min_rows()
         && product.n >= 1
         && product.n <= THIN_MAX_N
         && product.k.is_multiple_of(4)
@@ -847,23 +856,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return Some(drafts);
     }
-    let small_m = product.m < MIN_ROWS
-        && product.k >= SMALL_M_MIN_K
-        && ((product.m >= SMALL_M_MIN && product.n >= SMALL_M_MIN_N)
-            || (product.m >= WIDE_N_M_MIN && product.n >= WIDE_N_MIN));
+    let small_m = product.m < min_rows
+        && product.k >= tune.small_m_min_k()
+        && ((product.m >= tune.small_m_min() && product.n >= tune.small_m_min_n())
+            || (product.m >= tune.wide_n_m_min() && product.n >= tune.wide_n_min()));
     let fits = w_form == BF16_FORM.name()
-        && (product.m >= MIN_ROWS || small_m)
+        && (product.m >= min_rows || small_m)
         && product.k.is_multiple_of(8);
     if !fits {
         return None;
     }
-    if product.m >= MIN_ROWS
+    if product.m >= min_rows
         && let Some(drafts) = match_gate2(tree, &product, &reads, false)
     {
         return Some(drafts);
     }
     let post = tiled_post(&product)?;
-    let tile = TileKind::pick(product.m, product.n);
+    let tile = TileKind::pick(product.m, product.n, tune);
     let outputs = product.outputs();
     let mut drafts = vec![
         Draft::new(
@@ -878,7 +887,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         )
         .choice(0),
     ];
-    if product.m >= MIN_ROWS {
+    if product.m >= min_rows {
         push_cat_drafts(tree, &product, &reads, post, tile, &mut drafts);
     }
     Some(drafts)

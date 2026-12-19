@@ -253,8 +253,13 @@ fn fp8_g128_schedule() {
     let dev = |specs: &[&str]| metal_dev("apple9", specs).pinned(Pins::all(form));
     assert!(lower(&linear(16, 64, 128), 0, &[(Rows, 4)], &dev(&[])).is_err());
     let split4 = dev(&["block_metal:splits=4"]);
-    let clamp = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
-    assert_eq!(names(&clamp), ["block_metal_fp8_g128"]);
+    // A forced split holds past the one block.
+    let forced = lower(&linear(16, 128, 576), 0, &[(Rows, 8)], &split4).unwrap();
+    assert_eq!(
+        names(&forced),
+        ["block_metal_fp8_g128", "block_metal_reduce"]
+    );
+    assert_eq!(grid(&forced.steps[0]).1, 4);
     let auto = lower(&linear(16, 2048, 576), 0, &[(Rows, 8)], &dev(&[])).unwrap();
     assert_eq!(names(&auto), ["block_metal_fp8_g128", "block_metal_reduce"]);
     assert!(matches!(

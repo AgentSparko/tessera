@@ -83,10 +83,11 @@ fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usi
     if !uses_split_k(m) && !mx_lo {
         return 1;
     }
-    let blocks = (k / block_elems(form)).max(1);
+    // A forced split holds even past the block count.
     if let Some(forced) = cfg.splits() {
-        return forced.min(blocks).max(1);
+        return forced;
     }
+    let blocks = (k / block_elems(form)).max(1);
     let n_tiles = n.div_ceil(if form == "mxfp8" { 16 } else { 32 });
     let max_ntiles = if mx_lo {
         cfg.lo_max_ntiles()

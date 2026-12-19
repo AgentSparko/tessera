@@ -48,6 +48,12 @@ fn fewrow_plans() {
             "{spec}"
         );
     }
+    // Each knob value in range drafts. Others fail to parse.
+    assert!(favored.knobs.clone().parse("fewrow_metal:cols=24").is_err());
+    for spec in ["fewrow_metal:cols_log2=5", "fewrow_metal:splits_log2=2"] {
+        let d = tuned(&favored, &[spec]);
+        assert!(kernels(&g, 24, &d).contains(&"fewrow_metal_bf16"), "{spec}");
+    }
 }
 
 #[test]
@@ -87,9 +93,9 @@ fn fewrow_matches_interp() {
             let tile = rows.next_multiple_of(8);
             for (spec, cols, splits) in [
                 (&[][..], 16, 8),
-                (&["cols=32"], 32, 8),
-                (&["splits=4"], 16, 4),
-                (&["cols=32", "splits=4"], 32, 4),
+                (&["cols_log2=5"], 32, 8),
+                (&["splits_log2=2"], 16, 4),
+                (&["cols_log2=5", "splits_log2=2"], 32, 4),
             ] {
                 let knobs: Vec<_> = spec.iter().map(|k| format!("fewrow_metal:{k}")).collect();
                 let dev = tuned(&base, &knobs);
