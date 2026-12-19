@@ -94,19 +94,23 @@ fn check_reuse(lead: &mut Engine, alone: &mut Engine, modulo: u32) {
     run(&p2, Some(p1.len()));
 }
 
-/// Verifies ranked recurrent snapshot and PLE replay parity.
+fn ink() -> Graph {
+    let mut c = ik::Config::small();
+    c.stack.steps = tessera_engine::Steps::Masked;
+    ik::stepper::<ik::Plain>(&c)
+}
+
+fn peek(e: &mut Engine) -> bool {
+    e.logits_local(&[row(0, 2, 0)], &[0], false, true).is_ok()
+}
+
+fn save(l: &mut Engine, a: &mut Engine, s: bool) -> bool {
+    l.copy_state(0, 4, s).unwrap() && a.copy_state(0, 4, s).unwrap()
+}
+
+/// Verifies ranked recurrent snapshot replay parity.
 pub fn ranks_replay_snaps() {
-    fn ink() -> Graph {
-        let mut c = ik::Config::small();
-        c.stack.steps = tessera_engine::Steps::Masked;
-        ik::stepper::<ik::Plain>(&c)
-    }
-    fn q3m() -> Graph {
-        let mut c = Config::qwen3_small();
-        c.stack.steps = tessera_engine::Steps::Masked;
-        stepper::<Norm, Swiglu>(&c)
-    }
-    let (mut r, z, v) = (Recipe::default(), [row(0, 2, 0)], [vec![2], vec![2]]);
+    let (r, z) = (Recipe::default(), [row(0, 2, 0)]);
     let pick = |e: &mut Engine| is_wire(e.pick_hidden_ext(None, Some(&[0.0]), 1, None, false));
     let blocked = |e: &mut Engine| {
         is_wire(e.sync_min(4))
@@ -116,10 +120,6 @@ pub fn ranks_replay_snaps() {
     };
     let step_eq =
         |l: &mut Engine, a: &mut Engine, q: &[Row]| l.step(q).unwrap() == a.step(q).unwrap();
-    let peek = move |e: &mut Engine| e.logits_local(&z, &[0], false, true).is_ok();
-    let save = |l: &mut Engine, a: &mut Engine, s| {
-        l.copy_state(0, 4, s).unwrap() && a.copy_state(0, 4, s).unwrap()
-    };
 
     let [[s0, s1], [c0, c1]] = loopback_links();
     let follower = std::thread::spawn(move || {
@@ -164,7 +164,16 @@ pub fn ranks_replay_snaps() {
         is_wire(l.dismiss()) && is_wire(Hooks::restore_state(&mut l, 0, 0, 4)) && blocked(&mut l)
     );
     assert!(is_wire(l.step(&z)) && is_wire(l.copy_state(0, 4, true)));
+}
 
+/// Verifies ranked score checks and PLE replay parity.
+pub fn ranks_replay_ple() {
+    fn q3m() -> Graph {
+        let mut c = Config::qwen3_small();
+        c.stack.steps = tessera_engine::Steps::Masked;
+        stepper::<Norm, Swiglu>(&c)
+    }
+    let (r, z, v) = (Recipe::default(), [row(0, 2, 0)], [vec![2], vec![2]]);
     let (ple_path, cfg) = ple_table();
     let ple = move |e: &mut Engine| e.set_ple(PleStore::open(cfg.clone()).unwrap());
     with_ranks(
@@ -250,8 +259,15 @@ pub fn ranks_replay_snaps() {
     ql.seed_ple(0, &[1, 3, 4]);
     Hooks::seed_ple(&mut ql, 0, &[1, 3, 5]);
     assert!(is_wire(ql.step(&z)) && std::fs::remove_file(ple_path).is_ok());
+}
 
-    r.kept = &kept::PAGED16;
+/// Verifies paged ranked replay and rejection of bad state frames.
+pub fn ranks_replay_paged() {
+    let z = [row(0, 2, 0)];
+    let r = Recipe {
+        kept: &kept::PAGED16,
+        ..Recipe::default()
+    };
     let mut pl = with_ranks(ink, &r, |_| {}, |l, a| check_reuse(l, a, 50));
     let mut k = Kept::paged(2, 16, 4, 16);
     assert!(pl.copy_state(0, 4, true).unwrap());
