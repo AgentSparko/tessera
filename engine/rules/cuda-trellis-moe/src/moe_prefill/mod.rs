@@ -13,9 +13,9 @@ use super::{
     pre_len, pre_needs, sm_arch, wide_k2_def,
 };
 use crate::{U32_MOST, cuda_rule, f32_only};
+use tessera_device::io::{BLOCK, THREADS, x_accepts};
+use tessera_device::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_graph::Order;
-use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree};
 const MOE_PREFILL: &str = include_str!("moe_prefill.cu");

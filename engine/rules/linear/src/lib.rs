@@ -1,9 +1,7 @@
 //! Generated matmul kernels, registered as lowering rules.
 
 mod balance;
-mod dense;
 mod dwconv;
-pub mod io;
 mod lanes;
 mod picked;
 mod product;
@@ -13,10 +11,8 @@ mod site;
 mod stacked;
 mod thin;
 mod tiled;
-pub mod trellis_form;
 mod turned;
 
-pub use dense::{Dense, launch_args};
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
 pub use product::{Product, Variant};
 pub use site::{
@@ -25,6 +21,7 @@ pub use site::{
     match_f16_site, match_mm_site, match_trellis_site,
 };
 pub use stacked::blocks;
+pub use tessera_device::{Dense, io, launch_args, trellis_form};
 pub use tiled::{BF16, PARTS, SCHEDULES, Schedule, Tiled};
 pub use turned::Turned;
 

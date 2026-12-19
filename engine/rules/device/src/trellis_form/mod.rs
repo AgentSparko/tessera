@@ -1,7 +1,11 @@
 //! Shared trellis form predicates and grouped-tile host math.
 
-use crate::Dense;
-use crate::io::BLOCK;
+mod dense;
+pub mod io;
+
+pub use dense::{Dense, launch_args};
+
+use io::BLOCK;
 use std::fmt;
 use std::marker::PhantomData;
 use tessera_graph::{DimName, Op, Order};

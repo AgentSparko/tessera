@@ -8,7 +8,7 @@ use super::moe_decode::{
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
 };
 use super::{BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis};
-use tessera_linear::trellis_form::global_experts;
+use tessera_device::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 

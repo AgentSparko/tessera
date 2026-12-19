@@ -1,9 +1,9 @@
 //! Int8 activation (A8) path for rotated pmul1x-f16 trellis matmuls.
 
+use tessera_device::Dense;
+use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_device::{f32_only, io_defs, sm_arch};
 use tessera_graph::{DimName, Order};
-use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};

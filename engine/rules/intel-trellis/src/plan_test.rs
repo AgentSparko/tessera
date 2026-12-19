@@ -2,6 +2,7 @@
 
 use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::{
     Backend, Compute, Device, Kernel, Knobs, Limits, Pins, Platform, Source, Step, T, lower,

@@ -10,6 +10,7 @@ use tessera_graph::{
 use tessera_intel_trellis as _;
 use tessera_intel_trellis::testutil as tu;
 use tessera_interp::run;
+use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins, Weight, named};
 use tessera_lower::{Device, Pick, lower};
 use tessera_mem::{Tensor, trellis};

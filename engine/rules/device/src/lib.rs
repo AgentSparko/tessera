@@ -14,6 +14,7 @@ pub mod proxy;
 #[cfg(test)]
 mod proxy_test;
 pub mod resident;
+pub mod trellis_form;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,6 +24,8 @@ use tessera_lower::module::{MODULES, Module};
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
 pub use tessera_gpukit::backend::Backend;
+pub use trellis_form::io;
+pub use trellis_form::{Dense, launch_args};
 
 pub(crate) use layout::EDITION;
 

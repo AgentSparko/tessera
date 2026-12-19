@@ -4,10 +4,9 @@ use tessera_cuda_rocm_trellis::{
     DtrTune, TrellisPrep, dense_pick, dtr_ks, dtr_needs, dtr_tile, find_matmul, plan_target,
     pre_sk_splits, resolve_tile,
 };
-use tessera_device::{cuda_rule, io_defs};
+use tessera_device::io::{BLOCK, RocmSource, THREADS, weight_x_accepts, x_accepts};
+use tessera_device::{Dense, cuda_rule, io_defs};
 use tessera_graph::{Act, Order, Stage};
-use tessera_linear::Dense;
-use tessera_linear::io::{BLOCK, RocmSource, THREADS, weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -144,17 +143,13 @@ fn sr2_source(k: &SharedRelu2) -> Source {
         (nt > 0, "SR2_ONLY_NT", nt),
         (k.3 & F_R_RELU != 0, "SR2_RELU_BF16", 1),
         (k.3 & F_R_SQ != 0, "SR2_SQ_BF16", 1),
+        (k.6 != 1, "SR2_BOOK", k.6 as usize),
+        (k.7 != 0, "SR2_CLAMP_BITS", k.7 as usize),
     ] {
         defs.extend(on.then_some((name, val)));
     }
     defs.extend(k.2.2.map(|v| (bd, v as usize)));
     defs.extend(k.5.map(|v| ("SR2_EVICT", v as usize)));
-    if k.6 != 1 {
-        defs.push(("SR2_BOOK", k.6 as usize));
-    }
-    if k.7 != 0 {
-        defs.push(("SR2_CLAMP_BITS", k.7 as usize));
-    }
     let io = io_defs(defs, k.3 & F_X != 0, k.3 & F_Y != 0, false);
     shared_relu2_source_with(sr2_entry(k), io)
 }
@@ -172,16 +167,7 @@ fn sr2_source(k: &SharedRelu2) -> Source {
     source = sr2_source(self),
     launches = sr2_launches,
     load = sr2_load,
-    load_key = tessera_lower::load_key((
-        self.0,
-        self.1,
-        self.2,
-        self.3,
-        self.4.name(),
-        self.5,
-        self.6,
-        self.7,
-    )),
+    load_key = sr2_key(self),
     unproven,
 )]
 struct SharedRelu2(
@@ -194,6 +180,10 @@ struct SharedRelu2(
     u32,
     u32,
 );
+
+fn sr2_key(k: &SharedRelu2) -> u64 {
+    tessera_lower::load_key((k.0, k.1, k.2, k.3, k.4.name(), k.5, k.6, k.7))
+}
 
 fn sr2_load(k: &SharedRelu2, _: usize) -> Option<Load> {
     let ([m, n, kk], (ks, tile, _)) = (k.1, k.2);
@@ -262,16 +252,8 @@ fn sr2_draft(
     reads: impl IntoIterator<Item = Read>,
     out_len: usize,
 ) -> Draft {
-    let kern = SharedRelu2(
-        kind,
-        [d.m, d.n, d.k],
-        cfg,
-        flags,
-        d.form,
-        evict,
-        d.book,
-        clamp_bits,
-    );
+    let (m, n, k, form, book) = (d.m, d.n, d.k, d.form, d.book);
+    let kern = SharedRelu2(kind, [m, n, k], cfg, flags, form, evict, book, clamp_bits);
     let mut draft = Draft::new(kern, reads, out_len);
     if cfg.0 > 1 {
         let cnt = (d.n / BLOCK) * d.m.div_ceil(cfg.1);
@@ -321,7 +303,7 @@ fn plan_decode(
     let uf = rf | if up.x_bf16 { F_X } else { 0 };
     let Some(dn) = dn else {
         let r = [up.x, up.w, su_u, sv_u].map(Read::Node);
-        return Ok(vec![sr2_draft(
+        let d = sr2_draft(
             up,
             DEC_UP_RELU2,
             cfg,
@@ -329,7 +311,8 @@ fn plan_decode(
             evict,
             r,
             up.m * up.n,
-        )]);
+        );
+        return Ok(vec![d]);
     };
     let [su_d, sv_d] = dn.turn.ok_or("shared_down missing rotation")?;
     let ur = [up.x, up.w, su_u, sv_u, su_d].map(Read::Node);
@@ -450,14 +433,9 @@ fn eval_shared_relu2(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         }
     }
     let (up_t, r_bf, sq_bf, clamp) = match_relu2(tree, at)?;
-    let up = dense_pick(tree, up_t)?;
-    if !is_sr2_k4(&up) {
-        return None;
-    }
+    let up = dense_pick(tree, up_t).filter(is_sr2_k4)?;
     let up_mm = find_matmul(tree, up_t, None, 12).unwrap_or(up_t);
-    if tree.compute_at(up_mm) != Compute::Bf16 {
-        return None;
-    }
+    (tree.compute_at(up_mm) == Compute::Bf16).then_some(())?;
     let r = if up.y_bf16 || r_bf { F_R_RELU } else { 0 };
     let y = if sq_bf { F_Y } else { 0 };
     dispatch(tree, &up, None, (r | y, clamp))

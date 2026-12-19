@@ -1,10 +1,10 @@
 //! Unit tests for MoE M_TILE, EP experts, and batched split-K.
 
-use tessera_graph::{Dim, DimName::Rows, DimName::Segments, DimName::Seqs};
-use tessera_linear::trellis_form::{
+use tessera_device::trellis_form::{
     allow_split_k, batch_seqs, batched_sk_cap, exp_active_tiles, experts_from_share, is_batched,
     pick_pf_bm, rpe_at_most,
 };
+use tessera_graph::{Dim, DimName::Rows, DimName::Segments, DimName::Seqs};
 use tessera_lower::{Pins, Share, Tree, kept::Dense};
 use tessera_testkit::graphs::linear;
 

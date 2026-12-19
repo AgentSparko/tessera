@@ -2,10 +2,10 @@
 
 use tessera_cuda_linear::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
+use tessera_device::io::{BLOCK, THREADS, x_accepts};
+use tessera_device::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_device::{Backend, cuda_rule, f32_only, needs, sm_arch};
 use tessera_graph::{Act, Op, Order, Select, Stage};
-use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{

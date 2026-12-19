@@ -1,9 +1,9 @@
 //! Intel Xe2 EXLR8 trellis DPAS BF16 prefill.
 
+use tessera_device::Dense;
 use tessera_device::f32_only;
+use tessera_device::io::x_accepts;
 use tessera_graph::Order;
-use tessera_linear::Dense;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, load_key,

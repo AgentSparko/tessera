@@ -1,7 +1,7 @@
 //! Picked EXLR8 trellis MoE decode.
 
+use tessera_device::io::x_accepts;
 use tessera_graph::{Op, Order, Stage};
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{

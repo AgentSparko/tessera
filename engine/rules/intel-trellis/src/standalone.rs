@@ -1,8 +1,8 @@
 //! The standalone picked prefill rule: unturned and mix MoE sites.
 
 use tessera_device::f32_only;
+use tessera_device::io::x_accepts;
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Step, T, Tree, load_key};

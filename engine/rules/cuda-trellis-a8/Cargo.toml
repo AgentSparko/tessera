@@ -9,7 +9,6 @@ description = "CUDA int8 activation path for rotated pmul1x-f16 trellis prefill"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 

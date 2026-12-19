@@ -37,7 +37,7 @@ mod tune {
 pub mod testutil;
 
 use tessera_device::Backend;
-use tessera_linear::io::x_accepts;
+use tessera_device::io::x_accepts;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Needs, Source};
 use tessera_mem::trellis::{MUL1_F16_BOOK, parse_form_half};

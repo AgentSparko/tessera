@@ -4,6 +4,7 @@ use tessera_graph::Dim;
 use tessera_graph::DimName::Rows;
 use tessera_intel_trellis as _;
 use tessera_intel_trellis::testutil as tu;
+use tessera_linear as _;
 use tessera_lower::form::F32_FORM;
 use tessera_lower::form::{Pins, named};
 use tessera_lower::{Device, explain, lower};

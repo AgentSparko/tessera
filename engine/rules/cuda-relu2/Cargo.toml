@@ -14,7 +14,6 @@ tessera-cuda-trellis-a8 = { workspace = true }
 tessera-cuda-trellis-moe = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
@@ -24,6 +23,7 @@ tessera-gpukit = { workspace = true }
 tessera-hca = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-rules = { workspace = true }

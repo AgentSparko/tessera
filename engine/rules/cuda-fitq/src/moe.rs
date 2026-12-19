@@ -5,9 +5,9 @@ use crate::{
     fitq_source, gemm_load_est, pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem,
     prep_threads, reduce_load_est,
 };
+use tessera_device::io::x_accepts;
 use tessera_device::{Backend, cuda_rule, needs, rocm_rule, sm_arch};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::module::Target;
 use tessera_lower::sites;

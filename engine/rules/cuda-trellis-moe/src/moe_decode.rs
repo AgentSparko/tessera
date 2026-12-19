@@ -6,9 +6,9 @@ use super::{
     match_mix, max_tiles, meta_len, prefill_min_rows, walk_chain, wide_k2_def,
 };
 use crate::{U32_MOST, cuda_rule, f32_only};
+use tessera_device::io::{BLOCK, THREADS, x_accepts};
+use tessera_device::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_graph::{Order, Stage};
-use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,

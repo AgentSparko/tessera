@@ -1,8 +1,8 @@
 //! Input forms, epilogue reads and needs for device matmuls.
 
-use tessera_device::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out, per_row_bias2};
-pub use tessera_device::mx8_code;
-use tessera_device::{Backend, needs};
+use crate::epilogue::{bias_bf16, has_bias2, has_other, per_col, per_out, per_row_bias2};
+pub use crate::mx8_code;
+use crate::{Backend, needs};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Load, Needs, Step, load_key};
 

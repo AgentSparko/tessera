@@ -3,10 +3,10 @@
 use crate::relu2::{group_draft, match_relu2_chain, whole_experts};
 use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_cuda_trellis_moe::relu2_defers;
+use tessera_device::io::{BLOCK, THREADS, x_accepts};
+use tessera_device::trellis_form::{global_experts, is_k2_form, max_tiles, meta_len};
 use tessera_device::{cuda_rule, f32_only};
 use tessera_graph::Order;
-use tessera_linear::io::{BLOCK, THREADS, x_accepts};
-use tessera_linear::trellis_form::{global_experts, is_k2_form, max_tiles, meta_len};
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, form::Load as Stored,

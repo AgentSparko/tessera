@@ -14,13 +14,13 @@ rocm = ["tessera-gpukit/rocm"]
 [dependencies]
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
+tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 thiserror = "2"
 
 [dev-dependencies]
 tessera-codegen = { workspace = true }
-tessera-graph = { workspace = true }
 tessera-host = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-testkit = { workspace = true }

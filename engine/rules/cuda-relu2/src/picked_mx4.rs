@@ -3,9 +3,9 @@
 mod zskip;
 
 use tessera_cuda_int8::{match_mix, match_mx4_pick, match_swiglu_pair};
+use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,

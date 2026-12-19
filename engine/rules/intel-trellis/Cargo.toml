@@ -12,7 +12,6 @@ testutil = ["dep:tessera-testkit"]
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-testkit = { workspace = true, optional = true }
@@ -22,6 +21,7 @@ tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-intel-trellis = { path = ".", features = ["testutil"] }
 tessera-interp = { workspace = true }
+tessera-linear = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

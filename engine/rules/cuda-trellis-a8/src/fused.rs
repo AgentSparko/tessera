@@ -1,9 +1,9 @@
 //! Fused norm and multi-suh int8 activation prep kernel.
 
 use crate::{A8_CUH, STREAM_BYTES, TILE_WORDS};
+use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_device::{f32_only, io_defs};
 use tessera_graph::Order;
-use tessera_linear::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Read, Shape, Step};
 
