@@ -278,6 +278,16 @@ pub fn flatten_overrides() {
     tessera_run::set_flattener(flatten_override);
 }
 
+tessera_lower::knob_table! {
+    kernel "yolo26" as Yolo26Knobs;
+    gpu_max_batch = 4, knob 1..=(u32::MAX as u64);
+}
+
+/// Images one YOLO26 GPU launch takes, from `yolo26:gpu_max_batch`.
+pub fn yolo_batch(knobs: &Knobs) -> usize {
+    Yolo26Knobs::of(knobs).gpu_max_batch()
+}
+
 mod kv_pool;
 #[cfg(test)]
 mod schedule_test;

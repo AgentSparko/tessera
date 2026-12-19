@@ -247,7 +247,7 @@ impl Painting<Klein> {
 pub struct Painting<T> {
     pub(crate) worker: Worker<T>,
     words: Arc<Hf>,
-    sizes: Sizes,
+    pub(crate) sizes: Sizes,
 }
 
 impl<T: 'static> Painting<T> {

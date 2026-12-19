@@ -5,18 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::Overrides;
 use tessera_bundle::sprite::{denoiser, text_tower};
+
 use tessera_engine::wasm::Module;
-use tessera_engine::{Model, Recipe, Settings, Tensor};
+use tessera_engine::{DimExpr, Graph, Model, Recipe, Settings, Tensor};
 use tessera_tasks::Error;
 use tessera_tasks::api::{GenerateImage, Image, Sizes};
 use tessera_tokenize::hf::Hf;
 
-const GRID: usize = 16;
-const PIXELS: usize = GRID * GRID;
-const PALETTE: usize = 512;
-const MASK: u32 = PALETTE as u32;
-const TEXT: usize = 24;
-const WIDTH: usize = 512;
+/// Default output pixels a side per sprite pixel.
+const DEFAULT_SCALE: usize = 16;
 /// Pixels this sure skip the neighbour check.
 const CERTAIN: f32 = 0.9;
 
@@ -64,9 +61,59 @@ pub struct Painter {
     pub palette: Vec<[u8; 3]>,
     /// The most canvases in one launch.
     most: usize,
+    dims: Dims,
 }
 
-/// Text states `[TEXT, WIDTH]` and the pooled `[WIDTH]` row.
+/// Sizes the denoiser graph fixes.
+#[derive(Clone, Copy, Debug)]
+struct Dims {
+    /// Pixels a sprite side.
+    grid: usize,
+    pixels: usize,
+    /// Palette ids. This value is also the mask id.
+    palette: usize,
+    /// Text tokens and the width of each text state.
+    text: usize,
+    width: usize,
+}
+
+impl Dims {
+    /// The sizes from the denoiser's input ports.
+    fn read(g: &Graph) -> Result<Self, Error> {
+        let entry = g.entries.first().ok_or("the denoiser has no entry")?;
+        let fixed = |port: usize, axis: usize| -> Result<usize, Error> {
+            let input = entry.inputs.get(port);
+            match input.and_then(|p| p.ty.shape.0.get(axis)) {
+                Some(DimExpr::Const(n)) => Ok(*n as usize),
+                _ => Err(format!("denoiser input {port} axis {axis} is not fixed").into()),
+            }
+        };
+        let pixels = fixed(0, 1)?;
+        let grid = pixels.isqrt();
+        if grid * grid != pixels {
+            return Err(format!("{pixels} sprite pixels do not make a square").into());
+        }
+        Ok(Self {
+            grid,
+            pixels,
+            palette: fixed(5, 2)?,
+            text: fixed(2, 1)?,
+            width: fixed(2, 2)?,
+        })
+    }
+
+    /// The sizes a painter with this grid makes.
+    fn sizes(&self) -> Sizes {
+        Sizes {
+            step: self.grid,
+            largest: PNG_SIDE - PNG_SIDE % self.grid,
+            default: DEFAULT_SCALE * self.grid,
+            rectangular: false,
+        }
+    }
+}
+
+/// Text states `[text, width]` and the pooled `[width]` row.
 pub struct Prompt {
     pub states: Vec<f32>,
     pub pooled: Vec<f32>,
@@ -76,7 +123,7 @@ pub struct Prompt {
 struct Canvas {
     tokens: Vec<u32>,
     masked: Vec<bool>,
-    /// Last step's guided probabilities, `[PIXELS, PALETTE]`.
+    /// Last step's guided probabilities, `[pixels, palette]`.
     draft: Vec<f32>,
 }
 
@@ -90,11 +137,12 @@ impl Painter {
         most: usize,
         config: &Overrides,
     ) -> Result<Self, Error> {
+        let d = denoiser(dir, 2 * most as u64, module)?;
+        let dims = Dims::read(&d.graph)?;
         let clip_dir = clip.map_or_else(|| dir.join("clip"), Path::to_path_buf);
-        let c = text_tower(&clip_dir, [1, TEXT as u64], config)?;
+        let c = text_tower(&clip_dir, [1, dims.text as u64], config)?;
         let mut clip = Model::open(c.graph, &Recipe::default(), settings)?;
         clip.load(&c.weights)?;
-        let d = denoiser(dir, 2 * most as u64, module)?;
         let mut denoiser = Model::open(d.graph, &Recipe::default(), settings)?;
         denoiser.load(&d.weights)?;
         Ok(Self {
@@ -103,6 +151,7 @@ impl Painter {
             denoiser,
             palette: d.palette,
             most,
+            dims,
         })
     }
 
@@ -112,27 +161,35 @@ impl Painter {
 
     /// CLIP's view of `text`, padded with `<|endoftext|>`.
     pub fn encode(&mut self, text: &str) -> Result<Prompt, Error> {
+        let Dims { text: n, width, .. } = self.dims;
         let mut ids = self.tokenizer.encode_special(text)?;
         let eos = *ids.last().ok_or("the tokenizer left out the end token")?;
-        if ids.len() > TEXT {
-            ids.truncate(TEXT - 1);
+        if ids.len() > n {
+            ids.truncate(n - 1);
             ids.push(eos);
         }
         // CLIP pools the first end token.
         let end = ids.len() - 1;
-        ids.resize(TEXT, eos);
-        let positions = (0..TEXT as u32).collect();
+        ids.resize(n, eos);
+        let positions = (0..n as u32).collect();
         let inputs = [
-            Tensor::u32(vec![1, TEXT], ids.clone()),
-            Tensor::u32(vec![1, TEXT], positions),
+            Tensor::u32(vec![1, n], ids.clone()),
+            Tensor::u32(vec![1, n], positions),
         ];
         let states = self.clip.run(&inputs)?[0].floats()?.to_vec();
-        let pooled = states[end * WIDTH..][..WIDTH].to_vec();
+        let pooled = states[end * width..][..width].to_vec();
         Ok(Prompt { states, pooled })
     }
 
     /// Denoiser logits for each canvas, conditioned then not.
     fn predict(&mut self, p: &Prompt, canvases: &[Canvas]) -> Result<Vec<f32>, Error> {
+        let Dims {
+            pixels,
+            palette,
+            text,
+            width,
+            ..
+        } = self.dims;
         let n = canvases.len();
         let rows = 2 * n;
         let (mut tokens, mut counts, mut draft) = (vec![], vec![], vec![]);
@@ -140,10 +197,10 @@ impl Painter {
             for c in canvases {
                 tokens.extend_from_slice(&c.tokens);
                 counts.push(c.masked.iter().filter(|&&m| m).count() as u32);
-                for (row, &m) in c.draft.chunks(PALETTE).zip(&c.masked) {
+                for (row, &m) in c.draft.chunks(palette).zip(&c.masked) {
                     match m {
                         true => draft.extend_from_slice(row),
-                        false => draft.extend(std::iter::repeat_n(0.0, PALETTE)),
+                        false => draft.extend(std::iter::repeat_n(0.0, palette)),
                     }
                 }
             }
@@ -151,12 +208,12 @@ impl Painter {
         let repeat = |v: &[f32]| v.repeat(rows);
         let guide = (0..rows).flat_map(|r| if r < n { [1.0, 0.0] } else { [0.0, 1.0] });
         let inputs = [
-            Tensor::u32(vec![rows, PIXELS], tokens),
+            Tensor::u32(vec![rows, pixels], tokens),
             Tensor::u32(vec![rows], counts),
-            Tensor::f32(vec![rows, TEXT, WIDTH], repeat(&p.states)),
-            Tensor::f32(vec![rows, WIDTH], repeat(&p.pooled)),
+            Tensor::f32(vec![rows, text, width], repeat(&p.states)),
+            Tensor::f32(vec![rows, width], repeat(&p.pooled)),
             Tensor::f32(vec![rows, 2], guide.collect()),
-            Tensor::f32(vec![rows, PIXELS, PALETTE], draft),
+            Tensor::f32(vec![rows, pixels, palette], draft),
         ];
         Ok(self.denoiser.run(&inputs)?[0].floats()?.to_vec())
     }
@@ -177,19 +234,20 @@ impl Painter {
     /// The sampling loop for an encoded prompt.
     pub fn sample(&mut self, p: &Prompt, n: usize, o: &Options) -> Result<Vec<Vec<u32>>, Error> {
         let mut rng = Rng(o.seed);
+        let d = self.dims;
         let blank = || Canvas {
-            tokens: vec![MASK; PIXELS],
-            masked: vec![true; PIXELS],
-            draft: vec![0.0; PIXELS * PALETTE],
+            tokens: vec![d.palette as u32; d.pixels],
+            masked: vec![true; d.pixels],
+            draft: vec![0.0; d.pixels * d.palette],
         };
         let mut canvases: Vec<Canvas> = (0..n).map(|_| blank()).collect();
         for k in 0..o.steps {
             let logits = self.predict(p, &canvases)?;
-            let size = PIXELS * PALETTE;
+            let size = d.pixels * d.palette;
             for (b, c) in canvases.iter_mut().enumerate() {
                 let cond = &logits[b * size..][..size];
                 let free = &logits[(b + n) * size..][..size];
-                step(c, [cond, free], (k, o), &mut rng);
+                step(c, [cond, free], (k, o, d), &mut rng);
             }
         }
         Ok(canvases.into_iter().map(|c| c.tokens).collect())
@@ -208,8 +266,8 @@ impl Painter {
             rgba.extend_from_slice(&[r, g, b, a]);
         }
         Image {
-            width: GRID,
-            height: GRID,
+            width: self.dims.grid,
+            height: self.dims.grid,
             rgba,
         }
     }
@@ -217,14 +275,6 @@ impl Painter {
 
 /// The largest PNG side, `2^31 - 1` by the PNG spec.
 const PNG_SIDE: usize = i32::MAX as usize;
-
-/// Sprites are painted 16 a side, then enlarged.
-const SIZES: Sizes = Sizes {
-    step: GRID,
-    largest: PNG_SIDE - PNG_SIDE % GRID,
-    default: 256,
-    rectangular: false,
-};
 
 impl Painting<Painter> {
     /// Opens the painter in `dir` on a new thread.
@@ -242,13 +292,13 @@ impl Painting<Painter> {
             eprintln!("{}: painter loaded", painter.device());
             Ok(painter)
         };
-        Painting::spawn(open, |p| (p.tokenizer.clone(), SIZES))
+        Painting::spawn(open, |p| (p.tokenizer.clone(), p.dims.sizes()))
     }
 }
 
 impl GenerateImage for Painting<Painter> {
     fn sizes(&self) -> Sizes {
-        SIZES
+        self.sizes
     }
 
     fn generate(
@@ -265,7 +315,7 @@ impl GenerateImage for Painting<Painter> {
                 ..Options::default()
             };
             let sprites = p.paint(&prompt, n, &options)?;
-            let scaled = |t: &Vec<u32>| p.image(t).scaled(width / GRID);
+            let scaled = |t: &Vec<u32>| p.image(t).scaled(width / p.dims.grid);
             sprites.iter().map(scaled).collect()
         })?
     }
@@ -275,18 +325,19 @@ impl GenerateImage for Painting<Painter> {
 fn choose(
     c: &mut Canvas,
     [cond, free]: [&[f32]; 2],
-    o: &Options,
+    (o, d): (&Options, Dims),
     rng: &mut Rng,
 ) -> Vec<(u32, f32)> {
-    let mut picks = Vec::with_capacity(PIXELS);
-    for i in 0..PIXELS {
-        let row = &mut c.draft[i * PALETTE..][..PALETTE];
+    let palette = d.palette;
+    let mut picks = Vec::with_capacity(d.pixels);
+    for i in 0..d.pixels {
+        let row = &mut c.draft[i * palette..][..palette];
         let (lc, lu) = (
-            &cond[i * PALETTE..][..PALETTE],
-            &free[i * PALETTE..][..PALETTE],
+            &cond[i * palette..][..palette],
+            &free[i * palette..][..palette],
         );
         let mut max = f32::NEG_INFINITY;
-        for j in 0..PALETTE {
+        for j in 0..palette {
             row[j] = lu[j] + o.guidance * (lc[j] - lu[j]);
             max = max.max(row[j]);
         }
@@ -295,7 +346,7 @@ fn choose(
             *v = (*v - max).exp();
             sum += *v;
         }
-        let mut pick = PALETTE - 1;
+        let mut pick = palette - 1;
         match o.greedy {
             true => {
                 let best = row.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1));
@@ -319,19 +370,19 @@ fn choose(
 }
 
 /// Whether masked pixel `i` may commit before its neighbours.
-fn eligible(c: &Canvas, picks: &[(u32, f32)], score: &[f32], i: usize) -> bool {
+fn eligible(c: &Canvas, picks: &[(u32, f32)], score: &[f32], (i, grid): (usize, usize)) -> bool {
     if picks[i].1 >= CERTAIN {
         return true;
     }
-    let (r, col) = ((i / GRID) as isize, (i % GRID) as isize);
+    let (r, col) = ((i / grid) as isize, (i % grid) as isize);
     let mut best = f32::NEG_INFINITY;
     for dr in -1..=1 {
         for dc in -1..=1 {
             let (rr, cc) = (r + dr, col + dc);
-            if rr < 0 || cc < 0 || rr >= GRID as isize || cc >= GRID as isize {
+            if rr < 0 || cc < 0 || rr >= grid as isize || cc >= grid as isize {
                 continue;
             }
-            let j = (rr as usize) * GRID + cc as usize;
+            let j = (rr as usize) * grid + cc as usize;
             if c.masked[j] && picks[j].1 < CERTAIN {
                 best = best.max(score[j]);
             }
@@ -341,14 +392,14 @@ fn eligible(c: &Canvas, picks: &[(u32, f32)], score: &[f32], i: usize) -> bool {
 }
 
 /// One decoding step on one canvas.
-fn step(c: &mut Canvas, logits: [&[f32]; 2], (k, o): (usize, &Options), rng: &mut Rng) {
+fn step(c: &mut Canvas, logits: [&[f32]; 2], (k, o, d): (usize, &Options, Dims), rng: &mut Rng) {
     let frac = (k + 1) as f32 / o.steps as f32;
-    let picks = choose(c, logits, o, rng);
+    let picks = choose(c, logits, (o, d), rng);
     let masked = c.masked.iter().filter(|&&m| m).count();
     let left = match k + 1 == o.steps {
         true => 0,
         false => {
-            (PIXELS as f64 * (std::f64::consts::FRAC_PI_2 * frac as f64).cos()).floor() as usize
+            (d.pixels as f64 * (std::f64::consts::FRAC_PI_2 * frac as f64).cos()).floor() as usize
         }
     };
     let commit = masked.saturating_sub(left).max(1).min(masked);
@@ -357,15 +408,15 @@ fn step(c: &mut Canvas, logits: [&[f32]; 2], (k, o): (usize, &Options), rng: &mu
     } else {
         o.choice * (1.0 - frac)
     };
-    let mut score = Vec::with_capacity(PIXELS);
+    let mut score = Vec::with_capacity(d.pixels);
     for &(_, p) in &picks {
         let u = rng.next().clamp(1e-10, 1.0 - 1e-10);
         let gumbel = -(-u.ln()).ln();
         score.push(p.max(1e-12).ln() + noise * gumbel);
     }
     let mut order: Vec<(f32, usize)> = Vec::new();
-    for i in (0..PIXELS).filter(|&i| c.masked[i]) {
-        let bonus = if eligible(c, &picks, &score, i) {
+    for i in (0..d.pixels).filter(|&i| c.masked[i]) {
+        let bonus = if eligible(c, &picks, &score, (i, d.grid)) {
             1e4
         } else {
             0.0

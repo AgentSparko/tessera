@@ -33,9 +33,6 @@ pub type LoweringExplain = (String, Vec<(String, usize)>);
 
 type StaticOut = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
 
-/// Default micro-batch ceiling for GPU HTTP serving.
-const DEFAULT_GPU_MAX_BATCH: usize = 4;
-
 /// Extra load options for YOLO26 detection, pose, and open-vocab models.
 #[derive(Clone, Debug, Default)]
 pub struct YoloOptions {
@@ -597,7 +594,7 @@ impl Detector {
     ) -> Result<Self, String> {
         check_imgsz(image_size as u64).map_err(|why| format!("--image-size: {why}"))?;
         let max_batch = if settings.gpu().is_some() {
-            DEFAULT_GPU_MAX_BATCH
+            tessera_engine::yolo_batch(&recipe.shape)
         } else {
             1
         };
