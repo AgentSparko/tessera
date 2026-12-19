@@ -217,18 +217,21 @@ pub(crate) fn get_range(
 pub enum Files {
     #[default]
     Whole,
-    /// Large safetensors files hold only headers, then zeros.
+    /// Safetensors files hold headers and small tensors only.
     Headers,
 }
 
-/// Safetensors files at least this large keep only their header.
+/// Bin and pack files this large become sparse placeholders.
 const LARGE: u64 = 16 << 20;
 
 /// Whether `files` skips bulk bytes for `name`.
 pub(crate) fn header_only(files: Files, name: &str, size: u64) -> bool {
-    files == Files::Headers
-        && (name.ends_with(".safetensors") || name.ends_with(".bin") || name.ends_with(".pack"))
-        && size >= LARGE
+    if files != Files::Headers {
+        return false;
+    }
+    // A safetensors header locates its small tensors at every size.
+    name.ends_with(".safetensors")
+        || ((name.ends_with(".bin") || name.ends_with(".pack")) && size >= LARGE)
 }
 
 /// Sparse zero-filled placeholder of `size` bytes at `path`.

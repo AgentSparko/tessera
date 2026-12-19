@@ -462,8 +462,8 @@ fn check_sparse_ranges() {
     let size: u64 = 16 << 20;
     assert!(header_only(
         Files::Headers,
-        "dense/exlr8-dense-000.safetensors",
-        size
+        "experts/exlr8-layer-003.index.safetensors",
+        size - 1
     ));
     assert!(header_only(Files::Headers, "ple/exlr8-ple-L001.bin", size));
     assert!(!header_only(
