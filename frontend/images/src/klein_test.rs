@@ -1,5 +1,5 @@
 use crate::flow::Lower;
-use crate::klein::{Klein, Pipeline, shifted, sigmas};
+use crate::klein::{Klein, pipeline};
 use crate::stages::{Source, Stages};
 use std::cell::Cell;
 use tessera_bundle::Overrides;
@@ -8,24 +8,6 @@ use tessera_engine::progress::Progress;
 use tessera_tasks::Error;
 use tessera_tasks::api::Image;
 use tessera_tasks::png::encode;
-
-/// Diffusers' schedule for 512x512 in 4 steps.
-#[test]
-fn shifted_sigmas() {
-    let want = [1.0, 0.958_085, 0.883_982, 0.717_497, 0.0];
-    for (got, want) in sigmas(1024, 4).iter().zip(want) {
-        assert!((got - want).abs() < 1e-6, "{got} against {want}");
-    }
-}
-
-/// FLUX.3's constant shift of 6.93 in four steps.
-#[test]
-fn constant_shift() {
-    let want = [1.0, 0.954_107, 0.873_897, 0.697_885, 0.0];
-    for (got, want) in shifted(6.93, 4).iter().zip(want) {
-        assert!((got - want).abs() < 1e-6, "{got} against {want}");
-    }
-}
 
 #[test]
 fn png_round_trip() {
@@ -76,7 +58,7 @@ fn pipeline_zero_rows() {
         let mut config = Overrides::default();
         config.set("transformer/config.json", "_class_name", "Flux2".into());
         config.set("pipeline", key, 0.into());
-        assert!(Pipeline::read("".as_ref(), &config).is_err(), "{key}");
+        assert!(pipeline("".as_ref(), &config).is_err(), "{key}");
     }
 }
 

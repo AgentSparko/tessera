@@ -9,9 +9,10 @@ use tessera_bundle::Overrides;
 use tessera_bundle::family::qwen_image::{schedule, transformer};
 use tessera_bundle::family::qwen_image_vae::{config as vae_config, decoder as vae_decoder};
 use tessera_bundle::taps::tapped;
+use tessera_engine::flux_host::sinusoids;
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::qwen_image::host::{
-    Pipeline, Schedule, causal_lists, ids, prompt, rgba_bytes, sinusoids, system,
+    Pipeline, Schedule, causal_lists, ids, prompt, rgba_bytes, system,
 };
 use tessera_engine::qwen_image::{LATENT, TIME};
 use tessera_engine::{Model, Settings, Tensor};

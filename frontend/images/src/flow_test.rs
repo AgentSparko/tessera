@@ -1,4 +1,4 @@
-use crate::flow::{Flow, Lower, positions, positions_3};
+use crate::flow::{Flow, Lower};
 use tessera_bundle::Overrides;
 use tessera_checkpoint::File;
 use tessera_engine::{Pick, Settings};
@@ -61,22 +61,6 @@ export function step(s) {
     let mut script = crate::flow::Scripted::new(script.unwrap()).unwrap();
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
     assert_eq!(mock(Some(&mut script)), mock(Some(&mut hold())));
-}
-
-/// Text uses axis 3. Grids use row-major `(y, x)`.
-#[test]
-fn flux_positions() {
-    let f2 = positions(2, [2, 3]);
-    assert_eq!(f2[1], vec![0, 0, 0, 0, 0, 1, 1, 1]);
-    assert_eq!(f2[2], vec![0, 0, 0, 1, 2, 0, 1, 2]);
-    assert_eq!(f2[3], vec![0, 1, 0, 0, 0, 0, 0, 0]);
-    let ids = positions_3(2, [2, 3]);
-    assert_eq!(ids[1], [0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(ids[2], [0.0, 0.0, 0.0, 0.0]);
-    assert_eq!(ids[4], [0.0, 0.0, 1.0, 0.0]);
-    assert_eq!(ids[5], [0.0, 0.5, 0.0, 0.0]);
-    assert_eq!(ids[7], [0.0, 0.5, 1.0, 0.0]);
-    assert_eq!(ids.len(), 8);
 }
 
 /// CPU settings for the reference tests of the image family.

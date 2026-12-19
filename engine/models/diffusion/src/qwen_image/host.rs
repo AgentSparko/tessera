@@ -20,14 +20,6 @@ pub fn prompt(text: &str) -> String {
     )
 }
 
-/// Cosines then sines of `1000 * t`.
-pub fn sinusoids(t: f32) -> Vec<f32> {
-    let half = super::TIME as usize / 2;
-    let at = |i: usize| t * 1000.0 * (-(10_000f32).ln() * i as f32 / half as f32).exp();
-    let cos = (0..half).map(|i| at(i).cos());
-    cos.chain((0..half).map(|i| at(i).sin())).collect()
-}
-
 /// The flow sampler's time grid, from `scheduler_config.json`.
 pub struct Schedule {
     /// Latent rows at which the shift is `base`, then `max`.
