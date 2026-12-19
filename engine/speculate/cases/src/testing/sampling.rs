@@ -1,8 +1,8 @@
 //! Sampling, thinking-limit, and think-phase checks.
 
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
-use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept};
-use tessera_engine_hooks::{Allowed, Pick, Request, ThinkLimit, ThinkPhase, TokenSeq};
+use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, top_above};
+use tessera_engine_hooks::{Allowed, Edit, Pick, Request, ThinkLimit, ThinkPhase, TokenSeq};
 
 const LIMIT: ThinkLimit = ThinkLimit {
     open: TokenSeq::one(1),
@@ -23,6 +23,7 @@ pub fn run_sampling_checks() {
     draw_share();
     draws_follow_ids();
     wide_scan_plain();
+    top_above_naive();
     think_limit_holds();
     think_limit_bounds();
     think_phase_sampling();
@@ -372,4 +373,60 @@ fn think_phase_sampling() {
         ver.verify(&drafted, &mut [r0, r1, r2, r2].concat(), 4, &[], 0),
         (3, 0)
     );
+}
+
+/// Scanned top k: k best by logit, in id order.
+fn top_above_naive() {
+    let signed = [-0.0f32, 0.0, -0.0, 0.0, f32::NAN, f32::INFINITY];
+    assert_eq!(top_above(&signed, -0.0, 0), []);
+    assert_eq!(top_above(&signed, -0.0, 3), [(0, -0.0), (1, 0.0), (3, 0.0)]);
+    let (mut s, all) = (0x9e37_79b9_7f4a_7c15u64, Allowed::Except(Vec::new()));
+    for case in 0..800usize {
+        let (n, k) = ([3, 17, 300, 5003][case % 4], [1, 2, 20, 64, 300][case % 5]);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s >> 40) % 512) as f32 / [1.0, 16.0][case % 2]
+        };
+        let mut v: Vec<f32> = (0..n).map(|_| next()).collect();
+        (v[0], v[n - 1]) = [(v[0], v[n - 1]), (f32::NAN, f32::INFINITY)][case % 2];
+        if case % 7 == 0 {
+            v[n / 2] = f32::NEG_INFINITY;
+        }
+        let floor = next() / 2.0;
+        let mut want: Vec<(u32, f32)> = (0..n as u32).map(|i| (i, v[i as usize])).collect();
+        want.retain(|c| c.1.is_finite() && c.1 >= floor);
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        want.truncate(k);
+        want.sort_by_key(|c| c.0);
+        assert_eq!(top_above(&v, floor, k), want, "case {case}");
+        let (temperature, top_p, min_p) =
+            [(1.0, 0.95, 0.0), (0.6, 1.0, 0.0), (1.3, 0.5, 0.02)][case % 3];
+        let sam = Sampler::new(Sampling {
+            temperature,
+            top_p,
+            top_k: k,
+            min_p,
+            seed: Some(case as u64),
+            ..Sampling::default()
+        });
+        let edits = [
+            Edit {
+                id: 0,
+                add: -0.7,
+                rep: 1.2,
+            },
+            Edit {
+                id: (n / 2) as u32,
+                add: -1.1,
+                rep: 1.15,
+            },
+        ];
+        assert_eq!(
+            sam.weights(&mut v.clone(), None, &edits),
+            sam.weights(&mut v, Some(&all), &edits),
+            "weights {case}"
+        );
+    }
 }

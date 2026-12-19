@@ -292,7 +292,11 @@ impl Sampler {
                 cands.push((id, v))
             }
         };
-        if open {
+        let k = self.cfg.top_k;
+        if open && k > 0 && k < logits.len() {
+            // Open rows keep the top k while scanning.
+            cands = top_above(logits, floor, k);
+        } else if open {
             each_above(logits, floor, keep);
         } else {
             each_allowed(logits, allowed, &mut keep);
@@ -780,6 +784,44 @@ fn each_above(logits: &[f32], floor: f32, mut f: impl FnMut(u32, f32)) {
             }
         }
     }
+}
+
+/// Top `k` finite logits from `floor`, in id order.
+pub fn top_above(logits: &[f32], floor: f32, k: usize) -> Vec<(u32, f32)> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let (mut cands, mut bar) = (Vec::new(), floor);
+    let full = k.saturating_mul(4).max(256);
+    let (chunks, tail) = logits.as_chunks::<LANES>();
+    for (c, chunk) in chunks.iter().enumerate() {
+        if !chunk.iter().fold(false, |any, &v| any | (v >= bar)) {
+            continue;
+        }
+        for (i, &v) in chunk.iter().enumerate() {
+            if v.is_finite() && v >= bar {
+                cands.push(((c * LANES + i) as u32, v));
+            }
+        }
+        if cands.len() >= full {
+            cands.select_nth_unstable_by(k - 1, by_logit);
+            cands.truncate(k);
+            // Later ties rank lower, so bar may rise.
+            bar = cands[k - 1].1;
+        }
+    }
+    let base = chunks.len() * LANES;
+    for (i, &v) in tail.iter().enumerate() {
+        if v.is_finite() && v >= bar {
+            cands.push(((base + i) as u32, v));
+        }
+    }
+    if cands.len() > k {
+        cands.select_nth_unstable_by(k - 1, by_logit);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by_key(|c| c.0);
+    cands
 }
 
 /// Host argmax where a `top` row's device pick may differ.

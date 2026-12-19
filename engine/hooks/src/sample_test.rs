@@ -1,5 +1,5 @@
-use crate::sample::{Sampling, check_top, exp_f32};
-use crate::{Request, ThinkLimit, ThinkPhase, TokenSeq};
+use crate::sample::{Sampler, Sampling, check_top, exp_f32};
+use crate::{Allowed, Edit, Request, ThinkLimit, ThinkPhase, TokenSeq};
 use tessera_engine_comm::{Reader, Writer};
 const LIMIT: ThinkLimit = ThinkLimit {
     open: TokenSeq::one(1),
@@ -101,4 +101,19 @@ fn device_top_falls_back() {
     let mut ids = [1, 1, 3];
     check_top(&mut ids, |_| true, 3, |r| Ok::<_, ()>(logits[r].to_vec())).unwrap();
     assert_eq!(ids, [2, 1, 0]);
+}
+/// Scanned top k matches open weights with penalties.
+#[test]
+fn top_above_weights() {
+    let all = Allowed::Except(Vec::new());
+    let mut v: Vec<f32> = (0..248_320)
+        .map(|i| (i * 7919 % 512) as f32 / 16.0)
+        .collect();
+    (v[0], v[1], v[9], v[248_319]) = (-0.0, 0.0, f32::NAN, f32::INFINITY);
+    let (id, add, rep) = (2, -0.7, 1.2);
+    let (ed, mut cfg) = ([Edit { id, add, rep }], Sampling::default());
+    (cfg.temperature, cfg.top_p, cfg.top_k, cfg.min_p) = (0.8, 0.95, 40, 0.01);
+    let (sam, mut b) = (Sampler::new(cfg), v.clone());
+    let w = sam.weights(&mut b, None, &ed);
+    assert_eq!(w, sam.weights(&mut v, Some(&all), &ed));
 }
