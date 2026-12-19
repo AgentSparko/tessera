@@ -42,12 +42,16 @@ fn balance_ids(
     };
     let l = lid();
     let mut weight = atomic_shared(experts);
-    let mut fixed = shared::<u32>(ranks);
-    let mut ov = shared::<u32>(ranks);
+    let mut fixed = atomic_shared(ranks);
+    let mut ov = atomic_shared(ranks);
     let mut quota = shared::<u32>(ranks);
 
     for e in (l..experts).by(threads) {
         weight[e] = 0u32;
+    }
+    for r in (l..ranks).by(threads) {
+        fixed[r] = 0u32;
+        ov[r] = 0u32;
     }
     barrier();
 
@@ -59,49 +63,53 @@ fn balance_ids(
     }
     barrier();
 
-    if rows64 <= (decode_rows as u64) {
-        for e in (l..experts).by(threads) {
-            if weight[e] > 0u32 {
+    let span = experts - count;
+    let denom = ranks - 1u32;
+    let clamp = rows64 <= (decode_rows as u64);
+    for e in (l..experts).by(threads) {
+        let raw = weight[e];
+        if raw > 0u32 {
+            let w = if clamp { 1u32 } else { raw };
+            if clamp {
                 weight[e] = 1u32;
             }
+            for r in 0..ranks {
+                let f_lo = if r == 0u32 {
+                    0u32
+                } else {
+                    (r - 1u32) * span / denom + count
+                };
+                let f_hi = if r + 1u32 == ranks {
+                    experts
+                } else {
+                    (r + 1u32) * span / denom
+                };
+                if e >= f_lo && e < f_hi {
+                    fixed.add(r, w);
+                }
+                if r + 1u32 < ranks {
+                    let o_lo = (r + 1u32) * span / denom;
+                    let o_hi = r * span / denom + count;
+                    if e >= o_lo && e < o_hi {
+                        ov.add(r, w);
+                    }
+                }
+            }
         }
-        barrier();
     }
+    barrier();
 
     if l == 0u32 {
-        let span = experts - count;
-        let denom = ranks - 1u32;
         let mut lo = 0u32;
         let mut hi = 0u32;
         for r in 0..ranks {
-            let f_lo = if r == 0u32 {
-                0u32
-            } else {
-                (r - 1u32) * span / denom + count
-            };
-            let f_hi = if r + 1u32 == ranks {
-                experts
-            } else {
-                (r + 1u32) * span / denom
-            };
-            let mut fsum = 0u32;
-            for e in f_lo..f_hi {
-                fsum += weight[e];
-            }
-            fixed[r] = fsum;
+            let fsum = fixed[r];
             if fsum > lo {
                 lo = fsum;
             }
             hi += fsum;
             if r + 1u32 < ranks {
-                let o_lo = (r + 1u32) * span / denom;
-                let o_hi = r * span / denom + count;
-                let mut osum = 0u32;
-                for e in o_lo..o_hi {
-                    osum += weight[e];
-                }
-                ov[r] = osum;
-                hi += osum;
+                hi += ov[r];
             }
         }
 
@@ -140,14 +148,10 @@ fn balance_ids(
             carry = o - take;
         }
 
-        let mut prev_hi = 0u32;
-        for r in 0..denom {
-            let o_lo = (r + 1u32) * span / denom;
+        if rank > 0u32 {
+            let r = rank - 1u32;
+            let o_lo = rank * span / denom;
             let o_hi = r * span / denom + count;
-            let keep_f = if r == rank { 1u32 } else { 0u32 };
-            for e in prev_hi..o_lo {
-                weight[e] = keep_f;
-            }
             let q = quota[r];
             let mut used = 0u32;
             for e in o_lo..o_hi {
@@ -156,27 +160,46 @@ fn balance_ids(
                 if w > 0u32 {
                     if used + w / 2u32 < q {
                         used += w;
-                        if r == rank {
-                            kept = 1u32;
-                        }
-                    } else if r + 1u32 == rank {
+                    } else {
                         kept = 1u32;
                     }
                 }
                 weight[e] = kept;
             }
-            prev_hi = o_hi;
         }
-        let keep_last = if rank == denom { 1u32 } else { 0u32 };
-        for e in prev_hi..experts {
-            weight[e] = keep_last;
+        if rank < denom {
+            let o_lo = (rank + 1u32) * span / denom;
+            let o_hi = rank * span / denom + count;
+            let q = quota[rank];
+            let mut used = 0u32;
+            for e in o_lo..o_hi {
+                let w = weight[e];
+                let mut kept = 0u32;
+                if w > 0u32 {
+                    if used + w / 2u32 < q {
+                        used += w;
+                        kept = 1u32;
+                    }
+                }
+                weight[e] = kept;
+            }
         }
     }
     barrier();
 
+    let win_lo = if rank == 0u32 {
+        0u32
+    } else {
+        rank * span / denom
+    };
+    let win_hi = if rank == denom {
+        experts
+    } else {
+        rank * span / denom + count
+    };
     for i in (l..total).by(threads) {
         let e = ids[i as u64];
-        out[i as u64] = if e < experts && weight[e] != 0u32 {
+        out[i as u64] = if e >= win_lo && e < win_hi && weight[e] != 0u32 {
             e
         } else {
             0xFFFF_FFFFu32
