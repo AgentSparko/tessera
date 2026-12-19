@@ -112,25 +112,21 @@ fn source_key_cache() {
         tessera_lower::form::F32_FORM,
         tessera_lower::form::BF16_FORM,
     );
+    let join = |n| {
+        KernelRef::new(Join {
+            left: n,
+            right: n,
+            rows: Extent::Fixed(4),
+            a_form: f32_f,
+            b_form: bf16_f,
+            out_form: bf16_f,
+        })
+    };
     let ks = [
         KernelRef::new(Map::plain(vec![MapStage::Scale(2.0)])),
         KernelRef::new(Map::plain(vec![MapStage::Scale(3.0)])),
-        KernelRef::new(Join {
-            left: 8,
-            right: 8,
-            rows: Extent::Fixed(4),
-            a_form: f32_f,
-            b_form: bf16_f,
-            out_form: bf16_f,
-        }),
-        KernelRef::new(Join {
-            left: 6,
-            right: 6,
-            rows: Extent::Fixed(4),
-            a_form: f32_f,
-            b_form: bf16_f,
-            out_form: bf16_f,
-        }),
+        join(8),
+        join(6),
     ];
     for k in &ks {
         assert!(k.source_key().is_some() && k.identity() == kernel_identity(&**k));

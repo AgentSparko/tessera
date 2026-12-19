@@ -3,7 +3,7 @@
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
-use tessera_lower::kernels::{AllGather, AllReduce, GatherRows, Map, ReduceScatter};
+use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
     Home, KernelRef, Op, Plan, Selected, Slot, Step, Val, Value, assign, assign_waves, schedule,
     schedule_waves,
@@ -14,37 +14,43 @@ use tessera_run::testing::{
 };
 use tessera_run::{Base, Error as RunError, Loopback, Rank, RankRun, Run, Sum};
 
-fn single_cross(
-    rank: u32,
-    ranks: u32,
-    in_lens: &[usize],
-    read_in: usize,
-    out_len: usize,
-    kernel: KernelRef,
-    cover: NodeId,
-) -> Plan {
-    let mut values: Vec<Value> = in_lens
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| value(n, Home::Input(i as u32)))
-        .collect();
-    let out = Val(values.len() as u32);
-    values.push(value(out_len, Home::Temp));
-    let inputs: Vec<Val> = (0..in_lens.len()).map(|i| Val(i as u32)).collect();
+/// `ops` in order on rank `rank`, writing the last value.
+fn ranked(rank: u32, ranks: u32, inputs: u32, values: Vec<Value>, ops: Vec<Op>) -> Plan {
+    let last = values.len() - 1;
+    let outputs = vec![(Val(last as u32), vec![values[last].len])];
+    let order: Vec<usize> = (0..ops.len()).collect();
     let s = Selected {
         values,
-        ops: vec![Op {
-            rule: "cross",
-            covers: vec![cover],
-            ..base_op(kernel, vec![Val(read_in as u32)], out)
-        }],
-        inputs,
-        outputs: vec![(out, vec![out_len])],
+        ops,
+        inputs: (0..inputs).map(Val).collect(),
+        outputs,
         ranks,
         rank,
         ..Selected::default()
     };
-    assign(&s, &[0])
+    assign(&s, &order)
+}
+
+/// One `cross` op of `kernel` reading input `read_in`.
+fn single_cross(
+    rank: u32,
+    ranks: u32,
+    in_lens: &[usize],
+    read_in: u32,
+    out_len: usize,
+    kernel: KernelRef,
+    cover: u32,
+) -> Plan {
+    let mut values: Vec<Value> = Vec::new();
+    for (i, &n) in in_lens.iter().enumerate() {
+        values.push(value(n, Home::Input(i as u32)));
+    }
+    let out = push(&mut values, out_len, Home::Temp);
+    let cross = Op {
+        rule: "cross",
+        ..op(kernel, vec![Val(read_in)], out, cover)
+    };
+    ranked(rank, ranks, in_lens.len() as u32, values, vec![cross])
 }
 
 fn map() -> KernelRef {
@@ -97,15 +103,46 @@ fn both(s: &Selected) -> [(Vec<usize>, Plan); 2] {
     [(plain, a), (waves, b)]
 }
 
-/// An F32 all-gather of 8 floats over `rows` rows.
-fn ag(rows: usize) -> KernelRef {
+/// An F32 all-gather of `len` floats over `rows` rows.
+fn ag(len: usize, rows: usize) -> KernelRef {
     let widths = Vec::new();
     KernelRef::new(AllGather {
-        len: 8,
+        len,
         rows,
         bf16: false,
         widths,
     })
+}
+
+/// An F32 reduce-scatter from `start` of `total` floats.
+fn rs(start: usize, total: usize) -> KernelRef {
+    let wire = DType::F32;
+    KernelRef::new(ReduceScatter {
+        start,
+        total,
+        wire,
+        bf16: false,
+    })
+}
+
+/// Whether slots `a` and `b` are disjoint.
+fn apart(a: Slot, b: Slot) -> bool {
+    a.buffer != b.buffer || a.offset >= b.offset + b.bytes() || b.offset >= a.offset + a.bytes()
+}
+
+/// Output 0 of `plans` over a loopback, fed f32 `inputs`.
+fn looped(plans: [Plan; 2], inputs: &[&[f32]]) -> Result<Vec<f32>, RunError> {
+    let mut lb = Loopback::open(&plans, &host()).unwrap();
+    let fed: Vec<Tensor> = (inputs.iter())
+        .map(|v| Tensor::f32(vec![v.len()], v.to_vec()))
+        .collect();
+    let views: Vec<_> = fed.iter().map(Tensor::view).collect();
+    Ok(lb.run(&views)?[0].floats().unwrap().to_vec())
+}
+
+/// Whether `r` failed on rank disagreement.
+fn disordered<T>(r: Result<T, RunError>) -> bool {
+    matches!(r, Err(RunError::RankOrder))
 }
 
 fn parallel_branches(a_len: usize, b_len: usize) -> Selected {
@@ -147,44 +184,30 @@ fn schedule_ignores_ragged() {
 
 #[test]
 fn loopback_checks_covers() {
-    let make_plan = |rank: u32, first: NodeId, second: NodeId| {
+    let make_plan = |rank, first, second| {
         let op = |reads, write, cover| Op {
             rule: "all_reduce",
-            covers: vec![cover],
-            ..base_op(all_reduce(8), reads, write)
+            ..op(all_reduce(8), reads, write, cover)
         };
-        let s = Selected {
-            values: fed(8, &[8, 8]),
-            ops: vec![
-                op(vec![Val(0)], Val(1), first),
-                op(vec![Val(1)], Val(2), second),
-            ],
-            inputs: vec![Val(0)],
-            outputs: vec![(Val(2), vec![8])],
-            ranks: 2,
-            rank,
-            ..Selected::default()
-        };
-        assign(&s, &[0, 1])
+        let ops = vec![
+            op(vec![Val(0)], Val(1), first),
+            op(vec![Val(1)], Val(2), second),
+        ];
+        ranked(rank, 2, 1, fed(8, &[8, 8]), ops)
     };
-    let p0 = make_plan(0, NodeId(10), NodeId(20));
-    let p1 = make_plan(1, NodeId(20), NodeId(10));
-    let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
-    let input = Tensor::f32(vec![8], vec![1.0; 8]);
-    let err = lb.run(&[input.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    let plans = [make_plan(0, 10, 20), make_plan(1, 20, 10)];
+    assert!(disordered(looped(plans, &[&[1.0; 8]])));
 }
 
 #[test]
 fn rank_checks_len() {
-    let plan = single_cross(0, 2, &[8], 0, 8, all_reduce(8), NodeId(1));
+    let plan = single_cross(0, 2, &[8], 0, 8, all_reduce(8), 1);
     let peer = Scripted {
         packets: vec![Vec::new(), vec![0u8; 64]],
     };
     let mut rank = Rank::open(plan, &host(), peer).unwrap();
     let input = Tensor::f32(vec![8], vec![1.0; 8]);
-    let err = rank.run(&[input.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    assert!(disordered(rank.run(&[input.view()])));
 }
 
 #[test]
@@ -193,11 +216,10 @@ fn gather_checks_elem() {
     let bad = Scripted {
         packets: vec![Vec::new(), vec![0u8; 4], vec![0u8; 12]],
     };
-    let plan = || single_cross(0, 3, &[4], 0, 8, ag(2), NodeId(3));
+    let plan = || single_cross(0, 3, &[4], 0, 8, ag(8, 2), 3);
     let mut r_bad = Rank::open(plan(), &host(), bad).unwrap();
     let in4 = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
-    let err = r_bad.run(&[in4.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    assert!(disordered(r_bad.run(&[in4.view()])));
 
     // Allow ragged whole-element packets per rank.
     let f_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -212,59 +234,36 @@ fn gather_checks_elem() {
     );
 
     // Reject odd-element counts per row in Loopback AllGather.
-    let p0 = single_cross(0, 2, &[3, 5], 0, 8, ag(2), NodeId(4));
-    let p1 = single_cross(1, 2, &[3, 5], 1, 8, ag(2), NodeId(4));
-    let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
-    let (a, b) = (
-        Tensor::f32(vec![3], vec![1.0; 3]),
-        Tensor::f32(vec![5], vec![2.0; 5]),
-    );
-    let err = lb.run(&[a.view(), b.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    let p = |rank| single_cross(rank, 2, &[3, 5], rank, 8, ag(8, 2), 4);
+    assert!(disordered(looped([p(0), p(1)], &[&[1.0; 3], &[2.0; 5]])));
 }
 
 #[test]
 fn allgather_checks_rows() {
     // Reject mismatched row counts across Loopback ranks.
-    let p0 = single_cross(0, 2, &[4], 0, 8, ag(2), NodeId(7));
-    let p1 = single_cross(1, 2, &[4], 0, 8, ag(4), NodeId(7));
-    let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
-    let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
-    let err = lb.run(&[input.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    let p = |rank, rows| single_cross(rank, 2, &[4], 0, 8, ag(8, rows), 7);
+    assert!(disordered(looped(
+        [p(0, 2), p(1, 4)],
+        &[&[1.0, 2.0, 3.0, 4.0]]
+    )));
 
     // Allow unequal whole-element widths with matching rows.
-    let q0 = single_cross(0, 2, &[6, 2], 0, 8, ag(2), NodeId(8));
-    let q1 = single_cross(1, 2, &[6, 2], 1, 8, ag(2), NodeId(8));
-    let mut lb_ok = Loopback::open(&[q0, q1], &host()).unwrap();
-    let (a, b) = (
-        Tensor::f32(vec![6], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
-        Tensor::f32(vec![2], vec![7.0, 8.0]),
+    let q = |rank| single_cross(rank, 2, &[6, 2], rank, 8, ag(8, 2), 8);
+    let out = looped(
+        [q(0), q(1)],
+        &[&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[7.0, 8.0]],
     );
-    let out = lb_ok.run(&[a.view(), b.view()]).unwrap();
-    assert_eq!(
-        out[0].floats().unwrap(),
-        &[1.0, 2.0, 3.0, 7.0, 4.0, 5.0, 6.0, 8.0]
-    );
+    assert_eq!(out.unwrap(), [1.0, 2.0, 3.0, 7.0, 4.0, 5.0, 6.0, 8.0]);
 }
 
 #[test]
 fn scatter_checks_bounds() {
-    let rs = |start: usize| {
-        KernelRef::new(ReduceScatter {
-            start,
-            total: 4,
-            wire: DType::F32,
-            bf16: false,
-        })
-    };
+    let rs = |start| rs(start, 4);
     // Reject out-of-range ReduceScatter slice instead of panicking.
-    let p0 = single_cross(0, 2, &[4], 0, 3, rs(0), NodeId(9));
-    let p1 = single_cross(1, 2, &[4], 0, 2, rs(3), NodeId(9));
-    let mut lb = Loopback::open(&[p0, p1], &host()).unwrap();
-    let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
-    let err = lb.run(&[input.view()]).unwrap_err();
-    assert!(matches!(err, RunError::RankOrder), "got {err:?}");
+    let p0 = single_cross(0, 2, &[4], 0, 3, rs(0), 9);
+    let p1 = single_cross(1, 2, &[4], 0, 2, rs(3), 9);
+    let input: &[f32] = &[1.0, 2.0, 3.0, 4.0];
+    assert!(disordered(looped([p0, p1], &[input])));
 
     // Allow unequal valid ReduceScatter slices across ranks.
     let gather_rows = |start| {
@@ -276,30 +275,19 @@ fn scatter_checks_bounds() {
             bf16: false,
         })
     };
-    let scatter_gather = |rank: u32, start: usize, len: usize| {
+    let scatter_gather = |rank, start, len| {
         let cross = |kernel, read, write, cover| Op {
             rule: "cross",
             ..op(kernel, vec![Val(read)], Val(write), cover)
         };
-        let s = Selected {
-            values: fed(4, &[len, 4]),
-            ops: vec![
-                cross(rs(start), 0, 1, 9),
-                cross(gather_rows(start), 1, 2, 10),
-            ],
-            inputs: vec![Val(0)],
-            outputs: vec![(Val(2), vec![4])],
-            ranks: 2,
-            rank,
-            ..Selected::default()
-        };
-        assign(&s, &[0, 1])
+        let ops = vec![
+            cross(rs(start), 0, 1, 9),
+            cross(gather_rows(start), 1, 2, 10),
+        ];
+        ranked(rank, 2, 1, fed(4, &[len, 4]), ops)
     };
-    let q0 = scatter_gather(0, 0, 3);
-    let q1 = scatter_gather(1, 3, 1);
-    let mut lb_ok = Loopback::open(&[q0, q1], &host()).unwrap();
-    let out = lb_ok.run(&[input.view()]).unwrap();
-    assert_eq!(out[0].floats().unwrap(), &[2.0, 4.0, 6.0, 8.0]);
+    let q = [scatter_gather(0, 0, 3), scatter_gather(1, 3, 1)];
+    assert_eq!(looped(q, &[input]).unwrap(), [2.0, 4.0, 6.0, 8.0]);
 }
 
 #[test]
@@ -324,12 +312,7 @@ fn comm_producer_overlap() {
     let plan = assign(&s, &ord);
     let (ar_step, shared_step) = (&plan.steps[pos(3)], &plan.steps[pos(0)]);
     assert_eq!((ar_step.lane, shared_step.lane), (1, 0));
-    let (ar_in, sh_out) = (ar_step.reads[0], shared_step.write);
-    assert!(
-        ar_in.buffer != sh_out.buffer
-            || ar_in.offset >= sh_out.offset + sh_out.bytes()
-            || sh_out.offset >= ar_in.offset + ar_in.bytes()
-    );
+    assert!(apart(ar_step.reads[0], shared_step.write));
     let scratch = |p: &Plan| -> usize { p.buffers.iter().sum() };
     // Unjoined output collectives keep baseline scratch in both modes.
     let n = 1024usize;
@@ -361,16 +344,7 @@ fn comm_producer_overlap() {
         let in_n = if is_rs { 7 * n } else { n };
         let mid = push(&mut s_vals, in_n, Home::Temp);
         let out = push(&mut s_vals, n, Home::Temp);
-        let comm = if is_rs {
-            KernelRef::new(ReduceScatter {
-                start: 0,
-                total: in_n,
-                wire: DType::F32,
-                bf16: false,
-            })
-        } else {
-            ar()
-        };
+        let comm = if is_rs { rs(0, in_n) } else { ar() };
         s_ops.push(op(map(), vec![Val(0)], mid, 200 + b * 2));
         s_ops.push(op(comm, vec![mid], out, 201 + b * 2));
         s_reads.push(out);
@@ -485,17 +459,15 @@ impl Run for FailRun {
     fwd_fail!(ref precision() -> tessera_lower::Precision);
     fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
         if self.flags[0] {
-            Err(RunError::NoGrids)
-        } else {
-            self.inner.submit(s)
+            return Err(RunError::NoGrids);
         }
+        self.inner.submit(s)
     }
     fn read(&self, s: Slot) -> Result<Tensor, RunError> {
         if self.flags[1] {
-            Err(RunError::NoGrids)
-        } else {
-            self.inner.read(s)
+            return Err(RunError::NoGrids);
         }
+        self.inner.read(s)
     }
     fn address(&self, s: Slot) -> Option<u64> {
         self.flags[3].then(|| 0x1000 + u64::from(s.buffer) * 256)
@@ -553,39 +525,20 @@ impl Sum for DeclineGrid {
 fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Plan {
     let mk = |k, r, w, c| Op {
         rule: "t",
-        covers: vec![NodeId(c)],
-        ..base_op(k, vec![r], w)
+        ..op(k, vec![Val(r)], Val(w), c)
     };
-    let s = Selected {
-        values: vec![
-            value(in_n, Home::Input(0)),
-            value(in_n, Home::Temp),
-            value(out_n, Home::Temp),
-        ],
-        ops: vec![
-            mk(KernelRef::new(Map::plain(Vec::new())), Val(0), Val(1), 1),
-            mk(cross, Val(1), Val(2), 2),
-        ],
-        inputs: vec![Val(0)],
-        outputs: vec![(Val(2), vec![out_n])],
-        ranks: 2,
-        rank,
-        ..Selected::default()
-    };
-    assign(&s, &[0, 1])
+    let ops = vec![mk(map(), 0, 1, 1), mk(cross, 1, 2, 2)];
+    ranked(rank, 2, 1, fed(in_n, &[in_n, out_n]), ops)
 }
 
 fn fail_rank(p: Plan, l: Pair, flags: [bool; 4], split_at: Option<usize>) -> Rank<Pair> {
     let inner = tessera_run::open(p, &host()).unwrap();
-    let r = Rank::with_runner(
-        Box::new(FailRun {
-            inner,
-            flags,
-            split_at,
-        }),
-        l,
-    )
-    .unwrap();
+    let fail = FailRun {
+        inner,
+        flags,
+        split_at,
+    };
+    let r = Rank::with_runner(Box::new(fail), l).unwrap();
     if flags[3] {
         r.with_grid(Some(Box::new(DeclineGrid(flags[2])))).unwrap()
     } else {
@@ -632,17 +585,12 @@ fn tp_precross_abort() {
 
 #[test]
 fn tp_grid_abort() {
-    let ag = || {
-        KernelRef::new(AllGather {
-            len: 8,
-            rows: 1,
-            bf16: false,
-            widths: Vec::new(),
-        })
-    };
     for g in [false, true] {
         let (l0, l1, _) = pair();
-        let (p0, p1) = (two_step_cross(0, 4, 8, ag()), two_step_cross(1, 4, 8, ag()));
+        let (p0, p1) = (
+            two_step_cross(0, 4, 8, ag(8, 1)),
+            two_step_cross(1, 4, 8, ag(8, 1)),
+        );
         let h = std::thread::spawn(move || {
             let mut r1 = fail_rank(p1, l1, [false, false, g, true], g.then_some(1));
             let v = Tensor::f32(vec![4], vec![2.0; 4]);
@@ -671,96 +619,72 @@ impl<T: Transport> Transport for CapLink<T> {
     }
 }
 
-fn cross_step(kernel: KernelRef, rule: &'static str, read: Slot, write: Slot) -> Step {
-    Step {
+/// One lane-1 crossing step on rank `rank` of two.
+fn cross_plan(rank: u32, kernel: KernelRef, rule: &'static str, read: Slot, write: Slot) -> Plan {
+    let step = Step {
         rule,
         covers: vec![NodeId(0)],
         lane: 1,
         ..base_step(kernel, vec![read], write)
+    };
+    Plan {
+        id: Plan::fresh(),
+        rank,
+        ranks: 2,
+        buffers: vec![read.bytes(), write.bytes()],
+        zones: vec![0, 0],
+        steps: vec![step],
+        ..Plan::default()
     }
+}
+
+/// Opens `p`, fills its read if `fed`, then submits once.
+fn submit_once<T: Transport>(p: Plan, link: T, fed: bool) -> (Rank<T>, Result<(), RunError>) {
+    let mut r = Rank::open(p, &host(), link).unwrap();
+    if fed {
+        let read = r.plan().steps[0].reads[0];
+        let ones = Tensor::f32(vec![read.len], vec![1.0; read.len]);
+        r.write(read, ones.view()).unwrap();
+    }
+    let ran = r.submit(0..1);
+    (r, ran)
 }
 
 #[test]
 fn tp_rank_fit_u32() {
-    let ag_plan = |rank, in_len, out_len| Plan {
-        id: Plan::fresh(),
-        rank,
-        ranks: 2,
-        buffers: vec![in_len * 4, out_len * 4],
-        zones: vec![0, 0],
-        steps: vec![cross_step(
-            KernelRef::new(AllGather {
-                len: out_len,
-                rows: 1,
-                bf16: false,
-                widths: Vec::new(),
-            }),
-            "all_gather",
-            Slot::floats(0, in_len),
-            Slot::floats(1, out_len),
-        )],
-        ..Plan::default()
+    let ag_plan = |rank, in_len, out_len| {
+        let (read, write) = (Slot::floats(0, in_len), Slot::floats(1, out_len));
+        cross_plan(rank, ag(out_len, 1), "all_gather", read, write)
     };
-    let (l0, l1, _) = pair();
-    let (c0, c1) = (CapLink(l0, 16), CapLink(l1, 16));
-    let (p0, p1) = (ag_plan(0, 8, 12), ag_plan(1, 4, 12));
-    let h = std::thread::spawn(move || {
-        let mut r1 = Rank::open(p1, &host(), c1).unwrap();
-        r1.write(
-            Slot::floats(0, 4),
-            Tensor::f32(vec![4], vec![1.0; 4]).view(),
-        )
-        .unwrap();
-        let ran = r1.submit(0..1);
-        assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
-        r1.agree_prep(Ok(())).unwrap();
-    });
-    let mut r0 = Rank::open(p0, &host(), c0).unwrap();
-    r0.write(
-        Slot::floats(0, 8),
-        Tensor::f32(vec![8], vec![1.0; 8]).view(),
-    )
-    .unwrap();
-    let ran = r0.submit(0..1);
-    assert!(matches!(
-        r0.agree_prep(ran),
-        Err(RunError::Comm(CommError::Fit(_)))
-    ));
-    r0.agree_prep(Ok(())).unwrap();
-    h.join().unwrap();
     // Non-float U32 AllReduce aborts cleanly.
-    let u32_plan = |rank| Plan {
-        id: Plan::fresh(),
-        rank,
-        ranks: 2,
-        buffers: vec![16, 16],
-        zones: vec![0, 0],
-        steps: vec![cross_step(
-            KernelRef::new(AllReduce {
-                len: 4,
-                wire: DType::F32,
-                bf16: false,
-            }),
-            "all_reduce",
-            Slot {
-                form: tessera_lower::form::U32_FORM,
-                ..Slot::floats(0, 4)
-            },
-            Slot::floats(1, 4),
-        )],
-        ..Plan::default()
+    let u32_plan = |rank| {
+        let kernel = all_reduce(4);
+        let form = tessera_lower::form::U32_FORM;
+        let read = Slot {
+            form,
+            ..Slot::floats(0, 4)
+        };
+        cross_plan(rank, kernel, "all_reduce", read, Slot::floats(1, 4))
     };
-    let (u0, u1, _) = pair();
-    let (p0, p1) = (u32_plan(0), u32_plan(1));
-    let h = std::thread::spawn(move || {
-        let mut r1 = Rank::open(p1, &host(), u1).unwrap();
-        let ran = r1.submit(0..1);
-        assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
-        r1.agree_prep(Ok(())).unwrap();
-    });
-    let mut r0 = Rank::open(p0, &host(), u0).unwrap();
-    let ran = r0.submit(0..1);
-    assert!(matches!(r0.agree_prep(ran), Err(RunError::RankOrder)));
-    r0.agree_prep(Ok(())).unwrap();
-    h.join().unwrap();
+    let cases = [
+        (ag_plan(0, 8, 12), ag_plan(1, 4, 12), 16, true),
+        (u32_plan(0), u32_plan(1), usize::MAX, false),
+    ];
+    for (p0, p1, cap, fit) in cases {
+        let (l0, l1, _) = pair();
+        let h = std::thread::spawn(move || {
+            let (mut r1, ran) = submit_once(p1, CapLink(l1, cap), fit);
+            assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
+            r1.agree_prep(Ok(())).unwrap();
+        });
+        let (mut r0, ran) = submit_once(p0, CapLink(l0, cap), fit);
+        let got = r0.agree_prep(ran);
+        if fit {
+            assert!(matches!(got, Err(RunError::Comm(CommError::Fit(_)))));
+        } else {
+            assert!(matches!(got, Err(RunError::RankOrder)));
+        }
+        r0.agree_prep(Ok(())).unwrap();
+        h.join().unwrap();
+    }
 }

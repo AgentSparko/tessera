@@ -17,6 +17,14 @@ fn mop(k: KernelRef, site: &str, reads: Vec<Val>, write: Val, also: Vec<Val>) ->
     }
 }
 
+fn scale(s: f32) -> KernelRef {
+    KernelRef::new(Map::plain(vec![MapStage::Scale(s)]))
+}
+
+fn add() -> KernelRef {
+    KernelRef::new(Map::plain(vec![MapStage::Add]))
+}
+
 fn covers(spans: &[(u32, usize, usize)], slot: Slot) -> bool {
     let (lo, hi) = (slot.offset, slot.offset + slot.bytes());
     spans
@@ -25,7 +33,6 @@ fn covers(spans: &[(u32, usize, usize)], slot: Slot) -> bool {
 }
 
 fn clobber_plan() -> Plan {
-    let scale = KernelRef::new(Map::plain(vec![MapStage::Scale(-9.5)]));
     let sel = Selected {
         values: vec![
             fval(16, Home::Input(0)),
@@ -33,8 +40,8 @@ fn clobber_plan() -> Plan {
             fval(16, Home::Temp),
         ],
         ops: vec![
-            mop(scale.clone(), "layer.0.c", vec![Val(0)], Val(1), vec![]),
-            mop(scale, "layer.1.c", vec![Val(1)], Val(2), vec![]),
+            mop(scale(-9.5), "layer.0.c", vec![Val(0)], Val(1), vec![]),
+            mop(scale(-9.5), "layer.1.c", vec![Val(1)], Val(2), vec![]),
         ],
         inputs: vec![Val(0)],
         outputs: vec![(Val(2), vec![16])],
@@ -51,8 +58,6 @@ fn check_slice_parity(plan: &Plan, slices: usize) {
 
 #[test]
 fn sliced_layer_live_parity() {
-    let scale = |s| KernelRef::new(Map::plain(vec![MapStage::Scale(s)]));
-    let add = || KernelRef::new(Map::plain(vec![MapStage::Add]));
     // Layer 0 writes `mid` via `Home::Slice` strips.
     let sel = Selected {
         values: vec![
@@ -119,8 +124,6 @@ fn sliced_layer_live_parity() {
 
 #[test]
 fn cross_layer_strip_cuts() {
-    let scale = |s| KernelRef::new(Map::plain(vec![MapStage::Scale(s)]));
-    let add = || KernelRef::new(Map::plain(vec![MapStage::Add]));
     // Cross-layer strip spans `layer.0` and `layer.1`.
     let cross = Selected {
         values: vec![

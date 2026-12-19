@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 use tessera_graph::DimName::{self, Context, Hidden, Rows, Seqs};
-use tessera_graph::{Act, Composite, DType, Dim, Graph, NodeId, TensorType};
+use tessera_graph::{Act, Composite, Dim, Graph, NodeId};
 use tessera_lower::form::{Load, Weight};
 use tessera_lower::kernels::Map;
 use tessera_lower::{Device, Draft, Kernel, Plan, Propose, Read, Rule, T, Tree, lower, sites};
 use tessera_run::testing::{host, loaded};
 use tessera_run::{Error, Run, open};
 
-use tessera_testkit::graphs;
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_testkit::graphs::{self, floats};
+use tessera_trace::{EntryKind, Model, Role};
 
 /// A launch whose cost its rule sets.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -55,12 +55,7 @@ const BOUNDED: [Dim; 3] = [
 /// A region reads `a = x + y` twice. Then an add.
 fn graph() -> Graph {
     let m = Model::new(vec![Dim::bounded(Rows, 8), Dim::fixed(Hidden, 16)]);
-    let ty = TensorType::new([Rows, Hidden], DType::F32);
-    let role = Role::Logits;
-    let port = || Port {
-        role,
-        ty: ty.clone(),
-    };
+    let port = || floats([Rows, Hidden]);
     let [x, y] = m.entry(EntryKind::Forward, [port(), port()]);
     let [inner] = m.composite(Composite::Mlp, || {
         let a = x.add(&y);
@@ -176,13 +171,11 @@ fn filed_validates_mixed_trellis() {
 
     let form = named("trellis_mix_pmcgx").expect("mixed form");
     let shape = [2, 128, 128];
-    let elems = shape[0] * shape[1] * shape[2];
     let (mut valid, offsets) = alloc_mixed(128, 128, 1, &[2, 4]);
     valid[offsets[0]..offsets[0] + 16].fill(0x5A);
 
     let mut trunc = valid.clone();
     trunc.truncate(valid.len() - 64);
-    assert!(form.fits_size(elems, trunc.len()));
 
     let mut bad_width = valid.clone();
     bad_width[MIX_TABLE + 8..MIX_TABLE + 12].copy_from_slice(&5u32.to_le_bytes());

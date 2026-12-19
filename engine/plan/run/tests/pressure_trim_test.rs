@@ -123,6 +123,11 @@ impl RankRun for MockDev {
     }
 }
 
+/// Whether `r` failed on rank disagreement.
+fn disordered<T>(r: Result<T, RunError>) -> bool {
+    matches!(r, Err(RunError::RankOrder))
+}
+
 fn mk_rank<T: Transport>(
     platform: Platform,
     flags: Arc<AtomicU8>,
@@ -202,7 +207,7 @@ fn mixed_rank_pressure_sync() {
         r0.check_memory_pressure(2, 2000),
         Err(RunError::InputCount)
     ));
-    assert!(matches!(h.join().unwrap(), Err(RunError::RankOrder)));
+    assert!(disordered(h.join().unwrap()));
     for (p0, e0, p1, e1, want) in [
         (g(), Some(900), g(), Some(300), (Some(300), Some(300))),
         (g(), Some(500), d(), None, (Some(500), None)),
@@ -297,24 +302,10 @@ fn agree_replan_normalizes_oom() {
     f0.store(0, SeqCst);
     let (abr0, ok0, abr2_0) = (r0.abort_replan(), r0.replan(&p), r0.abort_replan());
     let [oom1, fat1, abr1, ok1, abr2_1] = h.join().unwrap();
-    assert!(matches!(
-        (oom0, oom1),
-        (
-            Err(RunError::OverBudget { .. }),
-            Err(RunError::OverBudget { .. })
-        )
-    ));
-    assert!(matches!(
-        (fat0, fat1),
-        (Err(RunError::Gpu(_)), Err(RunError::RankOrder))
-    ));
-    assert!(matches!(
-        (abr0, abr1),
-        (Err(RunError::RankOrder), Err(RunError::RankOrder))
-    ));
+    let over = |r: Result<(), RunError>| matches!(r, Err(RunError::OverBudget { .. }));
+    assert!(over(oom0) && over(oom1));
+    assert!(matches!(fat0, Err(RunError::Gpu(_))) && disordered(fat1));
+    assert!(disordered(abr0) && disordered(abr1));
     assert!(ok0.is_ok() && ok1.is_ok());
-    assert!(matches!(
-        (abr2_0, abr2_1),
-        (Err(RunError::RankOrder), Err(RunError::RankOrder))
-    ));
+    assert!(disordered(abr2_0) && disordered(abr2_1));
 }

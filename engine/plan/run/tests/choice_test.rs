@@ -1,7 +1,7 @@
 //! How selection picks among rules: cost, favor and limits.
 
 use tessera_graph::DimName::{self, Hidden, Rows, Seqs};
-use tessera_graph::{Act, DType, Dim, Graph, Node, NodeId, Numerics, Op, Stage, TensorType};
+use tessera_graph::{Act, DType, Dim, Graph, NodeId, Numerics, Op, Stage, TensorType};
 use tessera_lower::form::named;
 use tessera_lower::kernels::Map;
 use tessera_lower::{
@@ -10,7 +10,8 @@ use tessera_lower::{
 };
 use tessera_lower::{Pins, Term, sites};
 use tessera_run::testing::{host, step};
-use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
+use tessera_testkit::graphs::{floats, push_node};
+use tessera_trace::{EntryKind, Linear, Model, Port, Role, Vector, Weights, declare, each};
 
 /// A map stand-in kernel with its own cost and rule.
 macro_rules! stand_in {
@@ -116,11 +117,7 @@ fn chain() -> Graph {
         Dim::bounded(Rows, 8),
         Dim::fixed(Hidden, 16),
     ]);
-    let ty = TensorType::new([Seqs, Rows, Hidden], DType::F32);
-    let port = || Port {
-        role: Role::Logits,
-        ty: ty.clone(),
-    };
+    let port = || floats([Seqs, Rows, Hidden]);
     let [x, y] = m.entry(EntryKind::Forward, [port(), port()]);
     m.finish([(Role::Logits, &x.add(&y).act(Act::Silu))])
 }
@@ -169,28 +166,7 @@ fn limits_bar_kernels() {
     };
     let wide = device.on(Platform::assumed(wide));
     assert_eq!(names(&plan(&wide)), ["cheap"]);
-}
-
-#[test]
-fn made_rules_compete() {
-    let made = |guess| Rule::made("priced", module_path!(), Price(guess));
-    assert_eq!(names(&plan(&pair().adding(made(1e-12)))), ["priced"]);
-    assert_eq!(names(&plan(&pair().adding(made(1e-6)))), ["cheap"]);
-    let recipe = tessera_lower::Recipe {
-        rules: vec![made(1e-6)],
-        favor: Some("priced".into()),
-        require_favored: true,
-        ..Default::default()
-    };
-    assert_eq!(names(&plan(&pair().with(&recipe))), ["priced"]);
-    // Requiring an unused favored rule fails lowering.
-    let missing = pair().favoring("unused_rule").requiring_favored(true);
-    let err = lower(&chain(), 0, &SIZES, &missing).unwrap_err();
-    assert!(matches!(err, tessera_lower::Error::FavoredUnused(r) if r == "unused_rule"));
-}
-
-#[test]
-fn grids_bar_kernels() {
+    // A grid taller than the platform allows bars `tall`.
     let cuda = Platform {
         backend: "cuda".into(),
         ..Platform::host(Limits::assumed())
@@ -211,48 +187,61 @@ fn grids_bar_kernels() {
     );
 }
 
-/// Matches only the inner add stage of a chain.
-struct Inner;
-
-impl Propose for Inner {
-    fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-        if tree.node(at).term != Term::Stage(Stage::Add) {
-            return None;
-        }
-        let len = tree.elements(at);
-        let reads = tree.node(at).args.clone();
-        Some(vec![Draft::new(Priced { len, guess: 1e-6 }, reads, len)])
-    }
+#[test]
+fn made_rules_compete() {
+    let made = |guess| Rule::made("priced", module_path!(), Price(guess));
+    assert_eq!(names(&plan(&pair().adding(made(1e-12)))), ["priced"]);
+    assert_eq!(names(&plan(&pair().adding(made(1e-6)))), ["cheap"]);
+    let recipe = tessera_lower::Recipe {
+        rules: vec![made(1e-6)],
+        favor: Some("priced".into()),
+        require_favored: true,
+        ..Default::default()
+    };
+    assert_eq!(names(&plan(&pair().with(&recipe))), ["priced"]);
+    // Requiring an unused favored rule fails lowering.
+    let missing = pair().favoring("unused_rule").requiring_favored(true);
+    let err = lower(&chain(), 0, &SIZES, &missing).unwrap_err();
+    assert!(matches!(err, tessera_lower::Error::FavoredUnused(r) if r == "unused_rule"));
 }
 
-/// Matches only the outer silu stage without swallowing add.
-struct Outer;
+/// Matches one stage alone: priced if `.1`, else dear.
+struct Alone(Stage, bool);
 
-impl Propose for Outer {
+impl Propose for Alone {
     fn at(&self, tree: &Tree, at: T) -> Option<Vec<Draft>> {
-        if tree.node(at).term != Term::Stage(Stage::Act(Act::Silu)) {
+        if tree.node(at).term != Term::Stage(self.0.clone()) {
             return None;
         }
         let len = tree.elements(at);
         let reads = tree.node(at).args.clone();
-        Some(vec![Draft::new(Dear { len }, reads, len)])
+        Some(vec![match self.1 {
+            true => Draft::new(Priced { len, guess: 1e-6 }, reads, len),
+            false => Draft::new(Dear { len }, reads, len),
+        }])
     }
 }
 
 #[test]
 fn swallowed_fallback_works() {
-    let inner = Rule::made("inner", module_path!(), Inner);
+    let inner = Rule::made("inner", module_path!(), Alone(Stage::Add, true));
     let only_fused = pair().adding(inner).favoring("inner");
     assert_eq!(names(&plan(&only_fused)), ["cheap"]);
 
     // When a non-swallowing cover exists, the favored rule still wins.
-    let outer = Rule::made("outer", module_path!(), Outer);
+    let outer = Rule::made("outer", module_path!(), Alone(Stage::Act(Act::Silu), false));
     let split = pair().adding(inner).adding(outer).favoring("inner");
     assert_eq!(names(&plan(&split)), ["priced", "dear"]);
 }
 
-#[derive(Debug)]
-struct TagKernel(&'static str);
+/// A kernel tagged by entry, with one shared Debug text.
+struct TagKernel(&'static str, bool);
+
+impl std::fmt::Debug for TagKernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("tag_kernel")
+    }
+}
 
 impl Kernel for TagKernel {
     fn name(&self) -> &'static str {
@@ -262,34 +251,44 @@ impl Kernel for TagKernel {
         vec![8, 640]
     }
     fn source(&self) -> tessera_lower::Source {
-        tessera_lower::Source::Fixed {
-            text: tessera_lower::ByBackend::from_fn(|_| ""),
-            entry: self.0,
+        if !self.1 {
+            let text = tessera_lower::ByBackend::from_fn(|_| "");
+            return tessera_lower::Source::Fixed {
+                text,
+                entry: self.0,
+            };
         }
+        let tessera_lower::Source::Made(mut body) = Map::plain(Vec::new()).source() else {
+            unreachable!();
+        };
+        body.entry = self.0.into();
+        tessera_lower::Source::Made(body)
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
         Vec::new()
     }
 }
 
+/// A step of `TagKernel(entry, made)` under `rule` at `site`.
+fn tagged(entry: &'static str, made: bool, rule: &'static str, site: &str) -> Step {
+    use tessera_lower::{KernelRef, Slot};
+    let kernel = KernelRef::new(TagKernel(entry, made));
+    Step {
+        rule,
+        site: Some(site.into()),
+        ..step(kernel, Vec::new(), Slot::floats(0, 8))
+    }
+}
+
 #[test]
 fn key_and_ranks_attrs() {
     use tessera_gpukit::device::KernelAttrs;
-    use tessera_lower::{KernelRef, Slot};
     use tessera_run::{Profile, Ranks, Spent};
-    let mk = |entry, rule, site: Option<&str>| Step {
-        rule,
-        site: site.map(str::to_string),
-        ..step(
-            KernelRef::new(TagKernel(entry)),
-            Vec::new(),
-            Slot::floats(0, 8),
-        )
-    };
-    let k0 = Profile::key(&mk("mm_r8", "fast", Some("matmul [8]")));
-    let k1 = Profile::key(&mk("mm_r16", "fast", Some("matmul [8]")));
-    let k2 = Profile::key(&mk("mm_r8", "alt", Some("matmul [8]")));
-    let k3 = Profile::key(&mk("mm_r8", "fast", Some("matmul [16]")));
+    let mk = |entry, rule, site| tagged(entry, false, rule, site);
+    let k0 = Profile::key(&mk("mm_r8", "fast", "matmul [8]"));
+    let k1 = Profile::key(&mk("mm_r16", "fast", "matmul [8]"));
+    let k2 = Profile::key(&mk("mm_r8", "alt", "matmul [8]"));
+    let k3 = Profile::key(&mk("mm_r8", "fast", "matmul [16]"));
     assert_eq!(k0.split(' ').next(), Some("fast_mm"));
     assert!(k0 != k1 && k0 != k2 && k0 != k3);
     assert!(k0.contains("mm_r8 | fast | matmul [8]"), "{k0}");
@@ -326,37 +325,16 @@ fn key_and_ranks_attrs() {
     assert!(text.contains(&format!("  {k0}  SPILL")), "{text}");
 }
 
-struct SameMadeTag(&'static str);
-
-impl std::fmt::Debug for SameMadeTag {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("same_made_tag")
-    }
-}
-
-impl Kernel for SameMadeTag {
-    fn name(&self) -> &'static str {
-        "made_mm"
-    }
-    fn sizes(&self) -> Vec<usize> {
-        vec![8, 640]
-    }
-    fn source(&self) -> tessera_lower::Source {
-        let tessera_lower::Source::Made(mut body) = Map::plain(Vec::new()).source() else {
-            unreachable!();
-        };
-        body.entry = self.0.into();
-        tessera_lower::Source::Made(body)
-    }
-    fn launches(&self, _: &Step) -> Vec<Launch> {
-        Vec::new()
-    }
+#[derive(Weights)]
+struct Mm {
+    #[shape(Hidden, Hidden)]
+    w: Linear,
 }
 
 #[test]
 fn sites_separate_layers() {
-    use tessera_graph::{Composite, Entry, Output, Placement, Region, Shape, Weight};
-    use tessera_lower::{KernelRef, Slot, kernel_identity};
+    use tessera_graph::{Composite, DimName::Layers};
+    use tessera_lower::kernel_identity;
     use tessera_run::Profile;
 
     struct MmRule;
@@ -365,7 +343,7 @@ fn sites_separate_layers() {
             let n = tree.node(at);
             matches!(n.term, Term::Op(Op::Matmul)).then(|| {
                 vec![Draft::new(
-                    TagKernel("mm_entry"),
+                    TagKernel("mm_entry", false),
                     n.args.clone(),
                     tree.elements(at),
                 )]
@@ -373,54 +351,20 @@ fn sites_separate_layers() {
         }
     }
 
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 8)]);
-    let ty = |dims: Vec<tessera_graph::DimExpr>| TensorType {
-        dtype: DType::F32,
-        shape: Shape(dims),
-        placement: Placement::Replicated,
-    };
-    let x_ty = ty(vec![Rows.into(), 16u64.into()]);
-    let w_ty = ty(vec![16u64.into(), 16u64.into()]);
-    for _ in 0..2 {
-        let (path, ty) = (vec![], w_ty.clone());
-        g.weights.push(Weight { path, ty });
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Hidden, 16),
+        Dim::fixed(Layers, 2),
+    ]);
+    let layers: Vec<Mm> = each(&m, "layers", Layers, |_| Vec::new());
+    let [mut x] = m.entry(EntryKind::Step, [floats([Rows, Hidden])]);
+    for l in &layers {
+        [x] = m.composite(Composite::Layer, || [x.matmul(&l.w)]);
     }
-    let x = node(
-        &mut g,
-        Op::Input { entry: 0, port: 0 },
-        vec![],
-        x_ty.clone(),
-        None,
-    );
-    // One layer region: a weight and a matmul.
-    let layer = |g: &mut Graph, input: NodeId, weight: u32| {
-        let w = node(g, Op::Weight(weight), vec![], w_ty.clone(), None);
-        let mm = node(g, Op::Matmul, vec![input, w], x_ty.clone(), None);
-        let (inputs, outputs, end) = (vec![input], vec![mm], NodeId(mm.0 + 1));
-        let kind = Composite::Layer;
-        g.regions.push(Region {
-            kind,
-            start: w,
-            end,
-            inputs,
-            outputs,
-            named: None,
-        });
-        mm
-    };
-    let mm0 = layer(&mut g, x, 0);
-    let mm1 = layer(&mut g, mm0, 1);
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty: x_ty,
-        }],
-        outputs: vec![Output {
-            role: Role::Logits,
-            node: mm1,
-        }],
-    });
+    let g = m.finish([(Role::Logits, &x)]);
+    let ids = (0..g.nodes.len() as u32).map(NodeId);
+    let mut mms = ids.filter(|n| matches!(g.nodes[n.0 as usize].op, Op::Matmul));
+    let (mm0, mm1) = (mms.next().unwrap(), mms.next().unwrap());
     let rule = Rule::made("mm_rule", module_path!(), MmRule);
     let plan = lower(&g, 0, &[(Rows, 1)], &Device::default().adding(rule)).unwrap();
     let s0 = plan.steps.iter().find(|s| s.covers.contains(&mm0)).unwrap();
@@ -436,17 +380,8 @@ fn sites_separate_layers() {
     assert_ne!(Profile::key(s0), Profile::key(s1));
 
     // Identical-Debug Source::Made kernels still separate by entry.
-    let mk = |entry| Step {
-        rule: "r",
-        site: Some("layer.0@n1".into()),
-        ..step(
-            KernelRef::new(SameMadeTag(entry)),
-            Vec::new(),
-            Slot::floats(0, 8),
-        )
-    };
-    let ka = Profile::key(&mk("made_a"));
-    let kb = Profile::key(&mk("made_b"));
+    let ka = Profile::key(&tagged("made_a", true, "r", "layer.0@n1"));
+    let kb = Profile::key(&tagged("made_b", true, "r", "layer.0@n1"));
     assert_ne!(ka, kb);
     assert!(ka.contains("made_a") && kb.contains("made_b"));
 }
@@ -461,9 +396,8 @@ struct One {
 fn host_widens_fitting_weights() {
     let m = Model::new(vec![Dim::fixed(Hidden, 16)]);
     let w: One = declare(&m);
-    let (role, ty) = (Role::Logits, TensorType::new([Hidden], DType::F32));
-    let [x] = m.entry(EntryKind::Forward, [Port { role, ty }]);
-    let g = m.finish([(role, &x.mul_vector(&w.w))]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Hidden])]);
+    let g = m.finish([(Role::Logits, &x.mul_vector(&w.w))]);
     let pins = Pins::all(named("trellis_k4").unwrap());
     let mut device = Device::guess(&host()).pinned(pins);
     let form = |d: &Device| d.stored_pins(&g, &[]).form(&g.weights[0].path).name();
@@ -472,35 +406,13 @@ fn host_widens_fitting_weights() {
     assert_eq!(form(&device), "trellis_k4");
 }
 
-/// Appends a node to `g`. Returns its id.
-fn node(
-    g: &mut Graph,
-    op: Op,
-    args: Vec<NodeId>,
-    ty: TensorType,
-    numerics: Option<Numerics>,
-) -> NodeId {
-    g.nodes.push(Node {
-        op,
-        args,
-        ty,
-        numerics,
-    });
-    NodeId(g.nodes.len() as u32 - 1)
-}
-
 /// Makes `stage` over the graph's output the new output.
-fn row_out(g: &mut Graph, stage: Stage, ty: TensorType, numerics: Option<Numerics>) -> NodeId {
+fn row_out(g: &mut Graph, stage: Stage, ty: TensorType, numerics: Option<Numerics>) {
     let out = g.entries[0].outputs[0].node;
-    let at = node(
-        g,
-        Op::Row(tessera_graph::Row(vec![stage])),
-        vec![out],
-        ty,
-        numerics,
-    );
+    let row = Op::Row(tessera_graph::Row(vec![stage]));
+    let at = push_node(g, row, vec![out], ty);
+    g.nodes[at.0 as usize].numerics = numerics;
     g.entries[0].outputs[0].node = at;
-    at
 }
 
 /// `g` lowered for rank 0 of `ranks`, with BF16 activations.
@@ -528,16 +440,12 @@ fn bf16_collectives_dispatch() {
     use tessera_lower::KernelRef;
     use tessera_lower::kernels::{AllGather, AllReduce};
     use tessera_run::rank::grid_cross;
-    use tessera_run::{Error, GatherOp, SliceOp, Sum};
+    use tessera_run::{Error, SliceOp, Sum};
 
     let m = Model::new(vec![Dim::fixed(Rows, 4), Dim::fixed(Hidden, 16)]);
-    let (role, ty) = (Role::Logits, TensorType::new([Rows, Hidden], DType::F32));
-    let port = Port {
-        role,
-        ty: ty.clone(),
-    };
-    let [x] = m.entry(EntryKind::Forward, [port]);
-    let mut g = m.finish([(role, &x.act(Act::Silu))]);
+    let ty = TensorType::new([Rows, Hidden], DType::F32);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
+    let mut g = m.finish([(Role::Logits, &x.act(Act::Silu))]);
     let mut ty_owned = ty.clone();
     ty_owned.placement = Placement::Owned { axis: 0 };
     let wire = Some(Numerics {
@@ -559,7 +467,7 @@ fn bf16_collectives_dispatch() {
     }
 
     #[derive(Default)]
-    struct Rec(usize, usize, usize, usize, usize);
+    struct Rec(usize, usize, usize, usize);
     impl Sum for Rec {
         fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
             Ok(())
@@ -579,14 +487,6 @@ fn bf16_collectives_dispatch() {
         ) -> Result<bool, Error> {
             assert!(part * 2 == total && rows == 4);
             self.3 += 1;
-            Ok(true)
-        }
-        fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, Error> {
-            assert_eq!(op.widths, &[27296, 27312]);
-            assert!(
-                op.part == 4 * 27296 && op.total == 4 * (27296 + 27312) && op.rows == 4 && op.bf16
-            );
-            self.4 += 1;
             Ok(true)
         }
         fn reduce_scatter(&mut self, op: SliceOp) -> Result<bool, Error> {
@@ -613,23 +513,15 @@ fn bf16_collectives_dispatch() {
     });
     assert!(grid_cross(&ar_step, 0x100, 0x200, &mut rec).unwrap());
     let mut ag_step = gr_step.clone();
-    for (part, widths) in [(32, Vec::new()), (4 * 27296, vec![27296, 27312])] {
-        let len = if widths.is_empty() {
-            64
-        } else {
-            4 * (27296 + 27312)
-        };
-        let (rows, bf16) = (4, true);
-        ag_step.kernel = KernelRef::new(AllGather {
-            len,
-            rows,
-            bf16,
-            widths,
-        });
-        (ag_step.reads[0].len, ag_step.write.len) = (part, len);
-        assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
-    }
-    assert_eq!((rec.0, rec.1, rec.2, rec.3, rec.4), (1, 1, 1, 1, 1));
+    ag_step.kernel = KernelRef::new(AllGather {
+        len: 64,
+        rows: 4,
+        bf16: true,
+        widths: Vec::new(),
+    });
+    (ag_step.reads[0].len, ag_step.write.len) = (32, 64);
+    assert!(grid_cross(&ag_step, 0x200, 0x300, &mut rec).unwrap());
+    assert_eq!((rec.0, rec.1, rec.2, rec.3), (1, 1, 1, 1));
 }
 
 #[test]
@@ -654,29 +546,16 @@ fn uneven_allgather_dispatches() {
     let want = [4, 27_296, 27_312, 27_312, 27_296, 27_312, 27_312];
     assert_eq!(step.kernel.sizes(), want);
 
-    struct Cap(Vec<usize>, usize, bool);
+    // Takes the parts unless `.3`. `.4` counts uniform gathers.
+    struct Cap(Vec<usize>, usize, bool, bool, usize);
     impl Sum for Cap {
         fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
             Ok(())
         }
         fn gather_parts(&mut self, op: GatherOp<'_>) -> Result<bool, Error> {
             assert_eq!((op.part, op.total), (4 * 27_296, 4 * 163_840));
-            self.0 = op.widths.to_vec();
-            self.1 = op.rows;
-            self.2 = op.bf16;
-            Ok(true)
-        }
-    }
-    let mut cap = Cap(Vec::new(), 0, false);
-    assert!(grid_cross(step, 0x100, 0x200, &mut cap).unwrap());
-    assert_eq!(cap.0, &want[1..]);
-    assert_eq!((cap.1, cap.2), (4, true));
-
-    // Declined uneven gathers must not call uniform `gather_bf16`.
-    struct Declined(usize);
-    impl Sum for Declined {
-        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), Error> {
-            Ok(())
+            (self.0, self.1, self.2) = (op.widths.to_vec(), op.rows, op.bf16);
+            Ok(!self.3)
         }
         fn gather_bf16(
             &mut self,
@@ -686,11 +565,17 @@ fn uneven_allgather_dispatches() {
             _: usize,
             _: usize,
         ) -> Result<bool, Error> {
-            self.0 += 1;
+            self.4 += 1;
             Ok(true)
         }
     }
-    let mut dec = Declined(0);
+    let mut cap = Cap(Vec::new(), 0, false, false, 0);
+    assert!(grid_cross(step, 0x100, 0x200, &mut cap).unwrap());
+    assert_eq!(cap.0, &want[1..]);
+    assert_eq!((cap.1, cap.2), (4, true));
+
+    // Declined uneven gathers must not call uniform `gather_bf16`.
+    let mut dec = Cap(Vec::new(), 0, false, true, 0);
     assert!(!grid_cross(step, 0x100, 0x200, &mut dec).unwrap());
-    assert_eq!(dec.0, 0);
+    assert_eq!(dec.4, 0);
 }

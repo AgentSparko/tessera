@@ -1,4 +1,5 @@
 use crate::held::{Held, scratch_size};
+use crate::slice_test::sizing;
 use crate::testing::loaded;
 use tessera_lower::{Plan, Slot};
 use tessera_mem::{Buffer, Host};
@@ -20,19 +21,19 @@ fn bind_host(held: &mut Held, plan: &Plan, retired: &mut Vec<Buffer>) {
     held.bind_sized(plan, |_, _| None, retired, alloc).unwrap();
 }
 
-fn bind_scratch(held: &mut Held, bytes: usize) {
-    let plan = Plan {
+/// A plan of one scratch buffer of `bytes`.
+fn scratch_plan(bytes: usize) -> Plan {
+    Plan {
         buffers: vec![bytes],
         ..Plan::default()
-    };
-    bind_host(held, &plan, &mut Vec::new());
+    }
 }
 
 #[test]
 #[should_panic(expected = "upload_at past slot")]
 fn upload_at_oob_panics() {
     let mut held = Held::default();
-    bind_scratch(&mut held, 256);
+    bind_host(&mut held, &scratch_plan(256), &mut Vec::new());
     let _ = held.upload_at(Slot::floats(0, 8), 8, &[0u8; 64]);
 }
 
@@ -53,18 +54,12 @@ fn upload_held_oob_panics() {
 #[test]
 fn drop_scratch_before_grow() {
     let mut held = Held::default();
-    let small = Plan {
-        buffers: vec![1 << 20],
-        ..Plan::default()
-    };
+    let small = scratch_plan(1 << 20);
     let mut retired = Vec::new();
     bind_host(&mut held, &small, &mut retired);
     assert!(!held.grows_large_scratch(&small));
 
-    let big = Plan {
-        buffers: vec![512 << 20],
-        ..Plan::default()
-    };
+    let big = scratch_plan(512 << 20);
     assert!(held.grows_large_scratch(&big));
     held.drop_scratch(&mut retired);
     assert_eq!(retired.len(), 1);
@@ -151,20 +146,13 @@ fn release_subset_weights() {
     assert_eq!(runner.held().total(), 4096 + 8192);
 
     let tight = tessera_lower::Settings {
-        backend: tessera_lower::Pick::Host,
         memory: tessera_engine_settings::Memory::Bytes(12288),
-        ..Default::default()
+        ..s
     };
     let mut tight_runner = crate::open(base, &tight).unwrap();
     assert!(tight_runner.stage_weights(&owned).is_err());
-    assert_eq!(
-        tight_runner
-            .held()
-            .bytes(Slot::floats(0, 1024))
-            .unwrap()
-            .len(),
-        4096
-    );
+    let kept = tight_runner.held().bytes(Slot::floats(0, 1024)).unwrap();
+    assert_eq!(kept.len(), 4096);
 }
 
 #[test]
@@ -216,19 +204,11 @@ fn stage_var_disjoint() {
 
 #[test]
 fn sizer_scoped_thread() {
-    let off = crate::sizer::Scopes::current();
-    assert!(
-        !std::thread::spawn(move || off.run(crate::sizer::counting))
-            .join()
-            .unwrap()
-    );
+    use crate::sizer::{Scopes, counting};
+    let elsewhere = |s: Scopes| std::thread::spawn(move || s.run(counting)).join().unwrap();
+    assert!(!elsewhere(Scopes::current()));
     let _g = crate::sizer::sizing();
-    let on = crate::sizer::Scopes::current();
-    assert!(
-        std::thread::spawn(move || on.run(crate::sizer::counting))
-            .join()
-            .unwrap()
-    );
+    assert!(elsewhere(Scopes::current()));
 }
 
 #[test]
@@ -249,16 +229,9 @@ fn passive_sizing_io() {
     );
     assert!(run.load_packed(0, &[0u8; 16]).is_ok());
     let input = tessera_lower::Tensor::f32(vec![4], vec![0.0; 4]);
-    assert!(matches!(
-        run.write(slot, input.view()),
-        Err(crate::Error::Sizing)
-    ));
-    assert!(matches!(
-        run.feed(&[input.view()]),
-        Err(crate::Error::Sizing)
-    ));
-    assert!(matches!(run.read(slot), Err(crate::Error::Sizing)));
-    assert!(matches!(run.ids(slot), Err(crate::Error::Sizing)));
+    assert!(sizing(run.write(slot, input.view())));
+    assert!(sizing(run.feed(&[input.view()])));
+    assert!(sizing(run.read(slot)) && sizing(run.ids(slot)));
 }
 
 #[test]
@@ -279,13 +252,7 @@ fn plan_parts_splits_aux() {
 
 #[test]
 fn sizer_tracks_ple() {
-    let (plan, cfg) = (
-        Plan {
-            buffers: vec![128],
-            ..Plan::default()
-        },
-        Default::default(),
-    );
+    let (plan, cfg) = (scratch_plan(128), Default::default());
     let guard = crate::sizer::sizing();
     let _r = crate::sizer::Sizer::open(&plan, &cfg).expect("sizing runner");
     let (g0, g1) = (crate::sizer::track_ple(1024), crate::sizer::track_ple(2048));

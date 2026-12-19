@@ -14,6 +14,7 @@ use tessera_lower::{Home, Value, assign, lower, peak, rules, schedule, select};
 use tessera_run::testing::{all_reduce, host, loaded, op as base_op, step as base_step, value};
 use tessera_run::{Held, open};
 use tessera_sim::Chip;
+use tessera_testkit::graphs::floats;
 use tessera_testkit::{Noise, fill, max_abs_diff, scratch};
 use tessera_trace::{EntryKind, Model, Port, Role, Vector, Weights, declare};
 
@@ -32,12 +33,6 @@ struct Gains {
     a: Vector,
     #[shape(Hidden)]
     b: Vector,
-}
-
-fn floats<const N: usize>(shape: [DimName; N]) -> Port {
-    let ty = TensorType::new(shape, DType::F32);
-    let role = Role::Logits;
-    Port { role, ty }
 }
 
 fn ids<const N: usize>(shape: [DimName; N]) -> Port {
@@ -94,6 +89,25 @@ fn names(plan: &Plan) -> Vec<&'static str> {
     plan.steps.iter().map(|s| s.kernel.name()).collect()
 }
 
+/// Weights and entry-0 inputs of `g`, drawn from `Noise(seed)`.
+fn filled(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {
+    let mut noise = Noise(seed);
+    let mut draw = |ty| fill(g, ty, sizes, &mut noise).unwrap();
+    let weights = g.weights.iter().map(|w| draw(&w.ty)).collect();
+    let inputs = g.entries[0].inputs.iter().map(|p| draw(&p.ty)).collect();
+    (weights, inputs)
+}
+
+/// Output 0 of `plan` on the host, with `weights` loaded.
+fn ran(plan: Plan, weights: &[Tensor], inputs: &[Tensor]) -> Tensor {
+    let mut runner = open(plan, &host()).unwrap();
+    for (at, w) in weights.iter().enumerate() {
+        runner.load(at as u32, w.view()).unwrap();
+    }
+    let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
+    runner.run(&feeds).unwrap().remove(0)
+}
+
 fn gate() -> Map {
     Map::plain(vec![MapStage::Act(Act::Silu), MapStage::Mul])
 }
@@ -101,33 +115,36 @@ fn gate() -> Map {
 #[test]
 fn maps_match_cpu() {
     let g = ladder();
-    let mut noise = Noise(5);
-    let weights: Vec<Tensor> = (g.weights.iter())
-        .map(|w| fill(&g, &w.ty, &SIZES, &mut noise).unwrap())
-        .collect();
-    let ports = &g.entries[0].inputs;
-    let inputs: Vec<Tensor> = ports
-        .iter()
-        .map(|p| fill(&g, &p.ty, &SIZES, &mut noise).unwrap())
-        .collect();
-    let settings = &host();
-    for form in [F32_FORM, BF16_FORM, named("f16").unwrap()] {
+    let (weights, inputs) = filled(&g, &SIZES, 5);
+    // Narrow weights, then narrow activations, run without casts.
+    let cases = [
+        (F32_FORM, F32_FORM, 1e-5),
+        (BF16_FORM, F32_FORM, 1e-5),
+        (named("f16").unwrap(), F32_FORM, 1e-5),
+        (F32_FORM, BF16_FORM, 5e-2),
+        (F32_FORM, FP8_FORM, 0.5),
+    ];
+    for (stored, acts, tol) in cases {
         // The reference sees the weights in the plan's stored form.
         let kept: Vec<Tensor> = (weights.iter())
-            .map(|t| Tensor::f32(t.shape.clone(), form.roundtrip(t.floats().unwrap())))
+            .map(|t| Tensor::f32(t.shape.clone(), stored.roundtrip(t.floats().unwrap())))
             .collect();
         let want = run(&g, &kept, 0, &inputs).unwrap();
-        let device = Device::guess(settings).pinned(Pins::all(form));
-        let plan = lower(&g, 0, &SIZES, &device).unwrap();
+        let pins = Pins::all(stored).activations(acts).outputs(acts);
+        let plan = lower(&g, 0, &SIZES, &Device::guess(&host()).pinned(pins)).unwrap();
         assert!(names(&plan).contains(&"map"));
-        let mut runner = open(plan, settings).unwrap();
-        for (at, w) in kept.iter().enumerate() {
-            runner.load(at as u32, w.view()).unwrap();
-        }
-        let feeds: Vec<_> = inputs.iter().map(Tensor::view).collect();
-        let got = runner.run(&feeds).unwrap().remove(0);
+        assert_eq!((count(&plan, "widen"), count(&plan, "narrow")), (0, 0));
+        assert_eq!(plan.outputs[0].slot.form, acts);
+        assert_eq!(plan.outputs[0].slot.bytes(), acts.bytes(2 * 3 * 16));
+        let got = ran(plan, &kept, &inputs);
         let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        assert!(off < 1e-5, "as {}: off by {off:e}", form.name());
+        let on = host().backend;
+        assert!(
+            off < tol,
+            "{}/{} on {on:?}: off by {off:e}",
+            stored.name(),
+            acts.name()
+        );
     }
 }
 
@@ -448,8 +465,6 @@ fn pins_narrow_activations() {
         .kept(FP8_FORM)
         .outputs(F32_FORM)
         .site(Site::Norm, F32_FORM);
-    let text = serde_json::to_string(&full).unwrap();
-    assert_eq!(serde_json::from_str::<Pins>(&text).unwrap(), full);
     let recipe = Recipe {
         pins: full.clone(),
         compute: Compute::Bf16,
@@ -457,40 +472,6 @@ fn pins_narrow_activations() {
     };
     let rtext = serde_json::to_string(&recipe).unwrap();
     assert_eq!(serde_json::from_str::<Recipe>(&rtext).unwrap(), recipe);
-
-    // Narrow activations shrink buffers and run natively without casts.
-    let g = ladder();
-    let mut draws = Noise(19);
-    let draw = |shape: Vec<usize>, d: &mut Noise| {
-        let n = shape.iter().product();
-        Tensor::f32(shape, (0..n).map(|_| d.draw()).collect())
-    };
-    let weights = [draw(vec![16], &mut draws), draw(vec![16], &mut draws)];
-    let inputs = [
-        draw(vec![2, 3, 16], &mut draws),
-        draw(vec![2, 3, 16], &mut draws),
-    ];
-    let want = run(&g, &weights, 0, &inputs).unwrap();
-    let settings = host();
-    for (form, tol) in [(BF16_FORM, 5e-2f32), (FP8_FORM, 0.5f32)] {
-        let pins = Pins::default().activations(form).outputs(form);
-        let plan = lower(&g, 0, &SIZES, &Device::guess(&settings).pinned(pins)).unwrap();
-        assert_eq!(count(&plan, "widen"), 0);
-        assert_eq!(count(&plan, "narrow"), 0);
-        assert_eq!(plan.outputs[0].slot.form, form);
-        assert_eq!(plan.outputs[0].slot.bytes(), form.bytes(2 * 3 * 16));
-        let mut runner = open(plan, &settings).unwrap();
-        for (i, w) in weights.iter().enumerate() {
-            runner.load(i as u32, w.view()).unwrap();
-        }
-        let got = runner
-            .run(&[inputs[0].view(), inputs[1].view()])
-            .unwrap()
-            .remove(0);
-        let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
-        let on = settings.backend;
-        assert!(off < tol, "{} on {on:?}: off by {off:e}", form.name());
-    }
 
     // Narrow kept rows shrink kept buffers and scatter natively.
     let g = appended();
@@ -629,34 +610,22 @@ fn mixed_weights_pack() {
     let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
     let out = x.mul_vector(&w.a).mul_vector(&w.b).mul_vector(&w.c);
     let g = m.finish([(Role::Logits, &out)]);
-    let mut noise = Noise(9);
     let sizes = [(Seqs, 1), (Rows, 2)];
-    let weights: Vec<Tensor> = g
-        .weights
-        .iter()
-        .map(|w| fill(&g, &w.ty, &sizes, &mut noise).unwrap())
-        .collect();
-    let input = fill(&g, &g.entries[0].inputs[0].ty, &sizes, &mut noise).unwrap();
+    let (weights, inputs) = filled(&g, &sizes, 9);
     let forms = [F32_FORM, BF16_FORM, q4];
     let kept: Vec<Tensor> = weights
         .iter()
         .zip(forms)
         .map(|(t, f)| Tensor::f32(t.shape.clone(), f.roundtrip(t.floats().unwrap())))
         .collect();
-    let want = run(&g, &kept, 0, std::slice::from_ref(&input)).unwrap();
+    let want = run(&g, &kept, 0, &inputs).unwrap();
     let pins = Pins::all(F32_FORM).pin("b", BF16_FORM).pin("c", q4);
-    let settings = host();
-    let plan = lower(&g, 0, &sizes, &Device::guess(&settings).pinned(pins)).unwrap();
-    assert_eq!(plan.weights.len(), 3);
+    let plan = lower(&g, 0, &sizes, &Device::guess(&host()).pinned(pins)).unwrap();
     let buf = plan.weights[0].slot.buffer;
     assert!(plan.weights.iter().all(|l| l.slot.buffer == buf));
     let offsets: Vec<usize> = plan.weights.iter().map(|l| l.slot.offset).collect();
     assert_eq!(offsets, [0, 256, 512]);
-    let mut runner = open(plan, &settings).unwrap();
-    for (at, t) in weights.iter().enumerate() {
-        runner.load(at as u32, t.view()).unwrap();
-    }
-    let got = runner.run(&[input.view()]).unwrap().remove(0);
+    let got = ran(plan, &weights, &inputs);
     let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
     assert!(off < 1e-4, "off by {off:e}");
 }
@@ -761,16 +730,11 @@ fn arenas_pack_zones() {
         .iter()
         .filter(|l| plan.zone(l.slot.buffer) == 0)
         .collect();
-    assert_eq!(w0.len(), 3);
-    assert_eq!((w0[0].weight, w0[1].weight, w0[2].weight), (0, 1, 2));
-    assert_eq!(
-        (w0[0].slot.offset, w0[1].slot.offset, w0[2].slot.offset),
-        (0, 256, 512)
-    );
+    let placed: Vec<_> = w0.iter().map(|l| (l.weight, l.slot.offset)).collect();
+    assert_eq!(placed, [(0, 0), (1, 256), (2, 512)]);
     assert!(w0.iter().all(|l| l.slot.buffer == w0[0].slot.buffer));
-    assert_eq!(plan.kept.len(), 2);
-    assert_eq!((plan.kept[0].0, plan.kept[1].0), (0, 1));
-    assert_eq!((plan.kept[0].1.offset, plan.kept[1].1.offset), (0, 1024));
+    let kept: Vec<_> = plan.kept.iter().map(|(i, s)| (*i, s.offset)).collect();
+    assert_eq!(kept, [(0, 0), (1, 1024)]);
     assert_eq!(plan.kept[0].1.buffer, plan.kept[1].1.buffer);
     for step in &plan.steps {
         assert_eq!(step.write.offset % 256, 0);

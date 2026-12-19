@@ -52,6 +52,11 @@ fn cpu_slice_parity() {
     assert!(next_slice(&mut *runner, &mut st, false).is_err());
 }
 
+/// Whether `r` failed with a sizing error.
+pub(crate) fn sizing<T>(r: Result<T, Error>) -> bool {
+    matches!(r, Err(Error::Sizing))
+}
+
 #[test]
 fn slice_guards() {
     let (settings, plan, other) = (host(), layered_plan(6, 8, 0.5), layered_plan(2, 8, -1.0));
@@ -65,10 +70,7 @@ fn slice_guards() {
     };
     // Wrong active plan fails before touching stash.
     runner.replan(&other).unwrap();
-    assert!(matches!(
-        next_slice(&mut *runner, &mut st, true),
-        Err(Error::Sizing)
-    ));
+    assert!(sizing(next_slice(&mut *runner, &mut st, true)));
     runner.replan(st.plan()).unwrap();
     assert!(next_slice(&mut *runner, &mut st, true).unwrap().is_some());
     // Cleared stash and OOB spans fail cleanly.
@@ -76,18 +78,9 @@ fn slice_guards() {
         panic!("expected pending");
     };
     runner.clear_stash();
-    assert!(matches!(
-        next_slice(&mut *runner, &mut st2, true),
-        Err(Error::Sizing)
-    ));
-    assert!(matches!(
-        validate_spans(&[32], &[(0, 24, 16)]),
-        Err(Error::Sizing)
-    ));
-    assert!(matches!(
-        runner.stash_spans(&[(0, 9999, 4)]),
-        Err(Error::Sizing)
-    ));
+    assert!(sizing(next_slice(&mut *runner, &mut st2, true)));
+    assert!(sizing(validate_spans(&[32], &[(0, 24, 16)])));
+    assert!(sizing(runner.stash_spans(&[(0, 9999, 4)])));
 }
 
 #[test]

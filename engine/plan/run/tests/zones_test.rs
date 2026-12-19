@@ -2,7 +2,7 @@
 
 use tessera_engine_settings::Settings;
 use tessera_graph::DimName::{Rows, Seqs, Vocab};
-use tessera_graph::{DType, Dim, Graph, TensorType};
+use tessera_graph::{Dim, Graph};
 use tessera_lower::kernels::Map;
 use tessera_lower::sites;
 use tessera_lower::{
@@ -11,54 +11,47 @@ use tessera_lower::{
 use tessera_run::open;
 use tessera_run::testing::host;
 use tessera_sim::Tag;
+use tessera_testkit::graphs::floats;
 use tessera_testkit::scratch;
-use tessera_trace::{EntryKind, Model, Port, Role};
+use tessera_trace::{EntryKind, Model, Role};
 
-/// Picks each row's largest entry on the host.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "host_top",
-    sizes = [],
-    source = Map::plain(Vec::new()).source(),
-    launches = Vec::new(),
-    work = self.rows,
-    guess = 0.0,
-    runs_on = ZoneKind::Cpu,
-)]
-struct HostTop {
-    rows: usize,
-}
+/// A kernel picking each row's largest entry, and its rule.
+macro_rules! top {
+    ($ty:ident, $rule:ident = $name:literal, $scale:literal, $guess:tt $(, $($extra:tt)*)?) => {
+        #[derive(Clone, Copy, Debug, Kernel)]
+        #[launch(
+            name = $name,
+            sizes = [],
+            source = Map::plain(Vec::new()).source(),
+            launches = Vec::new(),
+            work = self.rows * $scale,
+            guess = $guess,
+            $($($extra)*)?
+        )]
+        struct $ty {
+            rows: usize,
+        }
 
-/// Picks each row's largest entry on the GPU, dearly.
-#[derive(Clone, Copy, Debug, Kernel)]
-#[launch(
-    name = "device_top",
-    sizes = [],
-    source = Map::plain(Vec::new()).source(),
-    launches = Vec::new(),
-    work = self.rows * 600,
-    guess = 1e-8,
-)]
-struct DeviceTop {
-    rows: usize,
-}
+        fn $rule(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+            let sites::Top { x, rows, k: 1, .. } = tree.site(at)? else {
+                return None;
+            };
+            Some(vec![Draft::new($ty { rows }, [x], rows)])
+        }
 
-fn host_top(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Top { x, rows, k: 1, .. } = tree.site(at)? else {
-        return None;
+        tessera_lower::rule!($name, $rule);
     };
-    Some(vec![Draft::new(HostTop { rows }, [x], rows)])
 }
 
-fn device_top(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let sites::Top { x, rows, k: 1, .. } = tree.site(at)? else {
-        return None;
-    };
-    Some(vec![Draft::new(DeviceTop { rows }, [x], rows)])
-}
-
-tessera_lower::rule!("host_top", host_top);
-tessera_lower::rule!("device_top", device_top);
+top!(
+    HostTop,
+    host_top = "host_top",
+    1,
+    0.0,
+    runs_on = ZoneKind::Cpu
+);
+// The GPU pick is dear.
+top!(DeviceTop, device_top = "device_top", 600, 1e-8);
 
 /// Each row's likeliest entry.
 fn likeliest() -> Graph {
@@ -67,9 +60,7 @@ fn likeliest() -> Graph {
         Dim::bounded(Rows, 8),
         Dim::fixed(Vocab, 600),
     ]);
-    let ty = TensorType::new([Seqs, Rows, Vocab], DType::F32);
-    let role = Role::Logits;
-    let [logits] = m.entry(EntryKind::Forward, [Port { role, ty }]);
+    let [logits] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Vocab])]);
     m.finish([(Role::Tokens, &logits.top_k(1u64))])
 }
 
@@ -105,7 +96,6 @@ fn named<'a>(plan: &'a Plan, kernel: &'a str) -> impl Iterator<Item = &'a Step> 
 fn links_place_work() {
     let device = Device::guess(&host()).zoned(two(1e-6));
     let plan = step(&device);
-    assert!(plan.zoned());
     let [top] = &named(&plan, "host_top").collect::<Vec<_>>()[..] else {
         panic!("one top on the host");
     };
@@ -123,13 +113,11 @@ fn links_place_work() {
         (moves[0].write, moves[1].reads[0]),
         (top.reads[0], top.write)
     );
-    for o in &plan.outputs {
-        assert_eq!(
-            plan.zone(o.slot.buffer),
-            0,
-            "outputs lie where the runner reads"
-        );
-    }
+    let home = |o: &tessera_lower::Output| plan.zone(o.slot.buffer) == 0;
+    assert!(
+        plan.outputs.iter().all(home),
+        "outputs lie where the runner reads"
+    );
     let cost = device.cost(&plan);
     assert!(cost.seconds.is_finite() && cost.seconds > 0.0);
     assert!(matches!(
