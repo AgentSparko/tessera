@@ -65,6 +65,16 @@ TESSERA_FN uint4 mhc_ld_u4(const void* p) {
     return *reinterpret_cast<const uint4*>(p);
 #endif
 }
+TESSERA_FN void mhc_st_keep(void* p, uint4 v) {
+#if defined(MHC_STREAM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u64 pol;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol) : "memory");
+#else
+    *reinterpret_cast<uint4*>(p) = v;
+#endif
+}
 TESSERA_FN void mhc_st_u4(void* p, uint4 v) {
 #if defined(MHC_STREAM)
     asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
@@ -129,7 +139,7 @@ TESSERA_FN float mhc_mix8(
     }
     if constexpr (PreMix) {
         uint2 plo = mhc_f4_u2(pl), phi = mhc_f4_u2(ph);
-        *reinterpret_cast<uint4*>(opp) = make_uint4(plo.x, plo.y, phi.x, phi.y);
+        mhc_st_keep(opp, make_uint4(plo.x, plo.y, phi.x, phi.y));
         return fmaf(pl.x, pl.x, fmaf(pl.y, pl.y, fmaf(pl.z, pl.z, fmaf(pl.w, pl.w,
                fmaf(ph.x, ph.x, fmaf(ph.y, ph.y, fmaf(ph.z, ph.z, ph.w * ph.w)))))));
     }
@@ -747,7 +757,7 @@ TESSERA_FN void pr_mix_chunk(
     }
 }
 TESSERA_FN void pr_norm_store8(u16* p, float4 gl, float4 gh, float inv) {
-    uint4 vu = *reinterpret_cast<const uint4*>(p);
+    uint4 vu = mhc_ld_u4(p);
     float4 vl = mhc_u2_f4(vu.x, vu.y), vh = mhc_u2_f4(vu.z, vu.w);
     uint2 lo = mhc_f4_u2(make_float4(vl.x * inv * gl.x, vl.y * inv * gl.y, vl.z * inv * gl.z, vl.w * inv * gl.w));
     uint2 hi = mhc_f4_u2(make_float4(vh.x * inv * gh.x, vh.y * inv * gh.y, vh.z * inv * gh.z, vh.w * inv * gh.w));
@@ -831,7 +841,7 @@ static __device__ __forceinline__ void mhc_post_rms_body(
             float inv0 = rsqrtf(pss0 / float(dim) + pre_norm_eps);
             float inv1 = rsqrtf(pss1 / float(dim) + pre_norm_eps);
             u32 gr0 = r0 + (tid >> 3u), gr1 = gr0 + 16u, c4 = tid & 7u, pre_gb = (mask >> 8u) & 1u;
-            for (u32 ci = 0u; ci < total; ci++) {
+            for (u32 ci = total; ci-- > 0u;) {
                 u32 col = (ci << 6u) + (c4 << 3u);
                 float4 gl = mhc_load4(pre_gain, u64(col), pre_gb);
                 float4 gh = mhc_load4(pre_gain, u64(col + 4u), pre_gb);
