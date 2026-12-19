@@ -2,14 +2,13 @@
 
 use crate::paged::bound;
 use std::collections::HashMap;
-use tessera_engine_comm::SharedPool;
 use tessera_gpukit::device::{COPY_LANE, Device};
 use tessera_kv::Move;
 use tessera_lower::{Plan, Slot};
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::run::Base;
-use tessera_run::{Backed, HostPool, SavedKv};
+use tessera_run::{Backed, HostPool, SavedKv, SharedPool};
 use tessera_steps::paging::aligned;
 
 /// Pinned device-mapped host KV pool for `TIER_HOST` reads.

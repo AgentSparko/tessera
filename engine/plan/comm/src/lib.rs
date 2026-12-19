@@ -21,7 +21,6 @@ mod sockets;
 mod verbs;
 mod verbs_lane;
 mod verbs_link;
-mod words;
 
 pub use arx::{ArxLink, ArxMem, single_lane_for};
 pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
@@ -32,9 +31,9 @@ pub use pin::{Pinned, Pinning};
 pub use shared::{Backed, HostPool, SharedPool};
 pub use shm::{Shm, ShmLink};
 pub use sockets::Sockets;
+pub use tessera_mem::{Reader, Writer};
 pub use verbs::Verbs;
 pub use verbs_link::VerbsLink;
-pub use words::{Reader, Writer};
 
 use std::io;
 

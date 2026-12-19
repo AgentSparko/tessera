@@ -589,7 +589,7 @@ fn draft_mode_off() {
 /// `SpecLen::tuned` handles `lp_scale`, `max_k`, `SkipCfg`, and wire round-trip.
 #[test]
 fn tuned_spec_len() {
-    use tessera_engine_comm::{Reader, Writer};
+    use tessera_lower::{Reader, Writer};
     use tessera_speculate_core::spec_len::{DraftAction as A, SkipEvent as E, SkipState, SpecLen};
 
     let boot = adp_spec(7);

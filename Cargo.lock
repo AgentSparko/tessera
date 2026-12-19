@@ -2917,6 +2917,7 @@ name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
  "tessera-dl",
+ "tessera-mem",
  "tessera-testkit",
  "thiserror",
 ]
@@ -3690,7 +3691,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
- "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-lower",
  "tessera-testkit",
@@ -4031,7 +4031,6 @@ name = "tessera-speculate"
 version = "0.1.0"
 dependencies = [
  "tessera-engine",
- "tessera-engine-comm",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",

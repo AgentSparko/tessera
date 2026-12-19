@@ -5,7 +5,7 @@ use super::tuned::lone;
 use crate::dual::DualSelector;
 use crate::spec_len::SpecLen;
 use tessera_engine::testing::open_engine;
-use tessera_engine_comm::{Reader, Writer};
+use tessera_lower::{Reader, Writer};
 use tessera_lower::{Recipe, Settings};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;

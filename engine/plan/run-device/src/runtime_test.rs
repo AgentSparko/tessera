@@ -9,7 +9,6 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tessera_engine_comm::{Backed, HostPool};
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
@@ -22,7 +21,8 @@ use tessera_lower::{
 };
 use tessera_mem::DType;
 use tessera_run::{
-    Error as RunError, Grid, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run, sizer,
+    Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
+    sizer,
 };
 
 #[derive(Debug)]

@@ -28,12 +28,14 @@ mod screen_test;
 mod tensor;
 pub mod trellis;
 mod view;
+mod words;
 
 pub use buffer::{Backing, Buffer, Host};
 pub use layout::Layout;
 pub use tensor::Tensor;
 pub use tessera_graph::DType;
 pub use view::{View, ViewMut, copy};
+pub use words::{Reader, Writer};
 
 use std::fmt;
 

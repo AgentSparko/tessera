@@ -35,44 +35,28 @@ fn self_overlap_put() {
 #[test]
 fn concurrent_puts() {
     let mut ranks = Memory::ranks(2, &[128]);
-    let mut r1 = ranks.pop().unwrap();
-    let mut r0 = ranks.pop().unwrap();
-    let t0 = thread::spawn(move || {
-        for i in 1..=200u64 {
-            let payload = vec![(i as u8).wrapping_add(1); 32];
-            r0.write(Span::new(0, 0, 32), &payload).unwrap();
-            r0.put(Put {
-                to: 1,
-                from: Span::new(0, 0, 32),
-                into: Span::new(0, 32, 32),
-                flag: Span::new(0, 64, 16),
-                words: [i, i + 1],
-                tag: i,
-            })
-            .unwrap();
-            r0.word(1, Span::new(0, 80, 8), i * 2, i + 1000).unwrap();
-        }
-        r0
-    });
-    let t1 = thread::spawn(move || {
-        for i in 1..=200u64 {
-            let payload = vec![(i as u8).wrapping_add(100); 32];
-            r1.write(Span::new(0, 0, 32), &payload).unwrap();
-            r1.put(Put {
-                to: 0,
-                from: Span::new(0, 0, 32),
-                into: Span::new(0, 32, 32),
-                flag: Span::new(0, 64, 16),
-                words: [i, i + 2],
-                tag: i,
-            })
-            .unwrap();
-            r1.word(0, Span::new(0, 80, 8), i * 3, i + 2000).unwrap();
-        }
-        r1
-    });
-    let r0 = t0.join().unwrap();
-    let r1 = t1.join().unwrap();
+    let (r1, r0) = (ranks.pop().unwrap(), ranks.pop().unwrap());
+    let run = |mut r: Memory, to: u32, add: u8, mult: u64, off: u64| {
+        thread::spawn(move || {
+            for i in 1..=200u64 {
+                r.write(Span::new(0, 0, 32), &[(i as u8).wrapping_add(add); 32])
+                    .unwrap();
+                r.put(Put {
+                    to,
+                    from: Span::new(0, 0, 32),
+                    into: Span::new(0, 32, 32),
+                    flag: Span::new(0, 64, 16),
+                    words: [i, i + mult - 1],
+                    tag: i,
+                })
+                .unwrap();
+                r.word(to, Span::new(0, 80, 8), i * mult, i + off).unwrap();
+            }
+            r
+        })
+    };
+    let (t0, t1) = (run(r0, 1, 1, 2, 1000), run(r1, 0, 100, 3, 2000));
+    let (r0, r1) = (t0.join().unwrap(), t1.join().unwrap());
     assert_eq!(r1.load(Span::new(0, 64, 8)).unwrap(), 200);
     assert_eq!(r1.load(Span::new(0, 80, 8)).unwrap(), 400);
     assert_eq!(r0.load(Span::new(0, 64, 8)).unwrap(), 200);

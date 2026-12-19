@@ -14,10 +14,9 @@ mod watch;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use tessera_engine_comm::{Reader, Writer};
 use tessera_gpukit::device::KernelAttrs;
-use tessera_lower::Step;
 use tessera_lower::kernels::{GatherRows, ReduceScatter};
+use tessera_lower::{Reader, Step, Writer};
 
 /// Rows past this many print as one "other" row.
 const SHOWN: usize = 40;

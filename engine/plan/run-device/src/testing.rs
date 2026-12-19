@@ -1,11 +1,10 @@
 //! The settings tests run under: host, then a ready GPU.
 
-use tessera_engine_comm::Transport;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
-use tessera_run::{Error, Rank, Run, gpu};
+use tessera_run::{Error, Rank, Run, Transport, gpu};
 
 pub use tessera_run::testing::{host, lockstep};
 
