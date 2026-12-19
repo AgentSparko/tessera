@@ -3,7 +3,7 @@
 use super::gqa512::{WIDTH, attention_args, geometry, page_pool};
 use super::{LOCAL, io_match, plain_io};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
-use tessera_graph::Order;
+use tessera_graph::{DimName, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
@@ -229,6 +229,22 @@ fn f512_check(tree: &Tree, at: T, fallback: bool) -> Option<Result<Vec<Draft>, S
         }
         None => (q, 0),
     };
+    let mla_covered = k == v
+        && kv_heads == 1
+        && sink_mode <= 1
+        && matches!(kv_form.name(), "fp8" | "bf16" | "f32");
+    if mla_covered {
+        let segments = tree
+            .size(DimName::Segments)
+            .map_or(1, |n| n as usize)
+            .clamp(1, span.rows);
+        let slot_rows = span.rows.div_ceil(segments);
+        if slot_rows < min_rows {
+            return Some(Err(format!(
+                "slot_rows {slot_rows} below min_rows {min_rows}"
+            )));
+        }
+    }
     let is_index = match page_pool(tree, k, v) {
         Ok(index) => index,
         Err(e) => return Some(Err(e)),

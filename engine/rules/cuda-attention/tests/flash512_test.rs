@@ -5,7 +5,7 @@ use tessera_cuda_attention as _;
 
 use tessera_gpukit::backend::{Backend, picked};
 use tessera_gpukit::platform::Platform;
-use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Segments, Seqs};
 use tessera_graph::{DType, Dim, EntryKind, Graph, Mask, Port, Role, TensorType};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load, NVFP4_FORM, Pins};
@@ -127,6 +127,20 @@ fn flash512_selection_and_bounds() {
         let p = lower(&g, 0, &[(Context, 512), (Rows, r)], &dev).unwrap();
         assert!(p.steps.iter().all(|s| !s.rule.starts_with(m)));
     }
+    let mla_g = graph([16, 2048, 256, 16, 1], Mask::Back(127), 1, true);
+    let mla_dev = mock_dev(GB10, fp, true, true, false);
+    for (rows, segs, want_f512) in [(16u64, 16u64, false), (48, 16, false), (64, 4, true)] {
+        let sz = [(Context, 2048), (Rows, rows), (Segments, segs)];
+        let p = lower(&mla_g, 0, &sz, &mla_dev).unwrap();
+        assert_eq!(has_step(&p, m), want_f512, "mla r={rows} segs={segs}");
+        assert_eq!(has_step(&p, "fast_mla_attend"), !want_f512);
+    }
+    let gqa_g = graph([16, 2048, 256, 16, 2], Mask::Back(127), 1, true);
+    let sz16 = [(Context, 2048), (Rows, 16), (Segments, 16)];
+    assert!(has_step(&lower(&gqa_g, 0, &sz16, &mla_dev).unwrap(), m));
+    let n4_g = graph([16, 2048, 256, 16, 1], Mask::Causal, 0, false);
+    let n4_dev = mock_dev(GB10, n4, false, false, false);
+    assert!(has_step(&lower(&n4_g, 0, &sz16, &n4_dev).unwrap(), m));
 }
 
 #[test]
