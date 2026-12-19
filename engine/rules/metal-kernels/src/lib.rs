@@ -12,6 +12,7 @@ mod norm_gate_metal;
 mod rope;
 mod route;
 mod ssm_metal;
+mod wide_residual_metal;
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::included_text as kernel_text;
