@@ -13,7 +13,8 @@ use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, Settings, Weight, lower};
 use tessera_rule_cases::testing::{
-    cuda::cuda_settings, cuda::ref_out, cuda::step_text, cuda::without_prefix, names,
+    cuda::cuda_settings, cuda::ref_out, cuda::step_entry, cuda::step_text, cuda::without_prefix,
+    names,
 };
 use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Linear, Model, Port, Role};
@@ -479,7 +480,31 @@ fn decode_multi_parity() {
             .collect();
         let x = rand_tensor(&mut rng, vec![m, k], 0.5, af);
         let exp = ref_out(&g, &ws, std::slice::from_ref(&x));
-        let got = gpu_out(plan, &s, &ws.iter().collect::<Vec<_>>(), &[x]);
+        let wrefs: Vec<_> = ws.iter().collect();
+        let got = gpu_out(plan, &s, &wrefs, std::slice::from_ref(&x));
+        if k.is_multiple_of(512) {
+            let mut pdev = Device::guess(&s)
+                .pinned(pin_projs(ns.len(), af, named("mxfp8p").unwrap()))
+                .with_compute(cm);
+            pdev.knobs.parse("cuda_mxfp8_decode:max_rows=4").unwrap();
+            let pplan = lower(
+                &g,
+                0,
+                &[(Rows, m as u64)],
+                &pdev.favoring("cuda_mxfp8_decode_multi"),
+            )
+            .unwrap();
+            assert!(
+                pplan
+                    .steps
+                    .iter()
+                    .any(|st| step_entry(st).starts_with("cuda_mxfp8p_dec_m")),
+                "planar entry missing for {m}x{ns:?}x{k}"
+            );
+            let pgot = gpu_out(pplan, &s, &wrefs, std::slice::from_ref(&x));
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&pgot), bits(&got), "dm planar {m}x{ns:?}x{k} {bf16}");
+        }
         assert_close(
             &exp,
             &got,

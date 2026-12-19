@@ -69,31 +69,55 @@ impl DecKind {
             Self::Nar8 => 8,
         }
     }
-    fn smem(self, m: usize, w: usize) -> usize {
+    fn smem(self, m: usize, w: usize, planar: bool) -> usize {
         let nw = self.warps(w);
-        (nw * SMEM_U32_PER_WARP + if self == Self::Wide { 0 } else { m * nw }) * 4
+        let stage = if planar { 0 } else { nw * SMEM_U32_PER_WARP };
+        (stage + if self == Self::Wide { 0 } else { m * nw }) * 4
     }
-    fn entry(self, m: usize) -> &'static str {
-        const WIDE: [&str; 4] = [
-            "cuda_mxfp8_dec_wide_m1",
-            "cuda_mxfp8_dec_wide_m2",
-            "cuda_mxfp8_dec_wide_m3",
-            "cuda_mxfp8_dec_wide_m4",
+    fn entry(self, m: usize, planar: bool) -> &'static str {
+        const WIDE: [[&str; 4]; 2] = [
+            [
+                "cuda_mxfp8_dec_wide_m1",
+                "cuda_mxfp8_dec_wide_m2",
+                "cuda_mxfp8_dec_wide_m3",
+                "cuda_mxfp8_dec_wide_m4",
+            ],
+            [
+                "cuda_mxfp8p_dec_wide_m1",
+                "cuda_mxfp8p_dec_wide_m2",
+                "cuda_mxfp8p_dec_wide_m3",
+                "cuda_mxfp8p_dec_wide_m4",
+            ],
         ];
-        const NAR4: [&str; 3] = [
-            "cuda_mxfp8_dec_nar4_m2",
-            "cuda_mxfp8_dec_nar4_m3",
-            "cuda_mxfp8_dec_nar4_m4",
+        const NAR4: [[&str; 3]; 2] = [
+            [
+                "cuda_mxfp8_dec_nar4_m2",
+                "cuda_mxfp8_dec_nar4_m3",
+                "cuda_mxfp8_dec_nar4_m4",
+            ],
+            [
+                "cuda_mxfp8p_dec_nar4_m2",
+                "cuda_mxfp8p_dec_nar4_m3",
+                "cuda_mxfp8p_dec_nar4_m4",
+            ],
         ];
-        const NAR8: [&str; 3] = [
-            "cuda_mxfp8_dec_nar8_m2",
-            "cuda_mxfp8_dec_nar8_m3",
-            "cuda_mxfp8_dec_nar8_m4",
+        const NAR8: [[&str; 3]; 2] = [
+            [
+                "cuda_mxfp8_dec_nar8_m2",
+                "cuda_mxfp8_dec_nar8_m3",
+                "cuda_mxfp8_dec_nar8_m4",
+            ],
+            [
+                "cuda_mxfp8p_dec_nar8_m2",
+                "cuda_mxfp8p_dec_nar8_m3",
+                "cuda_mxfp8p_dec_nar8_m4",
+            ],
         ];
+        let p = usize::from(planar);
         match self {
-            Self::Wide if (1..=4).contains(&m) => WIDE[m - 1],
-            Self::Nar4 if (2..=4).contains(&m) => NAR4[m - 2],
-            Self::Nar8 if (2..=4).contains(&m) => NAR8[m - 2],
+            Self::Wide if (1..=4).contains(&m) => WIDE[p][m - 1],
+            Self::Nar4 if (2..=4).contains(&m) => NAR4[p][m - 2],
+            Self::Nar8 if (2..=4).contains(&m) => NAR8[p][m - 2],
             _ => unreachable!("mxfp8_decode invalid (kind, m)"),
         }
     }
@@ -122,9 +146,9 @@ pub(crate) fn check_bounds(m: usize, n: usize, k: usize) -> Option<()> {
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = if input >= 2 { epi_accepts(self.mode, input, 2, self.bf16[2], form) } else { weight_x_accepts(input, self.bf16[0], self.form, form) },
     emits = x_accepts(self.bf16[1], form),
-    needs = needs(Backend::Cuda, self.kind.smem(self.dims[0], self.wide_warps), self.kind.warps(self.wide_warps) * 32),
+    needs = needs(Backend::Cuda, self.kind.smem(self.dims[0], self.wide_warps, self.form.name() == "mxfp8p"), self.kind.warps(self.wide_warps) * 32),
     order = Order::PerConfig,
-    source = dec_source_for(self, self.kind.entry(self.dims[0])),
+    source = dec_source_for(self, self.kind.entry(self.dims[0], self.form.name() == "mxfp8p")),
     launches = dec_launches,
     shape = Shape::grid(
         (self.kind.groups(self.dims[1], self.wide_warps), 1),
@@ -158,6 +182,7 @@ fn dec_source_for(k: &CudaMxfp8Decode, entry: &'static str) -> Source {
         (k.dims[2].is_multiple_of(512), "MXD_NO_T256"),
         (k.mid_bf16, "MXD_MID_BF16"),
         (k.early, "MXD_EARLY"),
+        (k.form.name() == "mxfp8p", "MXD_PLANAR"),
     ];
     let mut defs = Vec::new();
     for (on, name) in flags {
@@ -245,7 +270,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
         reads,
         written: (y_e * m * n) as f64,
         flight: 256.0,
-        group_bytes: k.kind.smem(m, k.wide_warps) as f64,
+        group_bytes: k.kind.smem(m, k.wide_warps, k.form.name() == "mxfp8p") as f64,
     })
 }
 
@@ -280,8 +305,15 @@ impl MmDims for DecSite {
     }
 }
 
+fn mx8_or_planar(f: &dyn Stored) -> bool {
+    mx8_weight(f) || f.name() == "mxfp8p"
+}
+
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
-    let s = match_matmul_with(tree, mat, mx8_weight, 256)?;
+    let s = match_matmul_with(tree, mat, mx8_or_planar, 256)?;
+    if s.form.name() == "mxfp8p" && !s.k.is_multiple_of(512) {
+        return None;
+    }
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))
@@ -368,7 +400,7 @@ fn propose_mode<const NARROW: bool>(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     accepts = (input == 0 && x_accepts(self.x_bf16, form)) || ((1..=self.count as usize).contains(&input) && form.name() == self.form.name()),
     emits = x_accepts(self.y_bf16, form),
     emits_at = output >= self.count as usize || x_accepts(self.y_bf16, form),
-    needs = needs(Backend::Cuda, self.wide_warps * SMEM_U32_PER_WARP * 4, self.wide_warps * 32),
+    needs = needs(Backend::Cuda, if self.form.name() == "mxfp8p" { 0 } else { self.wide_warps * SMEM_U32_PER_WARP * 4 }, self.wide_warps * 32),
     order = Order::PerConfig,
     source = dm_source(self),
     launches = dm_launches,
@@ -414,20 +446,35 @@ impl CudaMxfp8DecodeMulti {
 }
 
 fn dm_source(k: &CudaMxfp8DecodeMulti) -> Source {
-    const ENTRIES: [[&str; 3]; 2] = [
+    const ENTRIES: [[[&str; 3]; 2]; 2] = [
         [
-            "cuda_mxfp8_dec_m2_c2",
-            "cuda_mxfp8_dec_m3_c2",
-            "cuda_mxfp8_dec_m4_c2",
+            [
+                "cuda_mxfp8_dec_m2_c2",
+                "cuda_mxfp8_dec_m3_c2",
+                "cuda_mxfp8_dec_m4_c2",
+            ],
+            [
+                "cuda_mxfp8_dec_m2_c3",
+                "cuda_mxfp8_dec_m3_c3",
+                "cuda_mxfp8_dec_m4_c3",
+            ],
         ],
         [
-            "cuda_mxfp8_dec_m2_c3",
-            "cuda_mxfp8_dec_m3_c3",
-            "cuda_mxfp8_dec_m4_c3",
+            [
+                "cuda_mxfp8p_dec_m2_c2",
+                "cuda_mxfp8p_dec_m3_c2",
+                "cuda_mxfp8p_dec_m4_c2",
+            ],
+            [
+                "cuda_mxfp8p_dec_m2_c3",
+                "cuda_mxfp8p_dec_m3_c3",
+                "cuda_mxfp8p_dec_m4_c3",
+            ],
         ],
     ];
+    let p = usize::from(k.form.name() == "mxfp8p");
     let entry = if (2..=4).contains(&k.m) && (2..=3).contains(&k.count) {
-        ENTRIES[(k.count - 2) as usize][k.m - 2]
+        ENTRIES[p][(k.count - 2) as usize][k.m - 2]
     } else {
         unreachable!("mxfp8_decode_multi invalid (m, c)")
     };
@@ -447,7 +494,10 @@ fn dm_launches(k: &CudaMxfp8DecodeMulti, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let head = match_matmul_with(tree, at, mx8_weight, 256)?;
+    let head = match_matmul_with(tree, at, mx8_or_planar, 256)?;
+    if head.form.name() == "mxfp8p" && !head.k.is_multiple_of(512) {
+        return None;
+    }
     let tgt = Target {
         rows: head.m as u64,
         chip: &tree.chip,

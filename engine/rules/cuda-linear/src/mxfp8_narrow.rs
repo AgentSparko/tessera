@@ -267,7 +267,7 @@ pub(crate) fn find_multi_group(
         if n.term != Term::Op(Op::Matmul) || n.args.first() != Some(&head.x_t) {
             return None;
         }
-        let s = match_matmul_with(tree, t, mx8_weight, 256)?;
+        let s = match_matmul_with(tree, t, |f| mx8_weight(f) || f.name() == "mxfp8p", 256)?;
         (s.m == head.m
             && s.n > 0
             && s.n.is_multiple_of(w)

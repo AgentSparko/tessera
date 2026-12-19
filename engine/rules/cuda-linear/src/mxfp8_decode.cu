@@ -75,15 +75,22 @@ TESSERA_FN float mxd_fma4(float2 a, float2 b, u32 x0, u32 x1, float acc) {
 }
 // 8 elements/lane (256 elements per step).
 template <u32 M, u32 STEPS, u32 UNROLL = STEPS>
-TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, const mma::x_t* __restrict__ x, u64 k_off, u32 k, u32 lane) {
+TESSERA_FN void mxd_accum8(float acc[M], const u32* sm_u32, const u8* sm_u8, const mma::x_t* __restrict__ x, u64 k_off, u32 k, u32 lane, uint2 pq = make_uint2(0u, 0u), u32 pe = 0u) {
     u32 b_off0 = (lane >> 2) * 33u, q_off0 = b_off0 + 1u + ((lane & 3u) << 3);
     u32 w0_idx = q_off0 >> 2, sh = (q_off0 & 3u) << 3;
     u64 col0 = k_off + u64(lane << 3);
 #pragma unroll UNROLL
     for (u32 step = 0u; step < STEPS; step++) {
+#if defined(MXD_PLANAR)
+        (void)sm_u32; (void)sm_u8; (void)w0_idx; (void)sh;
+        float sc = lu_e8m0(pe);
+        uint2 qw = pq;
+#else
+        (void)pq; (void)pe;
         u32 eb = sm_u8[b_off0 + step * 264u];
         float sc = lu_e8m0(eb);
         uint2 qw = mxd_ld_sm2(sm_u32, w0_idx + step * 66u, sh);
+#endif
         u64 col = col0 + u64(step << 8);
 #if defined(X_BF16)
         uint4 xh[M];
@@ -137,6 +144,37 @@ TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
     return epi::apply(v, c, o);
 #endif
 }
+#if defined(MXD_PLANAR)
+// Accumulates strided 512-elem chunks from code and scale planes.
+template <u32 M, u32 STRIDE, bool PREFETCH>
+TESSERA_FN void mxd_row_accum(float acc[M], u32*, const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool) {
+    u32 chunks = k >> 9;
+    const u8* cp = w + 128u + u64(row) * u64(k) + u64(lane << 3);
+    const u8* sp = w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w)) + u64(row) * u64(k >> 5) + u64(lane >> 2);
+    MxdStream stream;
+    uint2 q0, q1;
+    u32 e0, e1;
+    auto load = [&](u32 ch) {
+        q0 = stream.load2(cp + (u64(ch) << 9));
+        q1 = stream.load2(cp + (u64(ch) << 9) + 256u);
+        e0 = __ldg(sp + (ch << 4));
+        e1 = __ldg(sp + (ch << 4) + 8u);
+    };
+#pragma unroll
+    for (u32 r = 0u; r < M; r++) acc[r] = 0.0f;
+    if (MXD_EARLY && start_ch < chunks) load(start_ch);
+    TESSERA_PDL();
+    if (!MXD_EARLY && start_ch < chunks) load(start_ch);
+    for (u32 ch = start_ch; ch < chunks; ch += STRIDE) {
+        uint2 c0 = q0, c1 = q1;
+        u32 s0 = e0, s1 = e1;
+        if (ch + STRIDE < chunks) load(ch + STRIDE);
+        u64 col = u64(ch) << 9;
+        mxd_accum8<M, 1u>(acc, nullptr, nullptr, x, col, k, lane, c0, s0);
+        mxd_accum8<M, 1u>(acc, nullptr, nullptr, x, col + 256u, k, lane, c1, s1);
+    }
+}
+#else
 // Accumulates strided 512-elem chunks and optional 256-elem tail.
 template <u32 M, u32 STRIDE, bool PREFETCH>
 TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool do_t256) {
@@ -184,24 +222,38 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     (void)do_t256;
 #endif
 }
+#endif
 // MXD_WIDE_WARPS-warp direct-L1 MXFP8 decode (zero K-loop block_sync).
 template <u32 M>
 TESSERA_FN void mxd_wide_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
+#if !defined(MXD_PLANAR)
     __shared__ __align__(16) u32 sm_buf[MXD_WIDE_WARPS][136];
+#endif
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, row = blockIdx.x * MXD_WIDE_WARPS + warp;
     if (row >= n) return;
     float acc[M];
+#if defined(MXD_PLANAR)
+    mxd_row_accum<M, 1u, true>(acc, nullptr, x, w, row, k, 0u, lane, true);
+#else
     mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, k, 0u, lane, true);
+#endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float s = lu_warp_sum(acc[r]); if (lane == 0u) mma::store_y(out, u64(r) * u64(n) + u64(row), mxd_epi(s, mode, other, r, row, n)); }
 }
 // 1-row/CTA, W_WARPS K-split MXFP8 narrow decode (zero global atomics).
 template <u32 M, u32 W_WARPS>
 TESSERA_FN void mxd_nar_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) {
-    __shared__ __align__(16) u32 sm_buf[W_WARPS][136]; __shared__ float part[M][W_WARPS];
+#if !defined(MXD_PLANAR)
+    __shared__ __align__(16) u32 sm_buf[W_WARPS][136];
+#endif
+    __shared__ float part[M][W_WARPS];
     u32 row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31u; if (row >= n) return;
     float acc[M];
+#if defined(MXD_PLANAR)
+    mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, nullptr, x, w, row, k, warp, lane, warp == 0u);
+#else
     mxd_row_accum<M, W_WARPS, (W_WARPS == 4u)>(acc, sm_buf[warp], x, w, row, k, warp, lane, warp == 0u);
+#endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) { float ws = lu_warp_sum(acc[r]); if (lane == 0u) part[r][warp] = ws; }
     prim::block_sync();
@@ -216,7 +268,9 @@ TESSERA_FN void mxd_wide_multi_run(
     const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1,
     const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1,
     mma::y_t* __restrict__ y2, u32 n0, u32 n1, u32 n2, u32 k) {
+#if !defined(MXD_PLANAR)
     __shared__ __align__(16) u32 sm_buf[MXD_WIDE_WARPS][136];
+#endif
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, idx = blockIdx.x * MXD_WIDE_WARPS + warp;
     const u8* w = w0; mma::y_t* out = y0; u32 row = idx, n = n0;
     if (idx >= n0) {
@@ -229,7 +283,11 @@ TESSERA_FN void mxd_wide_multi_run(
     }
     if (row >= n) return;
     float acc[M];
+#if defined(MXD_PLANAR)
+    mxd_row_accum<M, 1u, true>(acc, nullptr, x, w, row, k, 0u, lane, true);
+#else
     mxd_row_accum<M, 1u, true>(acc, sm_buf[warp], x, w, row, k, 0u, lane, true);
+#endif
 #pragma unroll
     for (u32 r = 0u; r < M; r++) {
         float s = lu_warp_sum(acc[r]);
@@ -240,20 +298,27 @@ TESSERA_FN void mxd_wide_multi_run(
 #define MXD_WIDE_DEF(NAME, M, BLK) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_wide_run<M>(x, w, other, out, n, k, mode); }
 #define MXD_NAR_DEF(NAME, M, W, THREADS, BLK) extern "C" __global__ __launch_bounds__(THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 n, u32 k, u32 mode) { mxd_nar_run<M, W>(x, w, other, out, n, k, mode); }
 #define MXD_MULTI_DEF(NAME, M, C) extern "C" __global__ __launch_bounds__(MXD_WIDE_THREADS, MXD_WIDE_MN_BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w0, const u8* __restrict__ w1, const u8* __restrict__ w2, mma::y_t* __restrict__ y0, mma::y_t* __restrict__ y1, mma::y_t* __restrict__ y2, u32 n0, u32 n1, u32 n2, u32 k) { mxd_wide_multi_run<M, C>(x, w0, w1, w2, y0, y1, y2, n0, n1, n2, k); }
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m1, 1u, MXD_WIDE_M1_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m2, 2u, MXD_WIDE_MN_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m3, 3u, MXD_WIDE_MN_BLK)
-MXD_WIDE_DEF(cuda_mxfp8_dec_wide_m4, 4u, MXD_WIDE_MN_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m2, 2u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m3, 3u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar4_m4, 4u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m2, 2u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m3, 3u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_NAR_DEF(cuda_mxfp8_dec_nar8_m4, 4u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m2_c2, 2u, 2u)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m3_c2, 3u, 2u)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m4_c2, 4u, 2u)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m2_c3, 2u, 3u)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m3_c3, 3u, 3u)
-MXD_MULTI_DEF(cuda_mxfp8_dec_m4_c3, 4u, 3u)
+#define MXD_CAT2(a, b) a##b
+#define MXD_CAT(a, b) MXD_CAT2(a, b)
+#if defined(MXD_PLANAR)
+#define MXD_NAME(s) MXD_CAT(cuda_mxfp8p_, s)
+#else
+#define MXD_NAME(s) MXD_CAT(cuda_mxfp8_, s)
+#endif
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m1), 1u, MXD_WIDE_M1_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m2), 2u, MXD_WIDE_MN_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m3), 3u, MXD_WIDE_MN_BLK)
+MXD_WIDE_DEF(MXD_NAME(dec_wide_m4), 4u, MXD_WIDE_MN_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m2), 2u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m3), 3u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar4_m4), 4u, 4u, MXD_NAR4_THREADS, MXD_NAR4_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m2), 2u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m3), 3u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_NAR_DEF(MXD_NAME(dec_nar8_m4), 4u, 8u, MXD_NAR8_THREADS, MXD_NAR8_BLK)
+MXD_MULTI_DEF(MXD_NAME(dec_m2_c2), 2u, 2u)
+MXD_MULTI_DEF(MXD_NAME(dec_m3_c2), 3u, 2u)
+MXD_MULTI_DEF(MXD_NAME(dec_m4_c2), 4u, 2u)
+MXD_MULTI_DEF(MXD_NAME(dec_m2_c3), 2u, 3u)
+MXD_MULTI_DEF(MXD_NAME(dec_m3_c3), 3u, 3u)
+MXD_MULTI_DEF(MXD_NAME(dec_m4_c3), 4u, 3u)
 #endif
