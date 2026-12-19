@@ -1,9 +1,9 @@
 //! Intel Xe2 XMX FlashAttention-2 prefill and split-KV decode rules.
 
-use tessera_codegen::kept::{Dense, Layout};
 use tessera_device::f32_only;
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kept::{Dense, Layout, RowMap};
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
     Tree,
@@ -55,56 +55,31 @@ impl KvFmt {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct KeptInfo {
-    layout: &'static dyn Layout,
-    mode: usize,
-    param: usize,
-    shift: usize,
-    mask: usize,
-}
-
-impl KeptInfo {
-    fn resolve(tree: &Tree, k: T, v: T, most: usize) -> Option<Self> {
-        let (layout, context): (&'static dyn Layout, usize) =
-            if let Term::Op(Op::Append(ki)) = tree.node(k).term {
-                let Term::Op(Op::Append(vi)) = tree.node(v).term else {
-                    return None;
-                };
-                let (_, kl, kc) = tree.kept_layout(ki)?;
-                let (_, vl, vc) = tree.kept_layout(vi)?;
-                if kl != vl || kc != vc {
-                    return None;
-                }
-                (kl, kc)
-            } else if matches!(tree.node(v).term, Term::Op(Op::Append(_))) {
+fn resolve_kept(tree: &Tree, k: T, v: T, most: usize) -> Option<RowMap> {
+    let (layout, context): (&'static dyn Layout, usize) =
+        if let Term::Op(Op::Append(ki)) = tree.node(k).term {
+            let Term::Op(Op::Append(vi)) = tree.node(v).term else {
                 return None;
-            } else {
-                (&Dense, most)
             };
-        if let Some(page) = layout.page() {
-            if !page.is_power_of_two() {
+            let (_, kl, kc) = tree.kept_layout(ki)?;
+            let (_, vl, vc) = tree.kept_layout(vi)?;
+            if kl != vl || kc != vc {
                 return None;
             }
-            Some(Self {
-                layout,
-                mode: 1,
-                param: context.div_ceil(page),
-                shift: page.trailing_zeros() as usize,
-                mask: page - 1,
-            })
-        } else if layout.name() == "dense" {
-            Some(Self {
-                layout,
-                mode: 0,
-                param: context,
-                shift: 0,
-                mask: 0,
-            })
+            (kl, kc)
+        } else if matches!(tree.node(v).term, Term::Op(Op::Append(_))) {
+            return None;
         } else {
-            None
-        }
-    }
+            (&Dense, most)
+        };
+    let (mode, param) = if let Some(page) = layout.page() {
+        (1, context.div_ceil(page))
+    } else if layout.name() == "dense" {
+        (0, context)
+    } else {
+        return None;
+    };
+    RowMap::new(layout, mode, param)
 }
 
 type AttnCache = std::sync::Mutex<
@@ -173,7 +148,7 @@ struct AttnSpec {
     kv_heads: usize,
     width: usize,
     scale: f32,
-    kept: KeptInfo,
+    kept: RowMap,
     kv_form: &'static dyn Stored,
     fmt: KvFmt,
     prefill: bool,
@@ -378,7 +353,7 @@ fn propose_intel_attn(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let kept = KeptInfo::resolve(tree, k, v, most)?;
+    let kept = resolve_kept(tree, k, v, most)?;
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     let prefill = rows >= tune.prefill_min_rows();
     let keys = tree.node(k).extents[1];

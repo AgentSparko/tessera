@@ -1,8 +1,8 @@
 //! Intel Xe2 QSA pooled block keys with norm and rotary.
 
-use tessera_codegen::kept::{Dense, Layout};
 use tessera_graph::{DType, Op, Order};
 use tessera_lower::form::{Load as Stored, plain};
+use tessera_lower::kept::{Dense, Layout, RowMap};
 use tessera_lower::{
     Arg, Backend, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term,
     Tree,
@@ -12,17 +12,6 @@ const SOURCE: &str = include_str!("qsa_keys.kernel");
 const INTEL_LACKS: &[Backend] = Backend::Intel.others();
 /// Low guess so Intel prefers native key preparation.
 const GUESS: f64 = 1.0e-12;
-
-/// Kept row mapping of the key cache.
-#[derive(Clone, Copy, Debug)]
-struct Kept {
-    layout: &'static dyn Layout,
-    /// `0` dense, `1` paged, `2` ring, `3` interleaved.
-    mode: usize,
-    param: usize,
-    shift: usize,
-    mask: usize,
-}
 
 /// M-RoPE coordinates of each block key.
 #[derive(Clone, Copy, Debug)]
@@ -47,7 +36,7 @@ struct KeysSite {
     rows_ext: Extent,
     live_keys: Extent,
     cached: bool,
-    kept: Kept,
+    kept: RowMap,
     /// `0` f32, `1` bf16, `2` fp8 (e4m3).
     k_form: u8,
     kn_bf16: bool,
@@ -273,15 +262,15 @@ fn site(tree: &Tree, at: T, keys: &Draft) -> Option<KeysSite> {
         }
         _ => (&Dense as &'static dyn Layout, most),
     };
-    let (mode, shift, mask) = match layout.page() {
-        Some(page) if page.is_power_of_two() => (1, page.trailing_zeros() as usize, page - 1),
-        Some(_) => return None,
-        None if layout.name() == "dense" => (0, 0, 0),
-        None if layout.name() == "ring" => (2, 0, 0),
-        None if layout.name() == "interleaved" => (3, 0, 0),
+    let mode = match layout.page() {
+        Some(_) => 1,
+        None if layout.name() == "dense" => 0,
+        None if layout.name() == "ring" => 2,
+        None if layout.name() == "interleaved" => 3,
         None => return None,
     };
     let param = *layout.values(seqs, context).first()? as usize;
+    let kept = RowMap::new(layout, mode, param)?;
     let k_name = plain(tree.node(k).form).name();
     let n_name = plain(tree.node(kn).form).name();
     let k_form = match k_name {
@@ -335,13 +324,7 @@ fn site(tree: &Tree, at: T, keys: &Draft) -> Option<KeysSite> {
         rows_ext,
         live_keys,
         cached,
-        kept: Kept {
-            layout,
-            mode,
-            param,
-            shift,
-            mask,
-        },
+        kept,
         k_form,
         kn_bf16: n_name == "bf16",
         out_bf16,

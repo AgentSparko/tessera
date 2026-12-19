@@ -236,6 +236,34 @@ crate::layout!("paged16" => PAGED16);
 pub const DENSE: &dyn Layout = &Dense;
 pub const INTERLEAVED: &dyn Layout = &Interleaved;
 pub const RING: &dyn Layout = &Ring;
+
+/// Kept-row layout with precomputed mode, param, and page shift/mask.
+#[derive(Clone, Copy, Debug)]
+pub struct RowMap {
+    pub layout: &'static dyn Layout,
+    pub mode: usize,
+    pub param: usize,
+    pub shift: usize,
+    pub mask: usize,
+}
+
+impl RowMap {
+    /// Row map for `layout` with `mode` and `param`.
+    pub fn new(layout: &'static dyn Layout, mode: usize, param: usize) -> Option<Self> {
+        let (shift, mask) = match layout.page() {
+            Some(page) if page.is_power_of_two() => (page.trailing_zeros() as usize, page - 1),
+            Some(_) => return None,
+            None => (0, 0),
+        };
+        Some(Self {
+            layout,
+            mode,
+            param,
+            shift,
+            mask,
+        })
+    }
+}
 /// Pages of 64 rows, the default page.
 const PAGED: Paged = Paged {
     name: "paged",

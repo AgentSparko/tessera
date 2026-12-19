@@ -3223,7 +3223,6 @@ name = "tessera-intel-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-codegen",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3241,7 +3240,6 @@ name = "tessera-intel-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
- "tessera-codegen",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
