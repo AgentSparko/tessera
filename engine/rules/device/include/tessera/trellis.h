@@ -11,6 +11,7 @@ namespace tessera {
 namespace trellis {
 
 using namespace ::tessera::mma;
+using ::tessera::mma::store_y;
 
 constexpr u32 HEAD = 16u;
 constexpr u32 INPUT_SIDE = 2u;
