@@ -35,13 +35,17 @@ static __device__ __forceinline__ u64 mx4_norm_pol() {
     return pol;
 }
 
+static __device__ __forceinline__ u32 mx4_dmr_swiz(u32 wr, u32 kb) {
+    return (kb ^ ((wr >> 2u) & 1u)) << 2u;
+}
+
 struct alignas(16) mx4_smem_dmr256 {
     union {
         u32 w_raw[19712];
         struct { u32 w_q[256][72]; u8 w_s[256][20]; };
     };
     union {
-        struct { u32 a_q[2][64][16]; u32 a_s[2][64]; };
+        struct { u32 a_q[2][64][16]; u8 a_s[64][20]; };
         u16 ep_bf16[32][256];
     };
     u32 rows[64];
@@ -52,7 +56,7 @@ static_assert(sizeof(mx4_smem_dmr256) <= 96768u, "dmr256 smem");
 static __device__ __forceinline__ void mx4_dmr256_unpack(
     mx4_smem_dmr256& sm, const u8* wb0, u32 k_blks, u32 rb, u64 w_pol) {
     u32 tid = threadIdx.x, rem0 = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull);
-    u32 tot_b = rem0 + 256u * rb, n_v4 = (tot_b + 15u) >> 4u, tot_blk = 256u * k_blks;
+    u32 tot_b = rem0 + 256u * rb, n_v4 = (tot_b + 15u) >> 4u;
     const u8* base_a = wb0 - rem0;
     for (u32 i = tid; i + 1u < n_v4; i += 512u)
         *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) = mx4_ld_evict4(base_a + (u64(i) << 4u), w_pol);
@@ -65,11 +69,17 @@ static __device__ __forceinline__ void mx4_dmr256_unpack(
     const u8* w8 = reinterpret_cast<const u8*>(sm.w_raw);
     uint4 qv[9];
     u8 sv[9];
+    u32 d_wr = 512u / k_blks, d_kb = 512u - d_wr * k_blks;
+    u32 wr0 = tid / k_blks, kb0 = tid - wr0 * k_blks;
+    auto step_bk = [&](u32& wr, u32& kb) {
+        kb += d_kb;
+        if (kb >= k_blks) { kb -= k_blks; wr++; }
+        wr += d_wr;
+    };
+    u32 wr = wr0, kb = kb0;
 #pragma unroll
     for (u32 j = 0u; j < 9u; j++) {
-        u32 bi = tid + j * 512u;
-        if (bi < tot_blk) {
-            u32 wr = bi / k_blks, kb = bi - wr * k_blks;
+        if (wr < 256u) {
             u32 bo = rem0 + wr * rb + kb * DS41_MX4_BLK_B, p0 = bo + 1u, wi = p0 >> 2u, sh = (p0 & 3u) << 3u;
             u32 r0 = sm.w_raw[wi], r1 = sm.w_raw[wi + 1u], r2 = sm.w_raw[wi + 2u], r3 = sm.w_raw[wi + 3u];
             sv[j] = w8[bo];
@@ -77,16 +87,18 @@ static __device__ __forceinline__ void mx4_dmr256_unpack(
                                     __funnelshift_r(r2, r3, sh), __funnelshift_r(r3, sm.w_raw[wi + 4u], sh))
                        : make_uint4(r0, r1, r2, r3);
         }
+        step_bk(wr, kb);
     }
     prim::block_sync();
+    wr = wr0;
+    kb = kb0;
 #pragma unroll
     for (u32 j = 0u; j < 9u; j++) {
-        u32 bi = tid + j * 512u;
-        if (bi < tot_blk) {
-            u32 wr = bi / k_blks, kb = bi - wr * k_blks;
-            *reinterpret_cast<uint4*>(&sm.w_q[wr][kb << 2u]) = qv[j];
+        if (wr < 256u) {
+            *reinterpret_cast<uint4*>(&sm.w_q[wr][mx4_dmr_swiz(wr, kb)]) = qv[j];
             sm.w_s[wr][kb] = sv[j];
         }
+        step_bk(wr, kb);
     }
     prim::block_sync();
 }
@@ -101,38 +113,49 @@ static __device__ __forceinline__ void mx4_dmr256_loop(
     u32 sa_off = g + ((t4 & 1u) << 3u), t_word = t4 >> 1u, t_sh = (t4 & 1u) << 4u;
     bool v4_ok = (reinterpret_cast<u64>(out_ptr) & 15ull) == 0ull;
     for (u32 m0 = 0u; m0 < n_tok; m0 += 64u) {
-        mx4_fill_rows<64u, SORTED_X>(sm.rows, perm, start, n_tok, m0, repeat, shift);
+        if constexpr (!SORTED_X) {
+            mx4_fill_rows<64u, false>(sm.rows, perm, start, n_tok, m0, repeat, shift);
+        }
         u32 wm0 = m0 + (wm << 5u), m_mask = (wm0 < n_tok ? 1u : 0u) | ((wm0 + 16u < n_tok) ? 2u : 0u);
         float acc[2][4][4] = {};
         uint4 rx0 = make_uint4(0u, 0u, 0u, 0u);
-        auto load_a = [&](u32 kb) -> u32 {
+        auto src_row = [&](u32 lr) -> u32 {
+            if constexpr (SORTED_X) return (m0 + lr < n_tok) ? (start + m0 + lr) : 0xFFFFFFFFu;
+            else return sm.rows[lr];
+        };
+        auto load_a = [&](u32 kb) {
             if (tid < 256u) {
-                u32 sr = sm.rows[tid >> 2u];
+                u32 sr = src_row(tid >> 2u);
                 rx0 = (sr != 0xFFFFFFFFu)
                     ? mx4_ld_evict4(x_q + u64(sr) * k + u64((kb << 5u) + ((tid & 3u) << 4u)), x_pol)
                     : make_uint4(0u, 0u, 0u, 0u);
             }
-            return mx4_fetch_x_s<64u>(x_s, sm.rows, kb, 2u, k_blks);
         };
-        auto commit_a = [&](u32 st, u32 sx) {
+        auto commit_a = [&](u32 st) {
             if (tid < 256u)
                 *reinterpret_cast<uint4*>(&sm.a_q[st][tid >> 2u][mx4_swiz16(tid >> 2u, tid & 3u)]) = rx0;
-            if (tid < 64u) sm.a_s[st][tid] = sx;
             prim::block_sync();
         };
-        commit_a(0u, load_a(0u));
+        load_a(0u);
+        {
+            u32 sr_l = tid >> 3u, sr = src_row(sr_l);
+            for (u32 c = tid & 7u; c < k_blks; c += 8u) {
+                sm.a_s[sr_l][c] = (sr != 0xFFFFFFFFu) ? __ldg(x_s + u64(sr) * k_blks + c) : 127u;
+            }
+        }
+        commit_a(0u);
         for (u32 kb = 0u, st = 0u; kb < k_blks; kb += 2u) {
             bool hn = (kb + 2u < k_blks);
-            u32 sxn = hn ? load_a(kb + 2u) : 0u;
+            if (hn) load_a(kb + 2u);
             if (m_mask != 0u) {
 #pragma unroll
                 for (u32 sb = 0u; sb < 2u; sb++) {
-                    u32 a_frag[2][4], sa[2], bidx = kb + sb, qbase = (bidx << 2u) + t_word;
+                    u32 a_frag[2][4], sa[2], bidx = kb + sb, qbase = mx4_dmr_swiz(g, bidx) + t_word;
 #pragma unroll
                     for (u32 mi = 0u; mi < 2u; mi++) if ((m_mask >> mi) & 1u) {
-                        u32 mb = ((wm << 1u) + mi) << 4u, r0 = mb + a_ld_r, sp = sm.a_s[st][mb + sa_off];
+                        u32 mb = ((wm << 1u) + mi) << 4u, r0 = mb + a_ld_r;
                         mma::ldmatrix_x4(a_frag[mi], &sm.a_q[st][r0][mx4_swiz16(r0, (sb << 1u) | half_c)]);
-                        sa[mi] = (sb == 0u) ? (sp & 0xFFu) : ((sp >> 8u) & 0xFFu);
+                        sa[mi] = u32(sm.a_s[mb + sa_off][bidx]);
                     }
 #pragma unroll
                     for (u32 ni = 0u; ni < 4u; ni++) {
@@ -145,7 +168,7 @@ static __device__ __forceinline__ void mx4_dmr256_loop(
                     }
                 }
             }
-            if (hn) { commit_a(st ^ 1u, sxn); st ^= 1u; }
+            if (hn) { commit_a(st ^ 1u); st ^= 1u; }
         }
         prim::block_sync();
 #pragma unroll
@@ -180,7 +203,7 @@ static __device__ __forceinline__ void mx4_dmr256_loop(
                     }
                 }
             }
-            prim::block_sync();
+            if (mi == 0u || m0 + 64u < n_tok) prim::block_sync();
         }
     }
 }
