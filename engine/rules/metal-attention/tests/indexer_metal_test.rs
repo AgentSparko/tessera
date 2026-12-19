@@ -95,6 +95,12 @@ fn indexer_metal_ragged_matches() {
         f32,
     );
     let cases: &[RaggedCase] = &[
+        (4, 128, true, F32_FORM, F32_FORM, 1e-3),
+        (4, 128, true, BF16_FORM, BF16_FORM, 0.5),
+        (4, 128, true, F32_FORM, FP8_FORM, 1.5),
+        (8, 128, true, F32_FORM, F32_FORM, 1e-3),
+        (8, 128, true, BF16_FORM, BF16_FORM, 0.5),
+        (8, 128, true, F32_FORM, FP8_FORM, 1.5),
         (32, 128, true, F32_FORM, F32_FORM, 1e-3),
         (32, 128, true, F32_FORM, BF16_FORM, 0.3),
         (32, 128, true, BF16_FORM, BF16_FORM, 0.5),
@@ -153,7 +159,9 @@ fn indexer_metal_whole_matches() {
     };
     let mut draws = Noise(137);
     for (heads, dim, mask) in [
-        (32u64, 128u64, Some(Mask::Causal)),
+        (4u64, 128u64, Some(Mask::Causal)),
+        (8, 128, Some(Mask::Back(5))),
+        (32, 128, Some(Mask::Causal)),
         (48, 128, Some(Mask::Back(5))),
         (16, 64, None),
     ] {
@@ -236,6 +244,33 @@ fn indexer_across_on(g: &Graph, rows: u64, ctx: u64, arch: &str, specs: &[&str])
 fn indexer_across(rows: u64, ctx: u64, arch: &str, specs: &[&str]) -> usize {
     let g = build_step_graph(32, 128, 4096, true);
     indexer_across_on(&g, rows, ctx, arch, specs)
+}
+
+#[test]
+fn small_heads_dispatch() {
+    let m5_ultra = apple("applegpu_g17d", "Apple M5 Ultra", 80, 1228e9);
+    let dev = Device::guess(&host())
+        .on(m5_ultra)
+        .pinned(Pins::default().kept(BF16_FORM));
+    for heads in [4u64, 8] {
+        let g = build_step_graph(heads, 128, 131_072, true);
+        for (rows, ctx, want_entry) in [
+            (1u64, 2048u64, "idx_128_bf16"),
+            (512, 131_072, "idx_qt_128_bf16"),
+        ] {
+            let sizes = [(Seqs, 4), (Rows, rows), (Context, ctx)];
+            let plan = lower(&g, 0, &sizes, &dev).unwrap();
+            let step = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "indexer_metal")
+                .expect("indexer_metal chosen without favoring");
+            assert_eq!(step.kernel.source().entry(), want_entry);
+            assert!(!has(&plan, "kept_gather"));
+            let fb = lower(&g, 0, &sizes, &dev.clone().without("indexer_metal")).unwrap();
+            assert!(has(&fb, "indexer_warp") && !has(&fb, "kept_gather"));
+        }
+    }
 }
 
 #[test]

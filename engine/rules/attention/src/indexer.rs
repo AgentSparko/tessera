@@ -332,6 +332,7 @@ impl Sizes {
     emits = self.0.emits(form),
     source = warp_source,
     launches = warp_launches,
+    load = warp_load,
     shape = Shape::grid(
         ((self.0.rows * self.3).div_ceil(self.1 as usize), 1),
         self.1 as usize * self.2,
@@ -346,6 +347,26 @@ fn warp_needs(warps: u32, lanes: usize) -> Needs {
         group_threads: warps as usize * lanes,
         ..Needs::default()
     }
+}
+
+fn warp_load(k: &IndexerWarp, _: usize) -> Option<Load> {
+    let s = &k.0;
+    let group = k.1 as usize * k.2;
+    let blocks = (s.rows * k.3).div_ceil(k.1 as usize);
+    let q_bytes = s.q_form.bytes(s.rows * s.heads * s.dim) as f64;
+    let k_bytes = s.k_form.bytes(s.rows * s.out_keys() * s.dim) as f64;
+    let out_bytes = s.out_form.bytes(s.out_len()) as f64;
+    let keys_per_warp = s.out_keys().div_ceil(k.3);
+    let quads = s.dim.div_ceil(k.2 * WIDE as usize);
+    Some(Load {
+        threads: blocks * group,
+        group,
+        trips: (keys_per_warp * s.heads * quads) as f64,
+        reads: vec![k_bytes, q_bytes],
+        written: out_bytes,
+        flight: 128.0,
+        ..Load::default()
+    })
 }
 
 fn warp_source(k: &IndexerWarp) -> Source {

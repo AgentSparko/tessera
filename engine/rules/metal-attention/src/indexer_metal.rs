@@ -9,6 +9,7 @@ use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step
 const THREADS: usize = 128;
 const TINY_KEYS: usize = 2048;
 const SMALL_ROWS: usize = 4;
+const QT_MIN_ROWS: usize = 16;
 const SOURCE: &str = concat!(
     include_str!("kv.metal"),
     include_str!("indexer_metal.metal")
@@ -22,6 +23,7 @@ tessera_lower::knob_table! {
     tile_keys, knob 32..=256, unset;
     tiny_keys = TINY_KEYS, knob 128..=8192;
     small_rows = SMALL_ROWS, knob 1..=32;
+    qt_min_rows = QT_MIN_ROWS, knob 1..=u32::MAX as u64;
 }
 
 pub(crate) fn plain_fmt(form: &dyn Stored) -> Option<usize> {
@@ -62,8 +64,22 @@ pub(crate) fn kept_params(
     }
 }
 
-fn pick_entry(dim: usize, k_form: &dyn Stored) -> Option<(&'static str, usize)> {
+/// Query-tiled entry metadata: `(entry, smem, q_rows, bk)`.
+const QT_128: [(&str, usize, usize, usize); 4] = [
+    ("idx_qt_128_f32", 28_672, 32, 16),
+    ("idx_qt_128_bf16", 28_672, 64, 32),
+    ("idx_qt_128_f16", 28_672, 64, 32),
+    ("idx_qt_128_fp8", 28_672, 64, 32),
+];
+
+fn pick_entry(dim: usize, k_form: &dyn Stored, qt: bool) -> Option<(&'static str, usize)> {
     let fi = k_fmt_idx(k_form)?;
+    if qt {
+        if dim <= 128 {
+            return Some((QT_128[fi].0, QT_128[fi].1));
+        }
+        return None;
+    }
     if dim <= 128 {
         const NAMES: [&str; 4] = ["idx_128_f32", "idx_128_bf16", "idx_128_f16", "idx_128_fp8"];
         return Some((NAMES[fi], 28_672));
@@ -76,12 +92,25 @@ fn pick_entry(dim: usize, k_form: &dyn Stored) -> Option<(&'static str, usize)> 
     None
 }
 
-fn tile_keys(s: &Sizes, tree: &Tree) -> usize {
-    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, s.rows));
+fn qt_block(s: &Sizes) -> (usize, usize) {
+    let (_, _, q_rows, bk) = QT_128[k_fmt_idx(s.k_form).expect("verified k_form")];
+    let h_stride = if s.heads <= 4 { 4 } else { 8 };
+    (q_rows / h_stride, bk)
+}
+
+fn tile_keys(s: &Sizes, qt: bool, tune: Tune<'_>) -> usize {
     if let Some(forced) = tune.tile_keys() {
         return forced;
     }
     let tiny_keys = tune.tiny_keys();
+    if qt {
+        let (bq, _) = qt_block(s);
+        return if s.out_keys() <= tiny_keys && s.rows.div_ceil(bq) <= 8 {
+            64
+        } else {
+            256
+        };
+    }
     let small_rows = tune.small_rows();
     if s.rows == 1 && s.out_keys() <= tiny_keys {
         64
@@ -98,9 +127,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !fits(&sizes) {
         return None;
     }
-    let tile = tile_keys(&sizes, tree);
+    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, sizes.rows));
+    let qt = sizes.heads <= 8 && sizes.dim <= 128 && sizes.rows >= tune.qt_min_rows();
+    let tile = tile_keys(&sizes, qt, tune);
     Some(vec![Draft::new(
-        IndexerMetal { sizes, tile },
+        IndexerMetal { sizes, tile, qt },
         reads,
         sizes.out_len(),
     )])
@@ -116,10 +147,10 @@ tessera_lower::rule!(
 fn fits(s: &Sizes) -> bool {
     s.rows > 0
         && s.out_keys() > 0
-        && s.heads >= 16
-        && s.dim >= 32
+        && s.heads > 0
+        && s.dim >= 8
         && s.dim.is_multiple_of(8)
-        && pick_entry(s.dim, s.k_form).is_some()
+        && pick_entry(s.dim, s.k_form, false).is_some()
         && plain_fmt(s.q_form).is_some()
         && plain_fmt(s.w_form).is_some()
         && plain_fmt(s.out_form).is_some()
@@ -134,20 +165,21 @@ fn fits(s: &Sizes) -> bool {
     sizes = [self.sizes.rows, self.sizes.out_keys(), self.sizes.heads, self.sizes.dim],
     work = self.sizes.out_len() * self.sizes.heads * self.sizes.dim,
     guess = GUESS,
-    needs = metal_needs(&self.sizes),
+    needs = metal_needs(&self.sizes, self.qt),
     accepts = metal_accepts,
     emits = metal_emits,
-    source = metal_source(&self.sizes),
+    source = metal_source(&self.sizes, self.qt),
     launches = metal_launches,
     load = metal_load,
 )]
 struct IndexerMetal {
     sizes: Sizes,
     tile: usize,
+    qt: bool,
 }
 
-fn metal_needs(s: &Sizes) -> Needs {
-    let (_, smem) = pick_entry(s.dim, s.k_form).expect("verified entry");
+fn metal_needs(s: &Sizes, qt: bool) -> Needs {
+    let (_, smem) = pick_entry(s.dim, s.k_form, qt).expect("verified entry");
     Needs::metal(THREADS, smem)
 }
 
@@ -159,8 +191,8 @@ fn metal_emits(k: &IndexerMetal, form: &dyn Stored) -> bool {
     k.sizes.emits(form)
 }
 
-fn metal_source(s: &Sizes) -> Source {
-    let (entry, _) = pick_entry(s.dim, s.k_form).expect("verified entry");
+fn metal_source(s: &Sizes, qt: bool) -> Source {
+    let (entry, _) = pick_entry(s.dim, s.k_form, qt).expect("verified entry");
     Source::metal(SOURCE, entry)
 }
 
@@ -168,13 +200,19 @@ fn metal_load(k: &IndexerMetal, _: usize) -> Option<Load> {
     let s = &k.sizes;
     let tk = k.tile;
     let blocks_x = s.out_keys().div_ceil(tk);
+    let (down, trips) = if k.qt {
+        let (bq, bk) = qt_block(s);
+        (s.rows.div_ceil(bq), tk.div_ceil(bk) as f64)
+    } else {
+        (s.rows, tk.div_ceil(64) as f64 * s.heads.div_ceil(8) as f64)
+    };
     let q_bytes = s.q_form.bytes(s.rows * s.heads * s.dim) as f64;
-    let k_bytes = s.k_form.bytes(s.rows * s.out_keys() * s.dim) as f64;
+    let k_bytes = s.k_form.bytes(down * s.out_keys() * s.dim) as f64;
     let out_bytes = s.out_form.bytes(s.out_len()) as f64;
     Some(Load {
-        threads: blocks_x * s.rows * THREADS,
+        threads: blocks_x * down * THREADS,
         group: THREADS,
-        trips: tk.div_ceil(64) as f64 * s.heads.div_ceil(8) as f64,
+        trips,
         reads: vec![k_bytes, q_bytes],
         written: out_bytes,
         flight: 512.0,
@@ -185,6 +223,11 @@ fn metal_load(k: &IndexerMetal, _: usize) -> Option<Load> {
 fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
     let s = &k.sizes;
     let tk = k.tile;
+    let down = if k.qt {
+        s.rows.div_ceil(qt_block(s).0)
+    } else {
+        s.rows
+    };
     let (kept_mode, kept_param, page_shift, page_mask) = if s.ragged {
         kept_params(s.kept, s.context).expect("verified layout")
     } else {
@@ -232,7 +275,7 @@ fn metal_launches(k: &IndexerMetal, step: &Step) -> Vec<Launch> {
     ];
     let shape = Shape::Grid {
         across: s.out_keys().div_ceil(tk),
-        down: s.rows,
+        down,
         threads: THREADS,
     };
     vec![Launch { args, shape }]

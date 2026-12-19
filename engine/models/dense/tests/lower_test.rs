@@ -148,10 +148,14 @@ fn mla_indexer_fused() {
         let fused = lower(&g, 0, &sizes, &device).unwrap();
         let names: Vec<&str> = fused.steps.iter().map(|s| s.kernel.name()).collect();
         assert!(
-            names.contains(&"indexer_warp") && !names.contains(&"kept_gather"),
+            (names.contains(&"indexer_warp") || names.contains(&"indexer_metal"))
+                && !names.contains(&"kept_gather"),
             "{names:?}"
         );
-        let bare = device.without("indexer_warp").without("indexer");
+        let bare = device
+            .without("indexer_warp")
+            .without("indexer_metal")
+            .without("indexer");
         let unfused = lower(&g, 0, &sizes, &bare).unwrap();
         assert!(fused.steps.len() < unfused.steps.len() && fused.scratch() < unfused.scratch());
     }
@@ -163,7 +167,11 @@ fn mla_indexer_fused() {
         &Device::guess(&Settings::default()),
     )
     .unwrap();
-    assert!(plan.steps.iter().any(|s| s.kernel.name() == "indexer_warp"));
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| matches!(s.kernel.name(), "indexer_warp" | "indexer_metal"))
+    );
     let indexing = (0..cfg.stack.layers).filter(|&l| cfg.indexes(l)).count();
     let ropes: usize = g
         .nodes
