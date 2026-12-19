@@ -190,7 +190,10 @@ fn check_parity(
     } else {
         Compute::Exact
     };
-    let mut dev = Device::guess(s).pinned(pins).with_compute(comp);
+    let mut dev = Device::guess(s)
+        .pinned(pins)
+        .with_compute(comp)
+        .favoring(want);
     if let Some((nm, v)) = kv {
         dev.knobs.set(nm, v).unwrap();
     }

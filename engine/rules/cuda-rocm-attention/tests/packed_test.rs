@@ -188,10 +188,14 @@ fn packed_gpu_parity() {
         let qkv = rng.scaled(&[m, 3 * h * d], false, 0.5);
         let g_ref = fused_qkv_graph(h as u64, d as u64, c, DType::F32);
         let want = run(&g_ref, &[], 0, &[qkv.clone(), bounds.clone()]).unwrap();
+        let has_bf16 = be != Backend::Cuda || dev.platform.bf16_tile().is_some();
         for (dt, pins, min_cos) in [
             (DType::F32, Pins::default(), 0.99999),
             (DType::Bf16, bf16_pins(), 0.9999),
         ] {
+            if dt == DType::Bf16 && !has_bf16 {
+                continue;
+            }
             let g = fused_qkv_graph(h as u64, d as u64, c, dt);
             let plan = check_single(&g, m as u64, &dev.clone().pinned(pins), want_name);
             let x = if dt == DType::Bf16 {

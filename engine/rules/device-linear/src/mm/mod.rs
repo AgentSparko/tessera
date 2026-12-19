@@ -884,6 +884,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             kind,
             MmKind::Mxint8 | MmKind::Mxint8Split | MmKind::Mxint8Big
         ) && !x_bf16
+            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
             && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
     }))
 }

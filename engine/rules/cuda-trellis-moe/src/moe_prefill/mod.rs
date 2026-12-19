@@ -92,6 +92,7 @@ tessera_lower::knob_table! {
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
     fast_math = 1, knob 0..=1;
+    min_rows_per_expert_f16 = 2, chip "sm_70";
     min_rows_per_expert = 8, chip "sm_120";
     min_rows_per_expert_f16 = 2, chip "sm_120";
     bm16_max_rpe = 3, chip "sm_120";

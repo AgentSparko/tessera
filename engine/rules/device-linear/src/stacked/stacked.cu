@@ -32,7 +32,7 @@ TESSERA_FN void st_store_y4_cs(float* p, float4 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
 #else
-    mma::store_y4(p, v);
+    mma::store_e4(p, v);
 #endif
 }
 
@@ -41,7 +41,7 @@ TESSERA_FN void st_store_y4_cs(u16* p, float4 v) {
     u32 lo = mma::f32x2_to_bf16x2(v.x, v.y), hi = mma::f32x2_to_bf16x2(v.z, v.w);
     asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(lo), "r"(hi) : "memory");
 #else
-    mma::store_y4(p, v);
+    mma::store_e4(p, v);
 #endif
 }
 
