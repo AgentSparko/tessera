@@ -321,32 +321,46 @@ fn quant_load(k: &QuantX, _: usize) -> Option<Load> {
     })
 }
 
+fn has_mx8_reader(tree: &Tree, x: T, k: usize) -> bool {
+    tree.readers_of(x).into_iter().any(|u| {
+        let n = tree.node(u);
+        n.term == Term::Op(Op::Matmul)
+            && n.args.first() == Some(&x)
+            && n.args.get(1).is_some_and(|&w| {
+                let name = tree.node(w).form.name();
+                name == "mxfp8" || (name == "mxfp8p" && k.is_multiple_of(512))
+            })
+    })
+}
+
 fn shared_prep(
     tree: &Tree,
     (x, in_rows, k, x_f32): (T, usize, usize, bool),
     can_tile: bool,
-) -> Option<Draft> {
-    if !can_tile
-        || in_rows < TILE
+) -> Option<(Draft, bool)> {
+    if in_rows < TILE
         || !k.is_multiple_of(TILE)
         || pf::check_bounds(in_rows, 16, k, 1).is_none()
+        || !has_mx8_reader(tree, x, k)
     {
         return None;
     }
-    let has_mx8 = tree.readers_of(x).into_iter().any(|u| {
-        let n = tree.node(u);
-        n.term == Term::Op(Op::Matmul)
-            && n.args.first() == Some(&x)
-            && n.args
-                .get(1)
-                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
-    });
-    if !has_mx8 {
+    let kp = pf::prefill_knobs(tree, in_rows);
+    if in_rows < kp.min_rows_128 {
         return None;
     }
-    let kp = pf::prefill_knobs(tree, in_rows);
-    (in_rows >= kp.min_rows_128)
-        .then(|| pf::prep_draft_for(x, in_rows, k, !x_f32, kp.evict, kp.prep_blk))
+    if can_tile {
+        return Some((
+            pf::prep_draft_for(x, in_rows, k, !x_f32, kp.evict, kp.prep_blk),
+            true,
+        ));
+    }
+    (kp.flat_prep && k.is_multiple_of(256)).then(|| {
+        (
+            pf::flat_prep_draft_for(x, in_rows, k, !x_f32, kp.evict, kp.prep_blk),
+            false,
+        )
+    })
 }
 
 /// Builds quantize and sort drafts shared by grouped MXFP4 kernels.
@@ -390,9 +404,9 @@ pub(crate) fn prep_drafts_raw(
             rows,
         ),
     ];
-    let tiled = if let Some(d) = shared_prep(tree, (x, in_rows, k, x_f32), can_tile) {
+    let tiled = if let Some((d, is_tiled)) = shared_prep(tree, (x, in_rows, k, x_f32), can_tile) {
         drafts[0] = d;
-        true
+        is_tiled
     } else {
         false
     };

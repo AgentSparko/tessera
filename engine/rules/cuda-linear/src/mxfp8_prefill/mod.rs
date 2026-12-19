@@ -206,6 +206,7 @@ pub(crate) const SRC: &str = include_str!("../mxfp8_prefill.cu");
 const SMEM_256: usize = 81_952;
 const SMEM_256_K32: usize = 94_240;
 pub(crate) const SMEM_128: usize = 37_936;
+pub(crate) const SMEM_128_FLAT: usize = 41_120;
 pub(crate) const SMEM_128_K32: usize = 46_128;
 const MIN_ROWS_256: usize = 256;
 const MIN_ROWS_128: usize = 128;
@@ -257,6 +258,7 @@ tessera_kernel_registry::knob_table! {
     min_groups_128 = 192, chip "sm_120";
     target_sk_groups = 376, chip "sm_120";
     fold = 1, knob 0..=1;
+    flat_prep = 0, knob 0..=1;
 }
 
 pub struct PrefillKnobs {
@@ -267,6 +269,7 @@ pub struct PrefillKnobs {
     pub prep_blk: Option<u32>,
     pub mm_blk: Option<u32>,
     pub red_blk: Option<u32>,
+    pub flat_prep: bool,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -284,6 +287,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         prep_blk: opt(tune.prep_min_blocks()),
         mm_blk: opt(tune.mm128_min_blocks()),
         red_blk: opt(tune.red_min_blocks()),
+        flat_prep: tune.flat_prep() != 0,
     }
 }
 
@@ -291,8 +295,20 @@ pub(crate) fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(128) * (k.div_ceil(128) * 128) * 33
 }
 
-fn prep_grid(m: usize, k: usize) -> (usize, usize) {
-    (k.div_ceil(128), m.div_ceil(128) * 4)
+pub(crate) fn flat_prep_len(m: usize, k: usize) -> usize {
+    m * (k / 4) + (m * (k / 32)).div_ceil(4)
+}
+
+fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
+    form.name() == "u32"
+}
+
+fn prep_grid(m: usize, k: usize, flat: bool) -> (usize, usize) {
+    if flat {
+        (k / 128, m.div_ceil(32))
+    } else {
+        (k.div_ceil(128), m.div_ceil(128) * 4)
+    }
 }
 
 pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
@@ -323,54 +339,67 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     Some(())
 }
 
-/// Streaming MXFP8 activation quantizer (evict-first X loads, L2-cached xq/xs).
+/// Streaming MXFP8 activation quantizer (tiled TMA or flat MoE-shared layout).
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_mm_mxfp8_prep",
-    sizes = [self.0.m, self.0.k],
-    work = (self.0.m as f64) * (self.0.k as f64),
-    accepts = x_accepts(self.0.x_bf16, form),
-    emits = f32_only,
+    name = if self.flat { "cuda_mm_mxfp8_flat_prep" } else { "cuda_mm_mxfp8_prep" },
+    sizes = [self.spec.m, self.spec.k],
+    work = (self.spec.m as f64) * (self.spec.k as f64),
+    accepts = x_accepts(self.spec.x_bf16, form),
+    emits = if self.flat { u32_only(self, form) } else { f32_only(self, form) },
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, 128, 256)
+        ..needs(Backend::Cuda, if self.flat { 0 } else { 128 }, 256)
     },
     order = Order::PerConfig,
-    source = prep_source(&self.0),
+    source = prep_source(&self.spec, self.flat),
     launches = prep_launches,
-    shape = Shape::grid(prep_grid(self.0.m, self.0.k), 256),
+    shape = Shape::grid(prep_grid(self.spec.m, self.spec.k, self.flat), 256),
     load = prep_load,
-    load_key = self.0.load_key(),
+    load_key = load_key((self.flat, self.spec.load_key())),
     shared,
-    row_plan = Some(tessera_lower::RowPlan { rows: self.0.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
-    slice_rows = Some((tessera_lower::KernelRef::new(Self(PrepSpec { m: rows, evict: if rows <= 512 { self.0.evict.or(Some(0)) } else { self.0.evict }, ..self.0 })), vec![pre_len(rows, self.0.k)])),
+    row_plan = (!self.flat).then_some(tessera_lower::RowPlan { rows: self.spec.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = (!self.flat).then(|| (tessera_lower::KernelRef::new(Self { spec: PrepSpec { m: rows, evict: if rows <= 512 { self.spec.evict.or(Some(0)) } else { self.spec.evict }, ..self.spec }, flat: false }), vec![pre_len(rows, self.spec.k)])),
     unproven,
 )]
-struct CudaMxfp8Prep(PrepSpec);
+struct CudaMxfp8Prep {
+    spec: PrepSpec,
+    flat: bool,
+}
 
-fn prep_source(p: &PrepSpec) -> Source {
+fn prep_source(p: &PrepSpec, flat: bool) -> Source {
     let defs = [
         p.evict.map(|v| ("CMX_EVICT", v as usize)),
         p.min_blocks.map(|v| ("CMX_PREP_MIN_BLK", v as usize)),
-        is_k32(p.k).then_some(("CMX_K32", 1)),
+        (!flat && is_k32(p.k)).then_some(("CMX_K32", 1)),
     ]
     .into_iter()
     .flatten();
-    mxfp8_prefill_source_with("cuda_mxfp8_prep", io_defs(defs, p.x_bf16, false, false))
+    let entry = if flat {
+        "cuda_mxfp8_flat_prep"
+    } else {
+        "cuda_mxfp8_prep"
+    };
+    mxfp8_prefill_source_with(entry, io_defs(defs, p.x_bf16, false, false))
 }
 
 fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
     vec![Launch::plain(
         step,
-        &[p.0.m, p.0.k],
+        &[p.spec.m, p.spec.k],
         p.shape().expect("a grid"),
     )]
 }
 
 fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
-    let (gx, gy) = prep_grid(p.0.m, p.0.k);
-    // Evict-first X loads keep quantized xq/xs L2-resident.
-    p.0.load(gx * gy, 0.0)
+    let (gx, gy) = prep_grid(p.spec.m, p.spec.k, p.flat);
+    // Flat prep writes shared output to global memory.
+    let written = if p.flat {
+        (4 * flat_prep_len(p.spec.m, p.spec.k)) as f64
+    } else {
+        0.0
+    };
+    p.spec.load(gx * gy, written)
 }
 
 /// Blackwell MXFP8 prefill matmul (256x128 3-stage or 128x128 occ=2).
@@ -601,6 +630,15 @@ pub fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
             }))
 }
 
+fn make_prep_draft(x: T, spec: PrepSpec, flat: bool) -> Draft {
+    let words = if flat {
+        flat_prep_len(spec.m, spec.k)
+    } else {
+        pre_len(spec.m, spec.k)
+    };
+    Draft::new(CudaMxfp8Prep { spec, flat }, [Read::Node(x)], words)
+}
+
 pub fn prep_draft_for(
     x: T,
     m: usize,
@@ -609,14 +647,32 @@ pub fn prep_draft_for(
     evict: Option<u32>,
     min_blocks: Option<u32>,
 ) -> Draft {
-    let prep = CudaMxfp8Prep(PrepSpec {
+    let spec = PrepSpec {
         m,
         k,
         x_bf16,
         evict,
         min_blocks,
-    });
-    Draft::new(prep, [Read::Node(x)], pre_len(m, k))
+    };
+    make_prep_draft(x, spec, false)
+}
+
+pub fn flat_prep_draft_for(
+    x: T,
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    min_blocks: Option<u32>,
+) -> Draft {
+    let spec = PrepSpec {
+        m,
+        k,
+        x_bf16,
+        evict,
+        min_blocks,
+    };
+    make_prep_draft(x, spec, true)
 }
 
 fn prep_draft(s: &PrefillSite) -> Draft {
