@@ -15,6 +15,7 @@ pub mod fitq;
 mod fitq_test;
 pub mod form;
 mod layout;
+pub mod mxfp4p;
 pub mod mxfp8;
 pub mod ops;
 pub mod ple;

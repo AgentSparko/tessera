@@ -549,3 +549,116 @@ fn ds41_pmx4_zskip_parity() {
         }
     }
 }
+
+#[test]
+fn ds41_mxfp4p_parity() {
+    use tessera_mem::block::MXFP4;
+    use tessera_mem::form::Form;
+    use tessera_mem::mxfp4p::{MXFP4P, expert_bytes, repack_tensor, unpack_expert};
+    let (ex, rows, cols) = (4usize, 6usize, 64usize);
+    let raw: Vec<u8> = (0..ex * expert_bytes(rows, cols))
+        .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+        .collect();
+    let planar = repack_tensor(&raw, [ex, rows, cols]);
+    let eb = expert_bytes(rows, cols);
+    for e in 0..ex {
+        assert_eq!(
+            unpack_expert(&planar[e * eb..(e + 1) * eb], rows, cols),
+            raw[e * eb..(e + 1) * eb]
+        );
+    }
+    let cut_raw = MXFP4.share(&raw, [ex, rows, cols], [2, 3]).unwrap();
+    let cut_p = MXFP4P.share(&planar, [ex, rows, cols], [2, 3]).unwrap();
+    assert_eq!(cut_p, repack_tensor(&cut_raw, [ex, 3, cols]));
+    assert!(
+        MXFP4P
+            .share(&planar[..eb], [1, rows, cols], [0, 3])
+            .is_none()
+    );
+    assert!(!MXFP4P.packs() && MXFP4P.offset(0) == 0);
+    assert!(std::panic::catch_unwind(|| MXFP4P.unpack(&planar, 0)).is_err());
+    assert!(std::panic::catch_unwind(|| MXFP4P.unpack_all(&planar)).is_err());
+    assert!(std::panic::catch_unwind(|| MXFP4P.offset(32)).is_err());
+    assert!(std::panic::catch_unwind(|| MXFP4P.pack(&[0.0; 32])).is_err());
+
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let mk_pins = |io| {
+        let mut p = Pins::all(mx4).activations(io).outputs(io);
+        p.named.extend([("gate".into(), mx4p), ("up".into(), mx4p)]);
+        p
+    };
+    let g_lo = moe_down_graph(640, [32, 6, 512, 576], 10.0);
+    let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM));
+    let has_e = |r, e| {
+        lower(&g_lo, 0, &[(Rows, r)], &dev)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == e)
+    };
+    assert!(has_e(1, "ds41_pmx4_gu") && has_e(5, "ds41_pmx4_grp"));
+    assert!(has_e(640, "ds41_mx4_guq_bn96p") && has_e(640, "ds41_mx4_dmres_sq_bf16"));
+
+    if picked() != Some(Backend::Cuda) {
+        return;
+    }
+    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
+        return;
+    };
+    let p0 = lower(
+        &moe_down_graph(16, [8, 4, 128, 128], 10.0),
+        0,
+        &[(Rows, 2)],
+        &Device::guess(&s),
+    )
+    .unwrap();
+    let plat = open(p0, &s).unwrap().platform();
+    let mut rng = Noise(0x4D58_3450);
+    for (r, ne, hid, lim, bf16, hot) in [
+        (1usize, 16u64, 512u64, 10.0f32, true, false),
+        (1, 16, 1024, 10.0, false, false),
+        (5, 16, 512, 10.0, true, false),
+        (5, 8, 1024, 0.0, false, false),
+        (64, 16, 512, 10.0, true, false),
+        (192, 16, 512, 10.0, true, false),
+        (192, 16, 512, 0.0, true, true),
+    ] {
+        if r >= 64 && plat.mxfp8_tile().is_none() {
+            continue;
+        }
+        let g = moe_down_graph(256, [ne, 6, hid, 576], lim);
+        let io = if bf16 { BF16_FORM } else { F32_FORM };
+        let mut d = Device::default().on(plat.clone()).pinned(mk_pins(io));
+        if r >= 64 {
+            d = d.with_compute(Compute::Bf16);
+        }
+        let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
+        let entry = if r >= 64 {
+            "ds41_mx4_guq_bn96p"
+        } else if r >= 5 {
+            "ds41_pmx4_grp"
+        } else {
+            "ds41_pmx4_gu"
+        };
+        assert!(
+            plan.steps
+                .iter()
+                .any(|st| st.kernel.source().entry() == entry)
+        );
+        let cfg = MoeParity {
+            dims: [r, ne as usize, 6, hid as usize, 576],
+            bf16,
+            add_b: false,
+            hot,
+            min_cos: if r >= 64 || bf16 { 0.998 } else { 0.99999 },
+        };
+        check_moe_parity(
+            &g,
+            open(plan, &s).unwrap(),
+            mx4,
+            &mut rng,
+            cfg,
+            &format!("p r={r}"),
+        );
+    }
+}

@@ -756,7 +756,8 @@ pub trait Run {
             for l in &loaded {
                 let slot = l.slot;
                 let same = slot.form.name() == form.name();
-                if !same && !crate::weights::can_pack_slot(slot) {
+                let planar = crate::weights::is_mxfp4p_upload(*form, slot);
+                if !same && !planar && !crate::weights::can_pack_slot(slot) {
                     let (form, into) = (form.name(), slot.form.name());
                     return Err(Error::WeightInto { weight, form, into });
                 }
@@ -773,6 +774,10 @@ pub trait Run {
                 let slot = l.slot;
                 if slot.form.name() == form.name() {
                     self.upload_weight(weight, slot, slice_bytes)?;
+                    continue;
+                }
+                if crate::weights::is_mxfp4p_upload(*form, slot) {
+                    crate::weights::upload_mxfp4p(self, weight, slot, slice_bytes)?;
                     continue;
                 }
                 if crate::held::is_var_weight(slot.form.name()) {

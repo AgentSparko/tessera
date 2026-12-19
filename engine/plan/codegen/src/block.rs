@@ -8,6 +8,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::mxfp4p::Mxfp4p;
 use tessera_mem::mxfp8::{MXFP8P, Planar};
 use tessera_mem::rocmfpx::{RocmFp2, RocmFp4, RocmFp4Fast};
 use tessera_mem::screen::{Int4Bf16, Screen};
@@ -556,7 +557,17 @@ rocmfpx_load!(
     rocmfp2_four_ir
 );
 
+impl Load for Mxfp4p {
+    fn ty(&self) -> &'static str {
+        "u8"
+    }
+    fn load(&self, _: &str, _: &str) -> String {
+        panic!("mxfp4p requires a shape-aware expert kernel")
+    }
+}
+
 form!("ec_mxfp8" => EcMxfp8);
+form!("mxfp4p" => Mxfp4p);
 form!("int4_g32_bf16" => Int4Bf16);
 form!("int4_g32_screen" => Screen);
 form!("rocmfp4" => RocmFp4);

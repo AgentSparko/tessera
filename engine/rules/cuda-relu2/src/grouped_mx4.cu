@@ -3,6 +3,7 @@
 #include <tessera/1/core>
 #include "grouped_mx4_res.cuh"
 #include "grouped_mx4_dm256.cuh"
+#include "grouped_mx4_planar.cuh"
 
 #if defined(TESSERA_CUDA)
 

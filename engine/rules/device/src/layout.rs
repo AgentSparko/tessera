@@ -221,7 +221,10 @@ const FITQ_KINDS: &[Kind] = &[
     ("FORM_FITQ_MIX", &tessera_mem::fitq::FITQ_MIX, 68),
 ];
 
-const PLANAR_KINDS: &[Kind] = &[("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39)];
+const PLANAR_KINDS: &[Kind] = &[
+    ("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39),
+    ("FORM_MXFP4P", &tessera_mem::mxfp4p::MXFP4P, 69),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS

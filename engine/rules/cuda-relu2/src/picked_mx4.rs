@@ -18,7 +18,11 @@ const KERNEL: &str = concat!(
     include_str!("picked_mx4/zskip.cuh"),
 );
 const TC_CUH: &str = include_str!("picked_mx4_tc.cuh");
-const PMX4_LOCAL: &[(&str, &str)] = &[("picked_mx4_tc.cuh", TC_CUH)];
+const PLANAR_CUH: &str = include_str!("picked_mx4_planar.cuh");
+const PMX4_LOCAL: &[(&str, &str)] = &[
+    ("picked_mx4_tc.cuh", TC_CUH),
+    ("picked_mx4_planar.cuh", PLANAR_CUH),
+];
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const GU_TC_THREADS: usize = 64;
@@ -157,7 +161,7 @@ type Pmx4Group = PickGroup<Pmx4GroupBackend>;
     launches = gu_launches,
     load = gu_load,
     load_key = load_key((
-        (self.grouped, self.tc, self.rows, self.n, self.k, self.count, self.stride, self.offset),
+        (self.grouped, self.tc, self.planar, self.rows, self.n, self.k, self.count, self.stride, self.offset),
         (self.repeat, self.first, self.max_tiles, self.x_bf16, self.y_bf16, self.lim, self.mb, self.evict),
     )),
     pdl,
@@ -166,6 +170,7 @@ type Pmx4Group = PickGroup<Pmx4GroupBackend>;
 struct Pmx4Gu {
     grouped: bool,
     tc: bool,
+    planar: bool,
     rows: usize,
     n: usize,
     k: usize,
@@ -185,7 +190,7 @@ struct Pmx4Gu {
 fn gu_accepts(k: &Pmx4Gu, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form_bf16(form) == Some(k.x_bf16),
-        1 | 2 => form.name() == "mxfp4",
+        1 | 2 => form.name() == if k.planar { "mxfp4p" } else { "mxfp4" },
         3 => form.name() == "u32",
         _ => false,
     }
@@ -194,6 +199,7 @@ fn gu_accepts(k: &Pmx4Gu, input: usize, form: &dyn Stored) -> bool {
 const F_K32: u8 = 1;
 const F_K18: u8 = 2;
 const F_ALIGN16: u8 = 4;
+const F_PLANAR: u8 = 8;
 
 fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) -> bool {
     let total = count
@@ -218,6 +224,7 @@ fn pmx4_source(
         ("PMX4_K32", usize::from((flags & F_K32) != 0)),
         ("PMX4_K18", usize::from((flags & F_K18) != 0)),
         ("PMX4_ALIGN16", usize::from((flags & F_ALIGN16) != 0)),
+        ("PMX4_PLANAR", usize::from((flags & F_PLANAR) != 0)),
     ];
     if let Some(v) = mb {
         base.push(("PMX4_BLK", v as usize));
@@ -233,20 +240,21 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     } else {
         ("ds41_pmx4_gu", 2usize)
     };
-    let k32 = !k.tc && (k.k / 32).is_multiple_of(32) && k.offset.saturating_add(k.n) <= k.stride;
-    let aln = k.tc
-        && k.n.is_multiple_of(16)
-        && k.k.is_multiple_of(512)
-        && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
-    pmx4_source(
-        entry,
-        kind,
-        k.evict,
-        k.mb,
-        k.x_bf16,
-        k.y_bf16,
-        if k32 { F_K32 } else { 0 } | if aln { F_ALIGN16 } else { 0 },
-    )
+    let aln = if k.planar {
+        k.offset.saturating_add(k.n) <= k.stride && (k.stride * (k.k / 32)).is_multiple_of(16)
+    } else {
+        k.tc && k.n.is_multiple_of(16)
+            && k.k.is_multiple_of(512)
+            && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k)
+    };
+    let k32 = !k.tc
+        && (k.k / 32).is_multiple_of(32)
+        && k.offset.saturating_add(k.n) <= k.stride
+        && (!k.planar || aln);
+    let flags = if k32 { F_K32 } else { 0 }
+        | if aln { F_ALIGN16 } else { 0 }
+        | if k.planar { F_PLANAR } else { 0 };
+    pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
 }
 
 fn down_flags(k18: bool, aln: bool) -> u8 {
@@ -551,7 +559,9 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         return None;
     }
     let mb = tune.gu_min_blocks().map(|v| v as u32);
-    let tc = tune.gu_tc() != 0
+    let planar = gs.planar;
+    let tc = !planar
+        && tune.gu_tc() != 0
         && tree.compute_at(at) == Compute::Bf16
         && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
         && n.is_multiple_of(16)
@@ -566,6 +576,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         let kern = Pmx4Gu {
             grouped: true,
             tc,
+            planar,
             rows: gs.rows,
             n,
             k,
@@ -599,6 +610,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let kern = Pmx4Gu {
         grouped: false,
         tc: false,
+        planar,
         rows: gs.rows,
         n,
         k,

@@ -11,9 +11,11 @@ use tessera_lower::{
 pub(crate) const KERNEL: &str = include_str!("grouped_mx4.cu");
 const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
+const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
+    ("grouped_mx4_planar.cuh", PLANAR_CUH),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
@@ -404,6 +406,7 @@ pub(crate) struct PickSite {
     pub(crate) share: Option<usize>,
     pub(crate) repeat: usize,
     pub(crate) x_f32: bool,
+    pub(crate) planar: bool,
 }
 
 impl PickSite {
@@ -478,6 +481,26 @@ pub(crate) fn match_mx4_pick(
     n_align: usize,
     max_count: Option<usize>,
 ) -> Option<PickSite> {
+    match_mx4_pick_form(tree, mat, n_align, max_count, false)
+}
+
+/// Matches a gathered MXFP4 (or optional planar `mxfp4p`) matmul.
+pub(crate) fn match_mx4_pick_any(
+    tree: &Tree,
+    mat: T,
+    n_align: usize,
+    max_count: Option<usize>,
+) -> Option<PickSite> {
+    match_mx4_pick_form(tree, mat, n_align, max_count, true)
+}
+
+fn match_mx4_pick_form(
+    tree: &Tree,
+    mat: T,
+    n_align: usize,
+    max_count: Option<usize>,
+    allow_planar: bool,
+) -> Option<PickSite> {
     let node = tree.node(mat);
     if node.term != Term::Op(Op::Matmul) {
         return None;
@@ -493,7 +516,12 @@ pub(crate) fn match_mx4_pick(
         return None;
     };
     let wnode = tree.node(w);
-    if wnode.form.name() != "mxfp4" || !tree.leaf(w) || tree.node(ids).form.name() != "u32" {
+    let wname = wnode.form.name();
+    let planar = wname == "mxfp4p";
+    if (wname != "mxfp4" && !(allow_planar && planar))
+        || !tree.leaf(w)
+        || tree.node(ids).form.name() != "u32"
+    {
         return None;
     }
     let x_bf16 = tessera_device::form_bf16(tree.node(x).form)?;
@@ -523,6 +551,7 @@ pub(crate) fn match_mx4_pick(
         share: tree.share(w).and_then(|s| s.first_axis0()),
         repeat: rows / x_rows,
         x_f32: !x_bf16,
+        planar,
     })
 }
 
