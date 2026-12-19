@@ -1,14 +1,15 @@
 //! CUDA snapshot KV compaction (1-launch <=64, 2-stage >64).
 
 use crate::common::{
-    CompactSpec, LOCAL, MAX_COMPACT_ROWS, compact_drafts, match_compact, page_shift,
+    CompactSpec, LOCAL, MAX_COMPACT_ROWS, compact_accepts as gpu_compact_accepts, compact_args,
+    compact_drafts, compact_emits as gpu_compact_emits, match_compact,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
-use tessera_lower::form::{F32_FORM, Load as Stored};
+use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Tree, load_key,
+    ByBackend, Draft, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Tree, load_key,
 };
 
 const LEGACY_THREADS: usize = 64;
@@ -136,19 +137,11 @@ impl CudaKvCompact {
 }
 
 fn compact_accepts(k: &CudaKvCompact, input: usize, form: &dyn Stored) -> bool {
-    match (k.stage, input) {
-        (0, 3) | (1, 2) | (2, 3) => form.name() == k.s.kept_form.name(),
-        (2, 2) => form.name() == F32_FORM.name(),
-        _ => !form.narrow(),
-    }
+    gpu_compact_accepts(&k.s, k.stage, input, form)
 }
 
 fn compact_emits(k: &CudaKvCompact, form: &dyn Stored) -> bool {
-    if k.stage == 1 {
-        form.name() == F32_FORM.name()
-    } else {
-        !form.narrow()
-    }
+    gpu_compact_emits(k.stage, form)
 }
 
 fn compact_load(k: &CudaKvCompact, _: usize) -> Option<Load> {
@@ -173,34 +166,7 @@ fn compact_load(k: &CudaKvCompact, _: usize) -> Option<Load> {
 }
 
 fn compact_launches(k: &CudaKvCompact, step: &Step) -> Vec<Launch> {
-    let s = &k.s;
-    let table = step
-        .kept_for(s.kept, !s.sparse)
-        .unwrap_or_else(|| step.read(0));
-    let mut args = match k.stage {
-        1 => vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            Arg::KeptHost(step.reads[2]),
-            step.out(),
-        ],
-        _ => vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            Arg::KeptHost(step.reads[3]),
-            step.out(),
-        ],
-    };
-    args.extend([
-        Arg::count(s.rows),
-        Arg::count(s.context),
-        Arg::count(s.row_bytes),
-        table,
-        Arg::count(page_shift(s.kept)),
-    ]);
+    let args = compact_args(&k.s, step, k.stage, true);
     let (across, down) = k.grid();
     let shape = Shape::Grid {
         across,

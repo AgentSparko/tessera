@@ -4,7 +4,7 @@ use tessera_graph::{DType, Mask, Op, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::{DENSE, Layout};
 use tessera_lower::module::Target;
-use tessera_lower::{Arg, Draft, Extent, Kernel, Load, Ops, Read, T, Term, Tree};
+use tessera_lower::{Arg, Draft, Extent, Kernel, Load, Ops, Read, Step, T, Term, Tree};
 
 tessera_lower::knob_table! {
     kernel "cuda_tree_attn" as TreeAttnTune;
@@ -250,6 +250,45 @@ impl AttendSpec {
     }
 }
 
+/// Shared input-form check for GPU KV compaction kernels.
+pub(crate) fn compact_accepts(s: &CompactSpec, stage: u8, input: usize, form: &dyn Stored) -> bool {
+    match (stage, input) {
+        (0, 3) | (1, 2) | (2, 3) => form.name() == s.kept_form.name(),
+        (2, 2) => form.name() == F32_FORM.name(),
+        _ => !form.narrow(),
+    }
+}
+
+/// Shared output-form check for GPU KV compaction kernels.
+pub(crate) fn compact_emits(stage: u8, form: &dyn Stored) -> bool {
+    if stage == 1 {
+        form.name() == F32_FORM.name()
+    } else {
+        !form.narrow()
+    }
+}
+
+/// Shared launch argument builder for GPU KV compaction kernels.
+pub(crate) fn compact_args(s: &CompactSpec, step: &Step, stage: u8, with_host: bool) -> Vec<Arg> {
+    let table = step
+        .kept_for(s.kept, !s.sparse)
+        .unwrap_or_else(|| step.read(0));
+    let kept_slot = if stage == 1 { 2 } else { 3 };
+    let mut args: Vec<Arg> = (0..=kept_slot).map(|i| step.read(i)).collect();
+    if with_host {
+        args.push(Arg::KeptHost(step.reads[kept_slot]));
+    }
+    args.extend([
+        step.out(),
+        Arg::count(s.rows),
+        Arg::count(s.context),
+        Arg::count(s.row_bytes),
+        table,
+        Arg::count(page_shift(s.kept)),
+    ]);
+    args
+}
+
 /// Matches a KV compaction node and extracts its descriptor.
 pub(crate) fn match_compact(tree: &Tree, at: T, use_stride: bool) -> Option<CompactMatch> {
     let node = tree.node(at);
@@ -410,6 +449,43 @@ pub(crate) fn split_count(rows: usize, heads: usize, keys_hint: usize, head_tile
     let raw = target.div_ceil(blocks.max(1));
     let max_splits = (keys_hint / 128).clamp(1, 32);
     raw.clamp(1, max_splits)
+}
+
+/// Grid x-blocks for grouped-query tiled tree attention.
+pub(crate) fn gqa_tile_across(
+    rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    from_list: bool,
+    bm: usize,
+) -> usize {
+    let group = heads / kv_heads;
+    if from_list {
+        rows * kv_heads * group.div_ceil(bm)
+    } else {
+        kv_heads * (rows * group).div_ceil(bm)
+    }
+}
+
+/// Estimated load for split-K attention partial reduction.
+pub(crate) fn reduce_load(
+    total_heads: usize,
+    splits: usize,
+    v_dim: usize,
+    y_bf16: bool,
+    threads: usize,
+    flight: f64,
+) -> Load {
+    let elem = if y_bf16 { 2 } else { 4 };
+    Load {
+        threads: total_heads * threads,
+        group: threads,
+        trips: splits as f64,
+        reads: vec![(4 * total_heads * splits * (v_dim + 2)) as f64],
+        written: (elem * total_heads * v_dim) as f64,
+        flight,
+        ..Load::default()
+    }
 }
 
 /// Matches tree `Op::Attend`, optionally fused with MLA slice.

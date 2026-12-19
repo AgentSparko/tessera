@@ -1,8 +1,8 @@
 //! CUDA tree-topology GQA/MHA attention (head_dim <= 256, sinks, split-K, F32/BF16/FP8).
 
 use crate::common::{
-    AttendSpec, LOCAL, TreeAttendSite, io_match, match_tree_attend, split_count, tree_tune,
-    wave_splits,
+    AttendSpec, LOCAL, TreeAttendSite, gqa_tile_across, io_match, match_tree_attend, split_count,
+    tree_tune, wave_splits,
 };
 use crate::cuda_mla::attend_drafts;
 use tessera_device::{Backend, cuda_rule, needs};
@@ -120,12 +120,7 @@ fn gqa_needs(k: &CudaTreeGqaAttend) -> Needs {
 }
 
 fn gqa_tc_across(rows: usize, heads: usize, kv_heads: usize, from_list: bool) -> usize {
-    let group = heads / kv_heads;
-    if from_list {
-        rows * kv_heads * group.div_ceil(GQA_TC_BM)
-    } else {
-        kv_heads * (rows * group).div_ceil(GQA_TC_BM)
-    }
+    gqa_tile_across(rows, heads, kv_heads, from_list, GQA_TC_BM)
 }
 
 fn gqa_tc_splits(

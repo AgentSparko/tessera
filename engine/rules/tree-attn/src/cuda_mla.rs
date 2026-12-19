@@ -1,8 +1,8 @@
 //! CUDA tree-topology MLA attention (F32/BF16/FP8/INT4, split-K).
 
 use crate::common::{
-    AttendSpec, LOCAL, TreeAttendSite, io_match, match_tree_attend, split_count, tree_tune,
-    wave_splits,
+    AttendSpec, LOCAL, TreeAttendSite, io_match, match_tree_attend, reduce_load, split_count,
+    tree_tune, wave_splits,
 };
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
@@ -331,16 +331,14 @@ pub(crate) struct CudaTreeAttnReduce {
 }
 
 fn red_load(k: &CudaTreeAttnReduce, _: usize) -> Option<Load> {
-    let y_elem = if k.y_bf16 { 2 } else { 4 };
-    Some(Load {
-        threads: k.total_heads * RED_THREADS,
-        group: RED_THREADS,
-        trips: k.splits as f64,
-        reads: vec![(4 * k.total_heads * k.splits * (k.v_dim + 2)) as f64],
-        written: (y_elem * k.total_heads * k.v_dim) as f64,
-        flight: 512.0,
-        ..Load::default()
-    })
+    Some(reduce_load(
+        k.total_heads,
+        k.splits,
+        k.v_dim,
+        k.y_bf16,
+        RED_THREADS,
+        512.0,
+    ))
 }
 
 fn red_accepts(_: &CudaTreeAttnReduce, _: usize, form: &dyn Stored) -> bool {
