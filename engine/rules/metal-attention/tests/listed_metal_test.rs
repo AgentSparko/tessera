@@ -20,11 +20,11 @@ const SKIP: u32 = u32::MAX;
 // 2^122: a hundred such values pass f32::MAX.
 const BIG: f32 = f32::from_bits(249 << 23);
 
-fn graph(heads: u64, kv_heads: u64, width: u64, picks: u64) -> Graph {
+fn graph(heads: u64, kv_heads: u64, width: u64, picks: u64, act: bool) -> Graph {
     let m = Model::new(vec![
         Dim::bounded(Seqs, 3),
-        Dim::bounded(Context, 64),
-        Dim::bounded(Rows, 64),
+        Dim::bounded(Context, 4096),
+        Dim::bounded(Rows, 2048),
         Dim::fixed(Heads, heads),
         Dim::fixed(KvHeads, kv_heads),
         Dim::fixed(HeadDim, width),
@@ -45,17 +45,17 @@ fn graph(heads: u64, kv_heads: u64, width: u64, picks: u64) -> Graph {
             at(Role::Positions),
         ],
     );
+    let q_in = if act { q.scale(1.0) } else { q };
     let kv_ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let by = [&slots, &pos];
     let qkv = [
-        &q,
+        &q_in,
         &k.append(&m.kept(kv_ty.clone()), by),
         &v.append(&m.kept(kv_ty), by),
     ];
-    m.finish([(
-        Role::Tokens,
-        &m.attend_rows(Mask::Causal, 0.125, qkv, by, Some(&ids)),
-    )])
+    let out = m.attend_rows(Mask::Causal, 0.125, qkv, by, Some(&ids));
+    let out = if act { out.scale(1.0) } else { out };
+    m.finish([(Role::Tokens, &out)])
 }
 
 /// Each row's picks: none, or past, repeated and future keys.
@@ -98,6 +98,8 @@ fn listed_metal_matches() {
         &[(0, 22, 5), (2, 14, 2)],
     ];
     let shapes = [
+        (16, 1, 256),
+        (32, 1, 256),
         (16, 2, 256),
         (24, 4, 256),
         (8, 1, 128),
@@ -107,7 +109,7 @@ fn listed_metal_matches() {
     ];
     for &(heads, kv_heads, width) in &shapes {
         let picks = 100u64;
-        let g = graph(heads, kv_heads, width, picks);
+        let g = graph(heads, kv_heads, width, picks, false);
         for ((kv_form, tol, wide), big) in forms.into_iter().flat_map(|f| [(f, false), (f, true)]) {
             if big && !wide {
                 continue;
@@ -139,7 +141,7 @@ fn listed_metal_matches() {
                         let plan = lower(&g, 0, &sizes, &device).unwrap();
                         let used = has(&plan, "listed_metal");
                         assert_eq!(used, device.platform.limits.msl_bfloat);
-                        assert_eq!(has(&plan, "attn_metal_reduce"), used && splits > 1);
+                        assert_eq!(has(&plan, "mla_metal_reduce"), used && splits > 1);
                         let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
                         let got = got.floats().unwrap();
                         let scale = v_big.unwrap_or(1.0);
@@ -158,7 +160,7 @@ fn listed_metal_matches() {
 
 #[test]
 fn listed_plan_rows_scope() {
-    let g = tessera_testkit::freeze_local_rows(graph(16, 2, 64, 100), 4);
+    let g = tessera_testkit::freeze_local_rows(graph(16, 2, 64, 100, false), 4);
     let base = Device::default().on(m4_pro(true)).favoring("listed_metal");
     for (spec, reduced) in [
         ("listed_metal:splits=3,rows=16,chip=apple9", true),
@@ -168,6 +170,159 @@ fn listed_plan_rows_scope() {
         dev.knobs.parse(spec).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 3), (Rows, 16), (Context, 64)], &dev).unwrap();
         assert!(has(&plan, "listed_metal"), "{spec}");
-        assert_eq!(has(&plan, "attn_metal_reduce"), reduced, "{spec}");
+        assert_eq!(has(&plan, "mla_metal_reduce"), reduced, "{spec}");
+    }
+}
+
+#[test]
+fn listed_plan_tx() {
+    let g = graph(16, 1, 256, 2048, false);
+    let g_act = graph(16, 1, 256, 2048, true);
+    let mut p_tx = m4_pro(true);
+    p_tx.limits.tensor_ops = true;
+    let pins_bf = Pins::default().kept(BF16_FORM);
+    let mut pins_op = Pins::default().kept(BF16_FORM);
+    pins_op.activations = BF16_FORM;
+
+    for (gr, rows_n, pins, want_entry, want_reduce, want_cast) in [
+        (&g_act, 512, pins_op.clone(), "lm_tx_256_bf16", false, false),
+        (&g_act, 1, pins_op.clone(), "lm_tx_256_bf16", true, false),
+        (&g, 8, pins_bf.clone(), "lm_tx_256_bf16", true, true),
+        (&g, 512, Pins::default(), "lm_256_f32", false, false),
+    ] {
+        let dev = Device::default()
+            .on(p_tx.clone())
+            .pinned(pins)
+            .favoring("listed_metal");
+        let plan = lower(gr, 0, &[(Seqs, 1), (Rows, rows_n), (Context, 2048)], &dev).unwrap();
+        let step = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "listed_metal")
+            .expect("listed_metal selected");
+        assert_eq!(step.kernel.source().entry(), want_entry, "rows={rows_n}");
+        assert_eq!(has(&plan, "mla_metal_reduce"), want_reduce, "rows={rows_n}");
+        assert_eq!(has(&plan, "mla_metal_cast_q"), want_cast, "rows={rows_n}");
+    }
+
+    let g_flash = graph(32, 1, 256, 2048, true);
+    let dev_flash = Device::default()
+        .on(p_tx.clone())
+        .pinned(pins_op.clone())
+        .favoring("listed_metal");
+    let plan = lower(
+        &g_flash,
+        0,
+        &[(Seqs, 1), (Rows, 64), (Context, 2048)],
+        &dev_flash,
+    )
+    .unwrap();
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "listed_metal")
+        .expect("listed_metal selected for flash");
+    assert_eq!(step.kernel.source().entry(), "lm_tx_256_bf16");
+
+    // Also check 80-core M5 Ultra across decode and prefill rows.
+    let mut m5 =
+        tessera_rule_cases::testing::metal::apple("applegpu_g17d", "Apple M5 Ultra", 80, 800e9);
+    m5.limits.msl_bfloat = true;
+    m5.limits.tensor_ops = true;
+    for heads in [16u64, 32] {
+        let gm = graph(heads, 1, 256, 2048, true);
+        let dm = Device::default()
+            .on(m5.clone())
+            .pinned(pins_op.clone())
+            .favoring("listed_metal");
+        for &r in &[1u64, 4, 8, 64, 512, 2048] {
+            let p = lower(&gm, 0, &[(Seqs, 1), (Rows, r), (Context, 4096)], &dm).unwrap();
+            let st = p
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "listed_metal")
+                .expect("listed_metal on M5");
+            assert_eq!(
+                st.kernel.source().entry(),
+                "lm_tx_256_bf16",
+                "M5 h={heads} rows={r}"
+            );
+        }
+    }
+
+    // Non-Metal4 chips stay on legacy lm_256_bf16.
+    let dev_old = Device::default()
+        .on(m4_pro(true))
+        .pinned(pins_op)
+        .favoring("listed_metal");
+    let plan_old = lower(
+        &g_act,
+        0,
+        &[(Seqs, 1), (Rows, 512), (Context, 2048)],
+        &dev_old,
+    )
+    .unwrap();
+    let step_old = plan_old
+        .steps
+        .iter()
+        .find(|s| s.kernel.name() == "listed_metal")
+        .expect("legacy listed_metal selected");
+    assert_eq!(step_old.kernel.source().entry(), "lm_256_bf16");
+}
+
+#[test]
+fn listed_tx_bf16() {
+    let Some(settings) = metal() else { return };
+    let mut draws = Noise(271);
+    let mut pins = Pins::default().kept(BF16_FORM);
+    pins.activations = BF16_FORM;
+    for (heads, kv_heads, width, picks, want_entry) in [
+        (16u64, 1u64, 256u64, 128u64, "lm_tx_256_bf16"),
+        (32, 1, 256, 128, "lm_tx_256_bf16"),
+    ] {
+        let g = graph(heads, kv_heads, width, picks, true);
+        for (layout, splits) in [(&kept::Dense as &dyn Layout, 1u64), (&kept::PAGED16, 4)] {
+            let mut store = Store::default();
+            let mut dev = Device::guess(&settings).pinned(pins.clone());
+            dev.kept = layout;
+            dev.knobs.set("listed_metal:splits", splits).unwrap();
+            let mut runner: Option<Box<dyn Run>> = None;
+            for segs in [
+                &[(0u32, 0u32, 64u32), (1, 0, 32)][..],
+                &[(0, 64, 1), (1, 32, 1)][..],
+                &[(0, 65, 8)][..],
+            ] {
+                let (slots, positions) = rows(segs);
+                let (n, ctx) = (slots.len(), positions.iter().max().unwrap() + 1);
+                let ids = pick_lists(&positions, picks as usize, ctx, &mut draws);
+                let inputs = [
+                    fill(vec![n, heads as usize, width as usize], &mut draws, None),
+                    fill(vec![n, kv_heads as usize, width as usize], &mut draws, None),
+                    fill(vec![n, kv_heads as usize, width as usize], &mut draws, None),
+                    Tensor::u32(vec![n, picks as usize], ids),
+                    Tensor::u32(vec![n], slots),
+                    Tensor::u32(vec![n], positions),
+                ];
+                let want = run_kept(&g, &[], &mut store, 0, &inputs).unwrap();
+                let sizes = [(Seqs, 3), (Rows, n as u64), (Context, u64::from(ctx))];
+                let plan = lower(&g, 0, &sizes, &dev).unwrap();
+                let step = plan
+                    .steps
+                    .iter()
+                    .find(|s| s.kernel.name() == "listed_metal")
+                    .expect("listed_metal selected");
+                if dev.platform.limits.tensor_ops && (n >= 8 || splits == 1) {
+                    assert_eq!(step.kernel.source().entry(), want_entry);
+                }
+                assert_eq!(has(&plan, "mla_metal_reduce"), splits > 1);
+                assert!(!has(&plan, "mla_metal_cast_q"));
+                let got = advance(&mut runner, plan, &settings, None, &inputs).remove(0);
+                let off = max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap());
+                assert!(
+                    got.floats().unwrap().iter().all(|x| x.is_finite()) && off < 4e-2,
+                    "heads={heads} n={n} splits={splits} off={off:e}"
+                );
+            }
+        }
     }
 }

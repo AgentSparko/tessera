@@ -1,10 +1,10 @@
 //! Native Metal grouped-query attention over listed keys.
 
-use crate::attn_metal::MetalAttnCombine;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
+use crate::mla_metal::{MetalMlaCastQ, MetalMlaReduce};
 use tessera_attention::listed;
 use tessera_graph::{Op, Order};
-use tessera_lower::form::{F32_FORM, Load as Stored};
+use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
@@ -19,11 +19,21 @@ tessera_lower::knob_table! {
 const THREADS: usize = 256;
 /// Most groups on a grid's second axis.
 const GRID_DOWN: usize = 65_535;
-/// Keys per tile, `LM_BK` in listed_metal.metal.
+/// Keys per legacy tile, `LM_BK` in listed_metal.metal.
 const TILE: usize = 8;
-/// Query heads per threadgroup: one 8x8 matrix row each.
+/// Keys per Metal 4 tile, `LM_TX_BK` in listed_metal.metal.
+const TX_TILE: usize = 32;
+/// Query heads per legacy threadgroup.
 const GROUP: usize = 8;
+/// Query heads per Metal 4 threadgroup.
+const TX_GROUP: usize = 16;
 const SOURCE: &str = concat!(
+    include_str!("kv.metal"),
+    include_str!("mla_metal.metal"),
+    include_str!("listed_metal.metal")
+);
+const SOURCE_M4: &str = concat!(
+    "// tessera:safe_math\n// tessera:metal4\n",
     include_str!("kv.metal"),
     include_str!("mla_metal.metal"),
     include_str!("listed_metal.metal")
@@ -47,16 +57,38 @@ const ENTRIES: [(usize, [&str; 4]); 4] = [
         ["lm_256_f32", "lm_256_bf16", "lm_256_f16", "lm_256_fp8"],
     ),
 ];
+const TX_ENTRIES: [(usize, [&str; 3]); 4] = [
+    (64, ["lm_tx_64_bf16", "lm_tx_64_f16", "lm_tx_64_fp8"]),
+    (128, ["lm_tx_128_bf16", "lm_tx_128_f16", "lm_tx_128_fp8"]),
+    (192, ["lm_tx_192_bf16", "lm_tx_192_f16", "lm_tx_192_fp8"]),
+    (256, ["lm_tx_256_bf16", "lm_tx_256_f16", "lm_tx_256_fp8"]),
+];
 
 fn entry(width: usize, kv_form: &dyn Stored) -> Option<&'static str> {
     let fi = KV_FORMS.iter().position(|f| *f == kv_form.name())?;
     Some(ENTRIES.iter().find(|(w, _)| *w == width)?.1[fi])
 }
 
+fn tx_entry(width: usize, kv_form: &dyn Stored) -> Option<&'static str> {
+    let fi = match kv_form.name() {
+        "bf16" => 0,
+        "f16" => 1,
+        "fp8" => 2,
+        _ => return None,
+    };
+    Some(TX_ENTRIES.iter().find(|(w, _)| *w == width)?.1[fi])
+}
+
 /// Bytes of `LmSmem<width>` in listed_metal.metal.
 fn smem(width: usize) -> usize {
     let floats = 2 * TILE * (width + 4) + GROUP * GROUP * TILE + GROUP * TILE + 3 * GROUP;
     (4 * (floats + TILE + 1)).next_multiple_of(16)
+}
+
+/// Bytes of `LmTxSmem<width, gh>` in listed_metal.metal.
+fn tx_smem(width: usize, gh: usize) -> usize {
+    let bytes = 2 * TX_TILE * (width + 8) + 6 * gh * TX_TILE + 12 * gh + 4 * (TX_TILE + 2);
+    bytes.next_multiple_of(16)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +105,9 @@ struct Spec {
     scale: f32,
     window: (usize, usize),
     splits: usize,
+    group_heads: usize,
+    tile: usize,
+    smem: usize,
     kept: &'static dyn Layout,
     /// K and V append through the index pool's page table.
     index_pool: bool,
@@ -80,11 +115,12 @@ struct Spec {
     kv_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
     entry: &'static str,
+    tensor: bool,
 }
 
 impl Spec {
     fn groups(&self) -> usize {
-        self.rows * self.kv_heads * (self.heads / self.kv_heads).div_ceil(GROUP)
+        self.rows * self.kv_heads * (self.heads / self.kv_heads).div_ceil(self.group_heads)
     }
 
     /// Picks a list walks, repeats included.
@@ -105,20 +141,29 @@ impl Spec {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "listed_metal",
-    source = Source::metal(SOURCE, self.0.entry),
+    source = Source::metal(if self.0.tensor { SOURCE_M4 } else { SOURCE }, self.0.entry),
     launches = listed_launches,
     load = listed_load,
     order = Order::PerConfig,
-    needs = Needs { tile: true, msl_bfloat: true, ..Needs::metal(THREADS, smem(self.0.width)) },
+    needs = listed_needs(&self.0),
     accepts = [self.0.q_form, self.0.kv_form, self.0.kv_form]
         .get(input)
         .map_or(!form.narrow(), |w| form.name() == w.name()),
     emits = form.name() == self.0.written().name(),
     guess = GUESS,
     work = self.0.seen() * self.0.rows * self.0.heads * self.0.width,
-    sizes = [self.0.rows, self.0.heads, self.0.kv_heads, self.0.width, self.0.keys.most(), self.0.picks, self.0.splits],
+    sizes = [self.0.rows, self.0.heads, self.0.kv_heads, self.0.width, self.0.keys.most(), self.0.picks, self.0.splits, self.0.group_heads],
 )]
 struct MetalListed(Spec);
+
+fn listed_needs(s: &Spec) -> Needs {
+    Needs {
+        tile: !s.tensor,
+        msl_bfloat: true,
+        tensor_ops: s.tensor,
+        ..Needs::metal(THREADS, s.smem)
+    }
+}
 
 fn listed_load(k: &MetalListed, _: usize) -> Option<Load> {
     let (s, lists) = (&k.0, k.0.rows * k.0.heads);
@@ -127,23 +172,26 @@ fn listed_load(k: &MetalListed, _: usize) -> Option<Load> {
     } else {
         s.width
     };
-    let tile_flops = 4 * GROUP * TILE * s.width;
-    let tile_floats = 2 * TILE * s.width + (THREADS / 32) * GROUP * TILE;
+    let tile_flops = (4 * s.group_heads * s.tile * s.width) as f64 / THREADS as f64;
+    let mut trip = Ops::default();
+    if s.tensor {
+        trip.tensor_flops = tile_flops;
+    } else {
+        trip.tile_flops = tile_flops;
+        trip.shared = (2 * s.tile * s.width + (THREADS / 32) * s.group_heads * s.tile) as f64
+            / THREADS as f64;
+    }
     Some(Load {
         reads: vec![
             2.0 * s.kv_form.bytes(s.groups() * s.seen() * s.width) as f64,
-            s.q_form.bytes(lists * s.width * s.splits) as f64,
+            s.q_form.bytes(lists * s.width) as f64,
         ],
         written: s.written().bytes(lists * parts) as f64,
         threads: s.groups() * s.splits * THREADS,
-        trips: s.seen().div_ceil(TILE * s.splits) as f64,
-        trip: Ops {
-            tile_flops: tile_flops as f64 / THREADS as f64,
-            shared: tile_floats as f64 / THREADS as f64,
-            ..Ops::default()
-        },
+        trips: s.seen().div_ceil(s.tile * s.splits) as f64,
+        trip,
         group: THREADS,
-        group_bytes: smem(s.width) as f64,
+        group_bytes: if s.tensor { 0.0 } else { s.smem as f64 },
         flight: 512.0,
     })
 }
@@ -186,20 +234,56 @@ fn listed_launches(k: &MetalListed, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn split_keys(tree: &Tree, rows: usize, groups: usize, seen: usize) -> usize {
+fn split_keys(tree: &Tree, rows: usize, groups: usize, seen: usize, tile: usize) -> usize {
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
     // Splits take the grid's short axis.
-    let tiles = seen.div_ceil(TILE);
+    let tiles = seen.div_ceil(tile);
     if let Some(s) = tune.splits() {
         return s.clamp(1, tiles.min(GRID_DOWN));
     }
-    // Eight tiles a split keep the combine cheap.
-    let goal = tune.split_goal(|| 512);
+    // Keep splits coarse enough that combine stays cheap.
+    let min_tiles = if tile >= TX_TILE { 2 } else { 8 };
+    let goal = tune.split_goal(|| if tile >= TX_TILE { 256 } else { 512 });
     let splits = goal
         .div_ceil(groups.max(1))
-        .clamp(1, (tiles / 8).clamp(1, GRID_DOWN));
+        .clamp(1, (tiles / min_tiles).clamp(1, GRID_DOWN));
     // Even shares give every split some tiles.
     tiles.div_ceil(tiles.div_ceil(splits))
+}
+
+fn emit_choice(
+    drafts: &mut Vec<Draft>,
+    spec: Spec,
+    reads: [Read; 6],
+    q: T,
+    out_len: usize,
+    choice: usize,
+    cast_q: bool,
+) {
+    let mut r = reads;
+    let body_draft = if cast_q {
+        let n = spec.rows * spec.heads * spec.width;
+        drafts.push(Draft::new(MetalMlaCastQ { n }, [q], n / 2).choice(choice));
+        r[0] = Read::Draft(0);
+        1
+    } else {
+        0
+    };
+    if spec.splits == 1 {
+        drafts.push(Draft::new(MetalListed(spec), r, out_len).choice(choice));
+        return;
+    }
+    let lists = spec.rows * spec.heads;
+    let reduce = MetalMlaReduce {
+        lists,
+        splits: spec.splits,
+        out_width: spec.width,
+        out_form: spec.out_form,
+    };
+    drafts.push(
+        Draft::new(MetalListed(spec), r, lists * spec.splits * (spec.width + 2)).choice(choice),
+    );
+    drafts.push(Draft::new(reduce, [Read::Draft(body_draft)], out_len).choice(choice));
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -217,7 +301,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         || !ok_heads
         || s.width == 0
         || s.v_form.name() != s.k_form.name()
-        || s.picks > u32::MAX as usize - (TILE - 1)
+        || s.picks > u32::MAX as usize - (TX_TILE - 1)
     {
         return None;
     }
@@ -254,34 +338,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         scale: s.scale,
         window: s.window,
         splits: 1,
+        group_heads: GROUP,
+        tile: TILE,
+        smem: smem(s.width),
         kept: s.kept,
         index_pool: !k_sparse,
         q_form: s.q_form,
         kv_form: s.k_form,
         out_form: s.out_form,
         entry: entry(s.width, s.k_form)?,
+        tensor: false,
     };
-    if s.out_form.name() == F32_FORM.name() {
-        spec.splits = split_keys(tree, spec.rows, spec.groups(), spec.seen());
+    spec.splits = split_keys(tree, spec.rows, spec.groups(), spec.seen(), spec.tile);
+    let reads = [q, k, v, ids, slots, positions].map(Read::Node);
+    let mut drafts = Vec::new();
+    emit_choice(&mut drafts, spec, reads, q, s.len, 0, false);
+
+    if let Some(te) = tx_entry(s.width, s.k_form)
+        && matches!(s.q_form.name(), "f32" | "bf16")
+    {
+        let cast_q = s.q_form.name() == "f32" && (spec.rows >= 8 || spec.seen() >= 1024);
+        let mut tx = Spec {
+            group_heads: TX_GROUP,
+            tile: TX_TILE,
+            smem: tx_smem(s.width, TX_GROUP),
+            q_form: if cast_q { BF16_FORM } else { s.q_form },
+            entry: te,
+            tensor: true,
+            ..spec
+        };
+        tx.splits = split_keys(tree, tx.rows, tx.groups(), tx.seen(), tx.tile);
+        emit_choice(&mut drafts, tx, reads, q, s.len, 1, cast_q);
     }
-    let reads = [q, k, v, ids, slots, positions];
-    if spec.splits == 1 {
-        return Some(vec![Draft::new(MetalListed(spec), reads, s.len)]);
-    }
-    let lists = spec.rows * s.heads;
-    let reduce = MetalAttnCombine {
-        lists,
-        splits: spec.splits,
-        width: s.width,
-    };
-    Some(vec![
-        Draft::new(
-            MetalListed(spec),
-            reads,
-            lists * spec.splits * (s.width + 2),
-        ),
-        Draft::new(reduce, [Read::Draft(0)], s.len),
-    ])
+    Some(drafts)
 }
 
 tessera_lower::rule!(

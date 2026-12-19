@@ -302,11 +302,11 @@ fn mla_launches(k: &MetalMla, step: &Step) -> Vec<Launch> {
     load = red_load,
     launches = red_launches,
 )]
-struct MetalMlaReduce {
-    lists: usize,
-    splits: usize,
-    out_width: usize,
-    out_form: &'static dyn Stored,
+pub(crate) struct MetalMlaReduce {
+    pub(crate) lists: usize,
+    pub(crate) splits: usize,
+    pub(crate) out_width: usize,
+    pub(crate) out_form: &'static dyn Stored,
 }
 
 fn red_accepts(_: &MetalMlaReduce, _: usize, form: &dyn Stored) -> bool {
@@ -367,8 +367,8 @@ fn red_launches(r: &MetalMlaReduce, step: &Step) -> Vec<Launch> {
     load = cast_load,
     launches = cast_launches,
 )]
-struct MetalMlaCastQ {
-    n: usize,
+pub(crate) struct MetalMlaCastQ {
+    pub(crate) n: usize,
 }
 
 fn cast_accepts(_: &MetalMlaCastQ, _: usize, form: &dyn Stored) -> bool {
