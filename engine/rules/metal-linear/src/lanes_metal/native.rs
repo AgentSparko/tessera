@@ -43,8 +43,9 @@ impl Kind {
         }
     }
 
-    fn k_step(self) -> usize {
+    fn k_step(self, m: usize) -> usize {
         match self {
+            Self::Wide { .. } if m == 1 => 512,
             Self::Wide { .. } => 256,
             Self::Coop { simds } => simds * 256,
         }
@@ -96,13 +97,14 @@ fn native_load(k: &NativeBf16, _: usize) -> Option<Load> {
     let group = k.kind.simds() * 32;
     let threads = k.kind.groups(n) * group;
     let flight = match k.kind {
+        Kind::Wide { cols, .. } if m == 1 => (32 * cols * 2) as f64,
         Kind::Wide { cols, .. } => (16 * cols * 2) as f64,
         Kind::Coop { .. } => 256.0,
     };
     let mut load = Load {
         threads,
         group,
-        trips: depth.div_ceil(k.kind.k_step()) as f64,
+        trips: depth.div_ceil(k.kind.k_step(m)) as f64,
         reads: k.product.read_bytes(),
         written: (4 * m * n) as f64,
         flight,
@@ -111,6 +113,7 @@ fn native_load(k: &NativeBf16, _: usize) -> Option<Load> {
     };
     load.trip.loads = match k.kind {
         Kind::Coop { .. } => 0.25,
+        Kind::Wide { .. } if m == 1 => 2.0,
         Kind::Wide { .. } => 1.0,
     };
     load.trip.width = 16.0;
@@ -141,7 +144,11 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
     }
     let post = Post::from_product(product, true)?;
     let kind = if product.n <= tune.small_n() {
-        let simds = if product.n <= 128 { 8 } else { 4 };
+        let simds = if product.n <= 128 || (product.m == 1 && product.n <= tune.native_coop8_n()) {
+            8
+        } else {
+            4
+        };
         Kind::Coop { simds }
     } else if product.m == 1 {
         let simds = tune.wide_simds();
@@ -153,12 +160,12 @@ pub(super) fn native_draft(product: &Product, reads: &[Read], tune: Tune<'_>) ->
                 cols: forced,
                 simds,
             }
-        } else if product.n <= 1536 && product.k >= 1024 {
+        } else if product.n <= tune.native_coop_n() && product.k >= 1024 {
             Kind::Coop { simds: 4 }
         } else {
             Kind::Wide { cols: 2, simds }
         }
-    } else if product.m <= 4 && product.n <= 1536 && product.k >= 1024 {
+    } else if product.m <= 4 && product.n <= tune.native_coop_n() && product.k >= 1024 {
         Kind::Coop { simds: 4 }
     } else {
         Kind::Wide {

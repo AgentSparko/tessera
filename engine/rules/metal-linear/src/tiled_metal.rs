@@ -45,6 +45,7 @@ tessera_lower::knob_table! {
     small_m_min_n = 1024, knob 1..=1_048_576;
     small_m_min_k = 256, knob 1..=1_048_576;
     wide_n_m_min = 4, knob 1..=4096;
+    wide_n_m_min = 7, chip "applegpu_g17d";
     wide_n_min = 8192, knob 1..=1_048_576;
     small_tile_max_rows = 16, knob 1..=4096;
     t64x32_min_rows = 512, knob 1..=1_048_576;

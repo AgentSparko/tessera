@@ -5,6 +5,15 @@ static inline void lm_load8(device const bfloat *p, thread float4 &w0, thread fl
     w1 = float4(as_type<bfloat4>(raw.y));
 }
 
+// Dot product of 16 contiguous bfloats against four float4s.
+static inline float lm_dot16(
+    float4 x0, float4 x1, float4 x2, float4 x3, device const bfloat *p) {
+    ulong2 ra = *(device const ulong2 *)p;
+    ulong2 rb = *(device const ulong2 *)(p + 8u);
+    return dot(x0, float4(as_type<bfloat4>(ra.x))) + dot(x1, float4(as_type<bfloat4>(ra.y)))
+        + dot(x2, float4(as_type<bfloat4>(rb.x))) + dot(x3, float4(as_type<bfloat4>(rb.y)));
+}
+
 // Applies optional post-op and writes one output element.
 template <bool HAS_OTHER>
 static inline void lm_store(
@@ -17,7 +26,7 @@ static inline void lm_store(
     out[idx] = (post == 0u) ? v : ml_post(v, post, s0, s1, ov);
 }
 
-// Single-row wide-N BF16 GEMV (C=1|2|4 cols/SIMD), flat registers.
+// Single-row wide-N BF16 GEMV (C=1|2|4 cols/SIMD), 16 bfloats/lane.
 template <uint C>
 static inline void lm_m1_body(
     device const float *x, device const bfloat *w, device const float *other,
@@ -31,7 +40,22 @@ static inline void lm_m1_body(
     device const bfloat *w2 = w + ulong(min(col0 + 2u, n - 1u)) * k;
     device const bfloat *w3 = w + ulong(min(col0 + 3u, n - 1u)) * k;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint i = lane * 8u; i < k; i += 256u) {
+    uint i = lane * 16u;
+    for (; i + 8u < k; i += 512u) {
+        float4 x0 = *(device const float4 *)(x + i);
+        float4 x1 = *(device const float4 *)(x + i + 4u);
+        float4 x2 = *(device const float4 *)(x + i + 8u);
+        float4 x3 = *(device const float4 *)(x + i + 12u);
+        a0 += lm_dot16(x0, x1, x2, x3, w0 + i);
+        if constexpr (C >= 2u) {
+            a1 += lm_dot16(x0, x1, x2, x3, w1 + i);
+        }
+        if constexpr (C >= 4u) {
+            a2 += lm_dot16(x0, x1, x2, x3, w2 + i);
+            a3 += lm_dot16(x0, x1, x2, x3, w3 + i);
+        }
+    }
+    if (i < k) {
         float4 x0 = *(device const float4 *)(x + i);
         float4 x1 = *(device const float4 *)(x + i + 4u);
         float4 p0, p1;

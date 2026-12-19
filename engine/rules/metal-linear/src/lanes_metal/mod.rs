@@ -23,6 +23,12 @@ tessera_lower::knob_table! {
     wide_single = 0, knob 0..=1;
     mrow_simds = MROW_SIMDS as usize, knob 1..=16;
     m1_cols = 0, knob 0..=4;
+    native_coop_n = 1536, knob 64..=4096;
+    native_coop_n = 768, chip "applegpu_g17d";
+    native_coop8_n = 128, knob 64..=4096;
+    native_coop8_n = 256, chip "applegpu_g17d";
+    native_only = 0, knob 0..=1;
+    native_only = 1, chip "applegpu_g17d";
 }
 
 /// Backends this rule skips (Metal / portable GPU only).
@@ -530,9 +536,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         product: product.clone(),
         mode,
     };
-    let mut drafts = vec![Draft::new(lanes, reads.clone(), product.outputs()).choice(0)];
-    if let Some(nat) = native::native_draft(&product, &reads, tune) {
-        drafts.push(nat.choice(1));
+    let mut drafts = Vec::new();
+    let nat = native::native_draft(&product, &reads, tune);
+    let skip_dsl = tune.native_only() != 0 && nat.is_some();
+    if let Some(nat) = nat {
+        drafts.push(nat.choice(0));
+    }
+    if !skip_dsl {
+        drafts.push(Draft::new(lanes, reads, product.outputs()).choice(drafts.len()));
     }
     Some(drafts)
 }

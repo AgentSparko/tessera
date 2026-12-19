@@ -191,7 +191,7 @@ fn metal_picks_lanes_metal() {
     ultra_p.units = 80;
     ultra_p.bandwidth = 1228e9;
     let ultra = Device::guess(&host())
-        .on(ultra_p)
+        .on(ultra_p.clone())
         .pinned(Pins::all(BF16_FORM))
         .with_compute(Compute::Bf16);
     for (k, n) in [
@@ -200,6 +200,7 @@ fn metal_picks_lanes_metal() {
         (3072, 256),
         (3072, 512),
         (3072, 768),
+        (3072, 1024),
         (3072, 1536),
         (3072, 3072),
         (3072, 6144),
@@ -210,6 +211,47 @@ fn metal_picks_lanes_metal() {
     }
     let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra).unwrap();
     assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra mul 1x3072->768");
+
+    ultra_p.arch = "applegpu_g17d".into();
+    ultra_p.name = "Apple M5 Ultra".into();
+    ultra_p.limits.msl_bfloat = true;
+    let ultra_bf16 = Device::guess(&host())
+        .on(ultra_p)
+        .pinned(Pins::all(BF16_FORM))
+        .with_compute(Compute::Bf16);
+    let mut fell = Vec::new();
+    for rows in [1u64, 4] {
+        for (k, n) in [
+            (3072, 24),
+            (3072, 72),
+            (3072, 256),
+            (3072, 512),
+            (3072, 768),
+            (3072, 1024),
+            (3072, 1536),
+            (3072, 3072),
+            (3072, 9216),
+            (3072, 262144),
+        ] {
+            let p = lower(&linear(k, n), 0, &[(Rows, rows)], &ultra_bf16).unwrap();
+            let got = names(&p);
+            let e = p.steps[0].kernel.source().entry().to_string();
+            if got != ["lanes_metal_bf16"] || !e.starts_with("lm_") {
+                fell.push((rows, k, n, got, e));
+            }
+        }
+    }
+    assert!(fell.is_empty(), "m5 ultra native fell back: {fell:?}");
+    for (n, want) in [(768, "lm_sn1"), (1024, "lm_m1_2c"), (1536, "lm_m1_2c")] {
+        let p = lower(&linear(3072, n), 0, &[(Rows, 1)], &ultra_bf16).unwrap();
+        assert_eq!(p.steps[0].kernel.source().entry(), want, "1x3072->{n}");
+    }
+    let pm = lower(&dense(3072, 768, 9), 0, &[(Rows, 1)], &ultra_bf16).unwrap();
+    assert_eq!(names(&pm), ["lanes_metal_bf16"], "m5 ultra bf16 mul");
+    assert!(
+        pm.steps[0].kernel.source().entry().starts_with("lm_"),
+        "m5 ultra bf16 mul fell back"
+    );
 }
 
 #[test]
