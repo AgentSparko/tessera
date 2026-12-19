@@ -831,3 +831,67 @@ __device__ __forceinline__ void fitq_rot_out_store(
         __syncthreads();
     }
 }
+
+TESSERA_FN void fitq_weight_ptrs(
+    const uint8_t* streams,
+    uint32_t code_id,
+    uint32_t n,
+    uint32_t k,
+    uint32_t rot_in,
+    const uint16_t*& s_row,
+    const uint32_t*& out_signs
+) {
+    uint32_t stream_len = trellis::fitq::stream_bytes(code_id, n, k);
+    s_row = reinterpret_cast<const uint16_t*>(streams + stream_len);
+    uint32_t sin_len = (rot_in > 1u) ? (((k + 31u) >> 5u) * 4u) : 0u;
+    out_signs = reinterpret_cast<const uint32_t*>(streams + stream_len + n * 2u + sin_len);
+}
+
+// Reduces `splits` partial int32 sums for one output tile.
+__device__ __forceinline__ void fitq_reduce_block(
+    const uint8_t* prep,
+    const uint8_t* streams,
+    const int32_t* part_slot,
+    void* y,
+    float* y_smem,
+    uint32_t rows,
+    uint32_t slot,
+    uint32_t code_id,
+    float unit,
+    uint32_t rot_in,
+    uint32_t rot_out,
+    uint32_t n,
+    uint32_t k,
+    uint32_t out_base,
+    uint32_t ob,
+    uint32_t splits,
+    uint32_t y_bf16
+) {
+    uint32_t tid = threadIdx.x;
+    const uint16_t* s_row;
+    const uint32_t* out_signs;
+    fitq_weight_ptrs(streams, code_id, n, k, rot_in, s_row, out_signs);
+
+    uint64_t meta_off = ((uint64_t)rows * (uint64_t)k + 15ull) & ~15ull;
+    float amax = *reinterpret_cast<const float*>(prep + meta_off + (uint64_t)slot * 8ull);
+    int32_t suma = *reinterpret_cast<const int32_t*>(prep + meta_off + (uint64_t)slot * 8ull + 4ull);
+    int32_t c256 = trellis::fitq::centre256(code_id);
+
+    if (tid < ob) {
+        uint32_t r = out_base + tid;
+        int32_t sum = 0;
+        for (uint32_t sp = 0u; sp < splits; sp++) {
+            sum += part_slot[(uint64_t)sp * (uint64_t)n + r];
+        }
+        float y_tilde = trellis::fitq::epilogue(sum, suma, amax, code_id, c256, unit, fitq_f16(s_row[r]));
+        if (rot_out > 1u) {
+            y_smem[tid] = y_tilde;
+        } else {
+            fitq_store_y(y, slot * n + r, y_tilde, y_bf16);
+        }
+    }
+
+    if (rot_out > 1u) {
+        fitq_rot_out_store(y_smem, out_signs, y, slot, 1u, n, out_base, ob, rot_out, y_bf16);
+    }
+}

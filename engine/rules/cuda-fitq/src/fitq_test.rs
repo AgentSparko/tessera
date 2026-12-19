@@ -126,11 +126,30 @@ fn fitq_cuda_parity() {
         );
     }
 
-    for (m, topk, n, k, ids_vec) in [
-        (2usize, 2usize, 64usize, 64usize, vec![0u32, 3, 1, 2]),
+    for (m, topk, n, k, rot_in, rot_out, ids_vec) in [
+        (
+            2usize,
+            2usize,
+            64usize,
+            64usize,
+            64usize,
+            64usize,
+            vec![0u32, 3, 1, 2],
+        ),
+        (
+            1usize,
+            2usize,
+            128usize,
+            512usize,
+            128usize,
+            128usize,
+            vec![1u32, 3],
+        ),
         (
             18usize,
             2usize,
+            128usize,
+            128usize,
             128usize,
             128usize,
             (0..36u32).map(|i| (i * 3 + 1) % 4).collect(),
@@ -140,7 +159,7 @@ fn fitq_cuda_parity() {
         let codes = [FitqCode::T2, FitqCode::T3p5, FitqCode::T4, FitqCode::Plain8];
         let mats: Vec<Vec<u8>> = codes
             .iter()
-            .map(|&c| make_matrix(&mut seed, c, [n, k, k, n]))
+            .map(|&c| make_matrix(&mut seed, c, [n, k, rot_in, rot_out]))
             .collect();
         let items: Vec<_> = codes
             .iter()
@@ -162,8 +181,8 @@ fn fitq_cuda_parity() {
                 experts,
                 n,
                 k,
-                rot_in: k,
-                rot_out: n,
+                rot_in,
+                rot_out,
             },
             &items,
         );

@@ -92,3 +92,22 @@ pub(crate) fn gemm_load_est(
         ..Load::default()
     })
 }
+
+pub(crate) fn reduce_load_est(
+    rows: usize,
+    n: usize,
+    ob: usize,
+    splits: usize,
+    flags: u32,
+) -> Option<Load> {
+    let y_w = if (flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
+    Some(Load {
+        threads: (n / ob) * rows * REDUCE_THREADS,
+        group: REDUCE_THREADS,
+        trips: splits as f64,
+        reads: vec![(rows * splits * n * 4) as f64],
+        written: (rows * n * y_w) as f64,
+        group_bytes: (ob * 4) as f64,
+        ..Load::default()
+    })
+}

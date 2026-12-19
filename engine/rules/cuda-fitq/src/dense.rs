@@ -2,7 +2,7 @@
 
 use crate::{
     DECODE_HDR, FLAG_X_BF16, FLAG_Y_BF16, GEMM_THREADS, REDUCE_THREADS, TILE_SMEM, gemm_load_est,
-    pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads,
+    pick_ob, plain_bf16, prep_f32_len, prep_load_est, prep_smem, prep_threads, reduce_load_est,
 };
 use tessera_device::{Backend, cuda_rule, needs, sm_arch};
 use tessera_graph::{Op, Order};
@@ -213,16 +213,7 @@ fn reduce_launches(k: &FitqDenseReduce, step: &Step) -> Vec<Launch> {
 }
 
 fn reduce_load(k: &FitqDenseReduce, _: usize) -> Option<Load> {
-    let y_w = if (k.flags & FLAG_Y_BF16) != 0 { 2 } else { 4 };
-    Some(Load {
-        threads: (k.n / k.ob) * REDUCE_THREADS,
-        group: REDUCE_THREADS,
-        trips: k.splits as f64,
-        reads: vec![(k.splits * k.n * 4) as f64],
-        written: (k.n * y_w) as f64,
-        group_bytes: (k.ob * 4) as f64,
-        ..Load::default()
-    })
+    reduce_load_est(1, k.n, k.ob, k.splits, k.flags)
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
