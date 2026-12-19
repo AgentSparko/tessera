@@ -53,6 +53,8 @@ tessera_lower::knob_table! {
     min_rows = 2, chip "sm_120";
     small_max_rows = 64, knob 0..=4096;
     small_max_rows = 512, chip "sm_120";
+    tall_min_ctas = 0, knob 0..=4096;
+    tall_min_ctas = 96, chip "sm_120";
     small_warps = 4, knob 1..=4;
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
@@ -395,8 +397,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let tune = Tune::at(&tree.knobs, target);
         let mm_fits =
             site.k.is_multiple_of(group) && site.n.is_multiple_of(4) && stage_aligned(group);
+        let tall_ctas = site.m.div_ceil(TILE[0]) * site.n.div_ceil(TILE[1]);
+        let tall_enough = tune.tall_min_ctas() > 0 && tall_ctas >= tune.tall_min_ctas();
         let mode = if site.m >= tune.min_rows() && mm_fits {
-            if site.m <= tune.small_max_rows() {
+            if site.m <= tune.small_max_rows() && !tall_enough {
                 Mode::Small
             } else {
                 Mode::Tall
