@@ -34,6 +34,7 @@ pub(crate) struct KdaSpec {
     pub kv_heads: usize,
     pub key_width: usize,
     pub width: usize,
+    pub householder: usize,
     pub vector_decay: bool,
     pub fast_math: bool,
     pub keeping: Keeping,
@@ -70,9 +71,10 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
     let Term::Op(Op::Delta(d)) = &node.term else {
         return None;
     };
-    if !d.tree || d.householder != 1 {
+    if !d.tree || d.householder == 0 {
         return None;
     }
+    let householder = d.householder as usize;
     let num = tree.g.node(node.from).numerics.unwrap_or_default();
     if num.accumulate != DType::F32 {
         return None;
@@ -81,13 +83,44 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
     let [q_t, k_t, v_t, dec_t, rate_t, slots, positions, parents] = node.args[..] else {
         return None;
     };
-    let (q, v) = (tree.node(q_t), tree.node(v_t));
-    let (&[_, kv_heads, key_width], &[_, heads, width]) = (&q.shape[..], &v.shape[..]) else {
+    let (q, k, v, rate) = (
+        tree.node(q_t),
+        tree.node(k_t),
+        tree.node(v_t),
+        tree.node(rate_t),
+    );
+    let &[row_n, kv_heads, key_width] = &q.shape[..] else {
         return None;
+    };
+    let (heads, width) = if householder == 1 {
+        let (&[_, k_h, k_d], &[_, heads, width], &[_, r_h]) =
+            (&k.shape[..], &v.shape[..], &rate.shape[..])
+        else {
+            return None;
+        };
+        if k_h != kv_heads || k_d != key_width || r_h != heads {
+            return None;
+        }
+        (heads, width)
+    } else {
+        let (&[_, k_h, k_hh, k_d], &[_, heads, v_hh, width], &[_, r_h, r_hh]) =
+            (&k.shape[..], &v.shape[..], &rate.shape[..])
+        else {
+            return None;
+        };
+        if k_h != kv_heads
+            || k_hh != householder
+            || k_d != key_width
+            || v_hh != householder
+            || r_h != heads
+            || r_hh != householder
+        {
+            return None;
+        }
+        (heads, width)
     };
     let seqs = *tree.fixed_kept(idx)?.first()?;
     let rows = q.extents[0];
-    let row_n = q.shape[0];
     let ids_ok = [slots, positions, parents]
         .into_iter()
         .all(|id| tree.node(id).shape.as_slice() == [row_n]);
@@ -102,12 +135,20 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
     let out_ok = rows
         .most()
         .checked_mul(heads)
+        .and_then(|n| n.checked_mul(householder))
         .and_then(|n| n.checked_mul(width))
+        .is_some();
+    let key_ok = rows
+        .most()
+        .checked_mul(kv_heads)
+        .and_then(|n| n.checked_mul(householder))
+        .and_then(|n| n.checked_mul(key_width))
         .is_some();
     if !ids_ok
         || !sh_ok
         || !jobs_ok
         || !out_ok
+        || !key_ok
         || seqs == 0
         || heads == 0
         || kv_heads == 0
@@ -149,6 +190,7 @@ pub(crate) fn match_kda(tree: &Tree, at: T, flat_jobs: bool) -> Option<KdaSpec> 
         kv_heads,
         key_width,
         width,
+        householder,
         vector_decay: tree.node(dec_t).shape.len() == 3,
         fast_math: num.math == Math::Approx && num.order != Order::Fixed,
         keeping: tree.keeping(),

@@ -40,15 +40,21 @@ fn dims(xs: &[(DimName, u64)]) -> Vec<Dim> {
     ds
 }
 
-fn kda_g(h: u64, dk: u64, dv: u64) -> Graph {
-    let m = Model::new(dims(&[(S, 1), (H, h), (K, h), (D, dk), (V, dv)]));
-    let (qk, vh) = (pt([R, K, D], F32), pt([R, H, V], F32));
-    let (gh, rh, i) = (pt([R, H, D], F32), pt([R, H], F32), pt([R], U32));
-    let ps = [qk.clone(), qk, vh, gh, rh, i.clone(), i.clone(), i];
-    let [q, k, v, dc, r, sl, po, pa] = m.entry(Step, ps);
+fn kda_g(h: u64, dk: u64, dv: u64, hh: u32) -> Graph {
+    let mh = DimName::named("Hh");
+    let ds = [(S, 1), (H, h), (K, h), (D, dk), (V, dv), (mh, hh as u64)];
+    let (m, qk, i) = (Model::new(dims(&ds)), pt([R, K, D], F32), pt([R], U32));
+    let (k, v, dc, r) = if hh == 1 {
+        let (a, b, c) = (pt([R, H, V], F32), pt([R, H, D], F32), pt([R, H], F32));
+        (qk.clone(), a, b, c)
+    } else {
+        let (a, b) = (pt([R, K, mh, D], F32), pt([R, H, mh, V], F32));
+        (a, b, pt([R, H], F32), pt([R, H, mh], F32))
+    };
+    let [q, k, v, dc, r, sl, po, pa] = m.entry(Step, [qk, k, v, dc, r, i.clone(), i.clone(), i]);
     let st = m.kept(TensorType::new([S, H, D, V], F32));
     let sc = 1.0 / (dk as f32).sqrt();
-    let o = m.delta_tree_rows(sc, &st, [&q, &k, &v], [&dc, &r], [&sl, &po, &pa]);
+    let o = m.delta_tree_hh(sc, hh, &st, [&q, &k, &v], [&dc, &r], [&sl, &po, &pa]);
     m.finish([(Logits, &o)])
 }
 
@@ -127,7 +133,7 @@ fn run_pair(
 #[test]
 fn tree_kda_and_conv() {
     assert_eq!(RULES.len(), 6);
-    let (gk, gc) = (kda_g(4, 16, 16), conv_g(1, 32, F32));
+    let (gk, gc) = (kda_g(4, 16, 16, 1), conv_g(1, 32, F32));
     let ki = kins(16, DP.to_vec(), PA.to_vec(), 100);
     let mut knx = kins(16, vec![5; 16], vec![ROOT; 16], 200);
     let mut ns = vec![ROOT; 16];
@@ -221,16 +227,17 @@ fn tree_kda_and_conv() {
     let cdev = Device::guess(&cuda).pinned(pins.clone()).with_compute(Bf16);
     let (sz, sz2) = ([(S, 1), (R, 16), (PEEK, 1)], [(S, 65_536), (R, 1)]);
     for (g, d, want) in [
-        (kda_g(96, 128, 128), &sz[..], "cuda_tree_kda_rows"),
+        (kda_g(96, 128, 128, 1), &sz[..], "cuda_tree_kda_rows"),
+        (kda_g(2, 8, 4, 3), &sz[..], "tree_kda_rows"),
         (conv_g(1, 12288, F32), &sz[..], "cuda_tree_conv_rows"),
-        (kda_g(4, 32, 129), &sz[..], "cuda_tree_kda_rows"),
+        (kda_g(4, 32, 129, 1), &sz[..], "cuda_tree_kda_rows"),
         (conv_g(65_536, 1, F32), &sz2[..], "cuda_tree_conv_rows"),
     ] {
         let p = tessera_lower::lower(&g, 0, d, &cdev).unwrap();
         assert_eq!(p.steps[0].kernel.name(), want);
     }
     if let Some(s) = runs().into_iter().find(|s| s.backend == Pick::Gpu(Cuda)) {
-        let gw = kda_g(2, 128, 128);
+        let gw = kda_g(2, 128, 128, 1);
         let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
         for (pa, seed) in [(PA.to_vec(), 700), (cpa, 800)] {
             let ins = kins_w(16, 2, 128, DP.to_vec(), pa, seed);
@@ -275,4 +282,7 @@ fn tree_kda_and_conv() {
         let (co40, _) = run_pair(s, &gc, (cn, Some(&w), 1, 40), (&ci40, &ci40));
         assert!(ok(&ko40, &kr40[0], 40 * 64) && ok(&co40, &cr40[0], 40 * 32));
     }
+    let gh = kda_g(2, 8, 4, 3);
+    let cp = tessera_lower::lower(&gh, 0, &sz, &Device::guess(&bks[0].0)).unwrap();
+    assert_eq!(cp.steps[0].kernel.name(), "cpu_tree_kda_rows");
 }

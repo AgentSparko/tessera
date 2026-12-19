@@ -8,7 +8,7 @@ use tessera_bundle_core::Weights;
 use tessera_bundle_core::arch::{Arch, Ask, Built, Spot, push_rules, streamed};
 use tessera_bundle_core::family::host_embed_named;
 use tessera_bundle_core::names::Rule;
-use tessera_bundle_core::parts::Family;
+use tessera_bundle_core::parts::{Cut, Family, Part, from_streamed};
 use tessera_checkpoint::Slice;
 use tessera_engine::mistral5::{
     BiasSpace, Config, FfnKind, GdpConfig, IndexConfig, MixerKind, Moe, RotatedMoe, mtp_config,
@@ -103,7 +103,10 @@ fn ple(ask: &Ask, _: &Weights) -> Result<Option<PleConfig>> {
 }
 
 fn step(_: &Arch, ask: &Ask) -> Result<Built> {
-    let cfg = parse_config(ask.json, ask.sizes)?;
+    let mut cfg = parse_config(ask.json, ask.sizes)?;
+    if ask.overrides.uses_tree_verify() {
+        cfg.tree_verify = true;
+    }
     let offer = tessera_bundle_core::offer_for(ask.dir, ask.manifest, ask.overrides)?;
     let slices = offer.slices();
     let make = (FAMILY.rules)(&slices);
@@ -122,12 +125,29 @@ fn step(_: &Arch, ask: &Ask) -> Result<Built> {
     streamed(offer, ask, true, cfg, FAMILY.stack, make, traces)
 }
 
+fn part(_: &Arch, cut: &Cut) -> Result<Part> {
+    let slices = tessera_bundle_core::offer(&cut.dir, cut.manifest)?.slices();
+    let make = (FAMILY.rules)(&slices);
+    let mut cfg = parse_config(cut.json, cut.sized(FAMILY.part_context))?;
+    if cut.overrides.uses_tree_verify() {
+        cfg.tree_verify = true;
+    }
+    let layers = cfg.stack.layers;
+    from_streamed(
+        cut,
+        cfg,
+        layers,
+        make,
+        [stepper::<Moe>, stepper::<RotatedMoe>],
+    )
+}
+
 tessera_bundle_core::arch!(
     "mistral5",
     [Spot::Probe("mistral5", is_mistral5)],
     step: step,
     forward: |_, ask| FAMILY.build(ask, false),
-    part: |_, cut| FAMILY.part(cut),
+    part: part,
     ple: ple,
 );
 
@@ -363,6 +383,7 @@ pub fn parse_config(json: &str, [seqs, context]: [u64; 2]) -> Result<Config> {
         index: index_config(&p.dsa),
         blocks,
         eps: p.norm_eps,
+        tree_verify: false,
     })
 }
 

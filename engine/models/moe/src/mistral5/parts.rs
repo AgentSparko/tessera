@@ -288,6 +288,22 @@ pub struct Gdp {
     pub wo: Linear,
 }
 
+/// Ragged or tree-verify step inputs for one GDP block.
+pub(super) struct GdpStep<'a> {
+    pub conv: &'a [Kept; 3],
+    pub state: &'a Kept,
+    pub ids: [&'a Tensor; 2],
+    pub parents: Option<&'a Tensor>,
+}
+
+/// Ragged or tree-verify step inputs for one sparse MQA block.
+pub(super) struct MqaStep<'a> {
+    pub slots: &'a Tensor,
+    pub kv: &'a [Kept; 2],
+    pub index: Option<&'a Kept>,
+    pub tree_meta: Option<&'a Tensor>,
+}
+
 impl Gdp {
     pub(super) fn apply(
         &self,
@@ -295,11 +311,17 @@ impl Gdp {
         c: &Config,
         h: &Tensor,
         lead: &[DimExpr],
-        step: Option<(&[Kept; 3], &Kept, [&Tensor; 2])>,
+        step: Option<GdpStep<'_>>,
     ) -> Tensor {
         let conv = |raw: Tensor, taps: &Taps, idx: usize| {
-            match step {
-                Some((cs, _, ids)) => raw.conv_rows(taps, 1, &cs[idx], ids),
+            match &step {
+                Some(GdpStep {
+                    conv: cs,
+                    ids: [sl, pos],
+                    parents: Some(pa),
+                    ..
+                }) => raw.conv_tree_rows(taps, 1, &cs[idx], [sl, pos, pa]),
+                Some(GdpStep { conv: cs, ids, .. }) => raw.conv_rows(taps, 1, &cs[idx], *ids),
                 None => raw.conv(taps),
             }
             .act(Act::Silu)
@@ -345,7 +367,20 @@ impl Gdp {
             None => decay,
         };
         let out = match step {
-            Some((_, state, ids)) => {
+            Some(GdpStep {
+                state,
+                ids: [sl, pos],
+                parents: Some(pa),
+                ..
+            }) => m.delta_tree_hh(
+                dk.recip(),
+                r,
+                state,
+                [&q, &k, &v],
+                [&decay, &rate],
+                [sl, pos, pa],
+            ),
+            Some(GdpStep { state, ids, .. }) => {
                 m.delta_householder_rows(dk.recip(), r, state, [&q, &k, &v], [&decay, &rate], ids)
             }
             None => m.delta_householder(dk.recip(), r, [&q, &k, &v], [&decay, &rate]),
@@ -389,6 +424,7 @@ impl MistralIndexer {
         lead: &[DimExpr],
         positions: &Tensor,
         step: Option<(&Tensor, &Kept)>,
+        tree_meta: Option<&Tensor>,
     ) -> Tensor {
         let q_in = layer_norm(h, &self.q_input_norm, &self.q_input_bias, c.index.eps);
         let mut q_flat = q_in.matmul(&self.wq);
@@ -413,7 +449,15 @@ impl MistralIndexer {
             k = k.append(kept, [slots, positions]).gather(slots);
         }
         let by_head = w_raw.reshape(cat(lead, [1u64.into(), INDEX_HEADS.into()]));
-        crate::kimi_k31::score_index_keys(&q, &k, &by_head, lead, positions, step.is_some())
+        crate::kimi_k31::score_index_keys_tree(
+            &q,
+            &k,
+            &by_head,
+            lead,
+            positions,
+            step.is_some(),
+            tree_meta,
+        )
     }
 }
 
@@ -438,18 +482,44 @@ impl SparseMqa {
         ix: Option<&MistralIndexer>,
         [h, positions]: [&Tensor; 2],
         lead: &[DimExpr],
-        step: Option<(&Tensor, &[Kept; 2], Option<&Kept>)>,
+        step: Option<MqaStep<'_>>,
     ) -> Tensor {
         let picks = ix.map(|idx| {
-            let ix_step = step.map(|(sl, _, ik)| (sl, ik.expect("indexer cache")));
-            idx.pick(c, h, lead, positions, ix_step)
+            let (ix_step, meta) = match &step {
+                Some(s) => (
+                    Some((s.slots, s.index.expect("indexer cache"))),
+                    s.tree_meta,
+                ),
+                None => (None, None),
+            };
+            idx.pick(c, h, lead, positions, ix_step, meta)
         });
         let shape = [Heads.into(), KvHeads.into(), HeadDim.into()];
         let heads = Attend::new(&self.wo, lead.to_vec(), shape);
         let [q, k, v] = heads.heads([&self.wq, &self.wk, &self.wv], h, |t, _| t);
         let scale = (c.stack.head_dim as f32).sqrt().recip();
         let out = match step {
-            Some((slots, [keys, vals], _)) => {
+            Some(MqaStep {
+                slots,
+                kv: [keys, vals],
+                tree_meta: Some(meta),
+                ..
+            }) => {
+                let by = [slots, positions];
+                m.attend_tree_rows(
+                    Mask::Causal,
+                    scale,
+                    [&q, &k.append(keys, by), &v.append(vals, by)],
+                    by,
+                    [picks.as_ref(), None],
+                    meta,
+                )
+            }
+            Some(MqaStep {
+                slots,
+                kv: [keys, vals],
+                ..
+            }) => {
                 let by = [slots, positions];
                 m.attend_rows(
                     Mask::Causal,

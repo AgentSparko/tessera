@@ -215,23 +215,13 @@ pub(crate) fn delta_rows(
 ) -> Result<Tensor, Error> {
     let hh = d.householder as usize;
     let inp = DeltaInputs::parse(n, args, hh)?;
-    let (acc, rows, heads, kv_heads, group, dk, dv) = (
-        inp.acc,
-        inp.rows,
-        inp.heads,
-        inp.kv_heads,
-        inp.group,
-        inp.dk,
-        inp.dv,
-    );
-    let (qs, ks, vs, gs, rates) = (inp.qs, inp.ks, inp.vs, inp.gs, inp.rates);
-    let (vector_decay, slots, positions) = (inp.vector_decay, inp.slots, inp.positions);
+    let (rows, heads, dk, dv) = (inp.rows, inp.heads, inp.dk, inp.dv);
     let mut out = vec![0.0; rows * heads * dv];
     let mut prev = vec![usize::MAX; seqs];
     let mut last = vec![0.0f32; seqs * heads * dv];
     let (mut query, mut fade, mut col) = (vec![0.0; dk], vec![0.0; dk], vec![0.0; dk]);
     for r in 0..rows {
-        let (s, pos) = (slots[r], positions[r]);
+        let (s, pos) = (inp.slots[r], inp.positions[r]);
         if s >= seqs {
             return Err(Error::Mismatch(format!("slot {s} past {seqs}")));
         }
@@ -244,32 +234,7 @@ pub(crate) fn delta_rows(
         if pos == 0 {
             st.fill(0.0);
         }
-        for h in 0..heads {
-            let row = r * heads + h;
-            let q_at = (r * kv_heads + h / group) * dk;
-            let k_at = q_at * hh;
-            let dec = if vector_decay {
-                &gs[row * dk..(row + 1) * dk]
-            } else {
-                &gs[row..row + 1]
-            };
-            delta_head_hh(
-                acc,
-                d.scale,
-                hh,
-                [
-                    &qs[q_at..q_at + dk],
-                    &ks[k_at..k_at + hh * dk],
-                    &vs[row * hh * dv..(row + 1) * hh * dv],
-                ],
-                [dec, &rates[row * hh..(row + 1) * hh]],
-                [
-                    &mut st[h * dk * dv..(h + 1) * dk * dv],
-                    &mut dst[h * dv..(h + 1) * dv],
-                ],
-                (&mut query, &mut fade, &mut col),
-            );
-        }
+        inp.step_row(d.scale, hh, r, [st, dst], (&mut query, &mut fade, &mut col));
         last[s * heads * dv..(s + 1) * heads * dv].copy_from_slice(dst);
         prev[s] = pos;
     }
@@ -335,45 +300,6 @@ pub(crate) fn delta(n: &Numerics, d: &Delta, args: [&Tensor; 5]) -> Result<Tenso
     typed_float(vec![seqs, ctx, heads, dv], v.dtype(), out)
 }
 
-/// Advances one delta head state and writes its output.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn delta_head_step(
-    acc: Acc,
-    scale: f32,
-    q: &[f32],
-    key: &[f32],
-    values: &[f32],
-    decay: &[f32],
-    rate: f32,
-    head_st: &mut [f32],
-    out: &mut [f32],
-    scratch: (&mut [f32], &mut [f32], &mut [f32]),
-) {
-    let (query, fade, col) = scratch;
-    let (dk, dv) = (key.len(), values.len());
-    for (qi, &x) in query.iter_mut().zip(q) {
-        *qi = x * scale;
-    }
-    if decay.len() == dk {
-        for (fi, &gi) in fade.iter_mut().zip(decay) {
-            *fi = gi.exp();
-        }
-    } else {
-        fade.fill(decay[0].exp());
-    }
-    for j in 0..dv {
-        for i in 0..dk {
-            col[i] = head_st[i * dv + j] * fade[i];
-        }
-        let change = (values[j] - acc.dot(col, key)) * rate;
-        for i in 0..dk {
-            col[i] += key[i] * change;
-            head_st[i * dv + j] = col[i];
-        }
-        out[j] = acc.dot(col, query);
-    }
-}
-
 /// Parsed rank-3 delta inputs shared by ragged and tree evaluators.
 pub(crate) struct DeltaInputs<'a> {
     pub acc: Acc,
@@ -427,6 +353,44 @@ impl<'a> DeltaInputs<'a> {
             positions: positions.indices()?,
         })
     }
+
+    fn step_row(
+        &self,
+        scale: f32,
+        hh: usize,
+        r: usize,
+        [st, dst]: [&mut [f32]; 2],
+        scratch: (&mut [f32], &mut [f32], &mut [f32]),
+    ) {
+        let (heads, kv_heads, group, dk, dv) =
+            (self.heads, self.kv_heads, self.group, self.dk, self.dv);
+        for h in 0..heads {
+            let row = r * heads + h;
+            let q_at = (r * kv_heads + h / group) * dk;
+            let k_at = q_at * hh;
+            let dec = if self.vector_decay {
+                &self.gs[row * dk..(row + 1) * dk]
+            } else {
+                &self.gs[row..row + 1]
+            };
+            delta_head_hh(
+                self.acc,
+                scale,
+                hh,
+                [
+                    &self.qs[q_at..q_at + dk],
+                    &self.ks[k_at..k_at + hh * dk],
+                    &self.vs[row * hh * dv..(row + 1) * hh * dv],
+                ],
+                [dec, &self.rates[row * hh..(row + 1) * hh]],
+                [
+                    &mut st[h * dk * dv..(h + 1) * dk * dv],
+                    &mut dst[h * dv..(h + 1) * dv],
+                ],
+                (scratch.0, scratch.1, scratch.2),
+            );
+        }
+    }
 }
 
 /// Tree-topology gated delta rule cloning parent row states.
@@ -438,16 +402,10 @@ pub(crate) fn delta_tree(
     state: &mut [f32],
 ) -> Result<Tensor, Error> {
     let [q, k, v, g, beta, slots, positions, parents] = args;
-    let p_in = DeltaInputs::parse(n, [q, k, v, g, beta, slots, positions], 1)?;
+    let hh = d.householder as usize;
+    let p_in = DeltaInputs::parse(n, [q, k, v, g, beta, slots, positions], hh)?;
     let parents = parents.indices()?;
-    let (rows, heads, kv_heads, group, dk, dv) = (
-        p_in.rows,
-        p_in.heads,
-        p_in.kv_heads,
-        p_in.group,
-        p_in.dk,
-        p_in.dv,
-    );
+    let (rows, heads, dk, dv) = (p_in.rows, p_in.heads, p_in.dk, p_in.dv);
     let slot_elems = heads * dk * dv;
     let mut row_states: Vec<Option<Vec<f32>>> = vec![None; rows];
     let mut last_row = vec![None; seqs];
@@ -474,27 +432,13 @@ pub(crate) fn delta_tree(
             continue;
         };
         let dst = &mut out[r * heads * dv..(r + 1) * heads * dv];
-        for h in 0..heads {
-            let row = r * heads + h;
-            let at = (r * kv_heads + h / group) * dk;
-            let dec = if p_in.vector_decay {
-                &p_in.gs[row * dk..(row + 1) * dk]
-            } else {
-                &p_in.gs[row..row + 1]
-            };
-            delta_head_step(
-                p_in.acc,
-                d.scale,
-                &p_in.qs[at..at + dk],
-                &p_in.ks[at..at + dk],
-                &p_in.vs[row * dv..(row + 1) * dv],
-                dec,
-                p_in.rates[row],
-                &mut st[h * dk * dv..(h + 1) * dk * dv],
-                &mut dst[h * dv..(h + 1) * dv],
-                (&mut query, &mut fade, &mut col),
-            );
-        }
+        p_in.step_row(
+            d.scale,
+            hh,
+            r,
+            [&mut st, dst],
+            (&mut query, &mut fade, &mut col),
+        );
         row_states[r] = Some(st);
         last_row[s] = Some(r);
     }

@@ -37,7 +37,8 @@ pub use helpers::{
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
 pub use tree::{
-    mla_tree_parity, mla_tree_shards, run_glm53f_tree, run_tree_checks, stateful_tree_verify,
+    mla_tree_parity, mla_tree_shards, run_glm53f_tree, run_mistral5_tree, run_tree_checks,
+    stateful_tree_verify,
 };
 pub use ttt::run_ttt_checks;
 

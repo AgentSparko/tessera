@@ -162,11 +162,9 @@ pub fn infer(g: &Graph, op: &Op, args: &[&TensorType]) -> Result<TensorType, Typ
             need(d.householder >= 1, ErrorKind::Value, || {
                 format!("delta householder is {}", d.householder)
             })?;
-            need(
-                !d.tree || (d.state.is_some() && d.householder == 1),
-                ErrorKind::Value,
-                || "tree delta requires kept state and householder 1".into(),
-            )?;
+            need(!d.tree || d.state.is_some(), ErrorKind::Value, || {
+                "tree delta requires kept state".into()
+            })?;
             let kept = match d.state {
                 Some(i) => Some(g.kept.get(i as usize).ok_or_else(missing)?),
                 None => None,

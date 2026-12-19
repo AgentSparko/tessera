@@ -162,6 +162,9 @@ fn kda_launches(k: &CudaTreeKda, step: &Step) -> Vec<Launch> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let sp = match_kda(tree, at, false)?;
+    if sp.householder != 1 {
+        return None;
+    }
     let tune = TreeKdaTune::at(
         &tree.knobs,
         Target {

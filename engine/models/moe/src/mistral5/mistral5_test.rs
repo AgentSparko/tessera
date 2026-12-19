@@ -250,3 +250,37 @@ fn flash_tp4_coalesce() {
         assert_eq!(live_moe_ars(&coal), vec![1; 36], "mode={mode:?}");
     }
 }
+
+#[test]
+fn tree_verify_graphs() {
+    use tessera_graph::{EntryKind, Role, trim};
+    let at = |g: &tessera_graph::Graph, role: Role| {
+        g.entries
+            .iter()
+            .position(|e| e.kind == EntryKind::Step && e.inputs.iter().any(|p| p.role == role))
+            .unwrap()
+    };
+    let parts = Parts::even(2);
+    for (taps, host) in [(vec![], false), (vec![1, 4], false), (vec![1, 4], true)] {
+        let mut c = Config::mistral5_small();
+        (c.stack.taps, c.tree_verify) = (taps, true);
+        let build = |g: tessera_graph::Graph| {
+            verify(&g).unwrap();
+            let (tree_at, comp_at) = (at(&g, Role::TreeMeta), at(&g, Role::CompactSrc));
+            assert_eq!(at(&g, Role::TreeParents), tree_at);
+            assert!(tree_at > 0 && comp_at > tree_at);
+            let tr = trim(&trim(&g, 0).unwrap(), tree_at).unwrap();
+            for mode in [MoeShard::Tp, MoeShard::Ep] {
+                let sh = shard_mode(&tr, &parts, &|_, _, _, _| true, mode).unwrap();
+                verify(&sh.graph).unwrap();
+            }
+        };
+        if host {
+            build(stepper_host_embed::<Moe>(&c));
+            build(stepper_host_embed::<RotatedMoe>(&c));
+        } else {
+            build(stepper::<Moe>(&c));
+            build(stepper::<RotatedMoe>(&c));
+        }
+    }
+}

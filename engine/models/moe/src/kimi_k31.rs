@@ -783,7 +783,7 @@ pub(crate) fn score_index_keys(
     score_index_keys_tree(q, k, by_head, lead, positions, is_step, None)
 }
 
-fn score_index_keys_tree(
+pub(crate) fn score_index_keys_tree(
     q: &Tensor,
     k: &Tensor,
     by_head: &Tensor,

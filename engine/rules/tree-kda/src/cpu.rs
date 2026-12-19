@@ -14,6 +14,7 @@ fn cpu_tree_kda_body(
     #[build] key_width: u32,
     #[build] kv_heads: u32,
     #[build] heads: u32,
+    #[build] hh: u32,
     #[build] decay_step: u32,
     #[build] decay_stride: u32,
     mut out: BufMut<F32>,
@@ -205,35 +206,51 @@ fn cpu_tree_kda_body(
                     for st in 0u32..n_anc {
                         let ar = anc[(n_anc - 1u32 - st) as usize];
                         let arow = ar as u64 * heads as u64 + h as u64;
-                        let ao = arow * width as u64 + j as u64;
-                        let aat = (ar as u64 * kv_heads as u64 + kh as u64) * key_width as u64;
+                        let ak_base = (ar as u64 * kv_heads as u64 + kh as u64)
+                            * hh as u64
+                            * key_width as u64;
                         let ad = arow * decay_stride as u64;
-                        let mut aseen = 0.0f32;
                         for i in 0u32..key_width {
                             col[i as usize] *= exp(decay[ad + i as u64 * decay_step as u64]);
-                            aseen += col[i as usize] * k[aat + i as u64];
                         }
-                        let achg = (v[ao] - aseen) * rate[arow];
-                        for i in 0u32..key_width {
-                            col[i as usize] += k[aat + i as u64] * achg;
+                        for m in 0u32..hh {
+                            let ak = ak_base + m as u64 * key_width as u64;
+                            let av = (arow * hh as u64 + m as u64) * width as u64 + j as u64;
+                            let mut aseen = 0.0f32;
+                            for i in 0u32..key_width {
+                                aseen += col[i as usize] * k[ak + i as u64];
+                            }
+                            let achg = (v[av] - aseen) * rate[arow * hh as u64 + m as u64];
+                            for i in 0u32..key_width {
+                                col[i as usize] += k[ak + i as u64] * achg;
+                            }
                         }
                     }
                 }
             }
             let row = r as u64 * heads as u64 + h as u64;
             let o = row * width as u64 + j as u64;
-            let at = (r as u64 * kv_heads as u64 + kh as u64) * key_width as u64;
+            let q_at = (r as u64 * kv_heads as u64 + kh as u64) * key_width as u64;
+            let k_base = q_at * hh as u64;
             let d_base = row * decay_stride as u64;
-            let mut seen = 0.0f32;
             for i in 0u32..key_width {
                 col[i as usize] *= exp(decay[d_base + i as u64 * decay_step as u64]);
-                seen += col[i as usize] * k[at + i as u64];
             }
-            let change = (v[o] - seen) * rate[row];
+            for m in 0u32..hh {
+                let k_at = k_base + m as u64 * key_width as u64;
+                let v_at = (row * hh as u64 + m as u64) * width as u64 + j as u64;
+                let mut seen = 0.0f32;
+                for i in 0u32..key_width {
+                    seen += col[i as usize] * k[k_at + i as u64];
+                }
+                let change = (v[v_at] - seen) * rate[row * hh as u64 + m as u64];
+                for i in 0u32..key_width {
+                    col[i as usize] += k[k_at + i as u64] * change;
+                }
+            }
             let mut read = 0.0f32;
             for i in 0u32..key_width {
-                col[i as usize] += k[at + i as u64] * change;
-                read += col[i as usize] * (q[at + i as u64] * scale);
+                read += col[i as usize] * (q[q_at + i as u64] * scale);
             }
             out[o] = read;
             prev = r;
@@ -349,8 +366,8 @@ fn cpu_tree_conv_body(
 #[launch(
     crate = tessera_lower,
     name = self.name(),
-    sizes = vec![self.seqs, self.rows.most(), self.heads, self.width],
-    work = self.out() * self.key_width * 4,
+    sizes = vec![self.seqs, self.rows.most(), self.heads, self.width, self.householder],
+    work = self.out() * self.key_width * self.householder * 4,
     guess = GUESS,
     runs_on = self.zone,
     source = source(self.name(), self.body()),
@@ -367,6 +384,7 @@ struct CpuTreeKda {
     kv_heads: usize,
     key_width: usize,
     width: usize,
+    householder: usize,
     vector_decay: bool,
     keeping: Keeping,
 }
@@ -395,6 +413,7 @@ impl CpuTreeKda {
             self.key_width as u32,
             self.kv_heads as u32,
             self.heads as u32,
+            self.householder as u32,
             st,
             ds,
         )
@@ -490,6 +509,7 @@ fn propose_kda(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kv_heads: sp.kv_heads,
         key_width: sp.key_width,
         width: sp.width,
+        householder: sp.householder,
         vector_decay: sp.vector_decay,
         keeping: sp.keeping,
     };

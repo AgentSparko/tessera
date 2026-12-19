@@ -360,17 +360,27 @@ impl Model {
         &self,
         scale: f32,
         state: &Kept,
-        [q, k, v]: [&Tensor; 3],
-        [decay, rate]: [&Tensor; 2],
-        [slots, positions, parents]: [&Tensor; 3],
+        qkv: [&Tensor; 3],
+        gates: [&Tensor; 2],
+        ids: [&Tensor; 3],
     ) -> Tensor {
-        self.delta_op(
-            scale,
-            1,
-            Some(state),
-            true,
-            &[q, k, v, decay, rate, slots, positions, parents],
-        )
+        self.delta_tree_hh(scale, 1, state, qkv, gates, ids)
+    }
+
+    /// Tree-topology multi-Householder delta rule reading parent row states.
+    pub fn delta_tree_hh(
+        &self,
+        scale: f32,
+        householder: u32,
+        state: &Kept,
+        qkv: [&Tensor; 3],
+        gates: [&Tensor; 2],
+        ids: [&Tensor; 3],
+    ) -> Tensor {
+        let args = [
+            qkv[0], qkv[1], qkv[2], gates[0], gates[1], ids[0], ids[1], ids[2],
+        ];
+        self.delta_op(scale, householder, Some(state), true, &args)
     }
 
     /// Selective state-space recurrence with log decays and step sizes.
