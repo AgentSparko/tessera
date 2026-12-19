@@ -22,6 +22,7 @@ tessera_lower::knob_table! {
     wide_simds = WIDE_SIMDS as usize, knob 1..=16;
     wide_single = 0, knob 0..=1;
     mrow_simds = MROW_SIMDS as usize, knob 1..=16;
+    m1_cols = 0, knob 0..=4;
 }
 
 /// Backends this rule skips (Metal / portable GPU only).
@@ -442,10 +443,15 @@ fn lanes_metal_load(k: &LanesMetal, _: usize) -> Option<Load> {
         _ => (form.bytes(elems) * 4) as f64,
     };
     let mut trip = k.tree().trip();
-    // Hardware bf16 loads overlap `m` rows with cached `x`.
+    // Hardware bf16 loads overlap columns and rows with cached `x`.
     trip.decode = 0.0;
-    if m > 1 || matches!(k.mode, Mode::WideN { single: true, .. }) {
-        trip.float /= m as f64;
+    if m > 1 || matches!(k.mode, Mode::WideN { .. } | Mode::SmallN { .. }) {
+        let ilp = match k.mode {
+            Mode::WideN { single: false, .. } if m == 1 => WIDE_COLS as f64,
+            Mode::SmallN { .. } if m == 1 => 2.0,
+            _ => m as f64,
+        };
+        trip.float /= ilp;
         trip.loads = if k.mode.pair() { 2.0 } else { 1.0 };
         trip.width = form.bytes(WIDE as usize) as f64;
         trip.fresh = 1.0;

@@ -30,13 +30,17 @@ kernel void fewrow_metal(
     for (uint c = sg; c < k / KC; c += S) {
         const uint kc = c * KC;
         #pragma unroll
-        for (uint e = 0; e < E; e += 4u) {
-            uint2 v = *(device const uint2 *)(wrow + kc + e);
+        for (uint e = 0; e < E; e += 8u) {
+            uint4 v = *(device const uint4 *)(wrow + kc + e);
             uint at = ccol * KC + coff + e;
             tile[at] = as_type<float>(v.x << 16);
             tile[at + 1u] = as_type<float>(v.x & 0xffff0000u);
             tile[at + 2u] = as_type<float>(v.y << 16);
             tile[at + 3u] = as_type<float>(v.y & 0xffff0000u);
+            tile[at + 4u] = as_type<float>(v.z << 16);
+            tile[at + 5u] = as_type<float>(v.z & 0xffff0000u);
+            tile[at + 6u] = as_type<float>(v.w << 16);
+            tile[at + 7u] = as_type<float>(v.w & 0xffff0000u);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
