@@ -328,9 +328,7 @@ fn run_solo_inner<D: SoloDraft>(
             break 'run Some(Reason::Context);
         }
         let n = prompt.len();
-        let raw_step = spec_req
-            .chunk
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS);
+        let raw_step = spec_req.chunk.unwrap_or(tessera_lower::FAST_MAX_ROWS);
         let step = match request.prompt_logprobs {
             Some(_) => {
                 let vocab = target.vocab().ok_or(Error::Scores)?;
@@ -553,7 +551,7 @@ fn run_solo_inner<D: SoloDraft>(
             .unwrap_or(tessera_lower::RING_CHUNK);
         let q_cap = spec_req
             .chunk
-            .unwrap_or(tessera_engine_settings::FAST_MAX_ROWS)
+            .unwrap_or(tessera_lower::FAST_MAX_ROWS)
             .min(ring_cap)
             .min(pool.max_ctx)
             .saturating_sub(1)

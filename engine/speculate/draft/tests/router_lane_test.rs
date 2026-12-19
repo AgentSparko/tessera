@@ -88,7 +88,7 @@ fn check_pair(base: &Settings, tp: bool) {
 #[test]
 fn router_lane_outputs() {
     for base in tessera_run_device::testing::runs() {
-        if base.gpu() == Some(tessera_engine_settings::Backend::Cuda) {
+        if base.gpu() == Some(tessera_lower::Backend::Cuda) {
             check_pair(&base, false);
             check_pair(&base, true);
         }

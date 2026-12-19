@@ -33,7 +33,7 @@ pub use schedule::{peak, schedule, schedule_waves};
 pub use select::{Home, Op, Report, Selected, Val, Value, select};
 pub use select::{QSA_SCREEN_TAG, qsa_screen_kept, report_to};
 pub use tessera_codegen::{Dialect, Precision, Terms, hip_tiles, ir, kept, prelude, terms};
-pub use tessera_engine_settings::{Backend, ByBackend, Pick, Reads, Settings};
+pub use tessera_engine_settings::{Backend, ByBackend, FAST_MAX_ROWS, Pick, Reads, Settings};
 pub use tessera_kernel_macro::Kernel;
 pub use tessera_kernel_registry::{
     kernel_base, kernel_header, knob_table, metal_source, module, names,
