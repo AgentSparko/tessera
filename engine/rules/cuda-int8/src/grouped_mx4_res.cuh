@@ -307,26 +307,27 @@ static __device__ __forceinline__ void mx4_tc_k64_res(
     }
 }
 
-template <u32 BN, u32 MI, u32 PITCH>
+template <u32 BN, u32 MI, bool CACHED = false, u32 PITCH = 0>
 static __device__ __forceinline__ void mx4_red_ep_bf16(
-    const u16 (&ep)[32][PITCH], u16* out_ptr, const u32* perm, u32 start, u32 n_tok,
-    u32 m0, u32 n0, u32 n, u32 top_k, u32 warp, u32 lane, u32 mi, bool v4_ok) {
-    auto row_idx = [&](u32 rr) { return (MI == 1u) ? (m0 + rr) : (m0 + (((rr >> 4u) * MI + mi) << 4u) + (rr & 15u)); };
+    const u16 (&ep)[32][PITCH], u16* out_ptr, const u32* perm, const u32* ep_tok, u32 start,
+    u32 n_tok, u32 m0, u32 n0, u32 n, u32 top_k, u32 warp, u32 lane, u32 mi, bool v4_ok) {
+    auto l_idx = [&](u32 rr) { return (MI == 1u) ? rr : ((((rr >> 4u) * MI + mi) << 4u) + (rr & 15u)); };
+    auto tok_of = [&](u32 l) { if constexpr (CACHED) return ep_tok[l]; else return perm[start + m0 + l] / top_k; };
     if (v4_ok) {
         u32 half = (BN == 128u) ? (lane >> 4u) : 0u, c8 = ((BN == 128u) ? (lane & 15u) : lane) << 3u;
 #pragma unroll
         for (u32 r0 = (BN == 128u) ? (warp << 1u) : warp; r0 < 32u; r0 += 16u) {
-            u32 rr = r0 + half, t_r = row_idx(rr);
-            if (t_r >= n_tok) continue;
-            u64 rbo = u64(perm[start + t_r] / top_k) * u64(n) + u64(n0) + c8;
+            u32 rr = r0 + half, l = l_idx(rr);
+            if (m0 + l >= n_tok) continue;
+            u64 rbo = u64(tok_of(l)) * u64(n) + u64(n0) + c8;
             uint4 pk = *reinterpret_cast<const uint4*>(&ep[rr][c8]);
             asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1,%2,%3,%4};" :: "l"(out_ptr + rbo), "r"(pk.x), "r"(pk.y), "r"(pk.z), "r"(pk.w) : "memory");
         }
     } else {
         for (u32 rr = warp; rr < 32u; rr += (BN == 128u) ? 8u : 16u) {
-            u32 t_r = row_idx(rr);
-            if (t_r >= n_tok) continue;
-            u64 rbo = u64(perm[start + t_r] / top_k) * u64(n) + u64(n0);
+            u32 l = l_idx(rr);
+            if (m0 + l >= n_tok) continue;
+            u64 rbo = u64(tok_of(l)) * u64(n) + u64(n0);
             for (u32 h = 0u; h < (BN >> 6u); h++) {
                 u32 c2 = (h << 6u) + (lane << 1u), pk = *reinterpret_cast<const u32*>(&ep[rr][c2]);
                 asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(out_ptr + rbo + c2), "r"(pk) : "memory");
@@ -430,7 +431,7 @@ static __device__ __forceinline__ void mx4_dm_res_body(
                 if (ok1) *reinterpret_cast<u32*>(&sm.ep_bf16[lr1][c]) = mma::f32x2_to_bf16x2(acc[ni][2] * g1, acc[ni][3] * g1);
             }
             prim::block_sync();
-            mx4_red_ep_bf16<128u, 1u>(sm.ep_bf16, static_cast<u16*>(out_ptr), perm, start, n_tok,
+            mx4_red_ep_bf16<128u, 1u>(sm.ep_bf16, static_cast<u16*>(out_ptr), perm, nullptr, start, n_tok,
                                       m0, n0, n, top_k, warp, lane, 0u, v4_ok);
             prim::block_sync();
         } else {
