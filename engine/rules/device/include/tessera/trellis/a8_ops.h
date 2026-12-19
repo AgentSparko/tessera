@@ -617,6 +617,184 @@ TESSERA_FN void packed_i8_block(
     }
 }
 
+// Rotates one X row with Hadamard and quantizes to int8.
+TESSERA_FN float load_had_block(
+    const void* x_row,
+    u32 x_bf16,
+    u32 base,
+    u32 rot_in,
+    const u32* sign_in,
+    float* smem,
+    u32 tid,
+    u32 nt
+) {
+    if (x_bf16 && (rot_in >= 4u)) {
+        const uint2* x4 = reinterpret_cast<const uint2*>(
+            reinterpret_cast<const u16*>(x_row) + base
+        );
+        u32 n4 = rot_in >> 2u;
+        for (u32 j = tid; j < n4; j += nt) {
+            uint2 pack = ldg(x4 + j);
+            u32 i = j << 2u;
+            float v0 = prim::from_bf16(static_cast<u16>(pack.x & 0xFFFFu));
+            float v1 = prim::from_bf16(static_cast<u16>(pack.x >> 16u));
+            float v2 = prim::from_bf16(static_cast<u16>(pack.y & 0xFFFFu));
+            float v3 = prim::from_bf16(static_cast<u16>(pack.y >> 16u));
+            if (rot_in > 1u) {
+                u32 sw = ldg(sign_in + ((base + i) >> 5u)) >> ((base + i) & 31u);
+                if (sw & 1u) v0 = -v0;
+                if (sw & 2u) v1 = -v1;
+                if (sw & 4u) v2 = -v2;
+                if (sw & 8u) v3 = -v3;
+            }
+            reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
+        }
+    } else {
+        for (u32 i = tid; i < rot_in; i += nt) {
+            float v = load_x(x_row, base + i, x_bf16);
+            if (rot_in > 1u) v *= sign_bit(sign_in, base + i);
+            smem[i] = v;
+        }
+    }
+    return block_hadamard<false>(smem, rot_in, tid, nt);
+}
+
+TESSERA_FN int quant_i8_block(
+    const float* smem,
+    u32 len,
+    float scale,
+    signed char* a_out,
+    u32 tid,
+    u32 nt
+) {
+    int local_sum = 0;
+    u32 len4 = len >> 2u;
+    u32* out4 = reinterpret_cast<u32*>(a_out);
+    for (u32 j = tid; j < len4; j += nt) {
+        float4 fv = reinterpret_cast<const float4*>(smem)[j];
+        u32 packed;
+        local_sum += pack_i8x4(fv.x, fv.y, fv.z, fv.w, scale, packed);
+        out4[j] = packed;
+    }
+    return local_sum;
+}
+
+TESSERA_FN void load_x4_signed(
+    const u8* x_row,
+    u32 x_bf16,
+    u32 rot_in,
+    const u32* sign_in,
+    u32 j,
+    float& v0,
+    float& v1,
+    float& v2,
+    float& v3
+) {
+    u32 idx = j << 2u;
+    if (x_bf16) {
+        uint2 pack = ldg(reinterpret_cast<const uint2*>(x_row) + j);
+        v0 = prim::from_bf16(static_cast<u16>(pack.x & 0xFFFFu));
+        v1 = prim::from_bf16(static_cast<u16>(pack.x >> 16u));
+        v2 = prim::from_bf16(static_cast<u16>(pack.y & 0xFFFFu));
+        v3 = prim::from_bf16(static_cast<u16>(pack.y >> 16u));
+    } else {
+        float4 fv = ldg(reinterpret_cast<const float4*>(x_row) + j);
+        v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
+    }
+    if (rot_in > 1u) {
+        u32 sw = ldg(sign_in + (idx >> 5u)) >> (idx & 31u);
+        if (sw & 1u) v0 = -v0;
+        if (sw & 2u) v1 = -v1;
+        if (sw & 4u) v2 = -v2;
+        if (sw & 8u) v3 = -v3;
+    }
+}
+
+// Rotates one activation row and quantizes to signed int8.
+TESSERA_FN void prep_i8_row(
+    const void* x,
+    u32 x_row_idx,
+    u32 x_bf16,
+    u32 k,
+    u32 rot_in,
+    const u32* sign_in,
+    u8* prep,
+    u32 total_rows,
+    u32 dst_row,
+    float* smem,
+    u32 tid,
+    u32 nt
+) {
+    const u8* x_row = reinterpret_cast<const u8*>(x)
+        + static_cast<u64>(x_row_idx) * static_cast<u64>(k) * (x_bf16 ? 2u : 4u);
+    u64 meta_off = (static_cast<u64>(total_rows) * static_cast<u64>(k) + 15ull) & ~15ull;
+    signed char* a_out = reinterpret_cast<signed char*>(prep + static_cast<u64>(dst_row) * static_cast<u64>(k));
+    float* amax_out = reinterpret_cast<float*>(prep + meta_off + static_cast<u64>(dst_row) * 8ull);
+    int* suma_out = reinterpret_cast<int*>(prep + meta_off + static_cast<u64>(dst_row) * 8ull + 4ull);
+
+    float inv = (rot_in > 1u) ? rsqrtf(static_cast<float>(rot_in)) : 1.0f;
+    float* red = smem + rot_in;
+    float amax = 1e-8f;
+    int local_sum = 0;
+
+    if (rot_in <= 128u && (k <= (nt << 2u) || k <= 8192u)) {
+        u32 k4 = k >> 2u;
+        u32 lane = tid & 31u;
+        float local_max = 0.0f;
+        if (k4 <= nt) {
+            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            if (tid < k4) load_x4_signed(x_row, x_bf16, rot_in, sign_in, tid, v0, v1, v2, v3);
+            warp_had4(v0, v1, v2, v3, rot_in, lane);
+            if (tid < k4) {
+                local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            }
+            red = smem;
+            amax = fmaxf(block_max(local_max, red, tid, nt) * inv, 1e-8f);
+            if (tid < k4) {
+                u32 packed;
+                local_sum = pack_i8x4(v0, v1, v2, v3, (127.0f * inv) / amax, packed);
+                reinterpret_cast<u32*>(a_out)[tid] = packed;
+            }
+        } else {
+            for (u32 j = tid; j < k4; j += nt) {
+                float v0, v1, v2, v3;
+                load_x4_signed(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
+                warp_had4(v0, v1, v2, v3, rot_in, lane);
+                reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
+                local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+            }
+            red = smem + k;
+            amax = fmaxf(block_max(local_max, red, tid, nt) * inv, 1e-8f);
+            local_sum = quant_i8_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
+        }
+    } else if (rot_in == k) {
+        float local_max = load_had_block(x_row, x_bf16, 0u, rot_in, sign_in, smem, tid, nt);
+        amax = fmaxf(block_max(local_max, red, tid, nt) * inv, 1e-8f);
+        local_sum = quant_i8_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
+    } else {
+        float local_max = 0.0f;
+        for (u32 base = 0u; base < k; base += rot_in) {
+            local_max = fmaxf(
+                local_max,
+                load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt)
+            );
+        }
+        amax = fmaxf(block_max(local_max, red, tid, nt) * inv, 1e-8f);
+        float scale = (127.0f * inv) / amax;
+        for (u32 base = 0u; base < k; base += rot_in) {
+            load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
+            local_sum += quant_i8_block(smem, rot_in, scale, a_out + base, tid, nt);
+            __syncthreads();
+        }
+    }
+
+    int sum_a = block_sum(local_sum, red, tid, nt);
+    if (tid == 0u) {
+        *amax_out = amax;
+        *suma_out = sum_a;
+    }
+}
+
 }  // namespace trellis
 }  // namespace tessera
 

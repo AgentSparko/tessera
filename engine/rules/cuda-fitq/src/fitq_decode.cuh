@@ -61,100 +61,8 @@ TESSERA_FN int32_t fitq_block_sum(int32_t v, float* red, uint32_t tid, uint32_t 
     return trellis::block_sum(v, red, tid, nt);
 }
 
-TESSERA_FN float fitq_load_had_block(
-    const void* x_row,
-    uint32_t x_bf16,
-    uint32_t base,
-    uint32_t rot_in,
-    const uint32_t* sign_in,
-    float* smem,
-    uint32_t tid,
-    uint32_t nt
-) {
-    if (x_bf16 && (rot_in >= 4u)) {
-        const uint2* x4 = reinterpret_cast<const uint2*>(
-            reinterpret_cast<const u16*>(x_row) + base
-        );
-        uint32_t n4 = rot_in >> 2;
-        for (uint32_t j = tid; j < n4; j += nt) {
-            uint2 pack = fitq_ldg(x4 + j);
-            uint32_t i = j << 2;
-            float v0 = prim::from_bf16((u16)(pack.x & 0xFFFFu));
-            float v1 = prim::from_bf16((u16)(pack.x >> 16));
-            float v2 = prim::from_bf16((u16)(pack.y & 0xFFFFu));
-            float v3 = prim::from_bf16((u16)(pack.y >> 16));
-            if (rot_in > 1u) {
-                uint32_t sw = fitq_ldg(sign_in + ((base + i) >> 5)) >> ((base + i) & 31u);
-                if (sw & 1u) v0 = -v0;
-                if (sw & 2u) v1 = -v1;
-                if (sw & 4u) v2 = -v2;
-                if (sw & 8u) v3 = -v3;
-            }
-            reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
-        }
-    } else {
-        for (uint32_t i = tid; i < rot_in; i += nt) {
-            float v = fitq_load_x(x_row, base + i, x_bf16);
-            if (rot_in > 1u) v *= fitq_sign(sign_in, base + i);
-            smem[i] = v;
-        }
-    }
-    return fitq_hadamard<false>(smem, rot_in, tid, nt);
-}
-
-TESSERA_FN int32_t fitq_quant_block(
-    const float* smem,
-    uint32_t len,
-    float scale,
-    int8_t* a_out,
-    uint32_t tid,
-    uint32_t nt
-) {
-    int32_t local_sum = 0;
-    uint32_t len4 = len >> 2;
-    uint32_t* out4 = reinterpret_cast<uint32_t*>(a_out);
-    for (uint32_t j = tid; j < len4; j += nt) {
-        float4 fv = reinterpret_cast<const float4*>(smem)[j];
-        u32 packed;
-        local_sum += trellis::pack_i8x4(fv.x, fv.y, fv.z, fv.w, scale, packed);
-        out4[j] = packed;
-    }
-    return local_sum;
-}
-
-TESSERA_FN void fitq_load_x4(
-    const uint8_t* x_row,
-    uint32_t x_bf16,
-    uint32_t rot_in,
-    const uint32_t* sign_in,
-    uint32_t j,
-    float& v0,
-    float& v1,
-    float& v2,
-    float& v3
-) {
-    uint32_t idx = j << 2u;
-    if (x_bf16) {
-        uint2 pack = fitq_ldg(reinterpret_cast<const uint2*>(x_row) + j);
-        v0 = prim::from_bf16((u16)(pack.x & 0xFFFFu));
-        v1 = prim::from_bf16((u16)(pack.x >> 16u));
-        v2 = prim::from_bf16((u16)(pack.y & 0xFFFFu));
-        v3 = prim::from_bf16((u16)(pack.y >> 16u));
-    } else {
-        float4 fv = fitq_ldg(reinterpret_cast<const float4*>(x_row) + j);
-        v0 = fv.x; v1 = fv.y; v2 = fv.z; v3 = fv.w;
-    }
-    if (rot_in > 1u) {
-        uint32_t sw = fitq_ldg(sign_in + (idx >> 5u)) >> (idx & 31u);
-        if (sw & 1u) v0 = -v0;
-        if (sw & 2u) v1 = -v1;
-        if (sw & 4u) v2 = -v2;
-        if (sw & 8u) v3 = -v3;
-    }
-}
-
 // Rotates one X row and quantizes to int8.
-__device__ __forceinline__ void fitq_prep_row(
+TESSERA_FN void fitq_prep_row(
     const void* x,
     uint32_t x_row_idx,
     uint32_t x_bf16,
@@ -168,74 +76,9 @@ __device__ __forceinline__ void fitq_prep_row(
     uint32_t tid,
     uint32_t nt
 ) {
-    const uint8_t* x_row = reinterpret_cast<const uint8_t*>(x)
-        + (uint64_t)x_row_idx * (uint64_t)k * (x_bf16 ? 2u : 4u);
-    uint64_t meta_off = ((uint64_t)total_rows * (uint64_t)k + 15ull) & ~15ull;
-    int8_t* a_out = reinterpret_cast<int8_t*>(prep + (uint64_t)dst_row * (uint64_t)k);
-    float* amax_out = reinterpret_cast<float*>(prep + meta_off + (uint64_t)dst_row * 8ull);
-    int32_t* suma_out = reinterpret_cast<int32_t*>(prep + meta_off + (uint64_t)dst_row * 8ull + 4ull);
-
-    float inv = (rot_in > 1u) ? rsqrtf((float)rot_in) : 1.0f;
-    float* red = smem + rot_in;
-    float amax = 1e-8f;
-    int32_t local_sum = 0;
-
-    if (rot_in <= 128u && (k <= (nt << 2u) || k <= 8192u)) {
-        uint32_t k4 = k >> 2u;
-        uint32_t lane = tid & 31u;
-        float local_max = 0.0f;
-        if (k4 <= nt) {
-            float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-            if (tid < k4) fitq_load_x4(x_row, x_bf16, rot_in, sign_in, tid, v0, v1, v2, v3);
-            trellis::warp_had4(v0, v1, v2, v3, rot_in, lane);
-            if (tid < k4) {
-                local_max = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            }
-            red = smem;
-            amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
-            if (tid < k4) {
-                u32 packed;
-                local_sum = trellis::pack_i8x4(v0, v1, v2, v3, (127.0f * inv) / amax, packed);
-                reinterpret_cast<uint32_t*>(a_out)[tid] = packed;
-            }
-        } else {
-            for (uint32_t j = tid; j < k4; j += nt) {
-                float v0, v1, v2, v3;
-                fitq_load_x4(x_row, x_bf16, rot_in, sign_in, j, v0, v1, v2, v3);
-                trellis::warp_had4(v0, v1, v2, v3, rot_in, lane);
-                reinterpret_cast<float4*>(smem)[j] = make_float4(v0, v1, v2, v3);
-                local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
-            }
-            red = smem + k;
-            amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
-            local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
-        }
-    } else if (rot_in == k) {
-        float local_max = fitq_load_had_block(x_row, x_bf16, 0u, rot_in, sign_in, smem, tid, nt);
-        amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
-        local_sum = fitq_quant_block(smem, k, (127.0f * inv) / amax, a_out, tid, nt);
-    } else {
-        float local_max = 0.0f;
-        for (uint32_t base = 0u; base < k; base += rot_in) {
-            local_max = fmaxf(
-                local_max,
-                fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt)
-            );
-        }
-        amax = fmaxf(fitq_block_max(local_max, red, tid, nt) * inv, 1e-8f);
-        float scale = (127.0f * inv) / amax;
-        for (uint32_t base = 0u; base < k; base += rot_in) {
-            fitq_load_had_block(x_row, x_bf16, base, rot_in, sign_in, smem, tid, nt);
-            local_sum += fitq_quant_block(smem, rot_in, scale, a_out + base, tid, nt);
-            __syncthreads();
-        }
-    }
-
-    int32_t sum_a = fitq_block_sum(local_sum, red, tid, nt);
-    if (tid == 0u) {
-        *amax_out = amax;
-        *suma_out = sum_a;
-    }
+    trellis::prep_i8_row(
+        x, x_row_idx, x_bf16, k, rot_in, sign_in, prep, total_rows, dst_row, smem, tid, nt
+    );
 }
 
 // Vectorized uint4 plain8 GEMM block (256 threads = 8 warps).
