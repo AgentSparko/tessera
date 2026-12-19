@@ -24,7 +24,7 @@ use tessera_lower::{
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, smem_128(self.k), 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, false, self.y_bf16, false, self.min_blocks, None),
+    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p"], self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
@@ -55,11 +55,15 @@ impl CudaMxfp8Multi {
             .sum()
     }
     fn entry(self) -> &'static str {
-        match (self.count, self.ks > 1) {
-            (2, false) => "cuda_mxfp8_128_m2",
-            (3, false) => "cuda_mxfp8_128_m3",
-            (2, true) => "cuda_mxfp8_128_m2_sk",
-            (3, true) => "cuda_mxfp8_128_m3_sk",
+        match (self.count, self.ks > 1, self.form.name() == "mxfp8p") {
+            (2, false, false) => "cuda_mxfp8_128_m2",
+            (3, false, false) => "cuda_mxfp8_128_m3",
+            (2, true, false) => "cuda_mxfp8_128_m2_sk",
+            (3, true, false) => "cuda_mxfp8_128_m3_sk",
+            (2, false, true) => "cuda_mxfp8p_128_m2",
+            (3, false, true) => "cuda_mxfp8p_128_m3",
+            (2, true, true) => "cuda_mxfp8p_128_m2_sk",
+            (3, true, true) => "cuda_mxfp8p_128_m3_sk",
             _ => unreachable!("multi supports 2 or 3 outputs"),
         }
     }
@@ -221,7 +225,8 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
     let tune = prefill_knobs(tree, first.m);
-    if first.form.name() != "mxfp8" || first.m < tune.min_rows_128 {
+    let planar = first.form.name() == "mxfp8p" && first.k.is_multiple_of(512);
+    if !(planar || first.form.name() == "mxfp8") || first.m < tune.min_rows_128 {
         return None;
     }
     let (mut ns, count) = ([0usize; 3], group.len());

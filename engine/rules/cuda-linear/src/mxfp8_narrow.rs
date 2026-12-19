@@ -84,15 +84,24 @@ impl Mxfp8Gemv {
         self.ns[..self.count as usize].iter().sum()
     }
     fn smem(self) -> usize {
-        self.cfg[0] * 268 * 4 + [4096, self.cfg[0] * 4][usize::from(self.count == 1)]
+        let extra = [4096, self.cfg[0] * 4][usize::from(self.count == 1)];
+        if self.form.name() == "mxfp8p" {
+            extra
+        } else {
+            self.cfg[0] * 268 * 4 + extra
+        }
     }
 }
 
 fn kernel_source(k: &Mxfp8Gemv) -> Source {
-    let (e, w, b, u) = match k.count {
-        1 => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
-        2 => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
-        _ => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+    let planar = k.form.name() == "mxfp8p";
+    let (e, w, b, u) = match (k.count, planar) {
+        (1, false) => ("tessera_mxfp8_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
+        (1, true) => ("tessera_mxfp8p_narrow", "MN_WARPS", "MN_BLK", "MN_UNROLL"),
+        (2, false) => ("tessera_mxfp8_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (2, true) => ("tessera_mxfp8p_multi2", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (_, false) => ("tessera_mxfp8_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
+        (_, true) => ("tessera_mxfp8p_multi3", "MM_WARPS", "MM_BLK", "MM_UNROLL"),
     };
     let [nw, nb, nl, nu] = k.cfg;
     let mut defs = io_defs(
@@ -107,6 +116,7 @@ fn kernel_source(k: &Mxfp8Gemv) -> Source {
         defs.extend((k.epi.1 != 0).then_some(("MN_MID_BF16", usize::from(k.epi.1))));
     }
     defs.extend(mx8_code(k.form));
+    defs.extend(planar.then_some(("MN_PLANAR", 1)));
     cuda_source_with(e, defs)
 }
 
@@ -140,15 +150,20 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
     } else {
         (8.0 / w as f64, w as f64)
     };
+    let planar = k.form.name() == "mxfp8p";
     // Issued load count, L2 bytes amortize broadcast x.
-    let (loads, width) = (2.0625 + xl, (33.0 + x_w as f64 / sh) / (2.0625 + xl));
+    let (loads, width, int) = if c == 1 && planar {
+        (2.0, 20.0, 16.0)
+    } else {
+        (2.0625 + xl, (33.0 + x_w as f64 / sh) / (2.0625 + xl), 48.0)
+    };
     let held = [56.0, 80.0, 72.0, 80.0][usize::from(c > 1) * 2 + usize::from(!k.x_bf16)];
     let (groups, trips, shared, reads) = if c == 1 {
         let t = (k.k as f64 / (w * 1024) as f64).max(0.25);
         (
             total_n,
             t,
-            2.0,
+            if planar { 0.0 } else { 2.0 },
             vec![k.form.bytes(total_n * k.k) as f64, (k.k * x_w) as f64],
         )
     } else {
@@ -164,7 +179,7 @@ fn kernel_load(k: &Mxfp8Gemv, _: usize) -> Option<Load> {
         trips,
         trip: Ops {
             float: 40.0,
-            int: 48.0,
+            int,
             loads,
             width,
             fresh: 1.0,
@@ -210,7 +225,12 @@ fn narrow_cfg(tune: &NarrowTune<'_>, k: usize, chip: &str) -> [usize; 4] {
 fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
-    let s = match_matmul_with(tree, mat, mx8_weight, 256)?;
+    let s = match_matmul_with(tree, mat, |f| mx8_weight(f) || f.name() == "mxfp8p", 256)?;
+    if s.form.name() == "mxfp8p"
+        && (!s.k.is_multiple_of(512) || crate::mxfp8_decode::has_blocking_knobs(tree, 1))
+    {
+        return None;
+    }
     let tgt = Target {
         rows: 1,
         chip: &tree.chip,
@@ -386,8 +406,11 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let (tune, head) = (
         MultiTune::at(&tree.knobs, tgt),
-        match_matmul_with(tree, at, mx8_weight, 256)?,
+        match_matmul_with(tree, at, |f| mx8_weight(f) || f.name() == "mxfp8p", 256)?,
     );
+    if head.form.name() == "mxfp8p" && !head.k.is_multiple_of(512) {
+        return None;
+    }
     let w = tune.warps();
     if head.m != 1 || head.n == 0 || !head.n.is_multiple_of(w) || feeds_epilogue(tree, at) {
         return None;

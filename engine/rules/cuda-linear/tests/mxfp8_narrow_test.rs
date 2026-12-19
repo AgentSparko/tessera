@@ -208,7 +208,30 @@ fn check_parity(
         .collect();
     let x_t = rand_tensor(&mut rng, vec![1, k], 0.5, xf);
     let exp = ref_out(&g, &ws, std::slice::from_ref(&x_t));
-    let got = gpu_out(plan, s, &ws.iter().collect::<Vec<_>>(), &[x_t]);
+    let wrefs: Vec<_> = ws.iter().collect();
+    let got = gpu_out(plan, s, &wrefs, std::slice::from_ref(&x_t));
+    if k.is_multiple_of(512) {
+        let ppins = pin_projs(ns.len(), yf, named("mxfp8p").unwrap()).pin("forward.in.0", xf);
+        let mut pdev = Device::guess(s)
+            .pinned(ppins)
+            .with_compute(comp)
+            .favoring(want);
+        if let Some((nm, v)) = kv {
+            pdev.knobs.set(nm, v).unwrap();
+        }
+        let pplan = without_prefix(&g, 1, &pdev, "fast_gemv");
+        assert!(
+            pplan
+                .steps
+                .iter()
+                .any(|st| step_entry(st).starts_with("tessera_mxfp8p_")),
+            "planar entry missing for {label}: {:?}",
+            names(&pplan)
+        );
+        let pgot = gpu_out(pplan, s, &wrefs, std::slice::from_ref(&x_t));
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&pgot), bits(&got), "{label} planar");
+    }
     assert_close(&exp, &got, 0.9999, if yb { 0.15 } else { 1e-3 }, &label);
 }
 

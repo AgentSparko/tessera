@@ -274,7 +274,7 @@ fn dec_load(k: &CudaMxfp8Decode, _: usize) -> Option<Load> {
     })
 }
 
-fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
+pub(crate) fn has_blocking_knobs(tree: &Tree, m: usize) -> bool {
     let k = &tree.knobs;
     if m == 1 {
         const G: [&str; 7] = [

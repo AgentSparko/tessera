@@ -279,13 +279,29 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
         ins.push(act_in(vec![m, n], &r_raw, bf16));
     }
     let want = ref_out(&ref_g, std::slice::from_ref(&w_t), &ref_in);
-    assert_close(
-        &want,
-        &gpu_out(p, s, &[&w_t], &ins),
-        0.998,
-        2.0,
-        &format!("{c:?}"),
-    );
+    let got = gpu_out(p, s, &[&w_t], &ins);
+    if k.is_multiple_of(512) {
+        let pdev = with_knobs(
+            Device::guess(s)
+                .pinned(pins_mx8(act, act).pin("w", named("mxfp8p").unwrap()))
+                .with_compute(Compute::Bf16)
+                .favoring(rule),
+            "cuda_mm_mxfp8_prefill",
+            kvs,
+        );
+        let pp = low(&mm_graph(n as u64, k as u64, add, dt), m as u64, &pdev);
+        assert!(
+            pp.steps
+                .iter()
+                .any(|st| st.kernel.source().entry().starts_with("cuda_mxfp8p_")),
+            "planar entry missing for {c:?}: {:?}",
+            names(&pp)
+        );
+        let pgot = gpu_out(pp, s, &[&w_t], &ins);
+        let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&pgot), bits(&got), "planar {c:?}");
+    }
+    assert_close(&want, &got, 0.998, 2.0, &format!("{c:?}"));
 }
 
 #[test]

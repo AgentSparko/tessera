@@ -383,7 +383,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = Needs { mxfp8_tile: true, dynamic_shared: if self.big { smem_256(self.k) } else { 0 }, ..needs(Backend::Cuda, if self.big { 0 } else { smem_128(self.k) }, if self.big { 512 } else { 256 }) },
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.k, self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
+    source = mm128_source(mm_entry(self), self.k, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.form.name() == "mxfp8p"], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
     launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
     shape = Shape::grid((self.n.div_ceil(128) * self.ks, self.m.div_ceil(if self.big { 256 } else { 128 })), if self.big { 512 } else { 256 }),
     load = mm_load,
@@ -413,9 +413,7 @@ pub struct CudaMxfp8Mm {
 pub(crate) fn mm128_source(
     entry: &'static str,
     k: usize,
-    x_bf16: bool,
-    y_bf16: bool,
-    o_bf16: bool,
+    [x_bf16, y_bf16, o_bf16, planar]: [bool; 4],
     min_blocks: Option<u32>,
     evict: Option<u32>,
 ) -> Source {
@@ -423,6 +421,7 @@ pub(crate) fn mm128_source(
         min_blocks.map(|v| ("CMX_128_MIN_BLK", v as usize)),
         is_k32(k).then_some(("CMX_K32", 1)),
         evict.map(|v| ("CMX_EVICT", v as usize)),
+        planar.then_some(("CMX_PLANAR", 1)),
     ];
     mxfp8_prefill_source_with(
         entry,
@@ -431,15 +430,25 @@ pub(crate) fn mm128_source(
 }
 
 fn mm_entry(k: &CudaMxfp8Mm) -> &'static str {
+    let planar = k.form.name() == "mxfp8p";
+    macro_rules! pick {
+        ($s:literal) => {
+            if planar {
+                concat!("cuda_mxfp8p_", $s)
+            } else {
+                concat!("cuda_mxfp8_", $s)
+            }
+        };
+    }
     match (k.big, k.inline_x, k.ks > 1, k.mode == 0) {
-        (true, _, _, true) => "cuda_mxfp8_256x128_plain",
-        (true, _, _, false) => "cuda_mxfp8_256x128_epi",
-        (false, true, true, _) => "cuda_mxfp8_128_in_sk",
-        (false, true, false, true) => "cuda_mxfp8_128_in_plain",
-        (false, true, false, false) => "cuda_mxfp8_128_in_epi",
-        (false, false, true, _) => "cuda_mxfp8_128_sk",
-        (false, false, false, true) => "cuda_mxfp8_128_plain",
-        (false, false, false, false) => "cuda_mxfp8_128_epi",
+        (true, _, _, true) => pick!("256x128_plain"),
+        (true, _, _, false) => pick!("256x128_epi"),
+        (false, true, true, _) => pick!("128_in_sk"),
+        (false, true, false, true) => pick!("128_in_plain"),
+        (false, true, false, false) => pick!("128_in_epi"),
+        (false, false, true, _) => pick!("128_sk"),
+        (false, false, false, true) => pick!("128_plain"),
+        (false, false, false, false) => pick!("128_epi"),
     }
 }
 
@@ -515,7 +524,8 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    if b.x_mx8 || b.form.name() != "mxfp8" || b.n < if big { 256 } else { 16 } {
+    let planar = b.form.name() == "mxfp8p" && b.k.is_multiple_of(512);
+    if b.x_mx8 || !(planar || b.form.name() == "mxfp8") || b.n < if big { 256 } else { 16 } {
         return None;
     }
     let tune = PrefillTune::at(
@@ -556,7 +566,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
                 .node(u)
                 .args
                 .get(1)
-                .is_some_and(|&w| tree.node(w).form.name() == "mxfp8")
+                .is_some_and(|&w| tree.node(w).form.name() == b.form.name())
     });
     let inline_x =
         !big && !is_k32(b.k) && b.k >= 512 && b.n <= tune.inline_max_n() && !has_siblings;
