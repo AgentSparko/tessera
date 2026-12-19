@@ -10,6 +10,7 @@ mod mxfp8_decode;
 mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
+mod nvfp4;
 mod picked_mxfp4;
 mod shared_relu2;
 
