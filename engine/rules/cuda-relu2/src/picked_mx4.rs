@@ -2,7 +2,7 @@
 
 mod zskip;
 
-use tessera_cuda_int8::{match_mix, match_mx4_pick, match_swiglu_pair};
+use tessera_cuda_int8::{match_mix, match_mx4_pick_any, match_swiglu_pair};
 use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
@@ -232,6 +232,10 @@ fn pmx4_source(
     pmx4_src_with(entry, io_defs(base, x_bf16, y_bf16, false))
 }
 
+fn planar_align16(stride: usize, offset: usize, n: usize, k: usize) -> bool {
+    offset.saturating_add(n) <= stride && (stride * (k / 32)).is_multiple_of(16)
+}
+
 fn gu_source(k: &Pmx4Gu) -> Source {
     let (entry, kind) = if k.tc {
         ("ds41_pmx4_grp_tc", 6usize)
@@ -241,7 +245,7 @@ fn gu_source(k: &Pmx4Gu) -> Source {
         ("ds41_pmx4_gu", 2usize)
     };
     let aln = if k.planar {
-        k.offset.saturating_add(k.n) <= k.stride && (k.stride * (k.k / 32)).is_multiple_of(16)
+        planar_align16(k.stride, k.offset, k.n, k.k)
     } else {
         k.tc && k.n.is_multiple_of(16)
             && k.k.is_multiple_of(512)
@@ -257,14 +261,20 @@ fn gu_source(k: &Pmx4Gu) -> Source {
     pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
 }
 
-fn down_flags(k18: bool, aln: bool) -> u8 {
-    (if k18 { F_K18 } else { 0 }) | if aln { F_ALIGN16 } else { 0 }
+fn down_flags(k18: bool, aln: bool, planar: bool) -> u8 {
+    (if k18 { F_K18 } else { 0 })
+        | if aln { F_ALIGN16 } else { 0 }
+        | if planar { F_PLANAR } else { 0 }
 }
 
 fn dmix_source(k: &Pmx4DownMix) -> Source {
     let k18 = (k.k / 32) <= 18 && k.n.is_multiple_of(2);
-    let aln = pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
-    let flags = down_flags(k18, aln);
+    let aln = if k.planar {
+        planar_align16(k.stride, k.offset, k.n, k.k)
+    } else {
+        pmx4_align16(k.count, k.stride, k.offset, k.n, k.k)
+    };
+    let flags = down_flags(k18, aln, k.planar);
     pmx4_source(
         "ds41_pmx4_dmix",
         4,
@@ -283,9 +293,12 @@ fn dgrp_source(k: &Pmx4DownGrp) -> Source {
         ("ds41_pmx4_dgrp", 5)
     };
     let k18 = !k.tc && (k.k / 32) <= 18;
-    let aln =
-        (!k.tc || k.n.is_multiple_of(64)) && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k);
-    let flags = down_flags(k18, aln);
+    let aln = if k.planar {
+        planar_align16(k.stride, k.offset, k.n, k.k)
+    } else {
+        (!k.tc || k.n.is_multiple_of(64)) && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k)
+    };
+    let flags = down_flags(k18, aln, k.planar);
     pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
 }
 
@@ -370,13 +383,14 @@ fn gu_load(k: &Pmx4Gu, _: usize) -> Option<Load> {
     launches = dmix_launches,
     load = dmix_load,
     load_key = load_key((
-        (self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
+        (self.planar, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.first, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
     pdl,
     unproven,
 )]
 struct Pmx4DownMix {
+    planar: bool,
     x_rows: usize,
     top_k: usize,
     n: usize,
@@ -395,7 +409,7 @@ struct Pmx4DownMix {
 fn dmix_accepts(k: &Pmx4DownMix, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == "mxfp4",
+        1 => form.name() == if k.planar { "mxfp4p" } else { "mxfp4" },
         2 => form.name() == "u32",
         3 => form_bf16(form) == Some(k.g_bf16),
         _ => false,
@@ -451,7 +465,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     launches = dgrp_launches,
     load = dgrp_load,
     load_key = load_key((
-        (self.tc, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
+        (self.tc, self.planar, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.max_tiles, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
     pdl,
@@ -459,6 +473,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
 )]
 struct Pmx4DownGrp {
     tc: bool,
+    planar: bool,
     x_rows: usize,
     top_k: usize,
     n: usize,
@@ -477,7 +492,7 @@ struct Pmx4DownGrp {
 fn dgrp_accepts(k: &Pmx4DownGrp, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == "mxfp4",
+        1 => form.name() == if k.planar { "mxfp4p" } else { "mxfp4" },
         2 => form_bf16(form) == Some(k.g_bf16),
         3 => form.name() == "u32",
         _ => false,
@@ -635,12 +650,13 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
 
 fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
     let m = match_mix(tree, at)?;
-    let site = match_mx4_pick(tree, m.down, 1, None)?;
+    let site = match_mx4_pick_any(tree, m.down, 1, None)?;
     let (count, n, k, first) = (site.count(), site.n(), site.k(), site.first());
     if site.repeat != 1
         || site.rows != m.x_rows * m.top_k
         || tree.elements(site.x) != site.rows * k
         || n != m.n
+        || (site.planar && (k > 576 || !k.is_multiple_of(64) || !n.is_multiple_of(8)))
     {
         return None;
     }
@@ -676,6 +692,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         let group = Pmx4Group::new(site.rows, count, first, bm);
         let kern = Pmx4DownGrp {
             tc,
+            planar: site.planar,
             x_rows: m.x_rows,
             top_k: m.top_k,
             n,
@@ -708,6 +725,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         return None;
     }
     let kern = Pmx4DownMix {
+        planar: site.planar,
         x_rows: m.x_rows,
         top_k: m.top_k,
         n,

@@ -307,9 +307,14 @@ fn axis_fits(
         None => 1,
         _ => return false,
     };
+    let cap = if target.form.name() == "mxfp4p" && target.align[1] == 64 && axis == 2 {
+        576
+    } else {
+        usize::MAX
+    };
     counts
         .into_iter()
-        .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
+        .all(|n| n > 0 && n <= cap && n.is_multiple_of(align) && target.form.shares(shape, axis, n))
 }
 
 const REPACK_3D: &[&str] = &["mxfp8", "mxfp4p", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
@@ -320,8 +325,12 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
     if (outer.is_some() && !REPACK_3D.contains(&target.form.name())) || !target.fits([r, c]) {
         return false;
     }
+    let dn = target.form.name() == "mxfp4p" && target.align[1] == 64;
     if parts.ranks() <= 1 {
-        return true;
+        return !dn || c <= 576;
+    }
+    if dn && c > 576 && !matches!(placement, Placement::Split { axis: 2, .. }) {
+        return false;
     }
     match placement {
         Placement::Replicated => true,
@@ -635,15 +644,22 @@ fn repack_graph(
         .map(Stream::decoded_float)
         .unwrap_or_default();
     let only_decoded = decoded.iter().any(|&q| q);
-    let planar_gu = weight.is_some_and(|w| w.form.name() == "mxfp4p");
-    let can_weight = |idx: usize, path: &[PathSeg]| {
-        if planar_gu {
-            return fixed_shape(graph, &graph.weights[idx].ty.shape.0)
-                .is_some_and(|(e, _)| e.is_some())
-                && matches!(path.last(), Some(PathSeg::Field(f)) if f == "gate" || f == "up");
+    let planar = weight.is_some_and(|w| w.form.name() == "mxfp4p");
+    let tp_dn = parts.ranks() <= 1 || matches!(moe, MoeShard::Tp);
+    let pick_w = |idx: usize, path: &[PathSeg]| {
+        if planar {
+            let (Some(_), _) = fixed_shape(graph, &graph.weights[idx].ty.shape.0)? else {
+                return None;
+            };
+            return match path.last()? {
+                PathSeg::Field(f) if f == "gate" || f == "up" => weight,
+                PathSeg::Field(f) if f == "down" && tp_dn => Repack::named("mxfp4p", [256, 64], 64),
+                _ => None,
+            };
         }
-        matmuls.as_ref().is_some_and(|m| m[idx])
-            && (!only_decoded || decoded.get(idx).copied().unwrap_or(false))
+        let ok = matmuls.as_ref().is_some_and(|m| m[idx])
+            && (!only_decoded || decoded.get(idx).copied().unwrap_or(false));
+        weight.filter(|_| ok)
     };
     repack_matching(graph, weights, pins, parts, moe, |idx, path| {
         if is_head(path) {
@@ -653,11 +669,11 @@ fn repack_graph(
             if let Some(h) = head {
                 return [Some(h), head_fallback];
             }
-            let ok = can_weight(idx, path);
-            return [weight.filter(|_| ok), fallback.filter(|_| ok)];
         }
-        let ok = can_weight(idx, path) && !keep_float(path);
-        [weight.filter(|_| ok), fallback.filter(|_| ok)]
+        let w = (is_head(path) || !keep_float(path))
+            .then(|| pick_w(idx, path))
+            .flatten();
+        [w, fallback.filter(|_| w.is_some())]
     })
 }
 

@@ -62,8 +62,9 @@ impl Form for Mxfp4p {
     fn name(&self) -> &'static str {
         "mxfp4p"
     }
-    fn shares(&self, shape: &[usize], axis: usize, _count: usize) -> bool {
-        shape.len() == 3 && axis <= 1 && shape[2].is_multiple_of(BLOCK)
+    fn shares(&self, shape: &[usize], axis: usize, count: usize) -> bool {
+        let inner: usize = shape[axis + 1..].iter().product();
+        shape.len() == 3 && axis <= 2 && (count * inner).is_multiple_of(BLOCK)
     }
     fn packs(&self) -> bool {
         false

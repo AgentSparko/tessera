@@ -469,59 +469,90 @@ fn ds41_pmx4_zskip_parity() {
 #[test]
 fn ds41_mxfp4p_parity() {
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
-    let mk_pins = |io| {
+    let mk_pins = |io, down_p: bool| {
         let mut p = Pins::all(mx4).activations(io).outputs(io);
         p.named.extend([("gate".into(), mx4p), ("up".into(), mx4p)]);
+        if down_p {
+            p.named.push(("wd".into(), mx4p));
+        }
         p
     };
     let g_lo = moe_down_graph(640, [32, 6, 512, 576], 10.0);
-    let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM));
-    let plan_of = |r| lower(&g_lo, 0, &[(Rows, r)], &dev).unwrap();
-    assert!(has_entry(&plan_of(1), "ds41_pmx4_gu") && has_entry(&plan_of(5), "ds41_pmx4_grp"));
-    let p640 = plan_of(640);
-    assert!(has_entry(&p640, "ds41_mx4_guq_bn96p") && has_entry(&p640, "ds41_mx4_dmres_sq_bf16"));
+    let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, false));
+    let has_e = |d: &Device, g: &Graph, r, e| has_entry(&lower(g, 0, &[(Rows, r)], d).unwrap(), e);
+    assert!(has_e(&dev, &g_lo, 1, "ds41_pmx4_gu") && has_e(&dev, &g_lo, 5, "ds41_pmx4_grp"));
+    assert!(
+        has_e(&dev, &g_lo, 640, "ds41_mx4_guq_bn96p")
+            && has_e(&dev, &g_lo, 640, "ds41_mx4_dmres_sq_bf16")
+    );
+    let dev_d = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, true));
+    let g_add = with_bias_out(g_lo.clone(), 512);
+    assert!(
+        has_e(&dev_d, &g_lo, 1, "ds41_pmx4_dmix")
+            && has_e(&dev_d, &g_lo, 5, "ds41_pmx4_dgrp")
+            && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp_tc")
+            && has_e(&dev_d, &g_lo, 640, "ds41_mx4_dmr256p_sq")
+            && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmr256p_sq")
+    );
 
     let Some((plat, s)) = cuda_env() else {
         return;
     };
     let mut rng = Noise(0x4D58_3450);
-    for (r, ne, hid, lim, bf16, hot) in [
-        (1usize, 16u64, 512u64, 10.0f32, true, false),
-        (1, 16, 1024, 10.0, false, false),
-        (5, 16, 512, 10.0, true, false),
-        (5, 8, 1024, 0.0, false, false),
-        (64, 16, 512, 10.0, true, false),
-        (192, 16, 512, 10.0, true, false),
-        (192, 16, 512, 0.0, true, true),
-    ] {
-        if r >= 64 && plat.mxfp8_tile().is_none() {
+    #[rustfmt::skip]
+    let cases = [
+        (1usize, 16u64, 512u64, 10.0f32, true, false, false, false),
+        (1, 16, 1024, 10.0, false, false, false, false),
+        (5, 16, 512, 10.0, true, false, false, false),
+        (5, 8, 1024, 0.0, false, false, false, false),
+        (64, 16, 512, 10.0, true, false, false, false),
+        (192, 16, 512, 10.0, true, false, false, false),
+        (192, 16, 512, 0.0, true, true, false, false),
+        (1, 16, 512, 10.0, true, false, true, false),
+        (1, 16, 1024, 10.0, false, false, true, false),
+        (5, 16, 512, 10.0, true, false, true, false),
+        (5, 8, 1024, 0.0, false, false, true, false),
+        (24, 32, 512, 10.0, true, false, true, false),
+        (64, 16, 512, 10.0, true, false, true, true),
+        (192, 16, 512, 0.0, true, true, true, false),
+    ];
+    for (r, ne, hid, lim, bf16, hot, down_p, add_b) in cases {
+        if r >= 24 && plat.mxfp8_tile().is_none() {
             continue;
         }
-        let g = moe_down_graph(256, [ne, 6, hid, 576], lim);
+        let base = moe_down_graph(256, [ne, 6, hid, 576], lim);
+        let g = if add_b {
+            with_bias_out(base, hid)
+        } else {
+            base
+        };
         let io = if bf16 { BF16_FORM } else { F32_FORM };
-        let mut d = Device::default().on(plat.clone()).pinned(mk_pins(io));
-        if r >= 64 {
+        let mut d = Device::default()
+            .on(plat.clone())
+            .pinned(mk_pins(io, down_p));
+        if r >= 24 {
             d = d.with_compute(Compute::Bf16);
         }
+        if r == 24 {
+            d.knobs.parse("cuda_ds41_pmx4:tc=1").unwrap();
+        }
         let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
-        let entry = if r >= 64 {
-            "ds41_mx4_guq_bn96p"
-        } else if r >= 5 {
-            "ds41_pmx4_grp"
-        } else {
-            "ds41_pmx4_gu"
+        let entry = match (r, down_p) {
+            (64.., true) => "ds41_mx4_dmr256p_sq",
+            (64.., false) => "ds41_mx4_guq_bn96p",
+            (24, true) => "ds41_pmx4_dgrp_tc",
+            (5.., true) => "ds41_pmx4_dgrp",
+            (5.., false) => "ds41_pmx4_grp",
+            (_, true) => "ds41_pmx4_dmix",
+            (_, false) => "ds41_pmx4_gu",
         };
-        assert!(
-            plan.steps
-                .iter()
-                .any(|st| st.kernel.source().entry() == entry)
-        );
+        assert!(has_entry(&plan, entry), "missing {entry} r={r} dp={down_p}");
         let cfg = MoeParity {
             dims: [r, ne as usize, 6, hid as usize, 576],
             bf16,
-            add_b: false,
+            add_b,
             hot,
-            min_cos: if r >= 64 || bf16 { 0.998 } else { 0.99999 },
+            min_cos: if r >= 24 || bf16 { 0.998 } else { 0.99999 },
         };
         check_moe_parity(
             &g,
@@ -529,7 +560,7 @@ fn ds41_mxfp4p_parity() {
             mx4,
             &mut rng,
             cfg,
-            &format!("p r={r}"),
+            &format!("p r={r} dp={down_p}"),
         );
     }
 }

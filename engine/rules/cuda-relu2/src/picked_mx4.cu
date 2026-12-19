@@ -361,12 +361,21 @@ static __device__ __forceinline__ void pmx4_grp_finish(
 template <u32 NR>
 static __device__ __forceinline__ void pmx4_dgrp_finish(
     u32* sm, const mma::x_t (*sm_x)[576], float (*sm_out)[64], const float* sm_gw, const mma::x_t* x,
-    const u8* w, const u32* order, u32 start, u32 n, u32 k, u64 w_row_base, u32 count, u32 stride,
+    const u8* w, const u32* order, u32 start, u32 n, u32 k, u32 e, u32 row0, u32 count, u32 stride,
     u32 col_cta, u32 warp, u32 lane) {
     u32 col0 = col_cta + (warp << 4u);
     if (col0 >= n) return;
     u32 np = min(8u, (n - col0) >> 1u);
     u32 k_blks = k >> 5u;
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    (void)x;
+    (void)order;
+    (void)start;
+    (void)count;
+    pmx4_dgrp_planar<NR>(sm, sm_x, sm_out, sm_gw, w, e, row0, stride, k_blks, np, warp, lane);
+    return;
+#else
+    u64 w_row_base = u64(e) * u64(stride) + u64(row0);
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
@@ -472,6 +481,7 @@ static __device__ __forceinline__ void pmx4_dgrp_finish(
             }
         }
     }
+#endif
 #endif
 }
 
@@ -666,13 +676,18 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     u32 col0 = (blockIdx.x << 3u) + (warp << 1u);
     if (col0 >= n) return;
     bool has_r1 = (col0 + 1u) < n;
-    u32 tok = blockIdx.y, k_blks = k >> 5u;
+    u32 tok = blockIdx.y;
+    u32* sm = sm_w[warp];
+    float tot0 = 0.0f, tot1 = 0.0f;
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    pmx4_dmix_planar(sm, x, w, ids, gates, tok, k, count, stride, offset + col0, top_k, first,
+                     g_bf16, lane, tot0, tot1);
+#else
+    u32 k_blks = k >> 5u;
     u64 row_bytes = u64(k_blks) * 17ull;
     u64 w_total = u64(count) * u64(stride) * row_bytes;
     u32 lb = lane >> 2u, sub_off = 1u + ((lane & 3u) << 2u);
-    u32* sm = sm_w[warp];
     const u8* sm8 = reinterpret_cast<const u8*>(sm);
-    float tot0 = 0.0f, tot1 = 0.0f;
     auto find_next = [&](u32 from) -> u32 {
         for (u32 j = from; j < top_k; j++) {
             u32 r = __ldg(ids + tok * top_k + j);
@@ -774,6 +789,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
         }
     }
 #endif
+#endif
     tot0 = pmx4_warp_sum(tot0);
     tot1 = pmx4_warp_sum(tot1);
     if (lane == 0u) {
@@ -829,18 +845,18 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
         }
     }
     prim::block_sync();
-    u64 w_row_base = u64(e) * u64(stride) + u64(offset) + u64(col_cta + (warp << 4u));
+    u32 row0 = offset + col_cta + (warp << 4u);
     if (nr == 1u) {
-        pmx4_dgrp_finish<1u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, w_row_base,
+        pmx4_dgrp_finish<1u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, e, row0,
                              count, stride, col_cta, warp, lane);
     } else if (nr == 2u) {
-        pmx4_dgrp_finish<2u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, w_row_base,
+        pmx4_dgrp_finish<2u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, e, row0,
                              count, stride, col_cta, warp, lane);
     } else if (nr == 3u) {
-        pmx4_dgrp_finish<3u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, w_row_base,
+        pmx4_dgrp_finish<3u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, e, row0,
                              count, stride, col_cta, warp, lane);
     } else {
-        pmx4_dgrp_finish<4u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, w_row_base,
+        pmx4_dgrp_finish<4u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, e, row0,
                              count, stride, col_cta, warp, lane);
     }
     prim::block_sync();

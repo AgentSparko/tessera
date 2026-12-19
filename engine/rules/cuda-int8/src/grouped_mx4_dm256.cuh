@@ -103,6 +103,27 @@ static __device__ __forceinline__ void mx4_dmr256_unpack(
     prim::block_sync();
 }
 
+// Loads planar MXFP4 tile directly into swizzled shared layout.
+static __device__ __forceinline__ void mx4_dmr256_load_planar(
+    mx4_smem_dmr256& sm, const u8* wq0, const u8* ws0, u32 k_blks, u64 w_pol) {
+    u32 tid = threadIdx.x;
+    u32 d_wr = 512u / k_blks, d_kb = 512u - d_wr * k_blks;
+    u32 wr = tid / k_blks, kb = tid - wr * k_blks;
+#pragma unroll
+    for (u32 j = 0u; j < 9u; j++) {
+        if (wr < 256u) {
+            u32 i = tid + (j << 9u);
+            *reinterpret_cast<uint4*>(&sm.w_q[wr][mx4_dmr_swiz(wr, kb)]) =
+                mx4_ld_evict4(wq0 + (u64(i) << 4u), w_pol);
+            sm.w_s[wr][kb] = __ldg(ws0 + i);
+        }
+        kb += d_kb;
+        if (kb >= k_blks) { kb -= k_blks; wr++; }
+        wr += d_wr;
+    }
+    prim::block_sync();
+}
+
 template <bool SORTED_X>
 static __device__ __forceinline__ void mx4_dmr256_loop(
     mx4_smem_dmr256& sm, const u8* x_q, const u8* x_s, const void* gates, const u32* perm,
@@ -208,7 +229,7 @@ static __device__ __forceinline__ void mx4_dmr256_loop(
     }
 }
 
-template <bool SORTED_X>
+template <bool SORTED_X, bool PLANAR = false>
 static __device__ __forceinline__ void mx4_dmr256_body(
     const u8* x_q, const u8* x_s, const u8* w0, const void* gates, const u32* offsets,
     const u32* perm, const u32* tile_meta, void* out_ptr, u32 n, u32 k, u32 stride, u32 w_off,
@@ -224,10 +245,20 @@ static __device__ __forceinline__ void mx4_dmr256_body(
     if ((m_base & 511u) != 0u) return;
     u32 start0 = offsets[e], e_tok = offsets[e + 1u] - start0;
     if (m_base >= e_tok) return;
-    u32 n0 = n_tile << 8u, k_blks = k >> 5u, rb = k_blks * DS41_MX4_BLK_B;
-    const u8* wb0 = w0 + (u64(e) * stride + w_off + n0) * u64(rb);
+    u32 n0 = n_tile << 8u, k_blks = k >> 5u;
     u64 ef = mx4_evict_pol(), en = mx4_norm_pol();
-    mx4_dmr256_unpack(sm, wb0, k_blks, rb, (gn > 1u && m_base + 512u < e_tok) ? en : ef);
+    u64 w_pol = (gn > 1u && m_base + 512u < e_tok) ? en : ef;
+    if constexpr (PLANAR) {
+        u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks), r0 = u64(w_off + n0);
+        u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+        mx4_dmr256_load_planar(
+            sm, w0 + exp_off + r0 * q_rb, w0 + exp_off + u64(stride) * q_rb + r0 * s_rb, k_blks,
+            w_pol);
+    } else {
+        u32 rb = k_blks * DS41_MX4_BLK_B;
+        const u8* wb0 = w0 + (u64(e) * stride + w_off + n0) * u64(rb);
+        mx4_dmr256_unpack(sm, wb0, k_blks, rb, w_pol);
+    }
     u32 shift = ((repeat & (repeat - 1u)) == 0u) ? static_cast<u32>(__ffs(repeat) - 1) : 32u;
     mx4_dmr256_loop<SORTED_X>(
         sm, x_q, x_s, gates, perm, static_cast<u16*>(out_ptr), start0 + m_base,

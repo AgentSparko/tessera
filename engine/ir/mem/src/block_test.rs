@@ -209,12 +209,10 @@ fn mxfp4p_roundtrip() {
     let cut_raw = MXFP4.share(&raw, [ex, rows, cols], [2, 3]).unwrap();
     let cut_p = MXFP4P.share(&planar, [ex, rows, cols], [2, 3]).unwrap();
     assert_eq!(cut_p, repack_tensor(&cut_raw, [ex, 3, cols]));
-    assert!(
-        MXFP4P
-            .share(&planar[..eb], [1, rows, cols], [0, 3])
-            .is_none()
-    );
-    assert!(!MXFP4P.packs() && MXFP4P.offset(0) == 0);
+    let bad = MXFP4P.share(&planar[..eb], [1, rows, cols], [0, 3]);
+    let bad_c = MXFP4P.share(&planar, [ex * rows, cols, 1], [0, 32]);
+    let ok_s = MXFP4P.shares(&[4, 256, 2304], 2, 576) && !MXFP4P.shares(&[4, 256, 2304], 2, 560);
+    assert!(bad.is_none() && bad_c.is_none() && ok_s && !MXFP4P.packs() && MXFP4P.offset(0) == 0);
     assert!(std::panic::catch_unwind(|| MXFP4P.unpack(&planar, 0)).is_err());
     assert!(std::panic::catch_unwind(|| MXFP4P.unpack_all(&planar)).is_err());
     assert!(std::panic::catch_unwind(|| MXFP4P.offset(32)).is_err());

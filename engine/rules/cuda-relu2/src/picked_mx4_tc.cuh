@@ -193,14 +193,13 @@ static __device__ __forceinline__ u32 pmx4_ldg_x2_h2(const mma::x_t* p) {
 }
 
 template <u32 NT, u32 X_STRIDE>
-static __device__ __forceinline__ void pmx4_tc_blk(
-    const u8* w8, u32 bo0, u32 bo8, const u16 (*sm_x)[X_STRIDE], u32 x_k0, u32 g, u32 t,
-    float acc[NT][4]) {
-    float sc0 = pmx4_e8m0(w8[bo0]), sc8 = pmx4_e8m0(w8[bo8]);
-    u32 q0 = u32(w8[bo0 + 1u + t]) | (u32(w8[bo8 + 1u + t]) << 8u)
-        | (u32(w8[bo0 + 5u + t]) << 16u) | (u32(w8[bo8 + 5u + t]) << 24u);
-    u32 q1 = u32(w8[bo0 + 9u + t]) | (u32(w8[bo8 + 9u + t]) << 8u)
-        | (u32(w8[bo0 + 13u + t]) << 16u) | (u32(w8[bo8 + 13u + t]) << 24u);
+static __device__ __forceinline__ void pmx4_tc_blk_raw(
+    const u8* q8, u32 qo0, u32 qo8, float sc0, float sc8, const u16 (*sm_x)[X_STRIDE], u32 x_k0,
+    u32 g, u32 t, float acc[NT][4]) {
+    u32 q0 = u32(q8[qo0 + t]) | (u32(q8[qo8 + t]) << 8u)
+        | (u32(q8[qo0 + 4u + t]) << 16u) | (u32(q8[qo8 + 4u + t]) << 24u);
+    u32 q1 = u32(q8[qo0 + 8u + t]) | (u32(q8[qo8 + 8u + t]) << 8u)
+        | (u32(q8[qo0 + 12u + t]) << 16u) | (u32(q8[qo8 + 12u + t]) << 24u);
     u32 a0[4], a1[4];
     pmx4_e2m1x8(q0, a0[0], a0[1], a0[2], a0[3]);
     pmx4_e2m1x8(q1, a1[0], a1[1], a1[2], a1[3]);
@@ -223,6 +222,14 @@ static __device__ __forceinline__ void pmx4_tc_blk(
         acc[ti][2] = fmaf(sc8, p[2], acc[ti][2]);
         acc[ti][3] = fmaf(sc8, p[3], acc[ti][3]);
     }
+}
+
+template <u32 NT, u32 X_STRIDE>
+static __device__ __forceinline__ void pmx4_tc_blk(
+    const u8* w8, u32 bo0, u32 bo8, const u16 (*sm_x)[X_STRIDE], u32 x_k0, u32 g, u32 t,
+    float acc[NT][4]) {
+    pmx4_tc_blk_raw<NT, X_STRIDE>(
+        w8, bo0 + 1u, bo8 + 1u, pmx4_e8m0(w8[bo0]), pmx4_e8m0(w8[bo8]), sm_x, x_k0, g, t, acc);
 }
 
 struct alignas(16) Pmx4GuTcSmem {
@@ -307,6 +314,19 @@ static __device__ __forceinline__ void pmx4_dgrp_tc_run(
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    (void)rem0;
+    (void)rb;
+    const u8* s8 = w8 + (k_blks << 10u);
+    u32 sr0 = ((warp << 4u) + g) * k_blks, sr8 = sr0 + (k_blks << 3u);
+#pragma unroll 1
+    for (u32 bi = 0u; bi < k_blks; bi++) {
+        u32 s0 = sr0 + bi, s8i = sr8 + bi;
+        pmx4_tc_blk_raw<NT, 576u>(
+            w8, s0 << 4u, s8i << 4u, pmx4_e8m0(s8[s0]), pmx4_e8m0(s8[s8i]), sm.x_f16, bi << 5u, g,
+            t, acc);
+    }
+#else
     u32 r0_off = rem0 + ((warp << 4u) + g) * rb;
     u32 r8_off = r0_off + (rb << 3u);
 #pragma unroll 1
@@ -314,6 +334,7 @@ static __device__ __forceinline__ void pmx4_dgrp_tc_run(
         u32 bo = bi * 17u;
         pmx4_tc_blk<NT, 576u>(w8, r0_off + bo, r8_off + bo, sm.x_f16, bi << 5u, g, t, acc);
     }
+#endif
     prim::block_sync();
     u32 c_lo = (warp << 4u) + g, c_hi = c_lo + 8u;
 #pragma unroll
@@ -436,7 +457,22 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds4
         u32 v = (r < nr) ? pmx4_ldg_x2_h2(x + u64(order[start + r]) * u64(k) + c2) : 0u;
         *reinterpret_cast<u32*>(&sm.x_f16[r][c2]) = v;
     }
-    u32 k_blks = k >> 5u, rb = k_blks * 17u;
+    u32 k_blks = k >> 5u;
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1
+    u32 n_qv4 = k_blks << 6u, n_sv4 = k_blks << 2u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks), r0 = u64(offset + col_cta);
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    const u8* wq0 = w + exp_off + r0 * q_rb;
+    const u8* ws0 = w + exp_off + u64(stride) * q_rb + r0 * s_rb;
+    for (u32 i = tid; i < n_qv4; i += PMX4_THREADS) {
+        *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) = pmx4_ld4(wq0 + (u64(i) << 4u));
+    }
+    for (u32 i = tid; i < n_sv4; i += PMX4_THREADS) {
+        *reinterpret_cast<uint4*>(&sm.w_raw[(n_qv4 + i) << 2u]) = pmx4_ld4(ws0 + (u64(i) << 4u));
+    }
+    u32 rem0 = 0u, rb = 0u;
+#else
+    u32 rb = k_blks * 17u;
     u64 w_total = u64(count) * u64(stride) * u64(rb);
     u64 w_off = (u64(e) * u64(stride) + u64(offset) + u64(col_cta)) * u64(rb);
     u32 rem0 = static_cast<u32>(w_off & 15ull);
@@ -446,6 +482,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_DGRP_TC_BLK) void ds4
         *reinterpret_cast<uint4*>(&sm.w_raw[i << 2u]) =
             pmx4_ld_w4(w, base_off + (u64(i) << 4u), w_total);
     }
+#endif
     prim::block_sync();
     if (nr <= 8u) {
         pmx4_dgrp_tc_run<1u>(sm, rem0, rb, k_blks, nr, warp, lane);

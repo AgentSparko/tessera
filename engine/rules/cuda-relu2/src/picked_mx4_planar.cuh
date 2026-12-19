@@ -3,6 +3,7 @@
 
 namespace {
 static __device__ __forceinline__ void pmx4_decode8_raw(u32 q, float4& w0, float4& w1);
+static __device__ __forceinline__ void pmx4_ld_x8(const mma::x_t* p, float4& a, float4& b);
 static __device__ __forceinline__ void pmx4_ldg_x8(const mma::x_t* p, float4& a, float4& b);
 static __device__ __forceinline__ float pmx4_dot8(float4 w0, float4 w1, float4 xa, float4 xb);
 static __device__ __forceinline__ float pmx4_warp_sum(float v);
@@ -72,6 +73,36 @@ static __device__ __forceinline__ void pmx4_planar_stage(
 #endif
 }
 
+template <u32 NR, typename LoadXFn>
+static __device__ __forceinline__ void pmx4_planar_accum_pair(
+    float acc0[NR], float acc1[NR], u32 q0, u32 q1, float sc0, float sc1, u32 col,
+    LoadXFn&& load_x) {
+    float4 w0, w1;
+    if constexpr (NR == 1u) {
+        float4 xa, xb;
+        load_x(0u, col, xa, xb);
+        pmx4_decode8_raw(q0, w0, w1);
+        acc0[0] = fmaf(sc0, pmx4_dot8(w0, w1, xa, xb), acc0[0]);
+        pmx4_decode8_raw(q1, w0, w1);
+        acc1[0] = fmaf(sc1, pmx4_dot8(w0, w1, xa, xb), acc1[0]);
+    } else {
+        pmx4_decode8_raw(q0, w0, w1);
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) {
+            float4 xa, xb;
+            load_x(r, col, xa, xb);
+            acc0[r] = fmaf(sc0, pmx4_dot8(w0, w1, xa, xb), acc0[r]);
+        }
+        pmx4_decode8_raw(q1, w0, w1);
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) {
+            float4 xa, xb;
+            load_x(r, col, xa, xb);
+            acc1[r] = fmaf(sc1, pmx4_dot8(w0, w1, xa, xb), acc1[r]);
+        }
+    }
+}
+
 template <u32 NR, bool ALIGNED, bool UNROLL>
 static __device__ __forceinline__ void pmx4_planar_steps(
     float acc_g[NR], float acc_u[NR], const u32* sm_g, const u32* sm_u, const mma::x_t* x,
@@ -88,30 +119,10 @@ static __device__ __forceinline__ void pmx4_planar_steps(
         float sc_g = pmx4_e8m0(s8_g[bi]), sc_u = pmx4_e8m0(s8_u[bi]);
         u32 q0 = sm_g[(step << 5u) + lane], q1 = sm_u[(step << 5u) + lane];
         u32 col = ((b0 + (step << 3u)) << 5u) + (lane << 3u);
-        float4 w0, w1;
-        if constexpr (NR == 1u) {
-            float4 xa, xb;
-            pmx4_ldg_x8(x + x_off[0] + col, xa, xb);
-            pmx4_decode8_raw(q0, w0, w1);
-            acc_g[0] = fmaf(sc_g, pmx4_dot8(w0, w1, xa, xb), acc_g[0]);
-            pmx4_decode8_raw(q1, w0, w1);
-            acc_u[0] = fmaf(sc_u, pmx4_dot8(w0, w1, xa, xb), acc_u[0]);
-        } else {
-            pmx4_decode8_raw(q0, w0, w1);
-#pragma unroll
-            for (u32 r = 0u; r < NR; r++) {
-                float4 xa, xb;
-                pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
-                acc_g[r] = fmaf(sc_g, pmx4_dot8(w0, w1, xa, xb), acc_g[r]);
-            }
-            pmx4_decode8_raw(q1, w0, w1);
-#pragma unroll
-            for (u32 r = 0u; r < NR; r++) {
-                float4 xa, xb;
-                pmx4_ldg_x8(x + x_off[r] + col, xa, xb);
-                acc_u[r] = fmaf(sc_u, pmx4_dot8(w0, w1, xa, xb), acc_u[r]);
-            }
-        }
+        pmx4_planar_accum_pair<NR>(
+            acc_g, acc_u, q0, q1, sc_g, sc_u, col, [&](u32 r, u32 c, float4& xa, float4& xb) {
+                pmx4_ldg_x8(x + x_off[r] + c, xa, xb);
+            });
     };
     if constexpr (UNROLL) {
 #pragma unroll
@@ -201,6 +212,148 @@ static __device__ __forceinline__ void pmx4_grp_finish_planar(
             float u = pmx4_warp_sum(acc_u[r]);
             if (lane == 0u) sm_out[r][oc] = pmx4_swiglu(g, u, lim);
         }
+    }
+}
+
+struct Pmx4PairPf {
+    uint4 q0, q1;
+    u32 sc;
+};
+
+static __device__ __forceinline__ void pmx4_planar_ld_pair(
+    const u8* q_ptr, const u8* s_ptr, u32 k_blks, u32 lane, Pmx4PairPf& pf) {
+    u32 n_q = k_blks << 1u, n_s = k_blks >> 1u;
+    pf.q0 = (lane < n_q) ? pmx4_ld4(q_ptr + (u64(lane) << 4u)) : make_uint4(0u, 0u, 0u, 0u);
+    pf.q1 = (lane + 32u < n_q) ? pmx4_ld4(q_ptr + (u64(lane + 32u) << 4u))
+                               : make_uint4(0u, 0u, 0u, 0u);
+    pf.sc = (lane < n_s) ? pmx4_ld1(s_ptr + (u64(lane) << 2u)) : 0u;
+}
+
+static __device__ __forceinline__ void pmx4_planar_st_pair(
+    u32* sm, u32 k_blks, u32 lane, const Pmx4PairPf& pf) {
+    *reinterpret_cast<uint4*>(sm + (lane << 2u)) = pf.q0;
+    if (lane + 32u < (k_blks << 1u)) *reinterpret_cast<uint4*>(sm + ((lane + 32u) << 2u)) = pf.q1;
+    if (lane < (k_blks >> 1u)) sm[144u + lane] = pf.sc;
+}
+
+template <u32 NR, bool UNROLL, typename LoadXFn>
+static __device__ __forceinline__ void pmx4_planar_dot_pair(
+    float acc0[NR], float acc1[NR], const u32* sm, u32 k_blks, u32 lane, LoadXFn&& load_x) {
+    const u8* s8 = reinterpret_cast<const u8*>(sm + 144u);
+    u32 lb = lane >> 2u, q_str = k_blks << 2u;
+    auto run = [&](u32 step) {
+        u32 bi = (step << 3u) + lb;
+        if (bi >= k_blks) return;
+        float sc0 = pmx4_e8m0(s8[bi]), sc1 = pmx4_e8m0(s8[k_blks + bi]);
+        u32 qi = (step << 5u) + lane, col = (step << 8u) + (lane << 3u);
+        u32 q0 = sm[qi], q1 = sm[q_str + qi];
+        pmx4_planar_accum_pair<NR>(acc0, acc1, q0, q1, sc0, sc1, col, load_x);
+    };
+    if constexpr (UNROLL) {
+#pragma unroll
+        for (u32 step = 0u; step < 2u; step++) run(step);
+    } else {
+#pragma unroll 1
+        for (u32 step = 0u; step < 2u; step++) run(step);
+    }
+    if (k_blks > 16u && lane < 16u) {
+        u32 is_r1 = lane >> 3u, bi = 16u + ((lane & 7u) >> 2u), sub = lane & 3u;
+        float sc = pmx4_e8m0(s8[(is_r1 ? k_blks : 0u) + bi]);
+        u32 q = sm[(is_r1 ? q_str : 0u) + (bi << 2u) + sub];
+        float4 wa, wb;
+        pmx4_decode8_raw(q, wa, wb);
+        u32 col = (bi << 5u) + (sub << 3u);
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) {
+            float4 xa, xb;
+            load_x(r, col, xa, xb);
+            float d = sc * pmx4_dot8(wa, wb, xa, xb);
+            if (is_r1) acc1[r] += d;
+            else acc0[r] += d;
+        }
+    }
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_dgrp_planar(
+    u32* sm, const mma::x_t (*sm_x)[576], float (*sm_out)[64], const float* sm_gw, const u8* w,
+    u32 e, u32 row0, u32 stride, u32 k_blks, u32 np, u32 warp, u32 lane) {
+    if (np == 0u) return;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    const u8* qp = w + exp_off + u64(row0) * q_rb;
+    const u8* sp = w + exp_off + u64(stride) * q_rb + u64(row0) * s_rb;
+    Pmx4PairPf pf{};
+    pmx4_planar_ld_pair(qp, sp, k_blks, lane, pf);
+#pragma unroll 1
+    for (u32 p = 0u; p < np; p++) {
+        pmx4_planar_st_pair(sm, k_blks, lane, pf);
+        __syncwarp();
+        if (p + 1u < np) pmx4_planar_ld_pair(qp + (q_rb << 1u), sp + (s_rb << 1u), k_blks, lane, pf);
+        qp += q_rb << 1u;
+        sp += s_rb << 1u;
+        float acc0[NR] = {}, acc1[NR] = {};
+        pmx4_planar_dot_pair<NR, (NR == 1u)>(
+            acc0, acc1, sm, k_blks, lane, [&](u32 r, u32 col, float4& xa, float4& xb) {
+                pmx4_ld_x8(&sm_x[r][col], xa, xb);
+            });
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) {
+            float s0 = pmx4_warp_sum(acc0[r]), s1 = pmx4_warp_sum(acc1[r]);
+            if (lane == 0u) {
+                u32 oc = (warp << 4u) + (p << 1u);
+                sm_out[r][oc] = s0 * sm_gw[r];
+                sm_out[r][oc + 1u] = s1 * sm_gw[r];
+            }
+        }
+        __syncwarp();
+    }
+}
+
+static __device__ __forceinline__ void pmx4_dmix_planar(
+    u32* sm, const mma::x_t* x, const u8* w, const u32* ids, const void* gates, u32 tok, u32 k,
+    u32 count, u32 stride, u32 row0, u32 top_k, u32 first, u32 g_bf16, u32 lane, float& tot0,
+    float& tot1) {
+    auto next_k = [&](u32 from) -> u32 {
+        for (u32 j = from; j < top_k; j++) {
+            u32 r = __ldg(ids + tok * top_k + j);
+            if (r >= first && (r - first) < count) return j;
+        }
+        return top_k;
+    };
+    u32 ki = next_k(0u);
+    if (ki >= top_k) return;
+    u32 k_blks = k >> 5u;
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 q_exp = u64(stride) * q_rb, eb = u64(stride) * (q_rb + s_rb);
+    u64 rq = u64(row0) * q_rb, rs = q_exp + u64(row0) * s_rb;
+    auto ld_pick = [&](u32 p_idx, Pmx4PairPf& pf) {
+        u64 eo = u64(__ldg(ids + p_idx) - first) * eb;
+        pmx4_planar_ld_pair(w + eo + rq, w + eo + rs, k_blks, lane, pf);
+    };
+    u32 p_idx = tok * top_k + ki;
+    Pmx4PairPf pf{};
+    ld_pick(p_idx, pf);
+#pragma unroll 1
+    while (ki < top_k) {
+        pmx4_planar_st_pair(sm, k_blks, lane, pf);
+        __syncwarp();
+        u32 nki = next_k(ki + 1u);
+        if (nki < top_k) ld_pick(tok * top_k + nki, pf);
+        float gw = g_bf16
+            ? __uint_as_float(u32(__ldg(static_cast<const u16*>(gates) + p_idx)) << 16u)
+            : __ldg(static_cast<const float*>(gates) + p_idx);
+        const mma::x_t* xp = x + u64(p_idx) * u64(k);
+        float acc0[1] = {}, acc1[1] = {};
+        pmx4_planar_dot_pair<1u, true>(
+            acc0, acc1, sm, k_blks, lane, [&](u32, u32 col, float4& xa, float4& xb) {
+                pmx4_ldg_x8(xp + col, xa, xb);
+            });
+        tot0 = fmaf(gw, acc0[0], tot0);
+        tot1 = fmaf(gw, acc1[0], tot1);
+        __syncwarp();
+        ki = nki;
+        p_idx = tok * top_k + ki;
     }
 }
 

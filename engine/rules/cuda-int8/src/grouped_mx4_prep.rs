@@ -70,14 +70,16 @@ pub(crate) fn gemm_entry(out_f32: bool, mode: usize, tile_m: usize) -> &'static 
     GEMM_ENTRIES[idx]
 }
 
-pub(crate) fn dmres_entry(mode: u8, sorted: bool, out_f32: bool) -> &'static str {
-    match (mode, sorted, out_f32) {
-        (2, false, _) => "ds41_mx4_dmr256_bf16",
-        (2, true, _) => "ds41_mx4_dmr256_sq",
-        (_, false, false) => "ds41_mx4_dmres_bf16",
-        (_, false, true) => "ds41_mx4_dmres_f32",
-        (_, true, false) => "ds41_mx4_dmres_sq_bf16",
-        (_, true, true) => "ds41_mx4_dmres_sq_f32",
+pub(crate) fn dmres_entry(mode: u8, sorted: bool, planar: bool, out_f32: bool) -> &'static str {
+    match (mode, sorted, planar, out_f32) {
+        (2, false, true, _) => "ds41_mx4_dmr256p_bf16",
+        (2, true, true, _) => "ds41_mx4_dmr256p_sq",
+        (2, false, false, _) => "ds41_mx4_dmr256_bf16",
+        (2, true, false, _) => "ds41_mx4_dmr256_sq",
+        (_, false, _, false) => "ds41_mx4_dmres_bf16",
+        (_, false, _, true) => "ds41_mx4_dmres_f32",
+        (_, true, _, false) => "ds41_mx4_dmres_sq_bf16",
+        (_, true, _, true) => "ds41_mx4_dmres_sq_f32",
     }
 }
 
@@ -475,7 +477,7 @@ pub fn match_mix(tree: &Tree, at: T) -> Option<MixMatch> {
     })
 }
 
-pub fn match_mx4_pick(
+pub(crate) fn match_mx4_pick(
     tree: &Tree,
     mat: T,
     n_align: usize,
@@ -485,7 +487,7 @@ pub fn match_mx4_pick(
 }
 
 /// Matches a gathered MXFP4 (or optional planar `mxfp4p`) matmul.
-pub(crate) fn match_mx4_pick_any(
+pub fn match_mx4_pick_any(
     tree: &Tree,
     mat: T,
     n_align: usize,
