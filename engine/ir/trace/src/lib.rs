@@ -22,8 +22,8 @@ pub use tessera_graph::{
 };
 pub use tessera_trace_derive::Weights;
 pub use weights::{
-    Embed, HyperWeights, Linear, Linears, Norm, Rotated, Scalar, Taps, Vector, Weights, declare,
-    each, part,
+    Embed, Gated, HyperWeights, Linear, Linears, Norm, Rotated, Scalar, Taps, Vector, Weights,
+    declare, each, part,
 };
 
 #[cfg(test)]

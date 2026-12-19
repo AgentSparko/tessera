@@ -218,6 +218,39 @@ impl Weights for HyperWeights {
     }
 }
 
+/// Gate, up, and down projections for a gated MLP.
+pub struct Gated<T = Linear> {
+    pub gate: T,
+    pub up: T,
+    pub down: T,
+}
+
+impl<T: Weights> Gated<T> {
+    /// Declares `gate` and `up` with `wide`, and `down` with `narrow`.
+    pub fn declare_parts(
+        m: &Model,
+        path: &mut Vec<PathSeg>,
+        wide: &[DimExpr],
+        narrow: &[DimExpr],
+    ) -> Self {
+        Self {
+            gate: part(m, path, "gate", wide),
+            up: part(m, path, "up", wide),
+            down: part(m, path, "down", narrow),
+        }
+    }
+}
+
+impl<T: Weights> Weights for Gated<T> {
+    fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {
+        let [inp, inner]: [DimExpr; 2] = match shape {
+            [] => [DimName::Hidden.into(), DimName::Ffn.into()],
+            [inp, inner] => [inp.clone(), inner.clone()],
+            _ => panic!("{path:?}: Gated expects empty shape or [in, inner]"),
+        };
+        Self::declare_parts(m, path, &[inp.clone(), inner.clone()], &[inner, inp])
+    }
+}
 /// The first `#[shape]` entry is a fixed count, like `Layers`.
 impl<T: Weights> Weights for Vec<T> {
     fn declare(m: &Model, path: &mut Vec<PathSeg>, shape: &[DimExpr]) -> Self {

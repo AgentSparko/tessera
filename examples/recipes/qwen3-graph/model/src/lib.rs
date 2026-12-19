@@ -4,20 +4,9 @@ use tessera_guest::{Build, Table};
 use tessera_trace::DimName::*;
 use tessera_trace::hf::*;
 use tessera_trace::{
-    Act, Composite, DType, Dim, DimExpr, Embed, Graph, Linear, Mask, Model, Norm, Pairs, Tensor,
-    TensorType, Weights, pick, step_ports,
+    Act, Composite, DType, Dim, DimExpr, Embed, Gated, Graph, Linear, Mask, Model, Norm, Pairs,
+    Tensor, TensorType, Weights, pick, step_ports,
 };
-
-/// The SwiGLU block after each attention block.
-#[derive(Weights)]
-struct Gated {
-    #[shape(Hidden, Ffn)]
-    gate: Linear,
-    #[shape(Hidden, Ffn)]
-    up: Linear,
-    #[shape(Ffn, Hidden)]
-    down: Linear,
-}
 
 /// One layer: attention with normed heads, then the MLP.
 #[derive(Weights)]
