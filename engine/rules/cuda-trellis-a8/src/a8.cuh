@@ -55,38 +55,65 @@ static __device__ __forceinline__ void mma(int d[4], const u32 a[4], uint2 b) {
     tessera::trellis::mma_i8_m16n8k32<UNSIGNED_A>(d, a, b);
 }
 
+// Staged-B codebook policy for PMUL1X int8 weights.
+template <u32 K2>
+struct Pmul1xBook {
+    static constexpr bool UNSIGNED_A = false;
+    static constexpr u32 TILE_WORDS = 4u * K2;
+    static constexpr float SCALE = W_SCALE;
+
+    static __device__ __forceinline__ void decode_pair(
+        const u32* tw, const trellis::word_map& wm, u32& lo8, u32& hi8) {
+        tile<K2>(tw, wm, lo8, hi8);
+    }
+};
+
 // One block's int8 sums, decoding ahead by one k32 slice.
-template <u32 K2, u32 NT, bool CHECK = true>
-static __device__ __forceinline__ void stream(const u32* wt, const u32* xb, u32 j, u32 active_ti,
-                                              const trellis::word_map& wm, int ia[NT][4]) {
-    constexpr u32 TW = 4u * K2;
+template <typename Book, u32 NT, bool CHECK = true>
+static __device__ __forceinline__ void stream_book(const u32* wt, const u32* xb, u32 j, u32 active_ti,
+                                                   const trellis::word_map& wm, int ia[NT][4]) {
+    constexpr u32 TW = Book::TILE_WORDS;
     u32 fa[4], fn[4];
-    tile<K2>(wt + j * TW, wm, fa[0], fa[1]);
-    tile<K2>(wt + (8u + j) * TW, wm, fa[2], fa[3]);
+    Book::decode_pair(wt + j * TW, wm, fa[0], fa[1]);
+    Book::decode_pair(wt + (8u + j) * TW, wm, fa[2], fa[3]);
 #pragma unroll
     for (u32 kk = 0u; kk < 4u; kk++) {
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
-            if (!CHECK || ti < active_ti) mma(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
-            if (kk < 3u && ti == 0u) tile<K2>(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
-            if (kk < 3u && ti == NT / 2u) tile<K2>(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
+            if (!CHECK || ti < active_ti) {
+                mma<Book::UNSIGNED_A>(ia[ti], fa, *reinterpret_cast<const uint2*>(xb + ti * TILE + (kk << 6u)));
+            }
+            if (kk < 3u && ti == 0u) Book::decode_pair(wt + (((kk + 1u) << 4u) + j) * TW, wm, fn[0], fn[1]);
+            if (kk < 3u && ti == NT / 2u) Book::decode_pair(wt + (((kk + 1u) << 4u) + 8u + j) * TW, wm, fn[2], fn[3]);
         }
         if (kk < 3u) { fa[0] = fn[0]; fa[1] = fn[1]; fa[2] = fn[2]; fa[3] = fn[3]; }
     }
 }
 
+template <u32 K2, u32 NT, bool CHECK = true>
+static __device__ __forceinline__ void stream(const u32* wt, const u32* xb, u32 j, u32 active_ti,
+                                              const trellis::word_map& wm, int ia[NT][4]) {
+    stream_book<Pmul1xBook<K2>, NT, CHECK>(wt, xb, j, active_ti, wm, ia);
+}
+
 // A words of one 128-input block for warp `j`.
-template <u32 K2>
-static __device__ __forceinline__ void decode(const u32* wtiles, u32 j, const trellis::word_map& wm, u32 fa[4][4]) {
+template <typename Book>
+static __device__ __forceinline__ void decode_book(const u32* wtiles, u32 j, const trellis::word_map& wm, u32 fa[4][4]) {
+    constexpr u32 TW = Book::TILE_WORDS;
 #pragma unroll
     for (u32 kk = 0u; kk < 4u; kk++) {
-        tile<K2>(wtiles + ((kk << 4u) + j) * 4u * K2, wm, fa[kk][0], fa[kk][1]);
-        tile<K2>(wtiles + ((kk << 4u) + 8u + j) * 4u * K2, wm, fa[kk][2], fa[kk][3]);
+        Book::decode_pair(wtiles + ((kk << 4u) + j) * TW, wm, fa[kk][0], fa[kk][1]);
+        Book::decode_pair(wtiles + ((kk << 4u) + 8u + j) * TW, wm, fa[kk][2], fa[kk][3]);
     }
 }
 
+template <u32 K2>
+static __device__ __forceinline__ void decode(const u32* wtiles, u32 j, const trellis::word_map& wm, u32 fa[4][4]) {
+    decode_book<Pmul1xBook<K2>>(wtiles, j, wm, fa);
+}
+
 // Adds scaled int8 sums, `CHUNK` tiles at a time.
-template <u32 NT, u32 CHUNK = 4u, bool CHECK = true>
+template <u32 NT, u32 CHUNK = 4u, bool CHECK = true, bool UNSIGNED_A = false>
 static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32* btab, const float* sx, u32 lane,
                                                   u32 active_ti, float acc[NT][4]) {
     const u32* xb = btab + (lane << 1u);
@@ -99,7 +126,7 @@ static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32*
         for (u32 kk = 0u; kk < 4u; kk++) {
 #pragma unroll
             for (u32 c = 0u; c < CH; c++) {
-                if (!CHECK || t0 + c < active_ti) mma(t[c], fa[kk], *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u)));
+                if (!CHECK || t0 + c < active_ti) mma<UNSIGNED_A>(t[c], fa[kk], *reinterpret_cast<const uint2*>(xb + (t0 + c) * TILE + (kk << 6u)));
             }
         }
 #pragma unroll
@@ -113,13 +140,13 @@ static __device__ __forceinline__ void mma_scaled(const u32 fa[4][4], const u32*
 }
 
 // One staged block. `STREAM` holds NT more int sums.
-template <u32 K2, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u, bool CHECK = true>
-static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
-                                             const trellis::word_map& wm, float acc[NT][4]) {
+template <typename Book, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u, bool CHECK = true>
+static __device__ __forceinline__ void block_book(const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
+                                                  const trellis::word_map& wm, float acc[NT][4]) {
     const float* sx = reinterpret_cast<const float*>(btab + NT * TILE);
     if constexpr (STREAM) {
         int t[NT][4] = {};
-        stream<K2, NT, CHECK>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
+        stream_book<Book, NT, CHECK>(wtiles, btab + (lane << 1u), j, active_ti, wm, t);
 #pragma unroll
         for (u32 ti = 0u; ti < NT; ti++) {
             if (CHECK && ti >= active_ti) break;
@@ -129,20 +156,26 @@ static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab,
         }
     } else {
         u32 fa[4][4];
-        decode<K2>(wtiles, j, wm, fa);
-        mma_scaled<NT, CHUNK, CHECK>(fa, btab, sx, lane, active_ti, acc);
+        decode_book<Book>(wtiles, j, wm, fa);
+        mma_scaled<NT, CHUNK, CHECK, Book::UNSIGNED_A>(fa, btab, sx, lane, active_ti, acc);
     }
+}
+
+template <u32 K2, u32 NT, bool STREAM = (NT <= 8u), u32 CHUNK = 4u, bool CHECK = true>
+static __device__ __forceinline__ void block(const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
+                                             const trellis::word_map& wm, float acc[NT][4]) {
+    block_book<Pmul1xBook<K2>, NT, STREAM, CHUNK, CHECK>(wtiles, btab, j, lane, active_ti, wm, acc);
 }
 
 static __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (u32 o = 16u; o > 0u; o >>= 1u) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+    for (u32 o = 16u; o > 0u; o >>= 1u) v = fmaxf(v, trellis::shfl_xor(v, static_cast<int>(o)));
     return v;
 }
 
 static __device__ __forceinline__ u32 q2(float a, float b, float s) {
-    int qa = max(-127, min(127, __float2int_rn(a * s)));
-    int qb = max(-127, min(127, __float2int_rn(b * s)));
+    int qa = trellis::clamp127(a * s);
+    int qb = trellis::clamp127(b * s);
     return (u32(qa) & 0xFFu) | ((u32(qb) & 0xFFu) << 8u);
 }
 
