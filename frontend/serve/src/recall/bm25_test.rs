@@ -165,4 +165,27 @@ fn recall_tiers_gpu_scorer() {
     gpu.augment_messages(&mut m2);
     assert!(excerpt_of(last_msg(&m2)).contains("COBALT-7"));
     assert!(gpu.inner.lock().unwrap().scorer.is_some());
+
+    // Normalization, CJK bigrams, camelCase, and alternate tool tags.
+    let toks = super::bm25::tokenize(
+        "con\u{FB01}gure\u{00AD} getToolSchema \u{5546}\u{4E1A}\u{94F6}\u{884C}",
+    );
+    assert!(toks.iter().any(|t| t == "configure"));
+    assert!(toks.iter().any(|t| t == "schema"));
+    assert!(toks.iter().any(|t| t == "\u{94F6}\u{884C}"));
+
+    let rec2 = DiskRecall::open(RecallConfig::sysmem(), None, &Progress::default()).unwrap();
+    let alt_sys = concat!(
+        "Rules.\n<available_tools>\n",
+        r#"{"name":"inspectCluster","parametersJsonSchema":{"type":"object","properties":{"nodeId":{"type":"string"}}}}"#,
+        "\n",
+        r#"{"name":"drainQueue","parametersJsonSchema":{"type":"object","properties":{"queue":{"type":"string"}}}}"#,
+        "\n</available_tools>",
+    );
+    let mut m3 = vec![
+        tessera_chat::Message::text("system", alt_sys),
+        tessera_chat::Message::text("user", "Call inspect cluster with node id."),
+    ];
+    rec2.augment_messages(&mut m3);
+    assert!(excerpt_of(last_msg(&m3)).contains("\"inspectCluster\""));
 }

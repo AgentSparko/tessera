@@ -597,6 +597,10 @@ impl RecallInner {
                 continue;
             };
             pread_ms += ms;
+            let trimmed = text.trim();
+            if chosen.iter().any(|(_, prev)| prev.contains(trimmed)) {
+                continue;
+            }
             let size = text.chars().count();
             if size > cfg.max_chars - chars {
                 continue;
@@ -791,7 +795,7 @@ fn is_sys_role(role: &str) -> bool {
 }
 
 fn is_sys_overflow(text: &str, window_chars: usize) -> bool {
-    text.len() > window_chars || text.contains("<tools>")
+    text.len() > window_chars || chunk::has_tool_block(text)
 }
 
 fn strip_think(text: &str) -> Cow<'_, str> {

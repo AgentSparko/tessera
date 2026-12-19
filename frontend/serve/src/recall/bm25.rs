@@ -17,35 +17,120 @@ fn is_stop(tok: &str) -> bool {
     STOPWORDS.binary_search(&tok).is_ok()
 }
 
-/// Tokenizes text, preserving hyphen/underscore compounds and their parts.
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{3040}'..='\u{30FF}'
+            | '\u{AC00}'..='\u{D7AF}'
+    )
+}
+
+fn push_camel_parts(raw: &str, dst: &mut Vec<String>) {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let cur = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let split = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && next.is_some_and(|n| n.is_ascii_lowercase()));
+        if split {
+            let part = raw[start..i].to_ascii_lowercase();
+            if part.len() >= 2 && !is_stop(&part) {
+                dst.push(part);
+            }
+            start = i;
+        }
+    }
+    if start > 0 {
+        let tail = raw[start..].to_ascii_lowercase();
+        if tail.len() >= 2 && !is_stop(&tail) {
+            dst.push(tail);
+        }
+    }
+}
+
+fn flush_cjk(run: &mut Vec<char>, dst: &mut Vec<String>) {
+    if run.len() == 1 {
+        dst.push(run[0].to_string());
+    } else if run.len() >= 2 {
+        for pair in run.windows(2) {
+            let mut s = String::with_capacity(6);
+            s.push(pair[0]);
+            s.push(pair[1]);
+            dst.push(s);
+        }
+    }
+    run.clear();
+}
+
+/// Tokenizes text with Unicode normalization, identifier splitting, and CJK bigrams.
 pub(super) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut cjk = Vec::new();
     let flush = |buf: &mut String, dst: &mut Vec<String>| {
         let trimmed = buf.trim_matches(|c| c == '_' || c == '-');
         if !trimmed.is_empty() {
-            let whole = trimmed.to_ascii_lowercase();
-            if whole.len() >= 2 && !is_stop(&whole) {
+            let whole = trimmed.to_lowercase();
+            if whole.chars().count() >= 2 && !is_stop(&whole) {
                 dst.push(whole.clone());
             }
-            if whole.contains(['_', '-']) {
-                for part in whole.split(['_', '-']) {
-                    if part.len() >= 2 && !is_stop(part) {
-                        dst.push(part.to_string());
+            if trimmed.is_ascii() {
+                if trimmed.contains(['_', '-']) {
+                    for part in trimmed.split(['_', '-']) {
+                        let low = part.to_ascii_lowercase();
+                        if low.len() >= 2 && !is_stop(&low) {
+                            dst.push(low);
+                        }
+                        push_camel_parts(part, dst);
                     }
+                } else {
+                    push_camel_parts(trimmed, dst);
                 }
             }
         }
         buf.clear();
     };
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+    for raw in text.chars() {
+        let lig = match raw {
+            '\u{FB00}' => Some("ff"),
+            '\u{FB01}' => Some("fi"),
+            '\u{FB02}' => Some("fl"),
+            '\u{FB03}' => Some("ffi"),
+            '\u{FB04}' => Some("ffl"),
+            _ => None,
+        };
+        if let Some(s) = lig {
+            flush_cjk(&mut cjk, &mut out);
+            cur.push_str(s);
+            continue;
+        }
+        if matches!(raw, '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}') {
+            continue;
+        }
+        let ch = match raw {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(raw as u32 - 0xFEE0).unwrap_or(raw),
+            other => other,
+        };
+        if is_cjk(ch) {
+            flush(&mut cur, &mut out);
+            cjk.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            flush_cjk(&mut cjk, &mut out);
             cur.push(ch);
         } else {
             flush(&mut cur, &mut out);
+            flush_cjk(&mut cjk, &mut out);
         }
     }
     flush(&mut cur, &mut out);
+    flush_cjk(&mut cjk, &mut out);
     out
 }
 
@@ -109,6 +194,9 @@ pub(super) fn asks_history(query: &str) -> bool {
 fn subject_key(text: &str) -> Option<String> {
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            continue;
+        }
         if let Some((lhs, _)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
             let words = tokenize(lhs);
             if !words.is_empty() && words.len() <= 5 {
@@ -436,6 +524,8 @@ impl Bm25Index {
                 continue;
             }
             let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            let rare_code = is_opaque_code(term) && df / n <= 0.08;
+            let weight = if rare_code { idf * 2.0 } else { idf };
             for &(doc_u32, tf_u32) in list {
                 let d = doc_u32 as usize;
                 if !scope.allows(d, self.doc_chain[d], self.doc_turn[d]) {
@@ -445,7 +535,7 @@ impl Bm25Index {
                 let dl = self.doc_len[d] as f32;
                 let num = tf * (k1 + 1.0);
                 let den = tf + k1 * (1.0 - b + b * (dl / avg_dl));
-                *acc.entry(d).or_insert(0.0) += idf * (num / den);
+                *acc.entry(d).or_insert(0.0) += weight * (num / den);
             }
         }
         acc.into_iter().collect()
@@ -590,19 +680,55 @@ pub(super) fn fuse_gated_mmr(
     }
 
     let top_score = ranked[0].1.max(1e-6);
-    let (lambda, mmr_beta) = (0.78f32, 0.90f32);
-    let emb_stats = |v: &[f32]| -> (f32, f32) {
-        if let Some(c) = centroid
-            && c.len() == v.len()
-        {
-            let h = dot_unit(v, c).clamp(-1.0, 1.0);
-            (h, centroid_denom(h, mmr_beta))
-        } else {
-            (0.0, 1.0)
+    let lambda = if top_k >= 8 { 0.85f32 } else { 0.78f32 };
+    let mmr_beta = 0.90f32;
+    let cand_stats: Vec<Option<(&[f32], f32, f32)>> = ranked
+        .iter()
+        .map(|&(doc, _)| {
+            let v = vecs.get(doc).filter(|v| !v.is_empty())?;
+            let (h, denom) = if let Some(c) = centroid
+                && c.len() == v.len()
+            {
+                let h = dot_unit(v, c).clamp(-1.0, 1.0);
+                (h, centroid_denom(h, mmr_beta))
+            } else {
+                (0.0, 1.0)
+            };
+            Some((v.as_slice(), h, denom))
+        })
+        .collect();
+    let mut used = vec![false; ranked.len()];
+    let mut cand_max_sim = vec![0.0f32; ranked.len()];
+    let update_sim = |pick: usize, used: &[bool], max_sim: &mut [f32]| {
+        let Some((sv, hs, ds)) = cand_stats[pick] else {
+            return;
+        };
+        let sid = ranked[pick].0;
+        let use_ctr = centroid.is_some_and(|c| c.len() == sv.len());
+        for (idx, &(doc, _)) in ranked.iter().enumerate() {
+            if used[idx] {
+                continue;
+            }
+            let Some((v, hc, dc)) = cand_stats[idx] else {
+                continue;
+            };
+            if v.len() != sv.len() {
+                continue;
+            }
+            let raw = dot_unit(v, sv).clamp(0.0, 1.0);
+            let mut sim = if use_ctr {
+                centered_cos(raw, hc, dc, hs, ds, mmr_beta).max(0.0)
+            } else {
+                raw
+            };
+            if raw < 0.94 && doc.abs_diff(sid) == 1 {
+                sim *= 0.55;
+            }
+            if sim > max_sim[idx] {
+                max_sim[idx] = sim;
+            }
         }
     };
-    let mut used = vec![false; ranked.len()];
-    let mut picked_vecs: Vec<(usize, &[f32], f32, f32)> = Vec::with_capacity(top_k);
     // Seed rank-1 from each active modality.
     let mut initial = Vec::with_capacity(2);
     if let Some(&d) = bm_ok.first() {
@@ -623,42 +749,17 @@ pub(super) fn fuse_gated_mmr(
         {
             used[idx] = true;
             out.push(doc);
-            if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
-                let (h, denom) = emb_stats(v);
-                picked_vecs.push((doc, v.as_slice(), h, denom));
-            }
+            update_sim(idx, &used, &mut cand_max_sim);
         }
     }
     while out.len() < top_k {
         let mut best: Option<(usize, f32)> = None;
-        for (idx, &(doc, score)) in ranked.iter().enumerate() {
+        for (idx, &(_, score)) in ranked.iter().enumerate() {
             if used[idx] {
                 continue;
             }
             let rel = (score / top_score).clamp(0.0, 1.0);
-            let max_sim = if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
-                let (hc, dc) = emb_stats(v);
-                let use_ctr = centroid.is_some_and(|c| c.len() == v.len());
-                picked_vecs
-                    .iter()
-                    .filter(|(_, sv, _, _)| sv.len() == v.len())
-                    .map(|&(sid, sv, hs, ds)| {
-                        let raw = dot_unit(v, sv).clamp(0.0, 1.0);
-                        let mut sim = if use_ctr {
-                            centered_cos(raw, hc, dc, hs, ds, mmr_beta).max(0.0)
-                        } else {
-                            raw
-                        };
-                        if raw < 0.94 && doc.abs_diff(sid) == 1 {
-                            sim *= 0.55;
-                        }
-                        sim
-                    })
-                    .fold(0.0f32, f32::max)
-            } else {
-                0.0
-            };
-            let mmr = lambda * rel - (1.0 - lambda) * max_sim;
+            let mmr = lambda * rel - (1.0 - lambda) * cand_max_sim[idx];
             if best.is_none_or(|(_, b)| mmr > b) {
                 best = Some((idx, mmr));
             }
@@ -667,16 +768,21 @@ pub(super) fn fuse_gated_mmr(
             break;
         };
         // Prune low-gain tail distractors on large recall budgets.
-        if top_k >= 8 && out.len() >= 6 && best_mmr < 0.40 {
+        if top_k >= 8 && out.len() >= 6 && best_mmr < 0.47 {
             break;
         }
-        let doc = ranked[pick].0;
         used[pick] = true;
-        out.push(doc);
-        if let Some(v) = vecs.get(doc).filter(|v| !v.is_empty()) {
-            let (h, denom) = emb_stats(v);
-            picked_vecs.push((doc, v.as_slice(), h, denom));
-        }
+        out.push(ranked[pick].0);
+        update_sim(pick, &used, &mut cand_max_sim);
     }
     out
+}
+
+fn is_opaque_code(term: &str) -> bool {
+    if term.len() < 4 || !term.is_ascii() {
+        return false;
+    }
+    let has_alpha = term.bytes().any(|b| b.is_ascii_alphabetic());
+    let has_digit = term.bytes().any(|b| b.is_ascii_digit());
+    (has_alpha && has_digit) || (term.contains('-') && term.len() >= 5 && has_alpha)
 }

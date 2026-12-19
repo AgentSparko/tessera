@@ -25,4 +25,19 @@ fn code_chunks() {
         long.iter()
             .all(|c| c.starts_with("```rust\nimpl Engine {\n    pub fn step_"))
     );
+
+    let diff_and_tools = concat!(
+        "<tool_definitions>\n",
+        r#"{"name":"fetch_metrics","inputSchema":{"type":"object","properties":{"windowSec":{"type":"integer"}}}}"#,
+        "\n</tool_definitions>\n\n",
+        "diff --git a/src/net.rs b/src/net.rs\n",
+        "pub fn send_packet(id: u32) -> u32 {\n    id + 1\n}\n",
+    );
+    let parsed = chunk_text(diff_and_tools, 120);
+    assert!(parsed.iter().any(|c| c.contains("\"fetch_metrics\"")));
+    assert!(
+        parsed
+            .iter()
+            .any(|c| c.starts_with("diff --git a/src/net.rs"))
+    );
 }

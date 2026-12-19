@@ -195,7 +195,10 @@ fn file_header(block: &str) -> Option<&str> {
         || low.starts_with("// file:")
         || low.starts_with("# file:")
         || low.starts_with("/* file:")
-        || low.starts_with("file:");
+        || low.starts_with("file:")
+        || low.starts_with("diff --git ")
+        || low.starts_with("+++ b/")
+        || (low.starts_with("## [") && cand.contains('.'));
     is_hdr.then_some(cand)
 }
 
@@ -366,15 +369,41 @@ fn json_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Extracts atomic tool JSON objects from `<tools>` blocks.
+const TOOL_TAGS: &[(&str, &str)] = &[
+    ("<tools>", "</tools>"),
+    ("<tool_definitions>", "</tool_definitions>"),
+    ("<functions>", "</functions>"),
+    ("<available_tools>", "</available_tools>"),
+    ("<tool_declarations>", "</tool_declarations>"),
+];
+
+/// True when `text` contains a supported XML tool-schema block.
+pub(super) fn has_tool_block(text: &str) -> bool {
+    TOOL_TAGS.iter().any(|&(open, _)| text.contains(open))
+}
+
+fn next_tool_tag(text: &str, from: usize) -> Option<(usize, &'static str, &'static str)> {
+    TOOL_TAGS
+        .iter()
+        .filter_map(|&(open, close)| text[from..].find(open).map(|rel| (from + rel, open, close)))
+        .min_by_key(|&(pos, _, _)| pos)
+}
+
+fn is_tool_json(raw: &str) -> bool {
+    raw.contains("\"name\"")
+        || raw.contains("\"inputSchema\"")
+        || raw.contains("\"parametersJsonSchema\"")
+        || raw.contains("\"function_declarations\"")
+}
+
+/// Extracts atomic tool JSON objects from XML tool-definition blocks.
 fn extract_tools(text: &str) -> (Vec<String>, String) {
     let (mut tools, mut rest, mut pos) = (Vec::new(), String::with_capacity(text.len()), 0);
-    while let Some(rel) = text[pos..].find("<tools>") {
-        let open = pos + rel;
-        let body = open + "<tools>".len();
+    while let Some((open, open_tag, close_tag)) = next_tool_tag(text, pos) {
+        let body = open + open_tag.len();
         rest.push_str(&text[pos..open]);
         rest.push('\n');
-        let end = text[body..].find("</tools>").map(|r| body + r);
+        let end = text[body..].find(close_tag).map(|r| body + r);
         let slice = &text[body..end.unwrap_or(text.len())];
         let bytes = slice.as_bytes();
         let mut i = 0;
@@ -383,7 +412,7 @@ fn extract_tools(text: &str) -> (Vec<String>, String) {
                 && let Some(obj_end) = json_obj_end(bytes, i)
             {
                 let raw = slice[i..=obj_end].trim();
-                if raw.contains("\"name\"") {
+                if is_tool_json(raw) {
                     tools.push(raw.to_string());
                 }
                 i = obj_end + 1;
@@ -391,7 +420,7 @@ fn extract_tools(text: &str) -> (Vec<String>, String) {
             }
             i += 1;
         }
-        pos = end.map_or(text.len(), |e| e + "</tools>".len());
+        pos = end.map_or(text.len(), |e| e + close_tag.len());
     }
     if pos < text.len() {
         rest.push_str(&text[pos..]);
@@ -403,7 +432,7 @@ fn extract_tools(text: &str) -> (Vec<String>, String) {
 pub(super) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
     let cap = max_words.max(24);
     let (mut out, body_owned);
-    let body = if text.contains("<tools>") {
+    let body = if has_tool_block(text) {
         let (tools, rest) = extract_tools(text);
         out = tools;
         body_owned = rest;
