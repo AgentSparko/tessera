@@ -7,6 +7,8 @@ macro_rules! book_row {
     };
 }
 
+mod dense;
+mod site;
 mod trellis_metal;
 mod trellis_picked_sk;
 mod trellis_tensor;

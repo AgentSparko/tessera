@@ -1,7 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
-use crate::trellis_metal::{GUESS, TrellisTune, fixed, group_draft, grouped_accepts, grouped_load};
-use crate::trellis_picked_sk::MetalTurnIn;
+use crate::dense::{MetalTurnIn, TrellisTune};
+use crate::trellis_metal::{GUESS, fixed, group_draft, grouped_accepts, grouped_load};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::max_tiles;
