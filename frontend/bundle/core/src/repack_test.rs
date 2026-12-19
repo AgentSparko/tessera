@@ -201,7 +201,7 @@ fn repacks_head_and_body() {
     let f = |s: &str| PathSeg::Field(s.into());
     let (head, ep, p1) = ([f("head")], MoeShard::Ep, Parts::even(1));
     let toy = || toy_sized(32, 512, 4, 512);
-    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8"] {
+    for want in ["int4_g32", "bf16", "f16", "ec_mxfp8", "mxfp8p"] {
         let out = repack_weights(toy(), Some("mxfp8"), Some(want), &p1, ep).unwrap();
         let pins = out.pins.as_ref().unwrap();
         assert_eq!(pins.form(&head).name(), want);
@@ -223,6 +223,10 @@ fn repacks_head_and_body() {
     }
     let body = repack_weights(toy(), Some("mxfp8"), None, &p1, ep).unwrap();
     assert_eq!(body.pins.as_ref().unwrap().form(&head).name(), "mxfp8");
+    let planar = repack_weights(toy_sized(32, 512, 4, 640), Some("mxfp8p"), None, &p1, ep).unwrap();
+    let q = [f("layers"), PathSeg::Index(0), f("q")];
+    let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];
+    assert_eq!(forms(&planar, [&q, &dn]), ["mxfp8p", "mxfp8"]);
     let q = [f("layers"), PathSeg::Index(0), f("q")];
     let o = [f("layers"), PathSeg::Index(0), f("o")];
     let dn = [f("layers"), PathSeg::Index(0), f("mlp"), f("down")];

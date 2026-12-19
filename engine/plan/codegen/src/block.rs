@@ -8,6 +8,7 @@ use tessera_graph::{E2M1, E4M3, E8M0, F16};
 use tessera_mem::block::{Block, Crumb, Encode, F32Scale, I8, I8Sym, Nibble, Scale};
 use tessera_mem::ec_mxfp8::EcMxfp8;
 use tessera_mem::form::{MlaInt4, MlaInt4NoPe};
+use tessera_mem::mxfp8::{MXFP8P, Planar};
 use tessera_mem::rocmfpx::{RocmFp2, RocmFp4, RocmFp4Fast};
 use tessera_mem::screen::{Int4Bf16, Screen};
 
@@ -164,6 +165,26 @@ impl<S: LoadScale, C: LoadCode, const B: usize, const HALVES: bool, const HEAD: 
     }
 }
 
+/// A byte form read through its element and four-element helpers.
+macro_rules! helper_load {
+    ($form:ty, $name:literal, $elem:ident, $four:ident) => {
+        impl Load for $form {
+            fn ty(&self) -> &'static str {
+                "u8"
+            }
+            fn load(&self, name: &str, index: &str) -> String {
+                format!(concat!($name, "({}, {})"), name, index)
+            }
+            fn load4(&self, name: &str, index: &str) -> String {
+                format!(concat!($name, "_x4({}, {})"), name, index)
+            }
+            fn header(&self) -> Vec<Helper> {
+                vec![$elem(), $four()]
+            }
+        }
+    };
+}
+
 /// Element `i` of an `int4` MLA KV buffer.
 #[helper("form_int4")]
 fn mla_int4_elem(p: Buf<U8>, i: u64) -> f32 {
@@ -212,20 +233,7 @@ fn mla_int4_four(p: Buf<U8>, i: u64) -> F32x4 {
     F32x4::new(a, b, c, d)
 }
 
-impl Load for MlaInt4 {
-    fn ty(&self) -> &'static str {
-        "u8"
-    }
-    fn load(&self, name: &str, index: &str) -> String {
-        format!("form_int4({name}, {index})")
-    }
-    fn load4(&self, name: &str, index: &str) -> String {
-        format!("form_int4_x4({name}, {index})")
-    }
-    fn header(&self) -> Vec<Helper> {
-        vec![mla_int4_elem_ir(), mla_int4_four_ir()]
-    }
-}
+helper_load!(MlaInt4, "form_int4", mla_int4_elem_ir, mla_int4_four_ir);
 
 form!("int4" => MlaInt4);
 
@@ -256,20 +264,12 @@ fn mla_int4_512_four(p: Buf<U8>, i: u64) -> F32x4 {
     F32x4::new(a, b, c, d)
 }
 
-impl Load for MlaInt4NoPe {
-    fn ty(&self) -> &'static str {
-        "u8"
-    }
-    fn load(&self, name: &str, index: &str) -> String {
-        format!("form_int4_512({name}, {index})")
-    }
-    fn load4(&self, name: &str, index: &str) -> String {
-        format!("form_int4_512_x4({name}, {index})")
-    }
-    fn header(&self) -> Vec<Helper> {
-        vec![mla_int4_512_elem_ir(), mla_int4_512_four_ir()]
-    }
-}
+helper_load!(
+    MlaInt4NoPe,
+    "form_int4_512",
+    mla_int4_512_elem_ir,
+    mla_int4_512_four_ir
+);
 
 form!("int4_512" => MlaInt4NoPe);
 
@@ -570,3 +570,35 @@ macro_rules! register_blocks {
 }
 
 tessera_mem::block_forms!(register_blocks);
+
+/// Element `i` of an `mxfp8p` buffer: code and block scale.
+#[helper("form_mxfp8p")]
+fn planar_elem(p: Buf<U8>, i: u64) -> f32 {
+    let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let codes = p + 128u64;
+    let scale = codes + (count + i / 32u64);
+    E8M0::load(scale) * E4M3::field(codes[i] as u32, 0)
+}
+
+/// Elements `i..i+4` of an `mxfp8p` buffer, in one 32-element block.
+#[helper("form_mxfp8p_x4")]
+fn planar_four(p: Buf<U8>, i: u64) -> F32x4 {
+    let count = p.word(0) as u64 | ((p.word(4) as u64) << 32u32);
+    let codes = p + 128u64;
+    let at = codes + (count + i / 32u64);
+    let scale = E8M0::load(at);
+    let w = codes[i] as u32
+        | ((codes[i + 1] as u32) << 8)
+        | ((codes[i + 2] as u32) << 16)
+        | ((codes[i + 3] as u32) << 24);
+    F32x4::new(
+        scale * E4M3::field(w, 0),
+        scale * E4M3::field(w, 8),
+        scale * E4M3::field(w, 16),
+        scale * E4M3::field(w, 24),
+    )
+}
+
+helper_load!(Planar, "form_mxfp8p", planar_elem_ir, planar_four_ir);
+
+form!("mxfp8p" => MXFP8P);

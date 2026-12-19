@@ -268,6 +268,8 @@ macro_rules! element {
     };
 }
 
+pub(crate) use element;
+
 fn word(bytes: &[u8], index: usize) -> u32 {
     let at = index * 4;
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])

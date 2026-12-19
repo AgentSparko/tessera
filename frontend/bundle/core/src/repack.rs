@@ -4,7 +4,7 @@ use crate::names::Rule;
 use crate::{Bundle, Failure, Stream, apply_overlays, numbered};
 use tessera_checkpoint::Offer;
 use tessera_engine::form::{Load, named};
-use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, widen_f16};
+use tessera_engine::mxfp8::{pack_f32_row, pack_mxfp8_scalar, pack_u16_row, to_planar, widen_f16};
 use tessera_engine::{
     DimExpr, E4M3, EpPart, Graph, MoeShard, Outer, Parts, PathSeg, Pins, Placement, Reads, Weight,
     shard_mode,
@@ -42,9 +42,9 @@ impl Repack {
         Self::named(form, [16, 32], 256)
     }
 
-    /// Repack 2D weights into lossless entropy-coded `ec_mxfp8`.
-    pub fn ec_mxfp8() -> Option<Self> {
-        Self::named("ec_mxfp8", [16, 512], 512)
+    /// Repack 2D weights into `ec_mxfp8` or planar `mxfp8p` (512-element rows).
+    pub fn chunked(form: &str) -> Option<Self> {
+        Self::named(form, [16, 512], 512)
     }
 
     /// Repack into INT4_G32 with `fast_mm` and `fast_gemv` alignment.
@@ -248,10 +248,12 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
         "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
             Repack::body(form).ok_or(format!("{form} form unavailable").into())
         }
-        "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
+        "ec_mxfp8" | "mxfp8p" => {
+            Repack::chunked(form).ok_or(format!("{form} weight form unavailable").into())
+        }
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxint8, q8_0, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, q8_0, ec_mxfp8, int4_g32, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }
@@ -262,7 +264,9 @@ pub fn head_repack(form: &str) -> Result<Repack, Failure> {
     match form {
         "int4_g32" => Repack::int4_g32().ok_or("int4_g32 weight form unavailable".into()),
         "mxfp8" => Repack::body("mxfp8").ok_or("mxfp8 weight form unavailable".into()),
-        "ec_mxfp8" => Repack::ec_mxfp8().ok_or("ec_mxfp8 weight form unavailable".into()),
+        "ec_mxfp8" | "mxfp8p" => {
+            Repack::chunked(form).ok_or(format!("{form} weight form unavailable").into())
+        }
         other => named(other)
             .filter(|f| f.packs() && f.name() != "int4")
             .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0))
@@ -607,12 +611,15 @@ fn repack_graph(
     let keep_head = head == Some("native");
     let weight = weight.map(weight_repack).transpose()?;
     let fallback = weight
-        .filter(|w| w.form.name() == "ec_mxfp8")
+        .filter(|w| matches!(w.form.name(), "ec_mxfp8" | "mxfp8p"))
         .and_then(|_| Repack::body("mxfp8"));
     let head = match head {
         None | Some("native") => None,
         Some(form) => Some(head_repack(form)?),
     };
+    let head_fallback = head
+        .filter(|h| h.form.name() == "mxfp8p")
+        .and_then(|_| Repack::mxfp8());
     let matmuls = weight.map(|_| graph.matmul_weights());
     let decoded = weights
         .stream_ref()
@@ -629,7 +636,7 @@ fn repack_graph(
                 return [None, None];
             }
             if let Some(h) = head {
-                return [Some(h), None];
+                return [Some(h), head_fallback];
             }
             let ok = can_weight(idx);
             return [weight.filter(|_| ok), fallback.filter(|_| ok)];
@@ -920,6 +927,12 @@ fn repack_2d(
     }
     if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
         return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
+    }
+    if target.name() == "mxfp8p"
+        && let Some(mx) = named("mxfp8")
+    {
+        let blocks = repack_2d(src, stride, [r0, r_cnt, c0, c_cnt], mx);
+        return to_planar(&blocks, r_cnt * c_cnt);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];

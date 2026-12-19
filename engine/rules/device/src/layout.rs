@@ -221,6 +221,8 @@ const FITQ_KINDS: &[Kind] = &[
     ("FORM_FITQ_MIX", &tessera_mem::fitq::FITQ_MIX, 68),
 ];
 
+const PLANAR_KINDS: &[Kind] = &[("FORM_MXFP8P", &tessera_mem::mxfp8::MXFP8P, 39)];
+
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
         .iter()
@@ -230,6 +232,7 @@ fn kinds() -> impl Iterator<Item = &'static Kind> {
         .chain(HEAD_KINDS)
         .chain(ROCMFPX_KINDS)
         .chain(FITQ_KINDS)
+        .chain(PLANAR_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.
