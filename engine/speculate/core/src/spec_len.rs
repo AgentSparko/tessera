@@ -1,7 +1,9 @@
 //! Deterministic adaptive draft length controller for speculative decoding.
 
 pub use batch::{BatchSkip, pad_tail, row_lp, take_cols};
-pub use depth::{LoadDepth, ProbeHold, batch_should_chain, prune_batch_depths};
+pub use depth::{
+    LoadDepth, ProbeHold, batch_should_chain, is_single_timing_tag, prune_batch_depths,
+};
 use length::{ADAPTIVE, FIXED, LENGTHS, VERIFY_SLOTS, verify_slot};
 use serde::{Deserialize, Serialize};
 use tessera_engine_comm::{Reader, Writer};
@@ -272,10 +274,10 @@ impl CostModel {
     /// Apple Silicon Metal cost model for unified-memory MTP drafting.
     pub const fn mtp_metal() -> Self {
         Self {
-            base_ms: 118.0,
-            per_row_ms: 10.5,
-            draft_round_ms: 4.5,
-            draft_each_ms: 4.2,
+            base_ms: 35.0,
+            per_row_ms: 3.5,
+            draft_round_ms: 3.5,
+            draft_each_ms: 2.5,
         }
     }
 
@@ -543,6 +545,27 @@ impl SpecLen {
             return true;
         }
         false
+    }
+
+    /// Normalizes a multi-step draft duration to one-step `draft_round_ms` scale.
+    pub fn norm_draft_ms(&self, steps: usize, ms: f64) -> f64 {
+        if self.block_draft || steps <= 1 {
+            return ms;
+        }
+        let d = self.seed_cost.draft_ms(steps);
+        if d > 0.0 {
+            ms * (self.seed_cost.draft_round_ms / d)
+        } else {
+            ms
+        }
+    }
+
+    /// Records a `steps`-token drafter duration and refits `cost`.
+    pub fn observe_draft_steps(&mut self, steps: usize, ms: f64) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        self.observe_draft(self.norm_draft_ms(steps, ms))
     }
 
     /// Merges timing measurements from `other` and refits `cost`.

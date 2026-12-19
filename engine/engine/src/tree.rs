@@ -16,6 +16,22 @@ pub(crate) struct UnembedPlan {
     pub(crate) in_slot: Slot,
     pub(crate) out_slot: Slot,
     pub(crate) logits_slot: Option<Slot>,
+    pub(crate) top_k: Option<usize>,
+}
+
+/// Top-k confidence width for unembed `Candidates` and `Picks`.
+fn unembed_conf_k(graph: &Graph, entry: usize) -> Option<usize> {
+    let outs = &graph.entries.get(entry)?.outputs;
+    let cands = outs.iter().find(|o| o.role == Role::Candidates)?;
+    let _picks = outs.iter().find(|o| o.role == Role::Picks)?;
+    let k = graph
+        .node(cands.node)
+        .ty
+        .shape
+        .0
+        .get(1)?
+        .value(&graph.dims, &|_| None)? as usize;
+    (k > 0).then_some(k)
 }
 
 /// Discovered step entries: full, sparse, tree-verify, and KV compact.
@@ -131,25 +147,68 @@ impl Engine {
             }
             let filled = row_bucket(rows);
             let mut sizes = vec![(DimName::Rows, filled as u64)];
-            if let Some(cap) = self.draft_vocab_cap {
-                let v = vocab_limit.unwrap_or(cap).clamp(1, cap);
+            let active_vocab = self
+                .draft_vocab_cap
+                .map(|cap| vocab_limit.unwrap_or(cap).clamp(1, cap));
+            if let Some(v) = active_vocab {
                 sizes.push((DimName::named("DraftVocab"), v as u64));
             }
+            let top_k = want_lp
+                .then(|| unembed_conf_k(&self.graph, entry))
+                .flatten()
+                .filter(|&k| active_vocab.is_none_or(|v| v >= k));
             let want_logits = want_lp
+                && top_k.is_none()
                 && self.graph.entries[entry]
                     .outputs
                     .iter()
                     .any(|o| o.role == Role::Logits);
-            let roles = &[Role::Tokens, Role::Logits][..1 + usize::from(want_logits)];
+            let roles: &[Role] = if top_k.is_some() {
+                &[Role::Candidates, Role::Picks]
+            } else if want_logits {
+                &[Role::Tokens, Role::Logits]
+            } else {
+                &[Role::Tokens]
+            };
             let wants = Wants::roles(&self.graph, entry, roles);
             let (plan, bound) =
                 self.plans
                     .wanting_shared(&self.graph, entry, wants, &sizes, &[], &self.device)?;
-            let (in_slot, out_slot) = (plan.inputs[0], plan.outputs[0].slot);
-            let logits_slot = want_logits.then(|| plan.outputs[1].slot);
-            Ok((plan, bound, width, filled, in_slot, out_slot, logits_slot))
+            let kept: Vec<Role> = self.graph.entries[entry]
+                .outputs
+                .iter()
+                .map(|o| o.role)
+                .filter(|r| roles.contains(r))
+                .collect();
+            let slot_of = |role: Role| {
+                kept.iter()
+                    .position(|&r| r == role)
+                    .map(|i| plan.outputs[i].slot)
+            };
+            let in_slot = plan.inputs[0];
+            let (out_slot, logits_slot) = if top_k.is_some() {
+                (
+                    slot_of(Role::Candidates).ok_or(Error::Taps)?,
+                    Some(slot_of(Role::Picks).ok_or(Error::Taps)?),
+                )
+            } else {
+                (
+                    slot_of(Role::Tokens).ok_or(Error::Taps)?,
+                    want_logits.then(|| slot_of(Role::Logits)).flatten(),
+                )
+            };
+            Ok((
+                plan,
+                bound,
+                width,
+                filled,
+                in_slot,
+                out_slot,
+                logits_slot,
+                top_k,
+            ))
         })();
-        let (plan, bound, width, filled, in_slot, out_slot, logits_slot) =
+        let (plan, bound, width, filled, in_slot, out_slot, logits_slot, top_k) =
             self.agree_prep(prep_plan)?;
         let cur = self.runner.plan();
         let had_commit = !cur.commit().is_empty();
@@ -174,6 +233,7 @@ impl Engine {
             in_slot,
             out_slot,
             logits_slot,
+            top_k,
         })
     }
 

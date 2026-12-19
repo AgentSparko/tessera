@@ -1,6 +1,6 @@
 //! Mistral 5 MTP graph parity, unembed entry, and TP/EP sharding.
 
-use tessera_graph::{MoeShard, Parts, PathSeg, Placement, shard_mode, verify};
+use tessera_graph::{DimName, MoeShard, Parts, PathSeg, Placement, Role, shard_mode, verify};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
 use tessera_models_moe::mistral5::{
     Config, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer,
@@ -17,6 +17,16 @@ fn mtp_parity_and_sharding() {
     let target = stepper::<Moe>(&base);
     verify(&target).unwrap();
     assert_eq!(target.entries.len(), 2);
+    assert!(
+        target
+            .dims
+            .iter()
+            .any(|d| d.name == DimName::named("DraftVocab") && d.size.max() == base.stack.vocab)
+    );
+    let u_outs = &target.entries[1].outputs;
+    for role in [Role::Tokens, Role::Logits, Role::Candidates, Role::Picks] {
+        assert!(u_outs.iter().any(|o| o.role == role), "missing {role:?}");
+    }
     let tws = weights(&target, &mut Noise(23));
     let hid = base.stack.hidden as usize;
     let h_in = T::f32(

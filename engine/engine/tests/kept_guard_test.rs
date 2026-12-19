@@ -173,3 +173,51 @@ fn bounded_rejects_int4() {
         .to_string();
     assert!(err.contains("float kept cache"), "{err}");
 }
+
+#[test]
+fn mistral5_unembed_topk_lp() {
+    use tessera_engine::testing::{host_settings, open_target};
+    use tessera_engine_hooks::{Hooks, top1_lp};
+    use tessera_interp::{Tensor, run};
+    use tessera_models::mistral5::{Config, Moe, mtp_tap_layer, stepper};
+    use tessera_testkit::{Noise, weights};
+
+    let mut cfg = Config::mistral5_small();
+    cfg.stack.ffn = 512;
+    cfg.stack.taps = vec![mtp_tap_layer(&cfg)];
+    let g = stepper::<Moe>(&cfg);
+    let tws = weights(&g, &mut Noise(41));
+    let mut engine = open_target(&g, &tws, cfg.stack.max_context as usize, &host_settings());
+    assert_eq!(engine.draft_vocab_cap(), Some(cfg.stack.vocab as usize));
+    let hid = cfg.stack.hidden as usize;
+    let h_vals: Vec<f32> = (0..hid).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+    let full = run(&g, &tws, 1, &[Tensor::f32(vec![1, hid], h_vals.clone())]).unwrap();
+    let full_logits = full[1].floats().unwrap();
+    for limit in [32usize, 8] {
+        let slice = &full_logits[..limit];
+        let mut sorted = slice.to_vec();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let want_id = slice
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32;
+        let k = if limit >= 16 { 16 } else { limit };
+        let want_lp = top1_lp(sorted.first().copied(), sorted[..k].iter().copied());
+        let (ids_no, lp_no) = engine
+            .pick_hidden_ext(None, Some(&h_vals), 1, Some(limit), false)
+            .unwrap();
+        assert_eq!(ids_no, [want_id], "limit={limit} no_lp");
+        assert!(lp_no.is_none());
+        let (ids_lp, lp) = engine
+            .pick_hidden_ext(None, Some(&h_vals), 1, Some(limit), true)
+            .unwrap();
+        assert_eq!(ids_lp, [want_id], "limit={limit} with_lp");
+        let got_lp = lp.unwrap()[0];
+        assert!(
+            (got_lp - want_lp).abs() < 1e-4,
+            "limit={limit}: got={got_lp} want={want_lp}"
+        );
+    }
+}

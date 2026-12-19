@@ -807,6 +807,15 @@ impl DFlashTiming {
         }
     }
 
+    /// Records a `steps`-token MTP drafter duration on the active policy.
+    pub fn observe_draft_steps(&self, spec: &mut SpecLen, steps: usize, ms: f64) {
+        if steps == 0 || !spec.is_adaptive() {
+            return;
+        }
+        let norm = spec.norm_draft_ms(steps, ms);
+        self.observe_draft(spec, norm);
+    }
+
     /// Records a target verify duration on the active policy.
     pub fn observe_verify(&self, spec: &mut SpecLen, rows: usize, ms: f64) {
         if self.is_guided || !spec.is_adaptive() {

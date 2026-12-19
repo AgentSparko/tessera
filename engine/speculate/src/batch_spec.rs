@@ -19,7 +19,7 @@ use tessera_lower::Wants;
 use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{agree_slot_drafts, agree_sums_u32s, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
-use tessera_speculate_core::spec_len::LoadDepth;
+use tessera_speculate_core::spec_len::{LoadDepth, StepTiming};
 use tessera_speculate_draft::MtpDrafter;
 
 pub(crate) mod admit;
@@ -373,6 +373,7 @@ pub struct Mtp<'a> {
     pub(crate) evicted: Vec<(u32, Vec<u32>)>,
     pub(crate) batch_depth: usize,
     pub(crate) load: Option<LoadDepth>,
+    pub(crate) single_timing: StepTiming,
 }
 
 /// Multi-slot continuous-batching MTP and optional DFlash decoder.
@@ -416,6 +417,7 @@ impl<'a> Mtp<'a> {
             load: dual
                 .is_none()
                 .then(|| LoadDepth::new(LoadDepth::DEFAULT_PROBE)),
+            single_timing: *cfg.spec_len.timing(),
             dual,
             depth,
             paused_active: VecDeque::new(),
@@ -565,6 +567,13 @@ impl<'a> SlotDraft<'a> for Mtp<'a> {
     }
     fn abort(r: &mut BatchMtp<'a>) {
         r.abort_batch();
+    }
+    fn sync_spec(r: &mut BatchMtp<'a>, spec: SpecLen) {
+        r.draft.single_timing = *spec.timing();
+        for item in &mut r.active {
+            item.spec.sync_timing(&r.draft.single_timing);
+        }
+        r.cfg.apply_spec_len(spec);
     }
     fn take_timing(r: &mut BatchMtp<'a>) -> Option<(u32, f64)> {
         r.take_round_ms()

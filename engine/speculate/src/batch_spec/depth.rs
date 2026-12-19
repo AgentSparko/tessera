@@ -4,7 +4,7 @@ use super::mode::Mode;
 use super::{BatchMtp, DraftJob, SpecLen};
 use crate::spec_len::SpecStats;
 use std::time::Instant;
-use tessera_speculate_core::spec_len::{ProbeHold, batch_cap};
+use tessera_speculate_core::spec_len::{ProbeHold, StepTiming, batch_cap, is_single_timing_tag};
 
 /// A round's start and its paused sequence count.
 pub(crate) type Mark = (Instant, usize);
@@ -62,11 +62,23 @@ impl BatchMtp<'_> {
         kept_any: bool,
         draft_ms: Option<f64>,
     ) {
-        if streams == 1 && self.cfg.spec_len.is_adaptive() {
-            return;
-        }
         let next_peek = self.exact() || (self.core.target.stateful() && kept_any);
         let clean = draft_ms.filter(|_| !self.core.target.stateful() || peek == next_peek);
+        if streams == 1 && self.cfg.spec_len.is_adaptive() {
+            if self.mark().1 == paused && crate::is_lead(&*self.core.target) {
+                let steps = depths.first().copied().unwrap_or(0);
+                let norm = clean.map_or(0.0, |dms| self.cfg.spec_len.norm_draft_ms(steps, dms));
+                self.cfg.pending_timing = Some(StepTiming::pack_single(
+                    steps > 0 && clean.is_some(),
+                    verify_rows,
+                    0,
+                    1,
+                    verify_ms,
+                    norm,
+                ));
+            }
+            return;
+        }
         if self.mark().1 == paused
             && streams > 0
             && let Some(load) = self.draft.load.as_mut().filter(|l| l.on())
@@ -135,13 +147,28 @@ impl BatchMtp<'_> {
     /// The round time rank 0 sends, DFlash first.
     pub(crate) fn take_round_ms(&mut self) -> Option<(u32, f64)> {
         let dual = (self.draft.dual.as_mut()).and_then(|p| p.pending_timing.take());
-        dual.or_else(|| self.draft.load.as_mut()?.take())
+        dual.or_else(|| self.cfg.pending_timing.take())
+            .or_else(|| self.draft.load.as_mut()?.take())
     }
 
     /// Adds a sent round time to DFlash or depth costs.
     pub(crate) fn fold_round_ms(&mut self, timing: Option<(u32, f64)>) {
         if let (Some(peer), Some((rows, ms))) = (self.draft.dual.as_mut(), timing) {
             peer.adaptive.observe_step(rows as usize, ms);
+        }
+        if let Some((tag, ms)) = timing
+            && self.draft.dual.is_none()
+            && self.cfg.spec_len.is_adaptive()
+            && is_single_timing_tag(tag)
+        {
+            let (changed, _) = self.draft.single_timing.apply_tagged(tag, ms);
+            if changed {
+                self.cfg.spec_len.sync_timing(&self.draft.single_timing);
+                for item in &mut self.active {
+                    item.spec.sync_timing(&self.draft.single_timing);
+                }
+            }
+            return;
         }
         if let (Some(load), Some(sent)) = (self.draft.load.as_mut(), timing) {
             load.observe(sent);

@@ -294,9 +294,26 @@ impl Engine {
         filled: usize,
         out_slot: Slot,
         logits_slot: Option<Slot>,
+        top_k: Option<usize>,
     ) -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
         let out = (|| -> Result<(Vec<u32>, Option<Vec<f32>>), Error> {
             self.runner.submit(self.runner.plan().forward())?;
+            if let Some(k) = top_k {
+                let cands = self.runner.ids(out_slot)?;
+                let raw = self.runner.read(logits_slot.ok_or(Error::Taps)?)?;
+                let vals = raw.floats().map_err(RunError::from)?;
+                if cands.len() < rows * k || vals.len() < rows * k {
+                    return Err(Error::Rows);
+                }
+                let mut ids = Vec::with_capacity(rows);
+                let mut lps = Vec::with_capacity(rows);
+                for r in 0..rows {
+                    let row = &vals[r * k..(r + 1) * k];
+                    ids.push(cands[r * k]);
+                    lps.push(top1_lp(row.first().copied(), row.iter().copied()));
+                }
+                return Ok((ids, Some(lps)));
+            }
             let mut ids = self.runner.ids(out_slot)?;
             if ids.len() < rows {
                 return Err(Error::Rows);
@@ -501,7 +518,7 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
     }
     fn pick_hidden_rows(
         &mut self,
@@ -522,7 +539,7 @@ impl Hooks for Engine {
             Ok(())
         });
         self.agree_prep(prep)?;
-        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot)
+        self.finish_unembed(rows, p.filled, p.out_slot, p.logits_slot, p.top_k)
     }
     fn moe_shape(&self) -> Option<(usize, usize)> {
         Engine::moe_shape(self)

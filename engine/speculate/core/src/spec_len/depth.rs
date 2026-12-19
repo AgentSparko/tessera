@@ -32,6 +32,11 @@ pub(super) fn split_tag(key: u32) -> SplitTag {
         (false, false) => SplitTag::Raw(key),
     }
 }
+/// Whether `tag` was packed by `StepTiming::pack_single` rather than `LoadDepth`.
+pub fn is_single_timing_tag(tag: u32) -> bool {
+    let both = VERIFY_TAG | DRAFT_TAG;
+    (tag & both) == both || ((tag & VERIFY_TAG) != 0 && ((tag & !VERIFY_TAG) >> 16) == 0)
+}
 /// Consecutive zero-draft rounds before one re-probe.
 const REPROBE_SKIPS: u16 = 24;
 /// Gain threshold before dropping an eligible slot to zero.
@@ -180,24 +185,60 @@ impl LoadDepth {
         cap: usize,
     ) -> usize {
         self.rounds += 1;
-        if !self.on() || cap > MAX_K {
+        if !self.on() || cap == 0 || cap > MAX_K {
             return cap;
         }
         let streams = specs.clone().count();
-        let mut best = (cap, 0.0);
+        if streams == 0 {
+            return cap;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        let mut partial: Option<usize> = None;
         for depth in (1..=cap).rev() {
             let Some(t) = self.ms.get(&(streams, depth)) else {
-                return depth;
+                continue;
             };
-            if t.samples < 2 || self.rounds - t.round > self.probe {
-                return depth;
+            if t.samples < 2 {
+                partial.get_or_insert(depth);
+                continue;
             }
             let tokens: f64 = specs.clone().map(|s| s.ratio(depth, None, depth).0).sum();
-            if tokens / t.ms > best.1 {
-                best = (depth, tokens / t.ms);
+            let rate = tokens / t.ms;
+            if best.is_none_or(|b| rate > b.1) {
+                best = Some((depth, rate));
             }
         }
-        best.0
+        let Some((best_d, _)) = best else {
+            if let Some(d) = partial {
+                return d;
+            }
+            let Some(first) = specs.clone().next() else {
+                return cap;
+            };
+            let mut prior = (1usize, -1.0f64);
+            for depth in 1..=cap {
+                let tokens: f64 = specs.clone().map(|s| s.ratio(depth, None, depth).0).sum();
+                let ms = first.verify_ms(streams * (depth + 1)) + first.draft_ms(depth);
+                let rate = tokens / ms.max(1e-6);
+                if rate > prior.1 {
+                    prior = (depth, rate);
+                }
+            }
+            return prior.0;
+        };
+        let needs_probe = |d: usize| match self.ms.get(&(streams, d)) {
+            None => true,
+            Some(t) => t.samples < 2 || self.rounds.saturating_sub(t.round) > self.probe,
+        };
+        if needs_probe(best_d) {
+            return best_d;
+        }
+        for neighbor in [best_d + 1, best_d.saturating_sub(1)] {
+            if neighbor >= 1 && neighbor <= cap && neighbor != best_d && needs_probe(neighbor) {
+                return neighbor;
+            }
+        }
+        best_d
     }
 
     fn verify_pts(&self, streams: usize) -> (Vec<(usize, f64)>, Option<f64>) {

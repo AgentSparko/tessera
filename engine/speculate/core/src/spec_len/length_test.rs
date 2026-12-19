@@ -1,4 +1,4 @@
-use super::{CostModel, DraftAction, SkipEvent, SkipState, SpecLen};
+use super::{CostModel, DraftAction, LoadDepth, SkipEvent, SkipState, SpecLen};
 
 #[test]
 fn skip_state_steps() {
@@ -72,4 +72,27 @@ fn high_m_suffix_timing() {
         hist.extend_from_slice(&byp);
     }
     assert!(last_k >= 120, "calibrated high-M suffix k={last_k}");
+}
+
+#[test]
+fn auto_depth_pick() {
+    let spec = SpecLen::fixed(SpecLen::MAX_K)
+        .with_cost(CostModel::mtp_metal())
+        .with_mtp_seeds();
+    let mut load = LoadDepth::new(64);
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let d = load.pick([&spec].into_iter(), SpecLen::MAX_K);
+        seen.push(d);
+        let ms = 35.0 + 3.5 * d as f64 + 3.5 + 2.5 * (d.saturating_sub(1)) as f64;
+        load.time(1, d, ms);
+        let sent = load.take().unwrap();
+        load.observe(sent);
+    }
+    assert!(seen.iter().all(|&d| d <= 5), "swept 15..1: {seen:?}");
+    assert_eq!(seen[6..], [3, 3, 3, 3]);
+    let mut m = SpecLen::adaptive(SpecLen::MAX_K, CostModel::mtp_metal()).with_mtp_seeds();
+    let d3 = m.cost.draft_ms(3);
+    assert!(!m.observe_draft_steps(3, d3 * 2.0) && m.observe_draft_steps(3, d3 * 2.0));
+    assert!((m.draft_ms(3) - d3 * 2.0).abs() < 1e-6);
 }

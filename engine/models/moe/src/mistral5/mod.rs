@@ -29,6 +29,8 @@ pub(super) const IDX_RAW: DimName = DimName::named("IdxRaw");
 pub(super) const INDEX_HEADS: DimName = DimName::named("IndexHeads");
 pub(super) const INDEX_DIM: DimName = DimName::named("IndexDim");
 pub(super) const INDEX_KEEP: DimName = DimName::named("IndexKeep");
+/// Active vocabulary prefix for headless MTP unembed.
+const DRAFT_VOCAB: DimName = DimName::named("DraftVocab");
 
 /// Nano 95B hybrid sublayer pattern.
 const NANO_PATTERN: &str =
@@ -471,6 +473,12 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         name: Rows,
         size: Size::Bounded(c.stack.max_context),
     });
+    if !c.stack.taps.is_empty() {
+        dims.push(Dim {
+            name: DRAFT_VOCAB,
+            size: Size::Bounded(c.stack.vocab),
+        });
+    }
     let m = Model::new(dims);
     let w: Mistral5<R> = Mistral5::declare_with(&m, c, !host_embed);
     let ple_port = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
@@ -507,9 +515,18 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         EntryKind::Forward,
         [port(Role::Taps, [Rows, Hidden], DType::F32)],
     );
-    let head_logits = h_in.matmul(&w.head);
+    let head_sub = w.head.stored().slice(0, 0u64, DRAFT_VOCAB);
+    let head_logits = h_in.matmul_rows(&head_sub);
     let head_ids = head_logits.top_k(1u64).reshape([Rows]);
-    m.finish([(Role::Tokens, &head_ids), (Role::Logits, &head_logits)])
+    let top_k = 16u64.min(c.stack.vocab);
+    let head_top = head_logits.top_k(top_k);
+    let head_vals = head_logits.take(&head_top);
+    m.finish([
+        (Role::Tokens, &head_ids),
+        (Role::Logits, &head_logits),
+        (Role::Candidates, &head_top),
+        (Role::Picks, &head_vals),
+    ])
 }
 
 tessera_models_core::traced!("mistral5", Config::mistral5_small, Config::nano, [Moe]);
