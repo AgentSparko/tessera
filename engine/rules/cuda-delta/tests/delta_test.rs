@@ -361,3 +361,138 @@ fn rocm_hh_parity() {
         }
     }
 }
+
+fn hh_range_input(n: usize, start: u32) -> [Tensor; 7] {
+    let mut q = vec![0.; n * 2 * 128];
+    let mut k = vec![0.; n * 2 * 3 * 128];
+    let mut v = vec![0.; n * 4 * 3 * 64];
+    let mut rate = vec![0.; n * 4 * 3];
+    for row in q.as_chunks_mut::<128>().0 {
+        row[usize::from(start == 0)] = 1.;
+    }
+    for row in k.as_chunks_mut::<128>().0 {
+        row[0] = 1.;
+    }
+    if start == 0 {
+        for (i, val) in [(0, -0.75), (11, 255.)] {
+            for h in 0..4 {
+                let j = (i * 4 + h) * 3;
+                rate[j] = 1.;
+                v[j * 64..][..64].fill(val * 2_f32.powi(120));
+            }
+        }
+    }
+    let bf = |shape, xs: &[f32]| Tensor::from_bytes(shape, Bf, &BF16_FORM.pack(xs));
+    [
+        bf(vec![n, 2, 128], &q),
+        bf(vec![n, 2, 3, 128], &k),
+        bf(vec![n, 4, 3, 64], &v),
+        bf(vec![n, 4], &vec![0.; n * 4]),
+        bf(vec![n, 4, 3], &rate),
+        Tensor::u32(vec![n], vec![0; n]),
+        Tensor::u32(vec![n], (start..start + n as u32).collect()),
+    ]
+}
+
+#[test]
+fn cuda_hh_wy_prefill() {
+    let g = hh_graph(2, [4, 2, 128, 64], 3);
+    let dev = Device::guess(&Settings::default())
+        .on(cuda_plat("sm_121", 99))
+        .with_compute(Compute::Bf16);
+    let wy = "cuda_delta_hh_wy";
+    let old = "cuda_delta_hh_128";
+    assert_eq!(
+        bare_bounds(include_str!("../src/delta_hh_wy.cu"), Backend::Cuda),
+        0
+    );
+    assert_eq!(row_entry(&g, 256, &dev), wy);
+    assert_eq!(row_entry(&g, 224, &dev), old);
+    assert_eq!(
+        row_entry(&g, 256, &dev.clone().with_compute(Compute::Exact)),
+        old
+    );
+    assert_eq!(
+        row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
+        old
+    );
+    let range = hh_range_input(256, 0);
+    let v = to_f32(&range[2]);
+    // Finite second-chunk RHS rounds to BF16 infinity.
+    assert_eq!((v[11 * 4 * 3 * 64] - v[0]).to_bits(), 0x7f7fc000);
+    let off = ["cuda_delta_hh_wy:enabled=0"];
+    let disabled = tuned(&dev, &off);
+    assert_eq!(row_entry(&g, 256, &disabled), old);
+    let short = hh_graph(16, [24, 8, 128, 64], 3);
+    for n in [1, 4, 12, 16, 48, 56, 64, 192, 224] {
+        let plan = |d| lower(&short, 0, &[(Rows, n)], d).unwrap();
+        let (a, b) = (plan(&dev), plan(&disabled));
+        let (x, y) = (&a.steps[0], &b.steps[0]);
+        assert_ne!(step_entry(x), wy);
+        assert_eq!(step_entry(x), step_entry(y));
+        assert_eq!(step_text(x), step_text(y));
+        assert_eq!(x.kernel.load_key(), y.kernel.load_key());
+    }
+    let dynamic = lower_upto(&g, 0, Wants::ALL, &[(Rows, 256)], &[Rows], &dev).unwrap();
+    assert_eq!(step_entry(&dynamic.steps[0]), old);
+
+    let Some(settings) = gpu_runs(Backend::Cuda) else {
+        return;
+    };
+    let d = Device::guess(&settings).with_compute(Compute::Bf16);
+    if d.platform.bf16_tile().is_none() {
+        return;
+    }
+    for bf in [false, true] {
+        let (graph, device) = if bf {
+            (
+                retyped(g.clone(), Bf, Bf),
+                d.clone().pinned(
+                    Pins::all(BF16_FORM)
+                        .activations(BF16_FORM)
+                        .outputs(BF16_FORM),
+                ),
+            )
+        } else {
+            (g.clone(), d.clone())
+        };
+        let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
+        let pf = plan(257, &device);
+        assert_eq!(step_entry(&pf.steps[0]), wy);
+        let mut fast = open(pf, &settings).unwrap();
+        let reference = tuned(&device, &off);
+        let mut base = open(plan(257, &reference), &settings).unwrap();
+        let mut compare = |n, input: &[Tensor; 7]| {
+            let views = input.each_ref().map(Tensor::view);
+            let run = |r: &mut dyn Run, dev: &Device| {
+                r.replan(&plan(n, dev)).unwrap();
+                to_f32(&r.run(&views).unwrap().remove(0))
+            };
+            (run(base.as_mut(), &reference), run(fast.as_mut(), &device))
+        };
+        let mut check = |s: &[u32], p: &[u32], seed| {
+            let (di, _) = delta_io([4, 2, 128, 64, 3], [s, p], bf, seed);
+            let (a, b) = compare(s.len() as u64, &di);
+            let (err, cos) = diff_cos(&a, &b);
+            eprintln!("bf16={bf} rows={} max_abs={err:.8} cos={cos:.8}", s.len());
+            assert!(b.iter().all(|x| x.is_finite()) && err < 0.005 && cos > 0.999);
+        };
+        check(&[0; 257], &(0..257).collect::<Vec<_>>(), 701);
+        let (slots, pos): (Vec<_>, Vec<_>) = (0..259)
+            .map(|i| (i % 2, if i % 2 == 0 { 257 + i / 2 } else { i / 2 }))
+            .unzip();
+        check(&slots, &pos, 702);
+        check(&[0], &[387], 703);
+        if bf {
+            for (n, input) in [(256, &range), (1, &hh_range_input(1, 256))] {
+                let (expected, got) = compare(n, input);
+                assert_eq!(got, expected);
+                if n == 256 {
+                    assert!(got.iter().all(|&x| x == 0.));
+                } else {
+                    assert!(got.iter().all(|&x| x.is_finite() && x > 0.));
+                }
+            }
+        }
+    }
+}

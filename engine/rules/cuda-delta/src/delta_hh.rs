@@ -5,8 +5,8 @@ use tessera_device::{cuda_prefixed, rocm_rule};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Read, Shape, Source, Step, T, Tree, load_key,
-    sites,
+    Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Needs, Read, Shape, Source, Step, T,
+    Tree, load_key, sites,
 };
 
 const KERNEL: &str = include_str!("delta_hh.cu");
@@ -48,11 +48,13 @@ enum HhMode {
     Wide128,
     Chunk128,
     Chunk64,
+    Wy128,
 }
 
 impl HhMode {
     fn entry(self, bf16: bool) -> &'static str {
         match (bf16, self) {
+            (_, Self::Wy128) => "cuda_delta_hh_wy",
             (false, Self::One128) => "cuda_delta_hh_one128",
             (false, Self::Dec128) => "cuda_delta_hh_dec128",
             (false, Self::Wide128) => "cuda_delta_hh_wide128",
@@ -69,7 +71,7 @@ impl HhMode {
     fn group(self) -> [usize; 2] {
         match self {
             Self::One128 | Self::Dec128 | Self::Wide128 => [128, 64],
-            Self::Chunk128 | Self::Chunk64 => [128, 32],
+            Self::Wy128 | Self::Chunk128 | Self::Chunk64 => [128, 32],
         }
     }
 }
@@ -175,12 +177,12 @@ fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
     guess = GUESS * 0.25,
     accepts = hh_accepts,
     emits = hh_emits,
-    needs = needs(Backend::Cuda, HH_SMEM, 128),
+    needs = hh_needs(self),
     order = Order::PerConfig,
-    source = PORT.source(self.tune, self.mode.entry(self.io_flags != 0)),
+    source = hh_source(self),
     launches = hh_launches,
     commit = hh_commit,
-    load_key = site_load_key(self.mode as u8, &self.site, self.keeping, self.io_flags, None),
+    load_key = site_load_key(self.mode as u8, &self.site, self.keeping, self.io_flags, self.wy_groups),
     no_spare, pdl,
 )]
 struct CudaDeltaHh {
@@ -188,7 +190,40 @@ struct CudaDeltaHh {
     keeping: Keeping,
     mode: HhMode,
     tune: base::Tune,
+    wy_groups: Option<usize>,
     io_flags: u8,
+}
+
+const WY_KERNEL: &str = include_str!("delta_hh_wy.cu");
+tessera_device::device_module!(wy_source = Cuda("delta_hh_wy.cu", WY_KERNEL));
+
+tessera_lower::knob_table! {
+    kernel "cuda_delta_hh_wy" as WyTune;
+    enabled = 1, knob 0..=1;
+    min_rows = 256, knob 17..=65536;
+    groups = 4, knob 1..=4;
+}
+
+fn hh_source(k: &CudaDeltaHh) -> Source {
+    let entry = k.mode.entry(k.io_flags != 0);
+    match k.wy_groups {
+        Some(groups) => Source::cuda(
+            cuda_prefixed(wy_source(), [("CDH_WY_GROUPS", groups)]),
+            entry,
+        ),
+        None => PORT.source(k.tune, entry),
+    }
+}
+
+fn hh_needs(k: &CudaDeltaHh) -> Needs {
+    if k.mode == HhMode::Wy128 {
+        Needs {
+            bf16_tile: true,
+            ..needs(Backend::Cuda, 32_320, 128)
+        }
+    } else {
+        needs(Backend::Cuda, HH_SMEM, 128)
+    }
 }
 
 fn hh_accepts(k: &CudaDeltaHh, input: usize, form: &dyn Stored) -> bool {
@@ -299,14 +334,29 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     let [dec_max, one_row, slot_rows] = crate::delta::row_knobs(tree, rows);
     let wide =
         rows > DEC_MAX_ROWS && rows <= site.seqs * slot_rows && site.width.is_multiple_of(16);
-    let mode = match pick_mode(&site, dec_max, one_row)? {
+    let mut mode = match pick_mode(&site, dec_max, one_row)? {
         HhMode::Chunk128 if wide => HhMode::Wide128,
         mode => mode,
     };
+    let mut wy_groups = None;
+    if mode == HhMode::Chunk128 && !site.rows.runtime() && tree.keeping() == Keeping::Stores {
+        let wy = WyTune::at(&tree.knobs, plan);
+        if rows >= wy.min_rows()
+            && wy.enabled() != 0
+            && site.householder <= 16
+            && site.heads.is_multiple_of(site.kv_heads)
+            && tree.compute_at(at) == Compute::Bf16
+            && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
+        {
+            mode = HhMode::Wy128;
+            wy_groups = Some(wy.groups());
+        }
+    }
     let kernel = CudaDeltaHh {
         site,
         keeping: tree.keeping(),
         mode,
+        wy_groups,
         tune: port.tune(&tree.knobs, &plan),
         io_flags,
     };
