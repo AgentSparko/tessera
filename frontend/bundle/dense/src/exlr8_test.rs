@@ -439,3 +439,115 @@ fn gemma4_host_ple() {
         e_dev.step(&[mk(7, 4)]).unwrap()
     );
 }
+
+#[test]
+fn muse_glimmer_host_embed() {
+    use tessera_engine::{Bf16, Engine, Pick, PleStore, Recipe, Role, Row, Settings};
+
+    const CFG: &str = r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","tie_word_embeddings":false,"hidden_activation":"silu","attention_bias":false,"hidden_size":16,"vocab_size":32,"intermediate_size":24,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"sliding_window":3,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"output_multiplier":0.25,"final_logit_softcapping":20.0,"qk_scale_factor":3.0,"rope_parameters":{"rope_theta":500000.0},"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":[500000,500000,500000,0]}}"#;
+    let dir = tessera_testkit::Scratch::new("muse-glimmer-host-embed");
+    std::fs::write(dir.join("config.json"), CFG).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+
+    let arch = spot(CFG).unwrap();
+    let c = Overrides::default()
+        .config(&dir, |k| {
+            tessera_engine::muse_glimmer::Config::read(k, 1, 8)
+        })
+        .unwrap();
+    let g = tessera_engine::muse_glimmer::stepper(&c);
+    let rules = arch.rules();
+    let mut st = St::default();
+    for (idx, w) in g.weights.iter().enumerate() {
+        let path = PathSeg::dotted(&w.path);
+        let stem = rules
+            .iter()
+            .find_map(|(pat, dst)| {
+                if pat == &path {
+                    return Some(dst.clone());
+                }
+                let (pre, suf) = pat.split_once('*')?;
+                let mid = path.strip_prefix(pre)?.strip_suffix(suf)?;
+                Some(dst.replace('*', mid))
+            })
+            .unwrap();
+        let sh = shape_of(&g, &w.ty.shape);
+        let raw: Vec<u8> = (0..sh.iter().product::<usize>())
+            .flat_map(|i| {
+                let v = (((i + idx * 7) % 19) as f32 - 9.0) * 0.03;
+                Bf16::from(v).0.to_le_bytes()
+            })
+            .collect();
+        st.raw(&format!("{stem}.weight"), "BF16", &sh, &raw);
+    }
+    st.write(&dir.join("model.safetensors"));
+
+    let host = tessera_bundle_core::load(&dir, 1, 8).unwrap();
+    assert!(
+        host.graph.entries[0]
+            .inputs
+            .iter()
+            .any(|p| p.role == Role::Ple)
+    );
+    assert!(
+        host.graph
+            .weights
+            .iter()
+            .all(|w| PathSeg::dotted(&w.path) != "embed")
+    );
+
+    let mut ov = Overrides::default();
+    ov.device_embed();
+    let dev =
+        tessera_bundle_core::load_named(&dir, [1, 8], &[], tessera_engine::Steps::Plain, &ov, None)
+            .unwrap();
+    assert!(dev.ple.is_none());
+    assert!(
+        !dev.graph.entries[0]
+            .inputs
+            .iter()
+            .any(|p| p.role == Role::Ple)
+    );
+    assert_eq!(host.graph.weights.len() + 1, dev.graph.weights.len());
+
+    let settings = Settings {
+        backend: Pick::Cpu,
+        ..Settings::default()
+    };
+    let open = |b: tessera_bundle_core::Bundle| {
+        let recipe = Recipe {
+            pins: b.pins.unwrap_or_default(),
+            ..Recipe::default()
+        };
+        let mut e = Engine::open(b.graph, 8, &recipe, &settings).unwrap();
+        if let Some(p) = b.ple {
+            e.set_ple(PleStore::open(p).unwrap());
+        }
+        b.weights.each(|at, w| e.load_weight(at, w)).unwrap();
+        e
+    };
+    let (mut h_eng, mut d_eng) = (open(host), open(dev));
+    let rows = [
+        Row {
+            slot: 0,
+            token: 3,
+            position: 0,
+        },
+        Row {
+            slot: 0,
+            token: 7,
+            position: 1,
+        },
+        Row {
+            slot: 0,
+            token: 1,
+            position: 2,
+        },
+    ];
+    assert_eq!(h_eng.step(&rows).unwrap(), d_eng.step(&rows).unwrap());
+}

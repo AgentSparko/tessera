@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
-use tessera_graph::{Mask, Op, Role, verify};
+use tessera_graph::{Mask, Op, PathSeg, Role, verify};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_models_core::keys::{Keys, Offered, Unresolved};
-use tessera_models_dense::muse_glimmer::{Config, program, stepper};
+use tessera_models_dense::muse_glimmer::{Config, program, stepper, stepper_host_embed};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn text(n: usize) -> Value {
@@ -83,5 +83,70 @@ fn slots_cross_window() {
             let expected = &want[0].floats().unwrap()[start..start + n * 64];
             assert!(max_abs_diff(&logits[s * n * 64..(s + 1) * n * 64], expected) < 1e-5);
         }
+    }
+}
+
+#[test]
+fn host_embed_matches_device() {
+    let mut c = config(text(4)).unwrap();
+    c.stack.taps = vec![2, 4];
+    let dev = stepper(&c);
+    let host = stepper_host_embed(&c);
+    verify(&host).unwrap();
+    assert_eq!(host.weights.len(), dev.weights.len() - 1);
+    assert!(
+        host.weights
+            .iter()
+            .all(|w| PathSeg::dotted(&w.path) != "embed")
+    );
+    assert_eq!(host.entries[0].inputs[3].role, Role::Ple);
+
+    let dev_w = weights(&dev, &mut Noise(47));
+    let embed_rows = dev_w[0].floats().unwrap();
+    let host_w = dev_w[1..].to_vec();
+    let hidden = c.stack.hidden as usize;
+
+    let ids = (1..=12).collect::<Vec<u32>>();
+    let pos = (0..6).chain(0..6).collect::<Vec<u32>>();
+    let mut dev_store = Store::default();
+    let mut host_store = Store::default();
+    for range in [0..2, 2..5, 5..6] {
+        let n = range.len();
+        let slice_ids: Vec<u32> = ids
+            .chunks(6)
+            .flat_map(|s| s[range.clone()].to_vec())
+            .collect();
+        let slice_pos: Vec<u32> = pos
+            .chunks(6)
+            .flat_map(|s| s[range.clone()].to_vec())
+            .collect();
+        let slots = Tensor::u32(vec![2 * n], [vec![0; n], vec![1; n]].concat());
+        let mut ple_data = Vec::with_capacity(slice_ids.len() * hidden);
+        for &tok in &slice_ids {
+            let base = tok as usize * hidden;
+            ple_data.extend_from_slice(&embed_rows[base..base + hidden]);
+        }
+        let ids_t = Tensor::u32(vec![2 * n], slice_ids);
+        let pos_t = Tensor::u32(vec![2 * n], slice_pos);
+        let ple_t = Tensor::f32(vec![2 * n, hidden], ple_data);
+
+        let want = run_kept(
+            &dev,
+            &dev_w,
+            &mut dev_store,
+            0,
+            &[ids_t.clone(), pos_t.clone(), slots.clone()],
+        )
+        .unwrap();
+        let got = run_kept(
+            &host,
+            &host_w,
+            &mut host_store,
+            0,
+            &[ids_t, pos_t, slots, ple_t],
+        )
+        .unwrap();
+        assert!(max_abs_diff(got[1].floats().unwrap(), want[1].floats().unwrap()) < 1e-6);
+        assert!(max_abs_diff(got[2].floats().unwrap(), want[2].floats().unwrap()) < 1e-6);
     }
 }

@@ -3,12 +3,12 @@
 use crate::qwen35::norm;
 use serde_json::json;
 use tessera_models_core::keys::{At, Keys};
-use tessera_models_core::shared::{Attend, Side, Stack, Steps, Swiglu, TapSink, sizes};
-use tessera_trace::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
+use tessera_models_core::shared::{Attend, Side, Stack, Steps, Swiglu, TapSink, port, sizes};
+use tessera_trace::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
 use tessera_trace::hf::*;
 use tessera_trace::{
     Act, Composite, DType, Dim, DimExpr, Embed, Graph, Kept, Linear, Mask, Model, Norm, Pairs,
-    Role, Tensor, TensorType, Vector, Weights, declare, pick, step_ports, tokens,
+    Role, Tensor, TensorType, Vector, Weights, declare, pick, step_ports_with, tokens,
 };
 
 pub struct Config {
@@ -133,6 +133,16 @@ struct Decoder {
     head: Embed,
 }
 
+#[derive(Weights)]
+struct HostDecoder {
+    #[shape(Layers)]
+    layers: Vec<Layer>,
+    #[shape(Hidden)]
+    norm: Norm,
+    #[shape(Vocab, Hidden)]
+    head: Embed,
+}
+
 tessera_models_core::pass!('a, Config, &'a [[Kept; 2]]);
 
 impl Pass<'_> {
@@ -166,10 +176,17 @@ impl Pass<'_> {
         heads.merge_in(out).mul(&gate).matmul(&l.o)
     }
 
-    fn logits(&self, w: &Decoder, ids: &Tensor, sink: &mut TapSink) -> Tensor {
+    fn logits_from(
+        &self,
+        layers: &[Layer],
+        norm_w: &Norm,
+        head: &Embed,
+        embedded: Tensor,
+        sink: &mut TapSink,
+    ) -> Tensor {
         let (m, c) = (self.m, self.c);
-        let mut x = m.embed(ids, &w.embed).rms(c.eps);
-        for (i, l) in w.layers.iter().enumerate() {
+        let mut x = embedded.rms(c.eps);
+        for (i, l) in layers.iter().enumerate() {
             let [next] = m.composite(Composite::Layer, || {
                 let h = norm(&x, &l.pre_attn, c.eps);
                 let [a] = m.composite(Composite::Attention, || [self.attention(i, l, &h)]);
@@ -181,8 +198,8 @@ impl Pass<'_> {
             x = next;
             sink.record(i as u64 + 1, &x);
         }
-        x.rms_norm(&w.norm, c.eps)
-            .unembed(&w.head)
+        x.rms_norm(norm_w, c.eps)
+            .unembed(head)
             .scale(c.output_scale)
             .scale(c.cap.recip())
             .act(Act::Tanh)
@@ -192,7 +209,7 @@ impl Pass<'_> {
 
 pub fn program(c: &Config) -> Graph {
     let m = Model::new(c.stack.dims(&[(KvHeads, c.kv_heads)]));
-    let w = declare(&m);
+    let w: Decoder = declare(&m);
     let [ids, pos] = tokens(&m);
     let pass = Pass {
         m: &m,
@@ -201,20 +218,43 @@ pub fn program(c: &Config) -> Graph {
         step: None,
     };
     let [logits] = m.composite(Composite::Model, || {
-        [pass.logits(&w, &ids, &mut TapSink::new(&[]))]
+        let embedded = m.embed(&ids, &w.embed);
+        [pass.logits_from(
+            &w.layers,
+            &w.norm,
+            &w.head,
+            embedded,
+            &mut TapSink::new(&[]),
+        )]
     });
     m.finish([(Role::Logits, &logits)])
 }
 
 pub fn stepper(c: &Config) -> Graph {
+    stepper_of(c, false)
+}
+
+/// Step entry reading token embeddings from host `Role::Ple`.
+pub fn stepper_host_embed(c: &Config) -> Graph {
+    stepper_of(c, true)
+}
+
+fn stepper_of(c: &Config, host_embed: bool) -> Graph {
     let mut dims = c.stack.dims(&[(KvHeads, c.kv_heads)]);
     dims.push(Dim::bounded(Rows, c.stack.max_context));
     let m = Model::new(dims);
-    let w: Decoder = declare(&m);
-    let ([ids, pos, slots], allowed) = step_ports(&m, c.stack.steps == Steps::Masked);
+    let (embed, layers, norm_w, head) = if host_embed {
+        let w: HostDecoder = declare(&m);
+        (None, w.layers, w.norm, w.head)
+    } else {
+        let w: Decoder = declare(&m);
+        (Some(w.embed), w.layers, w.norm, w.head)
+    };
+    let ple = host_embed.then(|| port(Role::Ple, [Rows, Hidden], DType::F32));
+    let ([ids, pos, slots], ple_in, allowed) =
+        step_ports_with(&m, c.stack.steps == Steps::Masked, ple);
     let ty = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
-    let caches: Vec<_> = w
-        .layers
+    let caches: Vec<_> = layers
         .iter()
         .map(|_| [m.kept(ty.clone()), m.kept(ty.clone())])
         .collect();
@@ -225,12 +265,16 @@ pub fn stepper(c: &Config) -> Graph {
         step: Some((&slots, &caches)),
     };
     let mut sink = TapSink::new(&c.stack.taps);
+    let run = |sink: &mut TapSink| {
+        let embedded = ple_in.unwrap_or_else(|| m.embed(&ids, embed.as_ref().expect("embed")));
+        pass.logits_from(&layers, &norm_w, &head, embedded, sink)
+    };
     if c.stack.taps.is_empty() {
-        let [logits] = m.composite(Composite::Model, || [pass.logits(&w, &ids, &mut sink)]);
+        let [logits] = m.composite(Composite::Model, || [run(&mut sink)]);
         pick(&m, &logits, allowed.as_ref(), None)
     } else {
         let [logits, taps] = m.composite(Composite::Model, || {
-            let logits = pass.logits(&w, &ids, &mut sink);
+            let logits = run(&mut sink);
             [logits, sink.join().expect("requested taps")]
         });
         pick(&m, &logits, allowed.as_ref(), Some(&taps))
