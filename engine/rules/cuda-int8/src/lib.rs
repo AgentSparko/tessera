@@ -36,6 +36,7 @@ tessera_lower::knob_table! {
     warps = 8, rows 1..=1, chip "sm_121";
     rn = 4, knob 1..=8;
     mv_wave_ctas = 128, knob 0..=4096;
+    mv_wave_ctas = 640, chip "sm_120";
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
