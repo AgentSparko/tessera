@@ -44,6 +44,10 @@ fn picks_builtin_format() {
             Some("deepseek_v41"),
         ),
         ("{{ '[TOOL_CALLS]fn[ARGS]' }}", Some("mistral5")),
+        (
+            "{{ '<|start|>assistant to=self<|message|><atem:function_calls><atem:invoke' }}",
+            Some("muse_glimmer"),
+        ),
         ("no tools", None),
     ] {
         let chat = Template::new(source.into()).unwrap();

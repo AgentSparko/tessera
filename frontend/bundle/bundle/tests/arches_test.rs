@@ -4,8 +4,7 @@ use tessera_chat::{DIALECTS, FORMATS, RENDERERS};
 use tessera_engine::registries::find;
 
 /// Every family name, grouped by registering crate.
-const DENSE: &str =
-    "qwen2 qwen3 qwen3_moe llama granite granitemoe gemma4 qwen35 qwen3_asr qwen4_exp drama3";
+const DENSE: &str = "qwen2 qwen3 qwen3_moe llama granite granitemoe gemma4 qwen35 qwen3_asr qwen4_exp drama3 muse_glimmer";
 const MOE: &str = "mla kimi_k31 mistral5 ernie55 glm53f hy4 inkling2 ergo ds41";
 const FACADE: &str = "eg2 flux2 flux3 minimax_h3 minimax_h3_audio minimax_h3_vae nemotron3_diarization nemotron_asr_stream nemotron_parse qwen3_vl qwen_image qwen_image_vae silero_vad vae";
 const TOWERS: [&str; 6] = [
@@ -40,7 +39,7 @@ fn families_register() {
     let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
     formats.sort_unstable();
     let want: Vec<_> =
-        "deepseek deepseek_v41 gemma4 glm53 granite hy4 inkling2 kimi_k31 mistral5 qwen3 qwen35 smollm2"
+        "deepseek deepseek_v41 gemma4 glm53 granite hy4 inkling2 kimi_k31 mistral5 muse_glimmer qwen3 qwen35 smollm2"
             .split_whitespace()
             .collect();
     assert_eq!(formats, want);

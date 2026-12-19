@@ -124,6 +124,14 @@ fn close(b: &Option<BlockSpec>) -> Vec<&str> {
 impl ResponseParser {
     /// Each marker's texts. Pattern openers give their fixed start.
     pub fn markers(&self) -> Markers<Vec<&str>> {
+        if self.atem {
+            // Recipient markers require the leading space.
+            return Markers {
+                call_open: vec!["<atem:function_calls>"],
+                call_close: vec!["</atem:function_calls>"],
+                ..Default::default()
+            };
+        }
         Markers {
             think_open: open(&self.thinking),
             think_close: close(&self.thinking),
@@ -171,6 +179,9 @@ impl ResponseParser {
         in_thinking: bool,
         in_content: bool,
     ) -> Option<String> {
+        if self.atem {
+            return super::reply::atem::prefix(name?);
+        }
         let block = self.tool_calls.as_ref()?;
         let base = self.base_call_prefix(block, name)?;
         if block.outer.is_some()
@@ -271,7 +282,7 @@ impl ResponseParser {
         stream.bad_call = Some(CallCheck::default());
         let mut events = Vec::new();
         stream.push(text, &mut events);
-        stream.finish(&mut events);
+        stream.finish_with(stopped, &mut events);
         if stopped && stream.unclosed_initial_thinking() {
             return self.parse_forced(forced_prefix, text, false, in_content, false);
         }

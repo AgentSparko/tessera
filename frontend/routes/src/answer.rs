@@ -458,6 +458,9 @@ impl Started {
             _ => Value::String(parsed.content),
         };
         msg.insert("content".into(), content);
+        if !parsed.commentary.is_empty() {
+            msg.insert("commentary".into(), Value::String(parsed.commentary));
+        }
         if !parsed.reasoning.is_empty() {
             msg.insert("reasoning_content".into(), Value::String(parsed.reasoning));
         }
@@ -635,7 +638,7 @@ impl Started {
         let mut suppress_call = false;
         let mut seen = 0usize;
         if !p.forced_prefix.is_empty() {
-            fed.feed(&mut stream, Some(0), &p.forced_prefix, false);
+            fed.feed(&mut stream, Some(0), &p.forced_prefix, None);
         }
         let mut step_lp: Vec<StepLogprob> = Vec::new();
         let mut spec = None;
@@ -644,7 +647,7 @@ impl Started {
                 continue;
             };
             let (tok, text, end) = next_step(step, &mut seen);
-            fed.feed(&mut stream, tok, &text, end.is_some());
+            fed.feed(&mut stream, tok, &text, end.map(|e| e.0));
             for event in fed.events.drain(..) {
                 let delta = match event {
                     ResponseEvent::Content(s) => {
@@ -654,6 +657,7 @@ impl Started {
                         }
                         json!({"content": s})
                     }
+                    ResponseEvent::Commentary(s) => json!({"commentary": s}),
                     ResponseEvent::Reasoning(s) => json!({"reasoning_content": s}),
                     ResponseEvent::ToolCall(tc) => {
                         if !self.parsing.parallel_tools && calls > 0 {
@@ -920,7 +924,7 @@ pub(crate) fn collect_steps(
     if !forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), forced_prefix, false);
+        fed.feed(s, Some(0), forced_prefix, None);
         fed.events.clear();
     }
     while let Some(step) = recv_step(steps, || peer.disconnected()) {
@@ -930,7 +934,7 @@ pub(crate) fn collect_steps(
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
             fed.events.clear();
-            fed.feed(s, tok, &piece, end.is_some());
+            fed.feed(s, tok, &piece, end.map(|e| e.0));
         }
         text += &piece;
         if let Some((finish, tokens, cached)) = end {

@@ -1,0 +1,7 @@
+{
+  "requires": ["<|start|>assistant", "<|message|>", "<atem:function_calls>"],
+  "start_anchor": "<|start|>assistant",
+  "fields": {
+    "tool_calls": { "open": "<atem:invoke" }
+  }
+}

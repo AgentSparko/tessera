@@ -67,6 +67,7 @@ struct FieldSpec {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ResponseTemplate {
+    start_anchor: Option<Value>,
     #[serde(default)]
     fields: BTreeMap<String, FieldSpec>,
     /// Jinja that lists `tools` when the chat template does not.
@@ -254,7 +255,7 @@ impl TagType {
         self == Self::Boolean || (self == Self::Any && hint == Some(ArgType::Boolean))
     }
 
-    fn decode(self, raw: &str, hint: Option<ArgType>, strict: bool) -> Option<Value> {
+    pub(super) fn decode(self, raw: &str, hint: Option<ArgType>, strict: bool) -> Option<Value> {
         if hint == Some(ArgType::String) || self == Self::String {
             return Some(Value::String(raw.to_string()));
         }
@@ -547,7 +548,13 @@ impl ResponseParser {
                 _ => {}
             }
         }
+        let atem = template.start_anchor.as_ref().and_then(Value::as_str)
+            == Some(super::reply::atem::ANCHOR)
+            && tool_calls
+                .as_ref()
+                .is_some_and(|c| c.open.triggers() == ["<atem:invoke"]);
         let parser = Self {
+            atem,
             thinking,
             content,
             tool_calls,

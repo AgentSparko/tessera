@@ -1,0 +1,133 @@
+{
+  "parsers": {
+    "published": {
+      "start_anchor": "<|start|>assistant",
+      "fields": {
+        "content": {"open_pattern": "to=user<\\|message\\|>", "close": ["<|eot|>", "<|eom|>"]},
+        "reasoning_content": {"open_pattern": "to=self<\\|message\\|>", "close": "<|eom|>"},
+        "tool_calls": {
+          "open_pattern": "<atem:invoke\\b[^>]*?\\bname=\"(?P<name>[^\"]+)\">",
+          "close": "</atem:invoke>",
+          "content": "xml-inline",
+          "content_args": {"tag_pattern": "<atem:parameter\\b[^>]*?\\bname=\"(?P<key>[^\"]+)\"[^>]*?>(?P<value>.*?)</atem:parameter>"}
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "kind": "parse",
+      "name": "atem_cut",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "lookup"}, {"name": "ping"}],
+      "raw": " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"s\">x",
+      "want": {}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_cut_invoke",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "lookup"}, {"name": "ping"}],
+      "raw": " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n<atem:parameter name=\"s\">x</atem:invoke></atem:function_calls><|eot|>",
+      "want": {}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_eof",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "ping"}],
+      "raw": " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls>",
+      "want": {}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_eom",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "no_tools": true,
+      "chunks": [
+        " to", "=self", "<|message|>", "R", "<|eom|>", "<|start|>", "assistant", " to", "=user",
+        "<|message|>", "OK", "<|eot|>", "ignored"
+      ],
+      "want": {"reasoning": "R", "content": "OK", "reasoning_tokens": 1}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_eos",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "raw": " to=user<|message|>OK<|end_of_text|>ignored",
+      "want": {"content": "OK"}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_mismatch",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "lookup"}, {"name": "ping"}],
+      "raw": " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls><|eot|>",
+      "want": {}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_parallel",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "also_parsers": [{"ref": "published"}],
+      "tools": [{"function": {"name": "lookup", "parameters": {"properties": {"s": {"type": "string"}}}}}, {"name": "ping"}],
+      "chunks": [
+        " to", "=self", "<|message|>", "R", "<|eom|>", "<|start|>", "assistant", " to", "=", "comment",
+        "ary", "<|message|>", "checking", "<|eom|>", "<|start|>", "assistant", " to", "=", "lookup",
+        "<|message|>", "<", "atem", ":function", "_calls", ">\n", "<", "atem", ":", "invoke", " name",
+        "=\"", "lookup", "\">\n", "<", "atem", ":", "parameter", " name", "=\"", "s", "\">", " ", "123",
+        " </", "atem", ":", "parameter", ">\n", "<", "atem", ":", "parameter", " name", "=\"", "n",
+        "\">", "42", "</", "atem", ":", "parameter", ">\n", "<", "atem", ":", "parameter", " name",
+        "=\"", "b", "\">", "true", "</", "atem", ":", "parameter", ">\n", "<", "atem", ":", "parameter",
+        " name", "=\"", "a", "\">[", "false", ",", " null", ",", " {\"", "key", "\":", " \"", "é",
+        "\"}", "]</", "atem", ":", "parameter", ">\n", "</", "atem", ":", "invoke", ">\n", "</", "atem",
+        ":function", "_calls", ">", "<|eom|>", "<|start|>", "assistant", " to", "=", "ping",
+        "<|message|>", "<", "atem", ":function", "_calls", ">\n", "<", "atem", ":", "invoke", " name",
+        "=\"", "ping", "\">\n", "</", "atem", ":", "invoke", ">\n", "</", "atem", ":function", "_calls",
+        ">", "<|eot|>"
+      ],
+      "want": {"commentary": "checking", "reasoning": "R", "tool_calls": [{"name": "lookup", "arguments": {"s": " 123 ", "n": 42, "b": true, "a": [false, null, {"key": "é"}]}}, {"name": "ping", "arguments": {}}]}
+    },
+    {
+      "kind": "parser",
+      "name": "atem_prefix",
+      "parser": {"format": "muse_glimmer"},
+      "call_prefix": [{"absent": true}, {"name": "lookup", "want": " to=lookup<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n"}]
+    },
+    {
+      "kind": "parse",
+      "name": "atem_quoted",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "ping"}],
+      "raw": " to=commentary<|message|><atem:invoke name=\"ping\"></atem:invoke><|eom|><|start|>assistant to=user<|message|>OK<|eot|>",
+      "want": {"commentary": "<atem:invoke name=\"ping\"></atem:invoke>", "content": "OK"}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_stop",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "stopped": true,
+      "tools": [{"name": "ping"}],
+      "raw": " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls>",
+      "want": {"tool_calls": [{"name": "ping", "arguments": {}}]}
+    },
+    {
+      "kind": "parse",
+      "name": "atem_undeclared",
+      "parser": {"format": "muse_glimmer"},
+      "splits": "all_and_chars",
+      "tools": [{"name": "lookup"}],
+      "raw": " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls><|eot|>",
+      "want": {}
+    }
+  ]
+}

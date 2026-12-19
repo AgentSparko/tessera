@@ -106,7 +106,7 @@ fn collect_stream(
     let mut open: Option<(Option<String>, String, String, String)> = None;
     for ev in events {
         match ev {
-            ResponseEvent::Content(s) => content.push_str(&s),
+            ResponseEvent::Content(s) | ResponseEvent::Commentary(s) => content.push_str(&s),
             ResponseEvent::Reasoning(s) => reasoning.push_str(&s),
             ResponseEvent::ToolCall(tc) => calls.push(tc),
             ResponseEvent::ToolCallStart { id, kind, name } => {

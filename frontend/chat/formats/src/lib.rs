@@ -14,6 +14,7 @@ tessera_chat::reply_format!("granite", include_str!("../granite.json"));
 tessera_chat::reply_format!("hy4", include_str!("../hy4.json"));
 tessera_chat::reply_format!("inkling2", include_str!("../inkling2.json"));
 tessera_chat::reply_format!("mistral5", include_str!("../mistral5.json"));
+tessera_chat::reply_format!("muse_glimmer", include_str!("../muse_glimmer.json"));
 tessera_chat::reply_format!("qwen3", include_str!("../qwen3.json"));
 tessera_chat::reply_format!("qwen35", include_str!("../qwen35.json"));
 tessera_chat::reply_format!("smollm2", include_str!("../smollm2.json"));

@@ -6,6 +6,7 @@ pub mod drama3;
 mod drama3_tower;
 pub mod eg2;
 pub mod gemma4;
+pub mod muse_glimmer;
 pub mod nanogpt;
 pub mod qwen35;
 pub mod qwen3_asr;

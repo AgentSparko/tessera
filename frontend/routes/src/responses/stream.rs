@@ -169,6 +169,9 @@ fn output_items(started: &Started, text: &str, finish: Finish) -> Result<Vec<Val
     if !parsed.reasoning.is_empty() {
         out.push(done_item(true, &parsed.reasoning));
     }
+    if !parsed.commentary.is_empty() {
+        out.push(done_item(false, &parsed.commentary));
+    }
     if !parsed.content.is_empty() || (chosen.is_empty() && out.is_empty()) {
         out.push(done_item(false, &parsed.content));
     }
@@ -438,7 +441,7 @@ impl Emitter {
         let forced = self.tool_choice != ToolChoice::Auto;
         match ev {
             ResponseEvent::Reasoning(s) => Ok(self.push_part(out, true, &s)),
-            ResponseEvent::Content(s) => {
+            ResponseEvent::Content(s) | ResponseEvent::Commentary(s) => {
                 if forced && self.calls == 0 {
                     self.pending_text.push(s);
                     return Ok(true);
@@ -531,7 +534,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
     if !started.forced_prefix.is_empty()
         && let Some(s) = &mut stream
     {
-        fed.feed(s, Some(0), &started.forced_prefix, false);
+        fed.feed(s, Some(0), &started.forced_prefix, None);
     }
     let mut spec = None;
     while let Some(step) = recv_step(&started.steps, || started.cancel.is_set()) {
@@ -541,7 +544,7 @@ pub(super) fn forward(started: Started, out: &mpsc::Sender<String>) {
         }
         let (tok, piece, end) = next_step(step, &mut seen);
         if let Some(s) = &mut stream {
-            fed.feed(s, tok, &piece, end.is_some());
+            fed.feed(s, tok, &piece, end.map(|e| e.0));
         } else if !piece.is_empty() {
             fed.events.push(ResponseEvent::Content(piece));
         }

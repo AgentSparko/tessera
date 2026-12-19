@@ -30,6 +30,7 @@ pub use reply::ResponseStream;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ResponseEvent {
     Content(String),
+    Commentary(String),
     Reasoning(String),
     ToolCall(ToolCall),
     ToolCallStart {
@@ -45,6 +46,7 @@ pub enum ResponseEvent {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedResponse {
     pub content: String,
+    pub commentary: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
 }
@@ -61,6 +63,7 @@ impl ParsedResponse {
 /// Compiled `response_template` from `tokenizer_config.json`.
 #[derive(Clone)]
 pub struct ResponseParser {
+    atem: bool,
     thinking: Option<BlockSpec>,
     content: Option<BlockSpec>,
     tool_calls: Option<BlockSpec>,
@@ -182,6 +185,16 @@ impl ResponseParser {
         )
     }
 
+    pub(super) fn content_calls(&self) -> bool {
+        matches!(
+            (&self.content, &self.tool_calls),
+            (
+                Some(BlockSpec { open: Opener::Literal(opens), .. }),
+                Some(BlockSpec { in_text: Some(ends), .. }),
+            ) if opens.len() == 1 && ends.iter().any(|e| opens[0].ends_with(e.as_str()))
+        )
+    }
+
     /// Parses a complete raw reply at once.
     pub fn parse(&self, text: &str, parse_tools: bool, in_thinking: bool) -> ParsedResponse {
         self.parse_finished(text, parse_tools, in_thinking, false)
@@ -210,7 +223,7 @@ impl ResponseParser {
         let mut stream = self.stream_with(parse_tools, in_thinking, in_content);
         let mut events = Vec::new();
         stream.push(text, &mut events);
-        stream.finish(&mut events);
+        stream.finish_with(stopped, &mut events);
         if stopped && stream.unclosed_initial_thinking() {
             return self.parse_in(text, parse_tools, false, in_content, false);
         }
@@ -224,6 +237,7 @@ pub(super) fn collect_events(events: Vec<ResponseEvent>) -> ParsedResponse {
     for event in events {
         match event {
             ResponseEvent::Content(s) => out.content.push_str(&s),
+            ResponseEvent::Commentary(s) => out.commentary.push_str(&s),
             ResponseEvent::Reasoning(s) => out.reasoning.push_str(&s),
             ResponseEvent::ToolCall(tc) => out.tool_calls.push(tc),
             ResponseEvent::ToolCallStart { id, kind, name } => {

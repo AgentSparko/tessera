@@ -146,6 +146,7 @@ pub struct ParseCase {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParseWant {
+    pub commentary: String,
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<WantCall>,

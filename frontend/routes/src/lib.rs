@@ -881,15 +881,15 @@ impl Fed {
         stream: &mut tessera_chat::ResponseStream<'_>,
         token: Option<usize>,
         text: &str,
-        done: bool,
+        end: Option<Finish>,
     ) {
         if let Some(id) = token
-            && (!done || !text.is_empty())
+            && (end.is_none() || !text.is_empty())
         {
             stream.push_for(id, text, &mut self.events);
         }
-        if done {
-            stream.finish(&mut self.events);
+        if let Some(finish) = end {
+            stream.finish_with(finish == Finish::Stop, &mut self.events);
         }
         self.reasoning = stream.reasoning_tokens();
     }

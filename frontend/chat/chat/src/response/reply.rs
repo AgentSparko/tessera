@@ -1,5 +1,7 @@
 //! The incremental parser for one assistant reply.
 
+pub(super) mod atem;
+
 use super::ResponseEvent;
 use super::ResponseParser;
 use super::call::parse_tool_in;
@@ -78,6 +80,7 @@ pub struct ResponseStream<'a> {
     parser: &'a ResponseParser,
     parse_tools: bool,
     mode: Mode,
+    atem: atem::Frame,
     /// Prompt opened thinking and the closer has not appeared yet.
     initial_thinking: bool,
     /// `buf` starts with an unstripped pattern opener.
@@ -304,6 +307,9 @@ impl<'a> ResponseStream<'a> {
     }
 
     fn drain(&mut self, out: &mut Vec<ResponseEvent>, eof: bool) {
+        if self.parser.atem {
+            return self.drain_atem(out, eof);
+        }
         while !self.bad_call.as_ref().is_some_and(|c| c.bad) {
             let moved = match self.mode {
                 Mode::Text => self.step_text(out, eof),
@@ -968,19 +974,12 @@ impl ResponseParser {
             Mode::Text
         };
         let parse_tools = parse_tools && self.tool_calls.is_some();
-        let text_calls = matches!(mode, Mode::Content)
-            && parse_tools
-            && matches!(
-                (&self.content, &self.tool_calls),
-                (
-                    Some(BlockSpec { open: Opener::Literal(opens), .. }),
-                    Some(BlockSpec { in_text: Some(ends), .. }),
-                ) if opens.len() == 1 && ends.iter().any(|e| opens[0].ends_with(e.as_str()))
-            );
+        let text_calls = mode == Mode::Content && parse_tools && self.content_calls();
         ResponseStream {
             parser: self,
             parse_tools,
             mode,
+            atem: atem::Frame::header(true),
             initial_thinking,
             opening: false,
             text_calls,

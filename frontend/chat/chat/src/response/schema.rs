@@ -55,6 +55,7 @@ pub(super) fn arg_types(tools: &[Value]) -> ArgTypes {
         let Some(name) = func.get("name").and_then(Value::as_str) else {
             continue;
         };
+        let hints = out.entry(name.to_string()).or_default();
         let Some(props) = func
             .get("parameters")
             .and_then(|p| p.get("properties"))
@@ -64,9 +65,7 @@ pub(super) fn arg_types(tools: &[Value]) -> ArgTypes {
         };
         for (key, prop) in props {
             if let Some(kind) = prop_type(prop) {
-                out.entry(name.to_string())
-                    .or_default()
-                    .insert(key.clone(), kind);
+                hints.insert(key.clone(), kind);
             }
         }
     }

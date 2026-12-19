@@ -301,6 +301,7 @@ fn parse_one(parser: &ResponseParser, case: &ParseCase, full: &str) -> Result<()
         None => parser.parse(full, tools, case.in_thinking),
     };
     check_parts(
+        &parsed.commentary,
         &parsed.reasoning,
         &parsed.content,
         &calls_of(&parsed.tool_calls),
@@ -394,7 +395,7 @@ fn run_stream(
         return Err(format!("expected empty before finish, got {events:?}"));
     }
     if !case.no_finish {
-        stream.finish(&mut events);
+        stream.finish_with(case.stopped == Some(true), &mut events);
     }
     if case.truncated {
         let started = events
@@ -425,6 +426,7 @@ fn run_stream(
             for ev in &events {
                 got.push(match ev {
                     ResponseEvent::Content(s) => ["content".into(), s.clone()],
+                    ResponseEvent::Commentary(s) => ["commentary".into(), s.clone()],
                     ResponseEvent::Reasoning(s) => ["reasoning".into(), s.clone()],
                     ResponseEvent::ToolCallArgs(s) => ["tool_call_args".into(), s.clone()],
                     ResponseEvent::ToolCallStart { name, .. } => {
@@ -437,6 +439,7 @@ fn run_stream(
             check_eq(&got, want_ev, "events")?;
         }
     }
+    let mut commentary = String::new();
     let (mut reasoning, mut content, mut calls, mut open) = (
         String::new(),
         String::new(),
@@ -447,6 +450,7 @@ fn run_stream(
         match ev {
             ResponseEvent::Reasoning(s) => reasoning.push_str(s),
             ResponseEvent::Content(s) => content.push_str(s),
+            ResponseEvent::Commentary(s) => commentary.push_str(s),
             ResponseEvent::ToolCall(tc) => calls.push(WantCall {
                 name: tc.function.name.clone(),
                 arguments: tc.function.arguments.clone(),
@@ -466,10 +470,11 @@ fn run_stream(
             }
         }
     }
-    check_parts(&reasoning, &content, &calls, &case.want, tag)
+    check_parts(&commentary, &reasoning, &content, &calls, &case.want, tag)
 }
 
 fn check_parts(
+    commentary: &str,
     reasoning: &str,
     content: &str,
     calls: &[WantCall],
@@ -480,6 +485,11 @@ fn check_parts(
         &reasoning,
         &want.reasoning.as_str(),
         &format!("{tag} reasoning"),
+    )?;
+    check_eq(
+        &commentary,
+        &want.commentary.as_str(),
+        &format!("{tag} commentary"),
     )?;
     check_eq(&content, &want.content.as_str(), &format!("{tag} content"))?;
     check_eq(&calls, &want.tool_calls.as_slice(), &format!("{tag} calls"))

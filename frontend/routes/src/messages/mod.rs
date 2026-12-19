@@ -610,6 +610,9 @@ impl Started {
             if !parsed.reasoning.is_empty() {
                 content.push(json!({"type": "thinking", "thinking": parsed.reasoning}));
             }
+            if !parsed.commentary.is_empty() {
+                content.push(json!({"type": "text", "text": parsed.commentary}));
+            }
             if !parsed.content.is_empty() || (parsed.tool_calls.is_empty() && content.is_empty()) {
                 content.push(json!({"type": "text", "text": parsed.content}));
             }
@@ -691,8 +694,8 @@ impl Started {
                 raw.push_str(&piece);
             } else if let Some(s) = &mut parser {
                 s.push(&piece, &mut events);
-                if end.is_some() {
-                    s.finish(&mut events);
+                if let Some((finish, ..)) = end {
+                    s.finish_with(finish == Finish::Stop, &mut events);
                 }
             } else if !piece.is_empty() {
                 events.push(ResponseEvent::Content(piece));
@@ -725,6 +728,9 @@ impl Started {
                 }
                 if !parsed.reasoning.is_empty() {
                     events.push(ResponseEvent::Reasoning(parsed.reasoning));
+                }
+                if !parsed.commentary.is_empty() {
+                    events.push(ResponseEvent::Commentary(parsed.commentary));
                 }
                 if !parsed.content.is_empty() {
                     events.push(ResponseEvent::Content(parsed.content));
@@ -805,7 +811,9 @@ impl Blocks {
     /// Emits one parsed response event as Anthropic SSE blocks.
     fn emit(&mut self, event: ResponseEvent, send: &impl Fn(&str, Value) -> bool) -> bool {
         match event {
-            ResponseEvent::Reasoning(ref s) | ResponseEvent::Content(ref s) => {
+            ResponseEvent::Reasoning(ref s)
+            | ResponseEvent::Content(ref s)
+            | ResponseEvent::Commentary(ref s) => {
                 let (kind, dk, fk) = match &event {
                     ResponseEvent::Reasoning(_) => ("thinking", "thinking_delta", "thinking"),
                     _ => ("text", "text_delta", "text"),

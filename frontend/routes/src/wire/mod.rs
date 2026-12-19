@@ -412,6 +412,7 @@ pub(crate) struct Said {
     content: Option<Content>,
     reasoning: Option<String>,
     reasoning_content: Option<String>,
+    commentary: Option<String>,
     tool_calls: Option<Vec<WireToolCall>>,
     tool_call_id: Option<String>,
     name: Option<String>,
@@ -438,6 +439,7 @@ impl Said {
         };
         let content = match (content, &parts, &tool_calls) {
             (None, None, None) => Some(String::new()),
+            (None, None, Some(_)) if self.role == "assistant" => self.commentary,
             (other, _, _) => other,
         };
         Ok((
