@@ -1,8 +1,10 @@
 //! Builds the kernels of every warm plan at once.
 
-use crate::{Engine, Error};
+use crate::{Engine, Error, launch_of};
 use std::ops::Range;
 use std::sync::Arc;
+use tessera_engine_forward::probe::sample_segmented;
+use tessera_engine_hooks::EXACT_TAIL_SPLIT;
 use tessera_graph::DimName::{self, Context, Segments};
 use tessera_lower::{Plan, Wants};
 use tessera_run::{PlanSpec, wanting_batch};
@@ -148,6 +150,9 @@ impl Engine {
                 }
                 let start = entries.len();
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
+                if prefill && rows > 1 {
+                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                }
                 buckets.push(start..entries.len());
             }
         }
@@ -170,6 +175,9 @@ impl Engine {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
             for ctx in self.warm_contexts(rows, prefill, context) {
                 self.warm_specs(rows, prefill, ctx, &mut entries, &mut checks);
+                if prefill && rows > 1 {
+                    self.warm_multi_prefill(rows, ctx, self.wants_full(), &mut entries);
+                }
             }
             let results = self.lower_warm_entries(&entries);
             let mut by_headless = vec![None; entries.len()];
@@ -195,6 +203,35 @@ impl Engine {
         })();
         crate::trim_heap();
         res
+    }
+
+    /// Collects multi-slot batched prefill entries for `(Segments, Picks)`.
+    fn warm_multi_prefill(
+        &self,
+        rows: usize,
+        context: usize,
+        wants: Wants,
+        entries: &mut Vec<WarmEntry>,
+    ) {
+        let fold = self.fold_cap();
+        let floor = EXACT_TAIL_SPLIT / 2;
+        if self.slots <= 1 || rows < floor * 2 || rows > fold || context > fold {
+            return;
+        }
+        let b = self.row_bucket_ctx();
+        let max_segs = self.slots.min(rows / floor);
+        let mut segs = 2usize;
+        while segs <= max_segs {
+            let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
+            let (sizes, [filled, _]) = launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            entries.push(WarmEntry {
+                sizes,
+                filled,
+                wants,
+                peek: false,
+            });
+            segs = segs.saturating_mul(2);
+        }
     }
 
     fn lower_warm_entries(

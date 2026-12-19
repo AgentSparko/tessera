@@ -564,8 +564,22 @@ fn prefill_tail_fold() {
 fn launch_clamps_prefill_picks() {
     let rows: Vec<_> = (0..64).map(|i| row(i / 16, 1, i % 16)).collect();
     let ctx = crate::ranks::Buckets::PLAIN;
-    assert_eq!(crate::launch_of(&rows, &[15], 4, 2048, ctx).1[1], 1);
-    assert_eq!(crate::launch_of(&rows, &[15, 31], 4, 2048, ctx).1[1], 4);
-    assert_eq!(crate::launch_of(&rows, &[15, 31, 47], 4, 2048, ctx).1[1], 4);
-    assert_eq!(crate::launch_of(&rows[..2], &[0, 1], 4, 2048, ctx).1[1], 2);
+    let p = |r: &[crate::Row], n: usize, slots: usize| {
+        let picks: Vec<u32> = (0..n as u32).map(|i| i * 4).collect();
+        crate::launch_of(r, &picks, slots, 2048, ctx).1[1]
+    };
+    assert_eq!(p(&rows, 1, 4), 1);
+    assert_eq!(p(&rows, 2, 4), 4);
+    assert_eq!(p(&rows, 3, 4), 4);
+    assert_eq!(p(&rows, 5, 8), 8);
+    for slots in [2, 3] {
+        assert_eq!(p(&rows, 2, slots), slots);
+    }
+    for slots in 5..=7 {
+        assert_eq!(p(&rows, 5, slots), slots);
+    }
+    assert_eq!(p(&rows, 9, 10), 10);
+    assert_eq!(p(&rows[..10], 10, 10), 10);
+    assert_eq!(p(&rows[..10], 10, 1), 12);
+    assert_eq!(p(&rows[..2], 2, 4), 2);
 }

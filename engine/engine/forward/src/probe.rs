@@ -29,13 +29,16 @@ pub fn launch_of(
     seen.sort_unstable();
     seen.dedup();
     let filled = buckets.fill(rows.len(), picks.len());
-    // Collapse prefill tail picks {2, 3} into 4.
-    let raw_picks = if picks.len() < rows.len() && (2..=3).contains(&picks.len()) {
-        4
+    let in_slots = slots > 0 && picks.len() <= slots;
+    // Collapse multi-slot prefill tail picks to power-of-two buckets.
+    let raw_picks = if in_slots && picks.len() < rows.len() && picks.len() >= 2 {
+        picks.len().next_power_of_two().max(4)
     } else {
         picks.len()
     };
-    let wanted = buckets.rows(raw_picks).min(filled);
+    let bucket = buckets.rows(raw_picks).min(filled);
+    // Keep padded picks within `slots` when inputs fit.
+    let wanted = if in_slots { bucket.min(slots) } else { bucket };
     let sizes = vec![
         (Seqs, slots as u64),
         (Rows, filled as u64),
@@ -102,6 +105,26 @@ pub fn sample_at(
         false => (0..rows as u32).collect(),
     };
     (sample, picks)
+}
+
+/// Rows and picks for `rows` split across `segs` slots.
+pub fn sample_segmented(rows: usize, segs: usize, max_context: usize) -> (Vec<Row>, Vec<u32>) {
+    let last = max_context.saturating_sub(1);
+    let mut sample = Vec::with_capacity(rows);
+    let mut seg_ends = Vec::with_capacity(segs);
+    for s in 0..segs {
+        let start = s * rows / segs;
+        let stop = (s + 1) * rows / segs;
+        for j in start..stop {
+            sample.push(Row {
+                slot: s as u32,
+                token: 0,
+                position: (j - start).min(last) as u32,
+            });
+        }
+        seg_ends.push((stop - 1) as u32);
+    }
+    (sample, seg_ends)
 }
 
 /// The engine fields that lowering reads.
