@@ -45,6 +45,36 @@
     "tol": {"abs": 0.5, "peak": 0.01}
   },
   {
+    "name": "block_mxfp8_lo_max_ntiles",
+    "graph": {"narrow": {"k": 4096, "n": 256, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
+    "sizes": {"Rows": 2},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": ["block_metal:lo_max_ntiles=8"],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"all": [{"kernel": "block_metal_mxfp8"}, {"decline": "block_metal_reduce"}]},
+    "tol": {"abs": 0.5, "peak": 0.01}
+  },
+  {
+    "name": "block_mxfp8_lo_split",
+    "graph": {"narrow": {"k": 4096, "n": 256, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
+    "sizes": {"Rows": 2},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g16g", "name": "Apple M4", "units": 10, "bandwidth": 120000000000.0, "msl_bfloat": true, "tensor_ops": true}},
+    "pins": {"weights": "mxfp8", "activations": null, "outputs": "f32", "kept": "f32", "named": []},
+    "compute": "exact",
+    "knobs": [],
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"all": [{"kernel": "block_metal_mxfp8"}, {"kernel": "block_metal_reduce"}]},
+    "tol": {"abs": 0.5, "peak": 0.01}
+  },
+  {
     "name": "block_q4_0_decode_m4",
     "graph": {"narrow": {"k": 256, "n": 128, "epi": "plain", "prep": false, "batch": 0, "keep_product": false, "max_rows": 64}},
     "sizes": {"Rows": 1},
