@@ -513,7 +513,7 @@ struct Mx4GuTile {
     const u8* wb0;
     const u8* wb1;
     u64 rb;
-    u32 m0, n_tok, rem_pack;
+    u32 e, n0, m0, n_tok, rem_pack;
 };
 
 // Swizzles CTA tile, sets epilogue state, maps rows.
@@ -550,12 +550,12 @@ static __device__ __forceinline__ bool mx4_gu_q_setup(
     u32 rem_pack = static_cast<u32>(reinterpret_cast<u64>(wb0) & 15ull)
         | (static_cast<u32>(reinterpret_cast<u64>(wb1) & 15ull) << 8u)
         | (static_cast<u32>(rb & 15ull) << 16u);
-    out = {wb0, wb1, rb, m0, n_tok, rem_pack};
+    out = {wb0, wb1, rb, e, n0, m0, n_tok, rem_pack};
     return true;
 }
 
 // Applies SwiGLU and quantizes gate+up outputs to MXFP8.
-template <u32 EP_R, u32 EP_C, u32 N_BLKS>
+template <u32 EP_R, u32 EP_C, u32 N_BLKS, bool EVICT_FIRST = false>
 static __device__ __forceinline__ void mx4_gu_q_epilogue(
     float (&ep_sm)[EP_R][EP_C], const float acc[4][4][4], const volatile Mx4Epi* ep, u32 m_mask) {
     static_assert(N_BLKS == 1u || N_BLKS == 3u, "gu epilogue n_blks");
@@ -569,6 +569,10 @@ static __device__ __forceinline__ void mx4_gu_q_epilogue(
     u32 rr = (N_BLKS == 1u) ? (tid >> 2u) : (tid / 12u);
     u32 blk = (N_BLKS == 1u) ? 0u : ((tid - rr * 12u) >> 2u);
     u32 sub4 = tid & 3u;
+    u64 ef = 0ull;
+    if constexpr (EVICT_FIRST) {
+        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(ef));
+    }
     prim::block_sync();
 #pragma unroll
     for (u32 mi = 0u; mi < 4u; mi++) {
@@ -606,8 +610,14 @@ static __device__ __forceinline__ void mx4_gu_q_epilogue(
             float inv = 1.0f;
             u32 sc = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
             u64 s_row = u64(e_start + t_r);
-            *reinterpret_cast<uint2*>(oq + s_row * u64(e_n) + u64(e_n0 + col0)) =
-                make_uint2(mx4_pack4(v0, inv), mx4_pack4(v1, inv));
+            uint2 pk = make_uint2(mx4_pack4(v0, inv), mx4_pack4(v1, inv));
+            u8* dst = oq + s_row * u64(e_n) + u64(e_n0 + col0);
+            if constexpr (EVICT_FIRST) {
+                asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+                             :: "l"(dst), "r"(pk.x), "r"(pk.y), "l"(ef) : "memory");
+            } else {
+                *reinterpret_cast<uint2*>(dst) = pk;
+            }
             if (sub4 == 0u) os[s_row * u64(n_blks) + u64((e_n0 >> 5u) + blk)] = static_cast<u8>(sc);
         }
         prim::block_sync();
@@ -615,7 +625,8 @@ static __device__ __forceinline__ void mx4_gu_q_epilogue(
 }
 
 // Runs shared setup, warp mask, K-loop, and epilogue.
-template <u32 BM, u32 BN, u32 EP_R, u32 EP_C, u32 N_BLKS, typename Smem, typename BodyFn>
+template <u32 BM, u32 BN, u32 EP_R, u32 EP_C, u32 N_BLKS, bool EVICT_FIRST = false, typename Smem,
+          typename BodyFn>
 static __device__ __forceinline__ void mx4_gu_q_exec(
     const u8* wg, const u8* wu, const u32* offsets, const u32* perm, const u32* tile_meta,
     void* out_ptr, void* out_s_ptr, u32 n, u32 k, u32 stride, u32 repeat, float swiglu_lim,
@@ -635,7 +646,7 @@ static __device__ __forceinline__ void mx4_gu_q_exec(
     }
     float acc[4][4][4] = {};
     run_k(tile, tid, wm, wn, lane, m_mask, acc);
-    mx4_gu_q_epilogue<EP_R, EP_C, N_BLKS>(sm.ep, acc, &sm.epi, m_mask);
+    mx4_gu_q_epilogue<EP_R, EP_C, N_BLKS, EVICT_FIRST>(sm.ep, acc, &sm.epi, m_mask);
 }
 
 static __device__ __forceinline__ void mx4_gu_q_bm256_k(
@@ -846,6 +857,26 @@ static __device__ __forceinline__ void mx4_tc_k128_bn96_s3(
 }
 
 // 3-stage cp.async K-loop for aligned K%512==0 guq_bn96.
+template <typename IssueFn, typename CompFn>
+static __device__ __forceinline__ void mx4_s3_loop(u32 k_steps, IssueFn&& issue, CompFn&& comp) {
+    issue(0u, 0u);
+    if (k_steps > 1u) issue(1u, 1u);
+    u32 ks = 0u;
+#pragma unroll 1
+    for (; ks + 3u <= k_steps; ks += 3u) {
+        matmul::cp_wait1(); prim::block_sync(); if (ks + 2u < k_steps) issue(2u, ks + 2u); comp(0u, ks);
+        matmul::cp_wait1(); prim::block_sync(); if (ks + 3u < k_steps) issue(0u, ks + 3u); comp(1u, ks + 1u);
+        if (ks + 3u < k_steps) matmul::cp_wait1(); else matmul::cp_wait0();
+        prim::block_sync(); if (ks + 4u < k_steps) issue(1u, ks + 4u); comp(2u, ks + 2u);
+    }
+    for (u32 cur = 0u, iss = 2u; ks < k_steps; ks++) {
+        if (ks + 1u < k_steps) matmul::cp_wait1(); else matmul::cp_wait0();
+        prim::block_sync();
+        if (ks + 2u < k_steps) { issue(iss, ks + 2u); iss = (iss == 2u) ? 0u : (iss + 1u); }
+        comp(cur, ks); cur = (cur == 2u) ? 0u : (cur + 1u);
+    }
+}
+
 static __device__ __forceinline__ void mx4_gu_q_bn96_s3_k(
     const u8* x_q, const u8* x_s, u32 k, const Mx4GuTile& tile, u32 tid, u32 wm, u32 wn, u32 lane,
     u32 m_mask, mx4_smem_gu96_s3& sm, float acc[4][4][4]) {
@@ -904,22 +935,7 @@ static __device__ __forceinline__ void mx4_gu_q_bn96_s3_k(
     auto comp = [&](u32 st, u32 ks) {
         if (m_mask != 0u) mx4_tc_k128_bn96_s3(sm.a_q[st], sm.a_s[st], sm.w_raw[st], ks & 3u, wm, wn, lane, m_mask, acc);
     };
-    issue(0u, 0u);
-    if (k_steps > 1u) issue(1u, 1u);
-    u32 ks = 0u;
-#pragma unroll 1
-    for (; ks + 3u <= k_steps; ks += 3u) {
-        matmul::cp_wait1(); prim::block_sync(); if (ks + 2u < k_steps) issue(2u, ks + 2u); comp(0u, ks);
-        matmul::cp_wait1(); prim::block_sync(); if (ks + 3u < k_steps) issue(0u, ks + 3u); comp(1u, ks + 1u);
-        if (ks + 3u < k_steps) matmul::cp_wait1(); else matmul::cp_wait0();
-        prim::block_sync(); if (ks + 4u < k_steps) issue(1u, ks + 4u); comp(2u, ks + 2u);
-    }
-    for (u32 cur = 0u, iss = 2u; ks < k_steps; ks++) {
-        if (ks + 1u < k_steps) matmul::cp_wait1(); else matmul::cp_wait0();
-        prim::block_sync();
-        if (ks + 2u < k_steps) { issue(iss, ks + 2u); iss = (iss == 2u) ? 0u : (iss + 1u); }
-        comp(cur, ks); cur = (cur == 2u) ? 0u : (cur + 1u);
-    }
+    mx4_s3_loop(k_steps, issue, comp);
 }
 
 #define DS41_MX4_GUQ_DEF(NAME, THR, MBLK, BM, BN, ER, EC, NB, SMEM_DECL, KFN)                      \

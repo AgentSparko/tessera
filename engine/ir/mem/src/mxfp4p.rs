@@ -42,26 +42,8 @@ pub fn repack_expert(src: &[u8], dst: &mut [u8], rows: usize, cols: usize) {
     }
 }
 
-/// Losslessly unpacks one planar `mxfp4p` expert into interleaved `mxfp4`.
-pub fn unpack_expert(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    assert!(cols.is_multiple_of(BLOCK), "mxfp4p cols must align to 32");
-    let blks = rows * (cols / BLOCK);
-    let q_bytes = blks * CODE_BYTES;
-    let total = q_bytes + blks;
-    assert_eq!(src.len(), total, "mxfp4p source size mismatch");
-    let (src_q, src_s) = src.split_at(q_bytes);
-    let mut out = vec![0u8; total];
-    let (q_in, _) = src_q.as_chunks::<CODE_BYTES>();
-    let (dst_blks, _) = out.as_chunks_mut::<BLOCK_BYTES>();
-    for ((q, &s), blk) in q_in.iter().zip(src_s).zip(dst_blks) {
-        blk[0] = s;
-        blk[1..].copy_from_slice(q);
-    }
-    out
-}
-
 /// Repacks a full `[experts, rows, cols]` `mxfp4` tensor to `mxfp4p`.
-pub fn repack_tensor(src: &[u8], [experts, rows, cols]: [usize; 3]) -> Vec<u8> {
+pub(crate) fn repack_tensor(src: &[u8], [experts, rows, cols]: [usize; 3]) -> Vec<u8> {
     let eb = expert_bytes(rows, cols);
     assert_eq!(src.len(), experts * eb, "mxfp4p tensor size mismatch");
     let mut out = vec![0u8; experts * eb];

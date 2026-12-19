@@ -1,5 +1,6 @@
 //! Shared MXFP4 MoE graph builders and parity helpers.
 
+use tessera_gpukit::backend::{Backend, picked};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
     Act, DType, Graph, NodeId, Op, PathSeg, Port, Role, Row, Select, Stage, TensorType,
@@ -7,10 +8,29 @@ use tessera_graph::{
 };
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load};
+use tessera_lower::{Device, Plan, Platform, Settings, lower};
 use tessera_rule_cases::testing::cuda::pack_wt;
-use tessera_run::Run;
+use tessera_run::{Run, open};
+use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{picked_ffn, push_node};
 use tessera_testkit::{Noise, cosine_f32};
+
+pub fn has_entry(p: &Plan, e: &str) -> bool {
+    p.steps.iter().any(|s| s.kernel.source().entry() == e)
+}
+
+pub fn cuda_env() -> Option<(Platform, Settings)> {
+    if picked() != Some(Backend::Cuda) {
+        return None;
+    }
+    let s = runs()
+        .into_iter()
+        .find(|s| s.gpu() == Some(Backend::Cuda))?;
+    let g = moe_down_graph(16, [8, 4, 128, 128], 10.0);
+    let p0 = lower(&g, 0, &[(Rows, 2)], &Device::guess(&s)).unwrap();
+    let plat = open(p0, &s).unwrap().platform();
+    Some((plat, s))
+}
 
 pub fn clamped_ffn(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
     let mut g = picked_ffn(max_rows, dims, true, false);

@@ -9,29 +9,19 @@ use tessera_linear as _;
 
 mod moe;
 
-use moe::{MoeParity, check_moe_parity, moe_down_graph, with_bias_out};
-use tessera_gpukit::backend::{Backend, picked};
-use tessera_gpukit::platform::rows as platform_rows;
+use moe::{MoeParity, check_moe_parity, cuda_env, has_entry, moe_down_graph, with_bias_out};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, DType, NodeId, Op, Row, Stage, TensorType};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load, Pins, named};
-use tessera_lower::{Compute, Device, Limits, LowerPlatform, Plan, lower};
-use tessera_rule_cases::testing::cuda::pack_wt;
+use tessera_lower::{Backend, Compute, Device, LowerPlatform, Plan, lower};
+use tessera_rule_cases::testing::cuda::{mx_dev, pack_wt};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
 
 fn sm121_dev(form: &'static dyn Load, out: &'static dyn Load) -> Device {
-    let mut p = LowerPlatform::host(Limits::assumed());
-    (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), "sm_121".into(), 48, 273e9);
-    (p.limits.lanes, p.limits.group_bytes, p.limits.compiler) = (32, 48 * 1024, true);
-    p.limits.dynamic_group_bytes = 99 * 1024;
-    p.row = platform_rows().into_iter().find(|r| r.mxfp8_tile.is_some());
-    Device::default()
-        .on(p)
+    mx_dev("sm_121", form, Compute::Bf16)
         .pinned(Pins::all(form).activations(BF16_FORM).outputs(out))
-        .with_compute(Compute::Bf16)
 }
 
 fn with_knobs(mut d: Device, ks: &[&str]) -> Device {
@@ -54,10 +44,6 @@ fn io_pins(mx4: &'static dyn Load, bf16: bool) -> Pins {
     Pins::all(mx4).activations(io).outputs(io)
 }
 
-fn has_entry(p: &Plan, e: &str) -> bool {
-    p.steps.iter().any(|s| s.kernel.source().entry() == e)
-}
-
 fn count_entry(p: &Plan, e: &str) -> usize {
     p.steps
         .iter()
@@ -66,16 +52,9 @@ fn count_entry(p: &Plan, e: &str) -> usize {
 }
 
 fn with_cuda(f: impl FnOnce(LowerPlatform, &dyn Fn(Plan) -> Box<dyn Run>)) {
-    if picked() != Some(Backend::Cuda) {
-        return;
-    }
-    let Some(s) = runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)) else {
-        return;
-    };
-    let g = moe_down_graph(16, [8, 4, 128, 128], 10.0);
-    let p0 = lower(&g, 0, &[(Rows, 2)], &Device::guess(&s)).unwrap();
-    let cplat = open(p0, &s).unwrap().platform();
-    if cplat.mxfp8_tile().is_some() {
+    if let Some((cplat, s)) = cuda_env()
+        && cplat.mxfp8_tile().is_some()
+    {
         f(cplat.into(), &|p| open(p, &s).unwrap());
     }
 }
