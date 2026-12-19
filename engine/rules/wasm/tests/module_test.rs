@@ -56,73 +56,57 @@ fn sized(region: bool, hidden: u64, ffn: u64) -> Graph {
     m.finish([(Role::Logits, &y)])
 }
 
-const GEMM_METAL: &str = "#include <metal_stdlib>
-using namespace metal;
-kernel void gemm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
-    device float* y [[buffer(2)]], constant uint& m [[buffer(3)]], constant uint& n [[buffer(4)]],
-    constant uint& k [[buffer(5)]], uint2 g [[threadgroup_position_in_grid]],
-    uint2 t [[thread_position_in_threadgroup]]) {
-  uint col = g.x * 32 + t.x, row = g.y;
-  if (row >= m || col >= n) return;
-  float s = 0;
-  for (uint i = 0; i < k; i++) s += x[row * k + i] * w[col * k + i];
-  y[row * n + col] = s;
-}";
-
-const GEMM_CUDA: &str = "extern \"C\" __global__ void gemm(const float* x, const float* w,
-    float* y, unsigned m, unsigned n, unsigned k) {
-  unsigned col = blockIdx.x * 32 + threadIdx.x, row = blockIdx.y;
-  if (row >= m || col >= n) return;
-  float s = 0;
-  for (unsigned i = 0; i < k; i++) s += x[row * k + i] * w[col * k + i];
-  y[row * n + col] = s;
-}";
-
-const ACT_METAL: &str = "#include <metal_stdlib>
-using namespace metal;
-kernel void act(device const float* a [[buffer(0)]], device float* y [[buffer(1)]],
-    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-  if (i >= n) return;
-  float v = a[i];
-  y[i] = v / (1.0f + exp(-v)) * v;
-}";
-
-const ACT_CUDA: &str = "extern \"C\" __global__ void act(const float* a, float* y, unsigned n) {
-  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  float v = a[i];
-  y[i] = v / (1.0f + expf(-v)) * v;
-}";
+const GEMM_METAL: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n",
+    "kernel void gemm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], ",
+    "device float* y [[buffer(2)]], constant uint& m [[buffer(3)]], constant uint& n [[buffer(4)]], ",
+    "constant uint& k [[buffer(5)]], uint2 g [[threadgroup_position_in_grid]], ",
+    "uint2 t [[thread_position_in_threadgroup]]) {\n  uint col = g.x * 32 + t.x, row = g.y;\n",
+    "  if (row >= m || col >= n) return;\n  float s = 0;\n",
+    "  for (uint i = 0; i < k; i++) s += x[row * k + i] * w[col * k + i];\n  y[row * n + col] = s;\n}",
+);
+const GEMM_CUDA: &str = concat!(
+    "extern \"C\" __global__ void gemm(const float* x, const float* w, float* y, ",
+    "unsigned m, unsigned n, unsigned k) {\n  unsigned col = blockIdx.x * 32 + threadIdx.x, row = blockIdx.y;\n",
+    "  if (row >= m || col >= n) return;\n  float s = 0;\n",
+    "  for (unsigned i = 0; i < k; i++) s += x[row * k + i] * w[col * k + i];\n  y[row * n + col] = s;\n}",
+);
+const ACT_METAL: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n",
+    "kernel void act(device const float* a [[buffer(0)]], device float* y [[buffer(1)]], ",
+    "constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n",
+    "  if (i >= n) return;\n  float v = a[i];\n  y[i] = v / (1.0f + exp(-v)) * v;\n}",
+);
+const ACT_CUDA: &str = concat!(
+    "extern \"C\" __global__ void act(const float* a, float* y, unsigned n) {\n",
+    "  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;\n",
+    "  if (i >= n) return;\n  float v = a[i];\n  y[i] = v / (1.0f + expf(-v)) * v;\n}",
+);
 
 /// The version these modules speak.
 const ABI: u32 = 6;
 
 /// `kernels`, and one rule at `site`.
 fn declare(abi: u32, site: &str, kernels: Value) -> Value {
-    json!({
-        "abi": abi,
-        "kernels": kernels,
-        "rules": [{"name": format!("wasm_{site}"), "site": site}],
-    })
+    json!({"abi": abi, "kernels": kernels, "rules": [{"name": format!("wasm_{site}"), "site": site}]})
 }
 
 /// The matmul kernels, and one rule at `site`.
 fn manifest(abi: u32, site: &str) -> Value {
-    let kernels = json!([
-        {"name": "wasm_gemm", "entry": "gemm", "metal": GEMM_METAL, "cuda": GEMM_CUDA},
-        {"name": "wasm_act", "entry": "act", "metal": ACT_METAL, "cuda": ACT_CUDA},
-    ]);
-    declare(abi, site, kernels)
+    declare(
+        abi,
+        site,
+        json!([
+            {"name": "wasm_gemm", "entry": "gemm", "metal": GEMM_METAL, "cuda": GEMM_CUDA},
+            {"name": "wasm_act", "entry": "act", "metal": ACT_METAL, "cuda": ACT_CUDA},
+        ]),
+    )
 }
 
 /// `x w` over 4 rows. Rows are read at launch.
 fn gemm(reads: Value, n: usize, k: usize) -> Value {
-    json!({
-        "kernel": "wasm_gemm", "reads": reads, "len": 4 * n,
-        "counts": [{"dim": "Rows"}, n, k],
-        "shape": {"grid": {"across": n.div_ceil(32), "down": 4, "threads": 32}},
-        "work": 4 * n * k, "guess": 1e-15,
-    })
+    json!({"kernel": "wasm_gemm", "reads": reads, "len": 4 * n, "counts": [{"dim": "Rows"}, n, k],
+        "shape": {"grid": {"across": n.div_ceil(32), "down": 4, "threads": 32}}, "work": 4 * n * k, "guess": 1e-15})
 }
 
 /// The plain `x w` of `graph`.
@@ -132,11 +116,8 @@ fn matmul() -> Value {
 
 /// `silu(a) * a` over 4 rows of `n`.
 fn act(a: Value, n: usize) -> Value {
-    json!({
-        "kernel": "wasm_act", "reads": [a], "len": 4 * n,
-        "counts": [{"dim": "Rows", "mul": n}], "shape": {"line": 4 * n},
-        "work": 4 * n, "guess": 1e-15,
-    })
+    json!({"kernel": "wasm_act", "reads": [a], "len": 4 * n, "counts": [{"dim": "Rows", "mul": n}],
+        "shape": {"line": 4 * n}, "work": 4 * n, "guess": 1e-15})
 }
 
 /// A WAT string literal holding `text`.
@@ -155,15 +136,12 @@ fn counted(manifest: &Value, offer: &Value, body: &str, propose: &str) -> Vec<u8
     let (manifest, offer) = (manifest.to_string(), offer.to_string());
     let packed = |at: u64, text: &str| (at << 32) | text.len() as u64;
     let wat = format!(
-        r#"(module
-  (memory (export "memory") 1)
-  (global $n (mut i32) (i32.const 0))
-  (data (i32.const 0) "{}")
-  (data (i32.const 16384) "{}")
-  (func (export "alloc") (param i32) (result i32) (i32.const 32768))
-  (func (export "manifest") (result i64) {body} (i64.const {}))
-  (func (export "propose") (param i32 i32) (result i64)
-    (global.set $n (i32.add (global.get $n) (i32.const 1))) {propose} (i64.const {})))"#,
+        "(module (memory (export \"memory\") 1) (global $n (mut i32) (i32.const 0)) \
+        (data (i32.const 0) \"{}\") (data (i32.const 16384) \"{}\") \
+        (func (export \"alloc\") (param i32) (result i32) (i32.const 32768)) \
+        (func (export \"manifest\") (result i64) {body} (i64.const {})) \
+        (func (export \"propose\") (param i32 i32) (result i64) \
+        (global.set $n (i32.add (global.get $n) (i32.const 1))) {propose} (i64.const {})))",
         quoted(&manifest),
         quoted(&offer),
         packed(0, &manifest),
@@ -249,19 +227,16 @@ fn module_layer_wins() {
     );
 }
 
-const ADD_METAL: &str = "#include <metal_stdlib>
-using namespace metal;
-kernel void add(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
-    device float* y [[buffer(2)]], constant uint& n [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
-  if (i < n) y[i] = a[i] + b[i];
-}";
-
-const ADD_CUDA: &str = "extern \"C\" __global__ void add(const float* a, const float* b,
-    float* y, unsigned n) {
-  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = a[i] + b[i];
-}";
+const ADD_METAL: &str = concat!(
+    "#include <metal_stdlib>\nusing namespace metal;\n",
+    "kernel void add(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], ",
+    "device float* y [[buffer(2)]], constant uint& n [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n",
+    "  if (i < n) y[i] = a[i] + b[i];\n}",
+);
+const ADD_CUDA: &str = concat!(
+    "extern \"C\" __global__ void add(const float* a, const float* b, float* y, unsigned n) {\n",
+    "  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;\n  if (i < n) y[i] = a[i] + b[i];\n}",
+);
 
 #[derive(Weights)]
 struct Split {
@@ -429,22 +404,21 @@ fn kept_graph() -> Graph {
 }
 
 /// Writes K and V rows at their slots and positions.
-const PUT: &str = "KERNEL put(BUF(const float*, k, 0), BUF(const float*, v, 1),
-    BUF(const uint*, slots, 2), BUF(const uint*, positions, 3), BUF(float*, keys, 4),
-    BUF(float*, values, 5), BUF(float*, done, 6), ARG(rows, 7), ARG(width, 8), TAIL(9) INDEX) {
-  if (i >= rows * width) return;
-  uint r = i / width, j = i % width, at = ROW(slots[r], positions[r]);
-  keys[at * width + j] = k[i];
-  values[at * width + j] = v[i];
-}";
+const PUT: &str = concat!(
+    "KERNEL put(BUF(const float*, k, 0), BUF(const float*, v, 1), BUF(const uint*, slots, 2), ",
+    "BUF(const uint*, positions, 3), BUF(float*, keys, 4), BUF(float*, values, 5), BUF(float*, done, 6), ",
+    "ARG(rows, 7), ARG(width, 8), TAIL(9) INDEX) {\n  if (i >= rows * width) return;\n",
+    "  uint r = i / width, j = i % width, at = ROW(slots[r], positions[r]);\n",
+    "  keys[at * width + j] = k[i];\n  values[at * width + j] = v[i];\n}",
+);
 
 /// Sums K and V for every slot and position.
-const SUM: &str = "KERNEL sum(BUF(const float*, keys, 0), BUF(const float*, values, 1),
-    BUF(float*, out, 2), ARG(seqs, 3), ARG(ctx, 4), ARG(width, 5), TAIL(6) INDEX) {
-  if (i >= seqs * ctx * width) return;
-  uint j = i % width, p = (i / width) % ctx, s = i / (width * ctx), at = ROW(s, p);
-  out[i] = keys[at * width + j] + values[at * width + j];
-}";
+const SUM: &str = concat!(
+    "KERNEL sum(BUF(const float*, keys, 0), BUF(const float*, values, 1), BUF(float*, out, 2), ",
+    "ARG(seqs, 3), ARG(ctx, 4), ARG(width, 5), TAIL(6) INDEX) {\n  if (i >= seqs * ctx * width) return;\n",
+    "  uint j = i % width, p = (i / width) % ctx, s = i / (width * ctx), at = ROW(s, p);\n",
+    "  out[i] = keys[at * width + j] + values[at * width + j];\n}",
+);
 
 /// Metal and CUDA spellings of the macros the kernels use.
 fn spelled(paged: bool) -> [String; 2] {
@@ -456,17 +430,11 @@ fn spelled(paged: bool) -> [String; 2] {
         true => "#define TAIL(b) BUF(const uint*, table, b), ARG(kept, b + 1)",
         false => "#define TAIL(b) ARG(kept, b)",
     };
-    let metal = "#include <metal_stdlib>\nusing namespace metal;
-#define KERNEL kernel void
-#define BUF(t, n, b) device t n [[buffer(b)]]
-#define ARG(n, b) constant uint& n [[buffer(b)]]
-#define INDEX , uint i [[thread_position_in_grid]]
-#define START";
-    let cuda = "typedef unsigned uint;
-#define KERNEL extern \"C\" __global__ void
-#define BUF(t, n, b) t n
-#define ARG(n, b) uint n
-#define INDEX
+    let metal = "#include <metal_stdlib>\nusing namespace metal;\n#define KERNEL kernel void\n\
+#define BUF(t, n, b) device t n [[buffer(b)]]\n#define ARG(n, b) constant uint& n [[buffer(b)]]\n\
+#define INDEX , uint i [[thread_position_in_grid]]\n#define START";
+    let cuda = "typedef unsigned uint;\n#define KERNEL extern \"C\" __global__ void\n\
+#define BUF(t, n, b) t n\n#define ARG(n, b) uint n\n#define INDEX\n\
 #define START uint i = blockIdx.x * blockDim.x + threadIdx.x;";
     [metal, cuda].map(|head| format!("{head}\n{tail}\n{row}\n"))
 }
@@ -484,21 +452,15 @@ fn kept_kernels(paged: bool) -> Value {
 
 /// Inputs 0, 3, 1 and 2: K, V, slots, positions.
 fn put() -> Value {
-    json!({
-        "kernel": "wasm_put", "reads": [0, 3, 1, 2, {"kept": 0}, {"kept": 1}], "len": 1,
-        "counts": [{"dim": "Rows"}, 16], "shape": {"line": 256},
-        "work": 64, "guess": 1e-15,
-    })
+    json!({"kernel": "wasm_put", "reads": [0, 3, 1, 2, {"kept": 0}, {"kept": 1}], "len": 1,
+        "counts": [{"dim": "Rows"}, 16], "shape": {"line": 256}, "work": 64, "guess": 1e-15})
 }
 
 /// K plus V over `ctx` positions of all four slots.
 fn sum(ctx: usize) -> Value {
     let len = 4 * ctx * 16;
-    json!({
-        "kernel": "wasm_sum", "reads": [{"kept": 0}, {"kept": 1}], "len": len,
-        "counts": [{"dim": "Seqs"}, {"dim": "Context"}, 16], "shape": {"line": len},
-        "work": len, "guess": 1e-15,
-    })
+    json!({"kernel": "wasm_sum", "reads": [{"kept": 0}, {"kept": 1}], "len": len,
+        "counts": [{"dim": "Seqs"}, {"dim": "Context"}, 16], "shape": {"line": len}, "work": len, "guess": 1e-15})
 }
 
 /// The rule for `layout`, its offers sized for `ctx` positions.
@@ -604,8 +566,7 @@ fn guest(
         resident: None,
         defines: vec![],
     };
-    let bytes = module(&json!(manifest), &json!([offer]), "");
-    Ok(tessera_wasm::load(&bytes)?[0])
+    Ok(tessera_wasm::load(&module(&json!(manifest), &json!([offer]), ""))?[0])
 }
 
 #[test]
@@ -689,8 +650,10 @@ fn bad_offers_pinpoint_reason() {
         .ranked(vec![0, 1])
         .as_rank(0);
     let err = |site: &str, g: &Graph, offers: Value| {
-        let record = dumped(&manifest(ABI, site), &offers, g, 4, compiling());
-        record["error"].as_str().unwrap().to_string()
+        dumped(&manifest(ABI, site), &offers, g, 4, compiling())["error"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
     assert!(err("matmul", &graph(false), json!([bad_kernel])).contains("missing_gemm"));
     assert!(err("matmul", &graph(false), json!([bad_read])).contains("read index 9"));

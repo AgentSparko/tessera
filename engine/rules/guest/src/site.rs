@@ -4,10 +4,11 @@ pub use crate::kit::{Found, Weights, agreed, fixed, layer, same, trellis};
 use serde::{Deserialize, Serialize};
 
 /// One shape number a module reads, with its range.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct Knob {
-    pub kernel: &'static str,
-    pub name: &'static str,
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Knob<S = &'static str> {
+    pub kernel: S,
+    pub name: S,
     pub least: u64,
     pub most: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -15,32 +16,41 @@ pub struct Knob {
 }
 
 /// The output of `manifest()`.
-#[derive(Debug, Serialize)]
-pub struct Manifest {
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "S: Deserialize<'de> + Default")
+)]
+pub struct Manifest<S = &'static str> {
     pub abi: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub kernels: Vec<Kernel>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<Rule>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    pub kernels: Vec<Kernel<S>>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule<S>>,
     /// Whether the module exports `graph` and `tables`.
+    #[serde(default)]
     pub graph: bool,
     /// Recipe files that kernels from files read.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<File>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File<S>>,
     /// Kernel shape knobs declared by this module.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub knobs: Vec<Knob>,
+    #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
+    pub knobs: Vec<Knob<S>>,
 }
 
 /// One kernel's source, the same for every launch.
-#[derive(Debug, Serialize)]
-pub struct Kernel {
-    pub name: &'static str,
-    pub entry: &'static str,
-    pub metal: &'static str,
-    pub cuda: &'static str,
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kernel<S = &'static str> {
+    pub name: S,
+    pub entry: S,
+    #[serde(default)]
+    pub metal: S,
+    #[serde(default)]
+    pub cuda: S,
     /// A recipe file the host flattens into the texts.
-    pub file: &'static str,
+    #[serde(default)]
+    pub file: S,
 }
 
 const BLANK: Kernel = Kernel {
@@ -84,16 +94,18 @@ pub fn imports(name: &'static str, entry: &'static str, file: &'static str) -> K
 }
 
 /// One recipe file, by its path inside the recipe.
-#[derive(Debug, Serialize)]
-pub struct File {
-    pub path: &'static str,
-    pub text: &'static str,
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct File<S = &'static str> {
+    pub path: S,
+    pub text: S,
 }
 
 /// A rule, and the site kind it is asked at.
-#[derive(Debug, Serialize)]
-pub struct Rule {
-    pub name: &'static str,
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule<S = &'static str> {
+    pub name: S,
     pub site: Kind,
 }
 
@@ -118,12 +130,12 @@ pub struct Unread {
 
 /// The input of `propose`.
 #[derive(Debug, Deserialize, Serialize)]
-pub struct Ask {
-    pub rule: String,
-    pub site: Site,
+pub struct Ask<R = String, S = Site, C = serde_json::Value> {
+    pub rule: R,
+    pub site: S,
     /// Model config JSON, when available.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<serde_json::Value>,
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub config: Option<C>,
 }
 
 /// Returns the last value set for `kernel:name`, if any.

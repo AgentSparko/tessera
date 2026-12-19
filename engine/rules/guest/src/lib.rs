@@ -82,11 +82,12 @@ pub fn declare(manifest: &site::Manifest) -> i64 {
 }
 
 /// The host's input to `graph` and `tables`.
-#[derive(Debug, serde::Deserialize)]
-pub struct Build {
-    pub config: serde_json::Value,
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct Build<C = serde_json::Value> {
+    pub config: C,
     pub seqs: u64,
     /// The most rows per sequence, when the host knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
 }
 
