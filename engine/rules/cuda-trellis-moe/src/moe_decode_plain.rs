@@ -143,6 +143,12 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             first: d.first,
             scale_firsts: [g.su_first, g.sv_first, u.su_first, u.sv_first, d.su_first],
             max_slots: dc.max_slots,
+            local_slots: dc
+                .max_slots
+                .saturating_mul(d.count)
+                .div_ceil(global_experts(tree, c.down_reads[1], d.count).max(1))
+                .min(dc.max_slots)
+                .max(1),
             split_k: sk,
             gk2: c.gk2,
             gbook: c.gbook,

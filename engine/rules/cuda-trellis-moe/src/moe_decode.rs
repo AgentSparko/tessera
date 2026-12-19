@@ -313,7 +313,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     launches = fc1_launches,
     load = fc1_load,
     load_key = tessera_lower::load_key((
-        [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.split_k],
+        [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
         (self.flags, self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
@@ -334,6 +334,7 @@ pub(crate) struct DecFc1 {
     pub(crate) first: usize,
     pub(crate) scale_firsts: [usize; 5],
     pub(crate) max_slots: usize,
+    pub(crate) local_slots: usize,
     pub(crate) split_k: usize,
     pub(crate) gk2: u32,
     pub(crate) gbook: u32,
@@ -406,22 +407,23 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     let mats = if plain { 1 } else { 2 };
     let chunks = k.ffn / BLOCK;
     let bwords = btab_chunk_words(grouped);
-    let gate_bytes = k.gate_form.bytes(k.max_slots * k.hidden * k.ffn) as f64;
-    let up_bytes = k.up_form.bytes(k.max_slots * k.hidden * k.ffn) as f64;
+    let slots = k.local_slots.min(k.max_slots).max(1);
+    let gate_bytes = k.gate_form.bytes(slots * k.hidden * k.ffn) as f64;
+    let up_bytes = k.up_form.bytes(slots * k.hidden * k.ffn) as f64;
     let ids_bytes = if grouped {
         4 * meta_len(k.total_rows, k.count, DEC_BM)
     } else {
         4 * k.total_rows
     };
-    let mid_bytes = (4 * mats * k.split_k * k.total_rows * k.ffn) as f64;
+    let mid_bytes = (4 * mats * k.split_k * slots * k.ffn) as f64;
     let mid_dram = if plain { mid_bytes } else { 0.0 };
-    let btab_bytes = (4 * k.max_slots * chunks * bwords) as f64;
+    let btab_bytes = (4 * slots * chunks * bwords) as f64;
     let mut reads = vec![
         gate_bytes,
         (x_elem * x_rows * k.hidden) as f64,
         ids_bytes as f64,
-        (4 * mats * k.max_slots * k.hidden) as f64,
-        (4 * (mats + 1) * k.max_slots * k.ffn) as f64,
+        (4 * mats * slots * k.hidden) as f64,
+        (4 * (mats + 1) * slots * k.ffn) as f64,
         mid_dram,
     ];
     if !plain {
@@ -433,9 +435,9 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     }
     // Grouped slots merge repeated experts into fewer CTAs.
     let active_slots = if grouped {
-        (k.max_slots * 2 / 3).max(1)
+        (slots * 2 / 3).max(1)
     } else {
-        k.max_slots
+        slots
     };
     let threads = chunks * mats * k.split_k * active_slots * THREADS;
     let trips = (k.hidden / BLOCK).div_ceil(k.split_k) as f64;
