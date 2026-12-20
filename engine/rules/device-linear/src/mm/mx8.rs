@@ -259,7 +259,7 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
     push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
-    let k512 = k.r64 && r64_is_k512(k.k, k.ks);
+    let k512 = k.r64 && (r64_is_k512(k.k, k.ks) || (k.form.name() == "mxfp8p" && k.ks == 1));
     let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
         threads: groups * 256,
@@ -436,6 +436,44 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
     drafts
 }
 
+fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let MatmulBase {
+        x,
+        w,
+        m,
+        n,
+        k,
+        x_bf16,
+        x_f16,
+        x_mx8,
+        form,
+    } = check_mm_base_f16(tree, mat, false, 1)?.ok()?;
+    if m < 2 || x_f16 || form.name() != "mxfp8p" || !n.is_multiple_of(16) || !k.is_multiple_of(256)
+    {
+        return None;
+    }
+    Some(MmSite {
+        x,
+        w,
+        m,
+        n,
+        k,
+        ks: 1,
+        kind: MmKind::Mxfp8,
+        min_blocks: None,
+        prep_min_blocks: None,
+        reduce_min_blocks: None,
+        evict: None,
+        rms_eps: None,
+        x_bf16,
+        x_f16,
+        x_mx8,
+        w8a16: false,
+        form,
+        x_pairs: false,
+    })
+}
+
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
     let target = crate::plan_target(tree, site.m);
@@ -532,7 +570,7 @@ pub(crate) fn propose_mm_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn mx8_r64_site<const WIDE: bool>(tree: &Tree, mat: T) -> Option<MmSite> {
-    let mut site = mm_site(tree, mat)?;
+    let mut site = mm_site(tree, mat).or_else(|| mx8_planar_site(tree, mat))?;
     if !matches!(site.form.name(), "mxfp8" | "mxfp8p")
         || site.x_mx8
         || tree.compute_at(mat) != Compute::Bf16

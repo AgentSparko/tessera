@@ -544,8 +544,14 @@ fn planar_mm_bits() {
         cuda_plat("sm_120", 170, 1792e9, 99 * 1024),
     );
     for (p, m, n, k, rule, sfx) in cases![
-        (&sp, 40u64, 5120u64, 8192u64, None, "r64_mx8"); (&rx, 32, 2048, 3072, None, "r64_mx8_sk");
+        (&sp, 40u64, 5120u64, 8192u64, None, "r64_mx8");
+        (&sp, 40, 32768, 1280, None, "r64_mx8_k256");
+        (&sp, 24, 8192, 1280, None, "r64_mx8_k256");
+        (&sp, 33, 272, 256, Some("fast_mm_mx8_r64"), "r64_mx8_k256");
+        (&rx, 32, 2048, 3072, None, "r64_mx8_sk");
         (&rx, 32, 2560, 3072, None, "r64_mx8_k256_sk");
+        (&rx, 33, 272, 1024, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
+        (&rx, 32, 256, 1280, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
         (&rx, 40, 2560, 5120, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
         (&sp, 129, 2048, 2048, Some("fast_mm_mx8"), "mx8");
         (&rx, 129, 512, 2048, Some("fast_mm_mx8"), "mx8_sk")
@@ -574,9 +580,18 @@ fn planar_mm_bits() {
         (2048, 4096, 13, false, false, 0, "fast_mm"); (2048, 576, 11, true, true, 0, "fast_mm");
         (2048, 3072, 24, false, false, 0, "fast_mm"); (4096, 2048, 8, true, false, 0, "fast_mm_mxfp8_wide");
         (2048, 2048, 48, true, true, 0, "fast_mm"); (8192, 256, 40, false, false, 0, "fast_mm");
-        (8192, 5120, 40, true, true, 1, "fast_mm_mx8_r64"); (3072, 2048, 32, false, false, 1, "fast_mm_mx8_r64_wide");
+        (8192, 5120, 40, true, true, 1, "fast_mm_mx8_r64");
+        (1280, 512, 24, true, true, 1, "fast_mm_mx8_r64");
+        (256, 272, 33, false, false, 1, "fast_mm_mx8_r64");
+        (768, 272, 48, true, false, 1, "fast_mm_mx8_r64");
+        (1280, 256, 32, true, true, 1, "fast_mm_mx8_r64");
+        (1280, 256, 32, true, true, 1, "fast_mm_mx8_r64_wide");
+        (1024, 272, 33, true, true, 1, "fast_mm_mx8_r64_wide");
+        (3072, 272, 48, false, true, 1, "fast_mm_mx8_r64_wide");
+        (3072, 2048, 32, false, false, 1, "fast_mm_mx8_r64_wide");
         (3072, 2560, 32, true, false, 1, "fast_mm_mx8_r64_wide"); (5120, 2560, 40, true, true, 1, "fast_mm_mx8_r64_wide");
-        (2048, 2048, 129, true, true, 1, "fast_mm_mx8"); (2048, 512, 129, false, false, 1, "fast_mm_mx8");
+        (2048, 2048, 129, true, true, 1, "fast_mm_mx8");
+        (2048, 512, 129, false, false, 1, "fast_mm_mx8");
         (2048, 2048, 129, false, false, 2, "fast_mm_mx8")
     ] {
         let (ms, ns, ks) = (m as usize, n as usize, k as usize);
