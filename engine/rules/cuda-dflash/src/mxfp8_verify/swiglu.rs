@@ -1,8 +1,8 @@
 //! Blackwell fused M=5..16 MXFP8 SwiGLU verify matmul kernel.
 
 use super::{
-    BN, MAX_M, MIN_M, THREADS, VerifyTune, check_bounds, has_blocking_knobs, one_chunk, pick_ks,
-    plain_bf16, smem_bytes,
+    BN, MAX_M, MIN_M, THREADS, VerifyTune, check_bounds, has_blocking_knobs, is_mx8_form,
+    one_chunk, pick_ks, plain_bf16, smem_bytes,
 };
 use crate::kit::plan_target;
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
@@ -36,7 +36,7 @@ tessera_device::device_module!(
     emits = x_accepts(self.y_bf16, form),
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, sg_smem_bytes(self.dims[2], self.ks), THREADS)
+        ..needs(Backend::Cuda, sg_smem_bytes(self.dims[2], self.ks, self.form.name() == "mxfp8p"), THREADS)
     },
     order = Order::PerConfig,
     source = sg_src(self),
@@ -70,19 +70,21 @@ struct CudaMxfp8VerifySwiglu {
     early: bool,
 }
 
-fn sg_smem_bytes(k: usize, ks: usize) -> usize {
-    smem_bytes(k, ks) + if ks == 1 { 16 } else { 0 }
+fn sg_smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
+    smem_bytes(k, ks, planar) + if ks == 1 { 16 } else { 0 }
 }
 
-fn sg_entry(m: usize) -> &'static str {
-    if m <= 8 {
-        "cuda_mxfp8_verify_swiglu_m8"
-    } else {
-        "cuda_mxfp8_verify_swiglu_m16"
+fn sg_entry(m: usize, planar: bool) -> &'static str {
+    match (m <= 8, planar) {
+        (true, false) => "cuda_mxfp8_verify_swiglu_m8",
+        (false, false) => "cuda_mxfp8_verify_swiglu_m16",
+        (true, true) => "cuda_mxfp8p_verify_swiglu_m8",
+        (false, true) => "cuda_mxfp8p_verify_swiglu_m16",
     }
 }
 
 fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
+    let planar = k.form.name() == "mxfp8p";
     let mut defs = Vec::new();
     for (on, name) in [
         (true, "MV_NO_ENTRIES"),
@@ -90,6 +92,7 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
         (k.dims[2].is_multiple_of(512), "MV_K512"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
         (k.early, "MV_EARLY"),
+        (planar, "MV_PLANAR"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -106,7 +109,7 @@ fn sg_src(k: &CudaMxfp8VerifySwiglu) -> Source {
         defs.push((name, blk as usize));
     }
     let io = io_defs(defs, k.x_bf16, k.y_bf16, false);
-    swiglu_source_with(sg_entry(k.dims[0]), io)
+    swiglu_source_with(sg_entry(k.dims[0], planar), io)
 }
 
 fn sg_launches(k: &CudaMxfp8VerifySwiglu, step: &Step) -> Vec<Launch> {
@@ -141,10 +144,12 @@ fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
     let reads = vec![w_bytes, w_bytes, (x_e * m * kk) as f64, sk_bytes];
     let written = (y_e * m * n) as f64 + sk_bytes;
     let (m_pad, k512) = (if m <= 8 { 8 } else { 16 }, kk.is_multiple_of(512));
+    let planar = k.form.name() == "mxfp8p";
+    let fast = k512 || planar;
     let trips = (kk as f64 / (512.0 * k.ks as f64)).max(1.0);
     let nt = if m <= 8 { 1.0 } else { 2.0 };
     let x_loads = 8.0 * nt * (m as f64 / m_pad as f64);
-    let w_loads = if k512 { 4.125 } else { 4.25 };
+    let w_loads = if fast { 4.125 } else { 4.25 };
     let pe = (m * BN) as f64 / (THREADS as f64 * trips);
     Some(Load {
         threads: groups * THREADS,
@@ -152,13 +157,13 @@ fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
         trips,
         trip: Ops {
             float: 8.0 * nt + pe,
-            int: 8.0 + if k512 { 4.0 } else { 8.0 },
+            int: 8.0 + if fast { 4.0 } else { 8.0 },
             special: 1.0 / (THREADS as f64 * trips),
             loads: w_loads + x_loads,
             stores: pe,
             width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
             fresh: 1.0,
-            shared: if k512 { 4.0 } else { 6.0 },
+            shared: if fast { 4.0 } else { 6.0 },
             held: if m <= 8 { 96.0 } else { 113.0 },
             fp8_flops: (2 * BN * m_pad * 512 / THREADS) as f64,
             ..Ops::default()
@@ -166,7 +171,7 @@ fn sg_load(k: &CudaMxfp8VerifySwiglu, _: usize) -> Option<Load> {
         reads,
         written,
         flight: 512.0,
-        group_bytes: sg_smem_bytes(kk, k.ks) as f64,
+        group_bytes: sg_smem_bytes(kk, k.ks, planar) as f64,
     })
 }
 
@@ -274,16 +279,13 @@ fn match_swiglu(tree: &Tree, at: T) -> Option<SwigluSite> {
             continue;
         }
         let (wg_node, wu_node) = (tree.node(*w_gate), tree.node(*w_up));
-        if wg_node.form.name() != "mxfp8"
-            || wu_node.form.name() != "mxfp8"
-            || wg_node.shape != wu_node.shape
-        {
+        if wu_node.form.name() != wg_node.form.name() || wg_node.shape != wu_node.shape {
             continue;
         }
         let [n, k] = wg_node.shape[..] else {
             continue;
         };
-        if n == 0 || k == 0 || !k.is_multiple_of(32) {
+        if n == 0 || k == 0 || !k.is_multiple_of(32) || !is_mx8_form(wg_node.form, k) {
             continue;
         }
         let Some(x_bf16) = plain_bf16(tree.node(*x_g).form) else {

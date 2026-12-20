@@ -58,6 +58,14 @@ tessera_lower::knob_table! {
     sk_m16_min_blocks, knob 1..=5, unset;
 }
 
+pub(super) fn is_mx8_form(form: &dyn Stored, k: usize) -> bool {
+    match form.name() {
+        "mxfp8" => true,
+        "mxfp8p" => k.is_multiple_of(256),
+        _ => false,
+    }
+}
+
 pub(super) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {
         n if n == F32_FORM.name() => Some(false),
@@ -70,17 +78,18 @@ pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
     ks > 1 && k.is_multiple_of(512) && ks == k / 512
 }
 
-pub(super) fn short_k_ok(k: usize, ks: usize) -> bool {
-    ks == 1 && !k.is_multiple_of(512) && k <= 576
+pub(super) fn short_k_ok(k: usize, ks: usize, planar: bool) -> bool {
+    !planar && ks == 1 && !k.is_multiple_of(512) && k <= 576
 }
 
-pub(super) fn smem_bytes(k: usize, ks: usize) -> usize {
+pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
+    let row = if planar { 132 } else { 140 };
     let base = if one_chunk(k, ks) {
-        16 * 140 * 4
-    } else if k.is_multiple_of(512) {
-        2 * 16 * 140 * 4
+        16 * row * 4
+    } else if k.is_multiple_of(512) || planar {
+        2 * 16 * row * 4
     } else {
-        2 * 16 * 140 * 4 + 32
+        2 * 16 * row * 4 + 32
     };
     base + if ks > 1 { 16 } else { 0 }
 }
@@ -119,7 +128,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     }
     let nb = n.div_ceil(BN);
     m.checked_mul(n)?.checked_mul(k)?;
-    n.checked_mul(nblk.checked_mul(33)?)?;
+    n.checked_mul(nblk.checked_mul(33)?)?.checked_add(128)?;
     m.checked_mul(k)?.checked_mul(4)?;
     m.checked_mul(n)?.checked_mul(4)?;
     i32::try_from(nb.checked_mul(ks)?).ok()?;
@@ -181,19 +190,28 @@ struct CudaMxfp8Verify {
 }
 
 fn ver_smem(k: &CudaMxfp8Verify) -> usize {
+    let planar = k.form.name() == "mxfp8p";
     if k.short_k {
         16 * 156 * 4 + 16
     } else {
-        smem_bytes(k.dims[2], k.ks)
+        smem_bytes(k.dims[2], k.ks, planar)
     }
 }
 
 pub(super) const BLK_DEFS: [&str; 4] = ["MV_M8_BLK", "MV_M16_BLK", "MV_SK_M8_BLK", "MV_SK_M16_BLK"];
-const VER_ENTRIES: [&str; 4] = [
-    "cuda_mxfp8_verify_m8",
-    "cuda_mxfp8_verify_m16",
-    "cuda_mxfp8_verify_m8_sk",
-    "cuda_mxfp8_verify_m16_sk",
+const VER_ENTRIES: [[&str; 4]; 2] = [
+    [
+        "cuda_mxfp8_verify_m8",
+        "cuda_mxfp8_verify_m16",
+        "cuda_mxfp8_verify_m8_sk",
+        "cuda_mxfp8_verify_m16_sk",
+    ],
+    [
+        "cuda_mxfp8p_verify_m8",
+        "cuda_mxfp8p_verify_m16",
+        "cuda_mxfp8p_verify_m8_sk",
+        "cuda_mxfp8p_verify_m16_sk",
+    ],
 ];
 
 pub(super) fn variant(m: usize, ks: usize) -> usize {
@@ -219,6 +237,7 @@ pub(super) fn pick_min_blocks(
 }
 
 fn ver_source(k: &CudaMxfp8Verify) -> Source {
+    let planar = k.form.name() == "mxfp8p";
     let mut defs = Vec::new();
     for (on, name) in [
         (k.mode == 0, "MV_PLAIN"),
@@ -227,6 +246,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
         (k.short_k, "MV_SHORT_K"),
         (k.early, "MV_EARLY"),
+        (planar, "MV_PLANAR"),
     ] {
         defs.extend(on.then_some((name, 1)));
     }
@@ -234,7 +254,7 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
     let v = variant(k.dims[0], k.ks);
     defs.extend(k.min_blocks.map(|blk| (BLK_DEFS[v], blk as usize)));
     let io = io_defs(defs, k.bf16[0], k.bf16[1], k.bf16[2]);
-    verify_source_with(VER_ENTRIES[v], io)
+    verify_source_with(VER_ENTRIES[usize::from(planar)][v], io)
 }
 
 fn ver_accepts(k: &CudaMxfp8Verify, input: usize, form: &dyn Stored) -> bool {
@@ -270,16 +290,17 @@ pub(super) fn mv_load(
     kk: usize,
     ks: usize,
     groups: usize,
-    x_bf16: bool,
+    [x_bf16, planar]: [bool; 2],
     reads: Vec<f64>,
     written: f64,
 ) -> Option<Load> {
     let x_e = if x_bf16 { 2 } else { 4 };
     let (m_pad, k512) = (if m <= 8 { 8 } else { 16 }, kk.is_multiple_of(512));
+    let fast = k512 || planar;
     let trips = (kk as f64 / (512.0 * ks as f64)).max(1.0);
     let nt = if m <= 8 { 1.0 } else { 2.0 };
     let x_loads = 8.0 * nt * (m as f64 / m_pad as f64);
-    let w_loads = if k512 { 4.125 } else { 4.25 };
+    let w_loads = if fast { 4.125 } else { 4.25 };
     let (sk_st, sk_fl, sk_sp) = if ks > 1 {
         let pe = (m * BN) as f64 / (THREADS as f64 * trips);
         (pe, pe, 1.0 / (THREADS as f64 * trips))
@@ -288,13 +309,13 @@ pub(super) fn mv_load(
     };
     let trip = Ops {
         float: 8.0 * nt + sk_fl,
-        int: 8.0 + if k512 { 4.0 } else { 8.0 },
+        int: 8.0 + if fast { 4.0 } else { 8.0 },
         special: sk_sp,
         loads: w_loads + x_loads,
         stores: sk_st,
         width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
         fresh: 1.0,
-        shared: if k512 { 4.0 } else { 6.0 },
+        shared: if fast { 4.0 } else { 6.0 },
         held: match (m <= 8, one_chunk(kk, ks), ks > 1) {
             (true, true, _) => 48.0,
             (true, false, true) => 96.0,
@@ -313,7 +334,7 @@ pub(super) fn mv_load(
         reads,
         written,
         flight: 512.0,
-        group_bytes: smem_bytes(kk, ks) as f64,
+        group_bytes: smem_bytes(kk, ks, planar) as f64,
     })
 }
 
@@ -329,7 +350,8 @@ fn ver_load(k: &CudaMxfp8Verify, _: usize) -> Option<Load> {
         // Fused split-K partials stay transient in L2.
         reads.push((4 * k.ks * m * nb * BN) as f64);
     }
-    let mut load = mv_load(m, kk, k.ks, nb * k.ks, x_bf16, reads, written)?;
+    let planar = k.form.name() == "mxfp8p";
+    let mut load = mv_load(m, kk, k.ks, nb * k.ks, [x_bf16, planar], reads, written)?;
     load.group_bytes = ver_smem(k) as f64;
     if k.short_k {
         load.trip.held = if m <= 8 { 53.0 } else { 69.0 };
@@ -398,13 +420,10 @@ fn pick_site(tree: &Tree, mat: T) -> Option<VerifySite> {
         return None;
     }
     let w_node = tree.node(w_t);
-    if w_node.form.name() != "mxfp8" {
-        return None;
-    }
     let [n, k] = w_node.shape[..] else {
         return None;
     };
-    if n == 0 || k == 0 || !k.is_multiple_of(32) {
+    if n == 0 || k == 0 || !k.is_multiple_of(32) || !is_mx8_form(w_node.form, k) {
         return None;
     }
     let x_bf16 = plain_bf16(tree.node(x_t).form)?;
@@ -480,7 +499,7 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
         early: tree.weighed(site.w_t),
-        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks),
+        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks, site.form.name() == "mxfp8p"),
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);

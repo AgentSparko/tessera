@@ -73,8 +73,8 @@ TESSERA_FN void mv_swiglu_run(const mma::x_t* __restrict__ x, const u8* __restri
 #endif
 }  // namespace
 #define MV_SG_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w_gate, const u8* __restrict__ w_up, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 ks, float* __restrict__ part, u32* __restrict__ cnt, float clamp_lim) { MV_BODY((mv_swiglu_run<NT>(x, w_gate, w_up, out, part, cnt, m, n, k, ks, clamp_lim)), ((void)x, (void)w_gate, (void)w_up, (void)out, (void)m, (void)n, (void)k, (void)ks, (void)part, (void)cnt, (void)clamp_lim)); }
-MV_SG_DEF(cuda_mxfp8_verify_swiglu_m8, 1u, MV_SK_M8_BLK)
-MV_SG_DEF(cuda_mxfp8_verify_swiglu_m16, 2u, MV_SK_M16_BLK)
+MV_SG_DEF(MV_NAME(verify_swiglu_m8), 1u, MV_SK_M8_BLK)
+MV_SG_DEF(MV_NAME(verify_swiglu_m16), 2u, MV_SK_M16_BLK)
 #undef MV_SG_DEF
 #undef MV_BODY
 #endif

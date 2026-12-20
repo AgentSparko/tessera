@@ -30,6 +30,9 @@
 #ifndef MV_SHORT_K
 #define MV_SHORT_K 0
 #endif
+#ifndef MV_PLANAR
+#define MV_PLANAR 0
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
@@ -50,10 +53,15 @@ TESSERA_FN u64 mv_evict_pol() {
 TESSERA_FN uint4 mv_ld_nc4(const void* p) {
     u32 d[4]; mma::ld_nc_v4(static_cast<const u8*>(p), d); return make_uint4(d[0], d[1], d[2], d[3]);
 }
-TESSERA_FN uint4 mv_ld_evict4(const void* p, u64 pol) {
 #if MV_EVICT == 3
+#define MV_EV_OP "ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint."
+#elif MV_EVICT == 1
+#define MV_EV_OP "ld.global.L1::no_allocate.L2::cache_hint."
+#endif
+TESSERA_FN uint4 mv_ld_evict4(const void* p, u64 pol) {
+#if defined(MV_EV_OP)
     uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+    asm(MV_EV_OP "v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
     return v;
 #elif MV_EVICT == 2
@@ -61,16 +69,11 @@ TESSERA_FN uint4 mv_ld_evict4(const void* p, u64 pol) {
     asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
-#elif MV_EVICT == 1
-    uint4 v;
-    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p), "l"(pol));
-    return v;
 #else
     (void)pol; return mv_ld_nc4(p);
 #endif
 }
-#if !MV_K512
+#if !MV_K512 && !MV_PLANAR
 TESSERA_FN uint4 mv_safe_tail4(const u8* w, u64 ptr_off, u64 w_total) {
     if (ptr_off + 16ull <= w_total) return mv_ld_nc4(w + ptr_off);
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -117,7 +120,9 @@ TESSERA_FN u32 mv_f4_e4m3(float4 v, float inv) {
 #endif
 template <u32 M_PAD, bool ONE_CH>
 union alignas(16) MvSmem {
-#if MV_K512
+#if MV_PLANAR
+    u32 sw[ONE_CH ? 1 : 2][16][132];
+#elif MV_K512
     u32 sw[ONE_CH ? 1 : 2][16][140];
 #elif MV_SHORT_K
     struct {
@@ -132,6 +137,54 @@ union alignas(16) MvSmem {
 #endif
     float red[4][M_PAD][17];
 };
+#if MV_PLANAR
+TESSERA_FN const u8* mv_planar_scales(const u8* w) {
+    return w + 128ull + __ldg(reinterpret_cast<const unsigned long long*>(w));
+}
+TESSERA_FN uint4 mv_ld_wps(const u8* p, bool full, u64 pol) {
+#if MV_K512
+    (void)full; return mv_ld_evict4(p, pol);
+#else
+    (void)pol;
+    auto ld2 = [&](const u8* q) -> uint2 {
+#if defined(MV_EV_OP)
+        uint2 v; asm(MV_EV_OP "v2.u32 {%0,%1}, [%2], %3;" : "=r"(v.x), "=r"(v.y) : "l"(q), "l"(pol)); return v;
+#elif MV_EVICT == 2
+        uint2 v; asm("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(q)); return v;
+#else
+        return __ldg(reinterpret_cast<const uint2*>(q));
+#endif
+    };
+    uint2 lo = ld2(p), hi = full ? ld2(p + 8u) : make_uint2(0u, 0u);
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+#endif
+}
+TESSERA_FN void mv_load_wp(const u8* __restrict__ wc, const u8* __restrict__ ws, u32 n0, u32 r_base,
+                           u32 n, u32 k, u32 nblk, u32 ch, u32 nchunks, u32 lane, u64 pol, uint4 cur[5]) {
+    (void)nchunks;
+    u64 l16 = u64(lane) << 4u, coff = u64(ch) << 9u, soff = u64(ch) << 4u;
+    bool full = (MV_K512 != 0) || (ch + 1u < nchunks);
+    bool ok_c = full || (lane < 16u);
+    if (n0 + 16u <= n && full) {
+        const u8* cb = wc + u64(n0 + r_base) * u64(k) + coff;
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) cur[r] = mv_ld_evict4(cb + u64(r) * u64(k) + l16, pol);
+        if (lane < 4u) cur[4] = mv_ld_wps(ws + u64(n0 + r_base + lane) * u64(nblk) + soff, true, pol);
+    } else {
+#pragma unroll
+        for (u32 r = 0u; r < 4u; r++) {
+            u32 gr = n0 + r_base + r;
+            cur[r] = (gr < n && ok_c) ? mv_ld_evict4(wc + u64(gr) * u64(k) + coff + l16, pol)
+                                      : make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (lane < 4u) {
+            u32 gr = n0 + r_base + lane;
+            cur[4] = (gr < n) ? mv_ld_wps(ws + u64(gr) * u64(nblk) + soff, full, pol)
+                              : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+#else
 TESSERA_FN void mv_load_w(const u8* __restrict__ w, u32 n0, u32 r_base, u32 n, u32 nblk, u64 row_bytes,
                           u64 w_total, u32 ch, u32 nchunks, u32 lane, u64 pol, uint4 cur[5], u8& ph_out) {
 #if MV_K512
@@ -214,7 +267,8 @@ TESSERA_FN void mv_load_w(const u8* __restrict__ w, u32 n0, u32 r_base, u32 n, u
 #undef MV_TAIL_LANES
 #endif
 }
-#if MV_K512
+#endif
+#if MV_K512 && !MV_PLANAR
 template <u32 SH>
 TESSERA_FN void mv_load_fa512(const u32* sw0, const u32* sw1, u32 w0, u32 (&fa)[4]) {
     if constexpr (SH == 0u) { fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u]; }
@@ -362,7 +416,12 @@ TESSERA_FN void mv_mma_blk(const u32* sw0, const u32* sw1, u32 warp, u32 ph0, u3
     u32 bidx = MV_K512 ? ((warp << 2u) + BLK) : (warp + (BLK << 2u));
     if (!MV_K512 && bidx >= nb) return;
     u32 fa[4], sa;
-#if MV_K512
+#if MV_PLANAR
+    (void)ph0; (void)ph1; (void)nb;
+    sa = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[512u + bidx]);
+    u32 w0 = (bidx << 3u) + t;
+    fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u];
+#elif MV_K512
     (void)ph0; (void)ph1; (void)nb;
     constexpr u32 OFF = BLK * 33u, SH = ((OFF + 1u) & 3u) << 3u, W_ADD = (OFF + 1u) >> 2u;
     u32 bo = warp * 132u + OFF;
@@ -399,7 +458,12 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
                               const u8* __restrict__ w, u32 n0, u32 n, u32 m, u32 k,
                               u32 ch0, u32 ch1, u32 p, u32 warp, u32 lane, u32 g, u32 t) {
     u32 r_base = warp << 2u, nblk = k >> 5u, nchunks = (nblk + 15u) >> 4u;
+#if MV_PLANAR
+    const u8 *wc = w + 128ull, *ws = mv_planar_scales(w);
+#else
     u64 row_bytes = u64(nblk) * 33ull, w_total = u64(n) * row_bytes;
+    u8 cur_ph = 0u;
+#endif
     u64 pol = mv_evict_pol();
     const mma::x_t* x_row[NT];
 #pragma unroll
@@ -407,8 +471,8 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
     float acc[NT][4];
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-    uint4 cur[5]; u8 cur_ph = 0u;
-#if !MV_K512 && MV_SHORT_K
+    uint4 cur[5];
+#if !MV_K512 && MV_SHORT_K && !MV_PLANAR
     (void)ch0; (void)ch1; (void)p;
     if (!MV_EARLY) TESSERA_PDL();
     mv_load_w(w, n0, r_base, n, nblk, row_bytes, u64(n) * row_bytes, 0u, nchunks, lane, pol, cur, cur_ph);
@@ -429,7 +493,11 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
     if constexpr (ONE_CH) {
 #if MV_K512
         if (!MV_EARLY) TESSERA_PDL();
+#if MV_PLANAR
+        mv_load_wp(wc, ws, n0, r_base, n, k, nblk, p, nchunks, lane, pol, cur);
+#else
         mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, p, nchunks, lane, pol, cur, cur_ph);
+#endif
         if (MV_EARLY) TESSERA_PDL();
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[0][r_base + r][lane << 2u]) = cur[r];
@@ -444,12 +512,18 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
     } else {
     if (!MV_EARLY) TESSERA_PDL();
-    if (ch0 < ch1) mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch0, nchunks, lane, pol, cur, cur_ph);
+    if (ch0 < ch1) {
+#if MV_PLANAR
+        mv_load_wp(wc, ws, n0, r_base, n, k, nblk, ch0, nchunks, lane, pol, cur);
+#else
+        mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch0, nchunks, lane, pol, cur, cur_ph);
+#endif
+    }
     if (MV_EARLY) TESSERA_PDL();
 #pragma unroll 1
     for (u32 ch = ch0; ch < ch1; ch++) {
         u32 buf = (ch - ch0) & 1u;
-#if MV_K512
+#if MV_PLANAR || MV_K512
 #pragma unroll
         for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + r][lane << 2u]) = cur[r];
         if (lane < 4u) *reinterpret_cast<uint4*>(&sm.sw[buf][r_base + lane][128u]) = cur[4];
@@ -461,7 +535,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
         prim::block_sync();
         u32 nb = min(16u, nblk - (ch << 4u)), ch_blk = ch << 4u;
-#if MV_K512
+#if MV_PLANAR || MV_K512
         const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
         u32 ph0 = 0u, ph1 = 0u;
 #else
@@ -470,7 +544,13 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
 #endif
         bool has_n = (ch + 1u < ch1);
         bool fast_n = has_n && (n0 + 16u <= n) && (MV_K512 || (ch + 2u < nchunks));
-        u64 b_off_n = u64((ch + 1u) << 4u) * 33ull, l16 = u64(lane) << 4u;
+        u64 l16 = u64(lane) << 4u;
+#if MV_PLANAR
+        const u8* cb_n = wc + u64(n0 + r_base) * u64(k) + (u64(ch + 1u) << 9u);
+        auto ld_row = [&](u32 r) -> uint4 { return mv_ld_evict4(cb_n + u64(r) * u64(k) + l16, pol); };
+        if (fast_n) cur[0] = ld_row(0u);
+#else
+        u64 b_off_n = u64((ch + 1u) << 4u) * 33ull;
         const u8* wb_n = w + u64(n0 + r_base) * row_bytes + b_off_n;
         auto ld_row = [&](u32 r) -> uint4 {
             if constexpr (MV_K512 != 0) return mv_ld_evict4(wb_n + u64(r) * row_bytes + l16, pol);
@@ -483,6 +563,7 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
             }
             cur[0] = ld_row(0u);
         }
+#endif
         mv_mma_blk<NT, 0u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
         if (fast_n) cur[1] = ld_row(1u);
         mv_mma_blk<NT, 1u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
@@ -491,14 +572,23 @@ TESSERA_FN void mv_accum_tile(MvSmem<NT * 8u, ONE_CH>& sm, const mma::x_t* __res
         if (has_n) {
             if (fast_n) {
                 cur[3] = ld_row(3u);
-                if constexpr (MV_K512 != 0) {
-                    if (lane < 4u) cur[4] = mv_ld_evict4(wb_n + u64(lane) * row_bytes + 512ull, pol);
-                } else if (lane < 8u) {
+#if MV_PLANAR
+                if (lane < 4u)
+                    cur[4] = mv_ld_wps(ws + u64(n0 + r_base + lane) * u64(nblk) + (u64(ch + 1u) << 4u), true, pol);
+#elif MV_K512
+                if (lane < 4u) cur[4] = mv_ld_evict4(wb_n + u64(lane) * row_bytes + 512ull, pol);
+#else
+                if (lane < 8u) {
                     u64 base = u64(n0 + r_base + (lane & 3u)) * row_bytes + b_off_n;
                     cur[4] = mv_ld_evict4(w + (base & ~15ull) + (u64(32u + (lane >> 2u)) << 4u), pol);
                 }
+#endif
             } else {
+#if MV_PLANAR
+                mv_load_wp(wc, ws, n0, r_base, n, k, nblk, ch + 1u, nchunks, lane, pol, cur);
+#else
                 mv_load_w(w, n0, r_base, n, nblk, row_bytes, w_total, ch + 1u, nchunks, lane, pol, cur, cur_ph);
+#endif
             }
         }
         mv_mma_blk<NT, 3u>(sw0, sw1, warp, ph0, ph1, nb, x, x_row, m, k, ch_blk, g, t, acc);
@@ -592,13 +682,22 @@ TESSERA_FN void mv_run(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #else
 #define MV_BODY(CALL, STUB) STUB
 #endif
+#define MV_CAT2(a, b) a##b
+#define MV_CAT(a, b) MV_CAT2(a, b)
+#if MV_PLANAR
+#define MV_NAME(s) MV_CAT(cuda_mxfp8p_, s)
+#define MV_HCDI_NAME(s) MV_CAT(cuda_hc_down_inject_mxfp8p_, s)
+#else
+#define MV_NAME(s) MV_CAT(cuda_mxfp8_, s)
+#define MV_HCDI_NAME(s) MV_CAT(cuda_hc_down_inject_mxfp8_, s)
+#endif
 #ifndef MV_NO_ENTRIES
 #define MV_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode) { MV_BODY((mv_run<NT, false>(x, w, other, out, nullptr, nullptr, m, n, k, mode, 1u)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode)); }
 #define MV_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w, const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_run<NT, true>(x, w, other, out, part, cnt, m, n, k, mode, ks)), ((void)x, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)ks, (void)part, (void)cnt)); }
-MV_DEF(cuda_mxfp8_verify_m8, 1u, MV_M8_BLK)
-MV_DEF(cuda_mxfp8_verify_m16, 2u, MV_M16_BLK)
-MV_SK_DEF(cuda_mxfp8_verify_m8_sk, 1u, MV_SK_M8_BLK)
-MV_SK_DEF(cuda_mxfp8_verify_m16_sk, 2u, MV_SK_M16_BLK)
+MV_DEF(MV_NAME(verify_m8), 1u, MV_M8_BLK)
+MV_DEF(MV_NAME(verify_m16), 2u, MV_M16_BLK)
+MV_SK_DEF(MV_NAME(verify_m8_sk), 1u, MV_SK_M8_BLK)
+MV_SK_DEF(MV_NAME(verify_m16_sk), 2u, MV_SK_M16_BLK)
 #undef MV_DEF
 #undef MV_SK_DEF
 #undef MV_BODY
