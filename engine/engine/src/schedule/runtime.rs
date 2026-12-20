@@ -7,8 +7,8 @@ use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, prompt_tail_split, snap_need,
-    state_ops_fit,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, snap_need, state_ops_fit,
+    yoco_tail_split,
 };
 use tessera_lower::Device;
 use tessera_lower::module::Target;
@@ -277,14 +277,27 @@ impl Batch<'_> {
         }
     }
 
-    /// Target position before `prompt_len` for exact prefix reuse.
+    /// Target position before prompt end for reuse or YOCO.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
-        let split = prompt_tail_split(seq.prompt_len, seq.start_pos, EXACT_TAIL_SPLIT);
         let bounded = self.engine.bounded_plan().is_some();
-        if !self.exact_reuse() || bounded || split == 0 || seq.prompt_len < 2 {
+        if bounded || seq.prompt_len < 2 {
             return None;
         }
-        let off = if seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
+        let yoco = if self.decoding() == 0 {
+            self.engine.yoco_tail()
+        } else {
+            0
+        };
+        let exact = usize::from(self.exact_reuse()) * EXACT_TAIL_SPLIT;
+        if exact == 0 && yoco == 0 {
+            return None;
+        }
+        let chunk = self.rows().1.saturating_sub(self.decoding()).max(1);
+        let split = yoco_tail_split(seq.prompt_len, seq.start_pos, fed, (chunk, yoco, exact));
+        if split == 0 {
+            return None;
+        }
+        let off = if split > exact || seq.prompt_len >= EXACT_SPLIT_MIN_PROMPT {
             split
         } else {
             1
@@ -365,7 +378,8 @@ impl Batch<'_> {
     /// Trims rows before exact-tail splits and coalesce cuts.
     pub(super) fn split_exact_tail(&self, rows: &mut Vec<Row>) {
         let exact = self.exact_reuse();
-        if !exact && !self.reuse_exact {
+        let yoco = self.engine.yoco_tail() > 0 && self.decoding() == 0;
+        if !exact && !self.reuse_exact && !yoco {
             return;
         }
         for seq in &self.active {

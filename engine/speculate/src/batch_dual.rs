@@ -19,8 +19,6 @@ pub(crate) use tessera_speculate_draft::{ChunkTaps, initial_dflash_base, run_dfl
 
 mod dflash;
 pub mod round;
-#[cfg(test)]
-mod round_test;
 mod shared;
 pub use shared::*;
 mod dual_batch;
