@@ -3,8 +3,8 @@
 use super::Fit;
 use crate::dims::{Dim, DimExpr, Shape};
 use crate::infer::{poly, same};
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Row, Select, View};
-use crate::numerics::Numerics;
+use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, Select, View};
+use crate::numerics::{Numerics, Order};
 use crate::stages::Stage;
 use crate::types::{DType, Placement, TensorType};
 
@@ -125,6 +125,68 @@ fn wire_safe(wire: Option<DType>) -> bool {
     wire == Some(DType::F32)
 }
 
+fn valid_inputs(g: &Graph) -> bool {
+    let n = g.nodes.len();
+    g.nodes
+        .iter()
+        .enumerate()
+        .all(|(i, node)| node.args.iter().all(|a| (a.0 as usize) < i))
+        && g.entries
+            .iter()
+            .flat_map(|e| &e.outputs)
+            .all(|o| (o.node.0 as usize) < n)
+        && g.regions.iter().all(|r| {
+            r.start < r.end
+                && (r.end.0 as usize) <= n
+                && r.inputs
+                    .iter()
+                    .chain(&r.outputs)
+                    .all(|x| (x.0 as usize) < n)
+        })
+}
+
+fn output_roled(g: &Graph) -> Vec<bool> {
+    let mut roled = vec![false; g.nodes.len()];
+    for o in g.entries.iter().flat_map(|e| &e.outputs) {
+        if matches!(o.role, Role::Calib(_)) {
+            continue;
+        }
+        let mut id = o.node.0 as usize;
+        loop {
+            roled[id] = true;
+            let next = match &g.nodes[id].op {
+                Op::View(View::Reshape(_)) => g.nodes[id].args.first(),
+                Op::Row(r) if r.0.as_slice() == [Stage::AllGather] => g.nodes[id].args.first(),
+                _ => None,
+            };
+            match next {
+                Some(&arg) => id = arg.0 as usize,
+                None => break,
+            }
+        }
+    }
+    roled
+}
+
+fn entry_needed(g: &Graph) -> Vec<Vec<bool>> {
+    g.entries
+        .iter()
+        .map(|e| {
+            let mut needed = vec![false; g.nodes.len()];
+            let mut stack: Vec<NodeId> = e.outputs.iter().map(|o| o.node).collect();
+            while let Some(id) = stack.pop() {
+                let i = id.0 as usize;
+                if needed[i] {
+                    continue;
+                }
+                needed[i] = true;
+                stack.extend(g.nodes[i].args.iter().copied());
+            }
+            needed
+        })
+        .collect()
+}
+
 fn remove_dead(g: &mut Graph, dead: NodeId) {
     debug_assert!(!is_live(g, dead));
     g.nodes.remove(dead.0 as usize);
@@ -180,6 +242,25 @@ fn hoist_cone(
             }
         }
     }
+    for reg in &g.regions {
+        if reg.end <= ar_a || reg.start > pb {
+            continue;
+        }
+        if reg.start <= ar_a && reg.end.0 > pb.0 {
+            if reg.named.is_some() {
+                return None;
+            }
+            continue;
+        }
+        if ar_a < reg.start && reg.end.0 <= pb.0 + 1 && reg.start < reg.end {
+            let side = in_cone[reg.start.0 as usize - lo];
+            if !(reg.start.0..reg.end.0).all(|u| in_cone[u as usize - lo] == side) {
+                return None;
+            }
+            continue;
+        }
+        return None;
+    }
     let mut order = Vec::with_capacity(span);
     for (i, &yes) in in_cone.iter().enumerate() {
         if yes {
@@ -218,20 +299,29 @@ fn hoist_cone(
         }
     }
     for r in &mut g.regions {
+        let contained = ar_a < r.start && r.start < r.end && r.end.0 <= pb.0 + 1;
         for x in r.inputs.iter_mut().chain(&mut r.outputs) {
             *x = map_id(*x);
+        }
+        if contained {
+            r.start = map_id(r.start);
+            r.end = NodeId(map_id(NodeId(r.end.0 - 1)).0 + 1);
         }
     }
     Some([map_id(pa), map_id(pb), map_id(ar_a), map_id(ar_b)])
 }
 
 /// Coalesces two independent MoE `AllReduce` sums across ranks.
-pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
-    if ranks < 2 {
-        return g.clone();
+pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Option<Graph> {
+    if ranks < 2 || !valid_inputs(g) {
+        return None;
     }
     let mut g = g.clone();
+    let mut changed = false;
     for ri in 0..g.regions.len() {
+        if g.nodes.len() > u32::MAX as usize - 16 {
+            break;
+        }
         if g.regions[ri].kind != Composite::Moe {
             continue;
         }
@@ -265,25 +355,47 @@ pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
         if ta.shape.0[..lead] != tb.shape.0[..lead] {
             continue;
         }
-        if g.regions
-            .iter()
-            .any(|reg| contains(reg, ar_a) != contains(reg, ar_b))
+        let roled = output_roled(&g);
+        let needed = entry_needed(&g);
+        if roled[ar_a.0 as usize]
+            || roled[ar_b.0 as usize]
+            || needed
+                .iter()
+                .any(|n| n[ar_a.0 as usize] != n[ar_b.0 as usize])
+            || (!g.entries.is_empty() && !needed.iter().any(|n| n[ar_a.0 as usize]))
         {
             continue;
         }
-        if pb >= ar_a
+        if g.regions.iter().any(|reg| {
+            contains(reg, ar_a) != contains(reg, ar_b)
+                || (reg.named.is_some() && contains(reg, ar_a))
+        }) {
+            continue;
+        }
+        let has_subregion = pb >= ar_a
             && g.regions.iter().any(|reg| {
                 (ar_a < reg.start && reg.start <= pb) || (ar_a < reg.end && reg.end <= pb)
-            })
-        {
+            });
+        if has_subregion && ranks > 2 && ar_numerics.is_none_or(|n| n.order == Order::Fixed) {
+            continue;
+        }
+        let wa = product_expr(&ta.shape.0[lead..]);
+        let wb = product_expr(&tb.shape.0[lead..]);
+        let cat_max = (|| {
+            let lead_max = ta.shape.0[..lead]
+                .iter()
+                .try_fold(1u64, |acc, d| acc.checked_mul(checked_max_dim(&g.dims, d)?))?;
+            let tail =
+                checked_max_dim(&g.dims, &wa)?.checked_add(checked_max_dim(&g.dims, &wb)?)?;
+            lead_max.checked_mul(tail)
+        })();
+        if cat_max.is_none_or(|n| n > u32::MAX as u64) {
             continue;
         }
         let Some([pa, pb, mut ar_a, mut ar_b]) = hoist_cone(&mut g, pa, pb, ar_a, ar_b) else {
             continue;
         };
         let ar_numerics = g.node(ar_a).numerics;
-        let wa = product_expr(&ta.shape.0[lead..]);
-        let wb = product_expr(&tb.shape.0[lead..]);
         let mut cursor = ar_a;
         let mut emit = |g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType, numerics| {
             let id = cursor;
@@ -404,8 +516,9 @@ pub(super) fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
             let (s, e) = (g.regions[r].start, g.regions[r].end);
             g.regions[r].inputs = g.reads(s, e);
         }
+        changed = true;
     }
-    g
+    changed.then_some(g)
 }
 
 /// Strips identity reshapes from a routing-id node.

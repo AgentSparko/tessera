@@ -182,7 +182,10 @@ pub fn shard_with(
 
 /// Coalesces paired MoE `AllReduce` sums across ranks.
 pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
-    retype(&coalesce_pass(g, ranks))
+    let Some(coal) = coalesce_pass(g, ranks) else {
+        return g.clone();
+    };
+    retype(&coal)
         .ok()
         .filter(|m| crate::verify::check_routes(m).is_ok())
         .unwrap_or_else(|| g.clone())

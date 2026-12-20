@@ -335,19 +335,22 @@ template <bool DIRECT = false, bool LOCAL_BF16 = false>
 TESSERA_FN float4 sum_f32x4(const u8* mine, const u8* recv, u64 par, u32 idx, u32 me, u32 nr,
                             const void* own = nullptr) {
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if constexpr (DIRECT) {
-        if constexpr (LOCAL_BF16) {
-            acc = unpack_bf16x4(reinterpret_cast<const uint2*>(own)[idx]);
-        } else {
-            acc = reinterpret_cast<const float4*>(own)[idx];
-        }
-    }
     for (u32 r0 = 0u; r0 < nr; r0 += 4u) {
         float4 v[4];
 #pragma unroll
         for (u32 k = 0u; k < 4u; k++) {
             u32 r = r0 + k;
-            if (r < nr && (!DIRECT || r != me)) {
+            if (r < nr) {
+                if constexpr (DIRECT) {
+                    if (r == me) {
+                        if constexpr (LOCAL_BF16) {
+                            v[k] = unpack_bf16x4(reinterpret_cast<const uint2*>(own)[idx]);
+                        } else {
+                            v[k] = reinterpret_cast<const float4*>(own)[idx];
+                        }
+                        continue;
+                    }
+                }
                 bool is_me = !DIRECT && r == me;
                 const float* p = reinterpret_cast<const float*>(
                     is_me ? mine : recv + recv_off(par, r, nr));
@@ -358,7 +361,7 @@ TESSERA_FN float4 sum_f32x4(const u8* mine, const u8* recv, u64 par, u32 idx, u3
 #pragma unroll
         for (u32 k = 0u; k < 4u; k++) {
             u32 r = r0 + k;
-            if (r < nr && (!DIRECT || r != me)) acc = prim::add4(acc, v[k]);
+            if (r < nr) acc = prim::add4(acc, v[k]);
         }
     }
     return acc;

@@ -259,8 +259,9 @@ P2P_FN void sum_body(
         ? (P2P_W_VAL == WIRE_FP8 ? 16u : 8u)
         : (nr * (P2P_W_VAL == WIRE_FP8 ? 8u : 2u));
 
-    for (uint off = 0u; off < total; off += chunk, seq++) {
-        uint n = min(chunk, total - off);
+    for (uint off = 0u; off < total; seq++) {
+        uint rem = total - off;
+        uint n = min(chunk, rem);
         ulong src = io_off(from_ptr, off, io_bf16);
         ulong dst_buf = io_off(to_ptr, off, io_bf16);
         bool al_src = io_aligned(src, io_bf16);
@@ -337,7 +338,10 @@ P2P_FN void sum_body(
                                   al_src, al_dst, io_bf16 P2P_W_ARG);
 #endif
         }
-        finish_chunk(areas, ci, seq_ptr, seq, me, nr, total - off <= chunk P2P_LAST_ARG);
+        bool last = rem <= chunk;
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, last P2P_LAST_ARG);
+        if (last) break;
+        off += chunk;
     }
 }
 
@@ -644,8 +648,9 @@ P2P_FN void rs_body(
     bool pipe = even && !alias && sched != 0u && nr >= 2u;
 #endif
     uint span = even ? len : total;
-    for (uint off = 0u; off < span; off += chunk, seq++) {
-        uint n = min(chunk, span - off);
+    for (uint off = 0u; off < span; seq++) {
+        uint rem = span - off;
+        uint n = min(chunk, rem);
         uint vec4s, lo4, hi4;
         P2P_W_CALL(chunk_slice)(n, blocks, &vec4s, &lo4, &hi4 P2P_W_ARG);
         P2P_GLOBAL uint* ci = counters + (uint)(seq & (RING - 1u)) * CNT_STRIDE;
@@ -667,7 +672,10 @@ P2P_FN void rs_body(
                                      P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) {
             return;
         }
-        finish_chunk(areas, ci, seq_ptr, seq, me, nr, span - off <= chunk P2P_LAST_ARG);
+        bool last = rem <= chunk;
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, last P2P_LAST_ARG);
+        if (last) break;
+        off += chunk;
     }
 }
 
@@ -706,7 +714,8 @@ P2P_FN void gather_rows_body(
 #ifdef P2P_CPP
     bool pipe = sched != 0u && nr >= 2u && from_ptr != to_ptr;
 #endif
-    for (uint off = 0u; off < limit; off += chunk, seq++) {
+    for (uint off = 0u; off < limit; seq++) {
+        uint rem = limit - off;
         uint n = (limit == 1u) ? part : min(chunk, part - off);
         ulong src_chunk = io_off(from_ptr, off, io_bf16);
         bool al_src = io_aligned(src_chunk, io_bf16);
@@ -723,7 +732,10 @@ P2P_FN void gather_rows_body(
                                      n, start + off, blocks, al_src, io_bf16 P2P_SYNC_ARGS
                                      P2P_TIMING_ARG P2P_W_ARG))
             return;
-        finish_chunk(areas, ci, seq_ptr, seq, me, nr, off + chunk >= limit P2P_LAST_ARG);
+        bool last = rem <= chunk;
+        finish_chunk(areas, ci, seq_ptr, seq, me, nr, last P2P_LAST_ARG);
+        if (last) break;
+        off += chunk;
     }
 }
 
