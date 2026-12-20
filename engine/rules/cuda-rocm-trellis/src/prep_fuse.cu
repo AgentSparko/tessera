@@ -16,7 +16,7 @@ constexpr u32 DTR_TILE = 512u;
 #define DTR_THREADS 256
 #ifndef DTR_PREP_BLK
 #if defined(DTR_MX8) && DTR_MX8
-#define DTR_PREP_BLK 6
+#define DTR_PREP_BLK 5
 #else
 #define DTR_PREP_BLK 4
 #endif

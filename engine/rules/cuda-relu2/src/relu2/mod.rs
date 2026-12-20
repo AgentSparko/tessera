@@ -25,6 +25,8 @@ const R2_X_ROUND_BF16: u32 = 1 << 4;
 const R2_UP_Y_BF16: u32 = 1 << 5;
 const R2_RELU_BF16: u32 = 1 << 6;
 const R2_INNER_BF16: u32 = 1 << 7;
+const R2_CAP_SCALE_BF16: u32 = 1 << 9;
+const R2_CAP_TANH_BF16: u32 = 1 << 10;
 
 const R2_HAS_SIGNS_OUT: u32 = 1 << 1;
 const R2_SIGNS_OUT_BF16: u32 = 1 << 2;
@@ -138,11 +140,8 @@ fn resolve_signs_in(
                 && matches!(vn.form.name(), "f32" | "bf16")
                 && matches!(sn.form.name(), "f32" | "bf16");
             if ok {
-                return (
-                    src,
-                    sn.form.name() == "bf16",
-                    Some((vec, vn.form.name() == "bf16")),
-                );
+                let (sbf, vbf) = (sn.form.name() == "bf16", vn.form.name() == "bf16");
+                return (src, sbf, Some((vec, vbf)));
             }
         }
     }
@@ -164,7 +163,7 @@ pub(crate) struct Relu2Chain {
     pub x_in: T,
     pub x_bf16: bool,
     pub signs_in: Option<(T, bool)>,
-    pub relu_bf16: bool,
+    pub act_flags: u32,
     pub clamp_bits: u32,
     pub pre_min: usize,
 }
@@ -189,7 +188,19 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
     let &[src] = r_ok.then_some(r_node.args.as_slice())? else {
         return None;
     };
-    let (up_t, clamp_bits) = Coded::softcap(tree, src).map_or((src, 0), |(x, c)| (x, c.to_bits()));
+    let is_bf16 = |t| tree.node(t).form.name() == "bf16";
+    let (up_t, clamp_bits, cap_flags) = if let Some((x, c)) = Coded::softcap(tree, src) {
+        let (th, inv) = (tree.node(src).args[0], (1.0f32 / c).to_bits());
+        let sc = tree.node(th).args[0];
+        let ok = matches!(tree.node(sc).term, Term::Stage(Stage::Scale(v)) if v.to_bits() == inv);
+        ok.then_some(())?;
+        let f = flag(is_bf16(sc), R2_CAP_SCALE_BF16)
+            | flag(is_bf16(th), R2_CAP_TANH_BF16)
+            | flag(is_bf16(src), R2_RELU_BF16);
+        (x, c.to_bits(), f)
+    } else {
+        (src, 0, 0)
+    };
     let (up, up_reads) = (!tree.root(up_t)).then(|| Coded::find_capped(tree, up_t, BLOCK))??;
     let (uk2, ubook) = parse_trellis(&up)?;
     let up_ok = up.turned
@@ -202,19 +213,14 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
         coded_compute(tree, at, down_reads.get(5).copied())?,
         coded_compute(tree, up_t, None)?,
     );
-    if !up_ok
-        || is_q7x(ubook)
-        || is_q7x(dbook)
-        || uk2 == 9
-        || dk2 == 9
-        || dc != Compute::Bf16
-        || uc != Compute::Bf16
-    {
-        return None;
-    }
+    let ok = up_ok && !is_q7x(ubook) && !is_q7x(dbook) && uk2 != 9 && dk2 != 9;
+    (ok && dc == Compute::Bf16 && uc == Compute::Bf16).then_some(())?;
     let (x_in, x_bf16, signs_in) = resolve_signs_in(tree, up_reads[0], up.k, up.x_bf16);
-    let pre_min = prefill_min_rows(tree, down.rows, down.count);
-    let total_rows = down.rows;
+    let (pre_min, total_rows) = (prefill_min_rows(tree, down.rows, down.count), down.rows);
+    let act_flags = cap_flags
+        | flag(up.y_bf16, R2_UP_Y_BF16)
+        | flag(is_bf16(r0) && (!up.y_bf16 || clamp_bits != 0), R2_RELU_BF16)
+        | flag(down.x_bf16, R2_INNER_BF16);
     Some(Relu2Chain {
         x_rows: total_rows / up.repeat,
         total_rows,
@@ -229,7 +235,7 @@ pub(crate) fn match_relu2_chain(tree: &Tree, at: T, _prefill_only: bool) -> Opti
         x_in,
         x_bf16,
         signs_in,
-        relu_bf16: r_node.form.name() == "bf16" && !up.y_bf16,
+        act_flags,
         clamp_bits,
         pre_min,
     })
@@ -263,12 +269,8 @@ fn pf_source(
 fn pf_f16_smem(book: u32, k2: u32, extra: usize, a8: bool) -> usize {
     let fast = book != 0 && k2 != 0;
     let ww = if fast { 256 * k2 as usize } else { 2048 };
-    let ws = if fast && ww <= 2048 { 2 } else { 1 };
-    let slot = if a8 {
-        tessera_cuda_trellis_a8::slot_words(64)
-    } else {
-        8 * 512
-    };
+    let ws = 1 + usize::from(fast && ww <= 2048);
+    let slot = [8 * 512, tessera_cuda_trellis_a8::slot_words(64)][usize::from(a8)];
     (2 * slot + ws * ww) * 4 + extra
 }
 
@@ -875,20 +877,19 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (true, None) if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,
         _ => 64,
     };
-    let mut prep_flags = flag(m.x_bf16, R2_X_BF16);
+    let prep_flags = flag(m.x_bf16, R2_X_BF16)
+        | m.signs_in.map_or(0, |(_, s)| {
+            R2_HAS_SIGNS_IN | flag(s, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16)
+        });
     let mut prep_reads = vec![
         Read::Node(m.x_in),
         Read::Draft(0),
         Read::Node(m.up_reads[3]),
     ];
-    if let Some((vec, sg_bf16)) = m.signs_in {
-        prep_flags |=
-            R2_HAS_SIGNS_IN | flag(sg_bf16, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16);
+    if let Some((vec, _)) = m.signs_in {
         prep_reads.push(Read::Node(vec));
     }
-    let up_flags = flag(m.up.y_bf16, R2_UP_Y_BF16)
-        | flag(m.relu_bf16, R2_RELU_BF16)
-        | flag(m.down.x_bf16, R2_INNER_BF16);
+    let up_flags = m.act_flags;
     let dual_ob = tune
         .dual_ob()
         .map_or(bm == 64 && (!mx8 || tune.mx8_dual_ob() != 0), |v| v != 0);

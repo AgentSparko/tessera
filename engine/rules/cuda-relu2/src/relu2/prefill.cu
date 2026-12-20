@@ -66,6 +66,7 @@ constexpr u32 R2P_A8_CHUNK = 4u;
 enum : u32 {
     R2_X_BF16 = 1u << 1u, R2_HAS_SIGNS_IN = 1u << 2u, R2_SIGNS_IN_BF16 = 1u << 3u,
     R2_X_ROUND_BF16 = 1u << 4u, R2_UP_Y_BF16 = 1u << 5u, R2_RELU_BF16 = 1u << 6u, R2_INNER_BF16 = 1u << 7u,
+    R2_CAP_SCALE_BF16 = 1u << 9u, R2_CAP_TANH_BF16 = 1u << 10u,
     R2_HAS_SIGNS_OUT = 1u << 1u, R2_SIGNS_OUT_BF16 = 1u << 2u, R2_OUT_BF16 = 1u << 3u, R2_SKIP_ZERO = 1u << 4u,
     R2_DN_SPLIT_HALF = 1u << 5u,
 };
@@ -87,7 +88,8 @@ static __device__ __forceinline__ void r2p_st_v4(uint4* dst, uint4 v) { *dst = v
 static __device__ __forceinline__ float r2p_act(float v, u32 flags) {
     if ((flags & R2_UP_Y_BF16) != 0u) v = prim::round_bf16(v);
 #if defined(R2_CLAMP_BITS)
-    v = prim::softcap_bits(v, u32(R2_CLAMP_BITS));
+    v = prim::softcap_bits(
+        v, u32(R2_CLAMP_BITS), (flags & R2_CAP_SCALE_BF16) != 0u, (flags & R2_CAP_TANH_BF16) != 0u);
 #endif
     float r = (v > 0.0f) ? v : 0.0f;
     if ((flags & R2_RELU_BF16) != 0u) r = prim::round_bf16(r);

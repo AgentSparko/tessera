@@ -838,7 +838,7 @@ TESSERA_FN float fast_tanh(float x) {
 #endif
 }
 
-TESSERA_FN float softcap_bits(float v, u32 bits) {
+TESSERA_FN float softcap_bits(float v, u32 bits, bool scale_bf16 = false, bool tanh_bf16 = false) {
 #if defined(TESSERA_CUDA)
     float cap = __uint_as_float(bits);
 #else
@@ -848,7 +848,11 @@ TESSERA_FN float softcap_bits(float v, u32 bits) {
     } c = {bits};
     float cap = c.f;
 #endif
-    return cap * fast_tanh(v * (1.0f / cap));
+    v *= (1.0f / cap);
+    if (scale_bf16) v = round_bf16(v);
+    v = fast_tanh(v);
+    if (tanh_bf16) v = round_bf16(v);
+    return cap * v;
 }
 
 }  // namespace prim

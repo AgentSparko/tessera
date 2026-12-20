@@ -21,6 +21,7 @@ pub struct R2Cfg {
     pub signs_out: bool,
     pub with_tail: bool,
     pub extra_relu_reader: bool,
+    pub softcap: f32,
 }
 
 impl R2Cfg {
@@ -34,6 +35,7 @@ impl R2Cfg {
             signs_out: so,
             with_tail: tail,
             extra_relu_reader: false,
+            softcap: 0.0,
         }
     }
     pub const fn ergo() -> Self {
@@ -113,6 +115,14 @@ pub fn ergo_moe_graph(c: R2Cfg) -> Graph {
             add_row(g, Stage::Mul, vec![yh, svp], out_ty)
         };
     let up_y = turn(&mut g, x_exp, [&["w"], &["su"], &["sv"]], &f, &h);
+    let up_y = if c.softcap > 0.0 {
+        let (a, th) = (1.0 / c.softcap, Stage::Act(Act::Tanh));
+        let sc = add_row(&mut g, Stage::Scale(a), vec![up_y], ffn_ty.clone());
+        let y = add_row(&mut g, th, vec![sc], ffn_ty.clone());
+        add_row(&mut g, Stage::Scale(c.softcap), vec![y], ffn_ty.clone())
+    } else {
+        up_y
+    };
     let relu = add_row(&mut g, Stage::Act(Act::Relu), vec![up_y], ffn_ty.clone());
     let sq = add_row(&mut g, Stage::Mul, vec![relu, relu], ffn_ty);
     let dn_names: [&[&str]; 3] = [&["w", "down"], &["su", "down"], &["sv", "down"]];

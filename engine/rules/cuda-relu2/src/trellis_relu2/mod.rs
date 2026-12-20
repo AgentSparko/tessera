@@ -30,9 +30,6 @@ const R2_X_BF16: u32 = 1 << 1;
 const R2_HAS_SIGNS_IN: u32 = 1 << 2;
 const R2_SIGNS_IN_BF16: u32 = 1 << 3;
 const R2_X_ROUND_BF16: u32 = 1 << 4;
-const R2_UP_Y_BF16: u32 = 1 << 5;
-const R2_RELU_BF16: u32 = 1 << 6;
-const R2_INNER_BF16: u32 = 1 << 7;
 const R2_BM4: u32 = 1 << 8;
 
 const R2_HAS_SIGNS_OUT: u32 = 1 << 1;
@@ -61,6 +58,8 @@ tessera_lower::knob_table! {
     k2_max_rows_per_expert = 9, chip "sm_121";
     evict = 1, rows 1..=4, chip "sm_121";
     k2_min_blocks = 2, rows 1..=4, chip "sm_121";
+    evict = 1, rows 1..=4, chip "sm_120";
+    gen_min_blocks = 3, chip "sm_120";
 }
 
 /// True when `m` fits the decode row cap.
@@ -616,7 +615,9 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let m = match_relu2_chain(tree, at, false)?;
     let target = crate::plan_target(tree, m.x_rows);
     let tune = DecodeRelu2Tune::at(&tree.knobs, target);
-    let k2_plain = (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook)) && m.up.repeat > 1;
+    let k2_plain = m.clamp_bits == 0
+        && (is_k2_form(m.uk2, m.ubook) || is_k2_form(m.dk2, m.dbook))
+        && m.up.repeat > 1;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     if !decode_allows(tree, &m, target)
         || (k2_plain && relu2_defers(tree, m.x_rows, m.total_rows, ex))
@@ -654,10 +655,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
 
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
-    let mut base_up_flags = flag(m.x_bf16, R2_X_BF16)
-        | flag(m.up.y_bf16, R2_UP_Y_BF16)
-        | flag(m.relu_bf16, R2_RELU_BF16)
-        | flag(m.down.x_bf16, R2_INNER_BF16);
+    let mut base_up_flags = flag(m.x_bf16, R2_X_BF16) | m.act_flags;
     if let Some((_, sg_bf16)) = m.signs_in {
         base_up_flags |=
             R2_HAS_SIGNS_IN | flag(sg_bf16, R2_SIGNS_IN_BF16) | flag(m.up.x_bf16, R2_X_ROUND_BF16);
