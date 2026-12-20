@@ -496,3 +496,146 @@ fn cuda_hh_wy_prefill() {
         }
     }
 }
+
+/// Narrow-tile lowering: sm_121 selects N16 entries.
+#[test]
+fn cuda_hh_narrow_lowering() {
+    let cu = include_str!("../src/delta_hh.cu");
+    assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
+    let sm120 = Device::guess(&Settings::default()).on(cuda_plat("sm_120", 99));
+    let sm121 = Device::guess(&Settings::default()).on(cuda_plat("sm_121", 99));
+    let g = hh_graph(2, [2, 2, 128, 64], 3);
+    let wide = ["cuda_delta_rows:wide_rows=16"];
+    let narrow = ["cuda_delta_hh_dec:dec_narrow=1"];
+    let chk = |g: &Graph, rows: u64, d: &Device, entry: &str, threads: usize, blocks: usize| {
+        let p = lower(g, 0, &[(Rows, rows)], d).unwrap();
+        let s = &p.steps[0];
+        assert_eq!(step_entry(s), entry, "rows={rows}");
+        assert!(
+            matches!(
+                s.kernel.launches(s)[0].shape,
+                Shape::Grid { across: a, threads: t, .. } if a == blocks && t == threads
+            ),
+            "{entry} rows={rows}: {:?}",
+            s.kernel.launches(s)[0].shape
+        );
+    };
+    // Default chips keep 128-thread wide tiles.
+    chk(&g, 1, &sm120, "cuda_delta_hh_one128", 128, 4);
+    chk(&g, 4, &sm120, "cuda_delta_hh_dec128", 128, 4);
+    chk(
+        &g,
+        32,
+        &tuned(&sm120, &wide),
+        "cuda_delta_hh_wide128",
+        128,
+        4,
+    );
+    // sm_121 defaults to narrow 64-thread tiles.
+    chk(&g, 1, &sm121, "cuda_delta_hh_one128_n16", 64, 16);
+    chk(&g, 4, &sm121, "cuda_delta_hh_dec128_n16", 64, 16);
+    chk(
+        &g,
+        32,
+        &tuned(&sm121, &wide),
+        "cuda_delta_hh_wide128_n16",
+        64,
+        16,
+    );
+    // Explicit knob overrides in both directions.
+    chk(
+        &g,
+        4,
+        &tuned(&sm121, &["cuda_delta_hh_dec:dec_narrow=0"]),
+        "cuda_delta_hh_dec128",
+        128,
+        4,
+    );
+    chk(
+        &g,
+        4,
+        &tuned(&sm120, &narrow),
+        "cuda_delta_hh_dec128_n16",
+        64,
+        16,
+    );
+    // BF16 entries follow the same selection.
+    let f = BF16_FORM;
+    let bp = Pins::all(f).activations(f).outputs(f);
+    let gb = retyped(g.clone(), Bf, Bf);
+    let db = sm121.clone().pinned(bp);
+    chk(&gb, 4, &db, "cuda_delta_hh_dec128_n16_bf16", 64, 16);
+    chk(
+        &gb,
+        4,
+        &tuned(&db, &["cuda_delta_hh_dec:dec_narrow=0"]),
+        "cuda_delta_hh_dec128_bf16",
+        128,
+        4,
+    );
+}
+
+/// GPU parity of N16 entries against the reference.
+#[test]
+fn cuda_hh_n16_parity() {
+    let Some(settings) = gpu_runs(Backend::Cuda) else {
+        return;
+    };
+    let base = Device::guess(&settings);
+    let knobs = [
+        "cuda_delta_hh_dec:dec_narrow=1",
+        "cuda_delta_rows:wide_rows=64",
+    ];
+    let f = BF16_FORM;
+    let bp = Pins::all(f).activations(f).outputs(f);
+    let (s16, p16): ([u32; 16], [u32; 16]) = (
+        [0, 0, 0, 1, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 0, 1],
+        [u32::MAX, u32::MAX, 0, 0, 1, 1, 0, 1, 2, 2, 3, 3, 2, 2, 4, 4],
+    );
+    for hh in [2u32, 3] {
+        for width in [64usize, 32] {
+            for bf in [false, true] {
+                let gr = hh_graph(3, [4, 2, 128, width as u64], hh);
+                let (g, dev) = if bf {
+                    (retyped(gr.clone(), Bf, Bf), base.clone().pinned(bp.clone()))
+                } else {
+                    (gr.clone(), base.clone())
+                };
+                let dev = tuned(&dev, &knobs);
+                let dm = [4, 2, 128, width, hh as usize];
+                let (tol, mc) = if bf { (2e-2, 0.99) } else { (2e-3, 0.999) };
+                let sfx = if bf { "_bf16" } else { "" };
+                let mut st = Store::default();
+                let mut run = open(lower(&g, 0, &[(Rows, 64)], &dev).unwrap(), &settings).unwrap();
+                let chk = |r: &mut dyn Run,
+                           st: &mut Store,
+                           sp: [&[u32]; 2],
+                           rows: u64,
+                           mode: &str,
+                           seed: u64| {
+                    let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+                    let want_entry = format!("cuda_delta_hh_{mode}_n16{sfx}");
+                    assert_eq!(step_entry(&p.steps[0]), want_entry, "rows={rows}");
+                    r.replan(&p).unwrap();
+                    let (di, ri) = delta_io(dm, sp, bf, seed);
+                    let got = r.run(&di.each_ref().map(Tensor::view)).unwrap().remove(0);
+                    let want = run_kept(&gr, &[], st, 0, &ri).unwrap().remove(0);
+                    let (d, c) = diff_cos(&to_f32(&got), want.floats().unwrap());
+                    assert!(
+                        d < tol && c >= mc,
+                        "hh={hh} width={width} bf={bf} rows={rows}: {d:.3e} {c:.6}"
+                    );
+                };
+                // One-row decode: pos 0 reset, then non-zero pos.
+                chk(run.as_mut(), &mut st, [&[0], &[0]], 1, "one128", 700);
+                chk(run.as_mut(), &mut st, [&[0], &[5]], 1, "one128", 701);
+                // Multi-row decode across seqs, mid-sequence reset.
+                chk(run.as_mut(), &mut st, [&s16, &p16], 16, "dec128", 702);
+                // Wide decode with pos 0 resets.
+                let (s64, p64): (Vec<u32>, Vec<u32>) =
+                    (0..64).map(|i| (i % 2, (i / 2) * 3 % 7)).unzip();
+                chk(run.as_mut(), &mut st, [&s64, &p64], 64, "wide128", 703);
+            }
+        }
+    }
+}

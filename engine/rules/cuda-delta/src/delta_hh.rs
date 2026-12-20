@@ -34,11 +34,19 @@ kernel_file! {
         cdh_dec_groups: CDH_DEC_GROUPS = 2, knob 1..=3;
         cdh_c128_groups: CDH_C128_GROUPS = 3, knob 1..=4;
         cdh_c64_groups: CDH_C64_GROUPS = 4, knob 1..=7;
+        cdh_n16_threads: CDH_N16_THREADS = 64;
+        cdh_n16_groups: CDH_N16_GROUPS = 6, knob 1..=12;
     }
     entries {
         cdh_dec_groups = 3, chip "sm_121";
         cdh_c64_groups = 6, chip "sm_121";
     }
+}
+
+tessera_lower::knob_table! {
+    kernel "cuda_delta_hh_dec" as DecTune;
+    dec_narrow = 0, knob 0..=1;
+    dec_narrow = 1, chip "sm_121";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +57,9 @@ enum HhMode {
     Chunk128,
     Chunk64,
     Wy128,
+    One128N16,
+    Dec128N16,
+    Wide128N16,
 }
 
 impl HhMode {
@@ -60,17 +71,24 @@ impl HhMode {
             (false, Self::Wide128) => "cuda_delta_hh_wide128",
             (false, Self::Chunk128) => "cuda_delta_hh_128",
             (false, Self::Chunk64) => "cuda_delta_hh_64",
+            (false, Self::One128N16) => "cuda_delta_hh_one128_n16",
+            (false, Self::Dec128N16) => "cuda_delta_hh_dec128_n16",
+            (false, Self::Wide128N16) => "cuda_delta_hh_wide128_n16",
             (true, Self::One128) => "cuda_delta_hh_one128_bf16",
             (true, Self::Dec128) => "cuda_delta_hh_dec128_bf16",
             (true, Self::Wide128) => "cuda_delta_hh_wide128_bf16",
             (true, Self::Chunk128) => "cuda_delta_hh_128_bf16",
             (true, Self::Chunk64) => "cuda_delta_hh_64_bf16",
+            (true, Self::One128N16) => "cuda_delta_hh_one128_n16_bf16",
+            (true, Self::Dec128N16) => "cuda_delta_hh_dec128_n16_bf16",
+            (true, Self::Wide128N16) => "cuda_delta_hh_wide128_n16_bf16",
         }
     }
 
     fn group(self) -> [usize; 2] {
         match self {
             Self::One128 | Self::Dec128 | Self::Wide128 => [128, 64],
+            Self::One128N16 | Self::Dec128N16 | Self::Wide128N16 => [64, 16],
             Self::Wy128 | Self::Chunk128 | Self::Chunk64 => [128, 32],
         }
     }
@@ -222,7 +240,11 @@ fn hh_needs(k: &CudaDeltaHh) -> Needs {
             ..needs(Backend::Cuda, 32_320, 128)
         }
     } else {
-        needs(Backend::Cuda, HH_SMEM, 128)
+        let threads = match k.mode {
+            HhMode::One128N16 | HhMode::Dec128N16 | HhMode::Wide128N16 => 64,
+            _ => 128,
+        };
+        needs(Backend::Cuda, HH_SMEM, threads)
     }
 }
 
@@ -338,6 +360,14 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         HhMode::Chunk128 if wide => HhMode::Wide128,
         mode => mode,
     };
+    if DecTune::at(&tree.knobs, plan).dec_narrow() == 1 {
+        mode = match mode {
+            HhMode::One128 => HhMode::One128N16,
+            HhMode::Dec128 => HhMode::Dec128N16,
+            HhMode::Wide128 => HhMode::Wide128N16,
+            mode => mode,
+        };
+    }
     let mut wy_groups = None;
     if mode == HhMode::Chunk128 && !site.rows.runtime() && tree.keeping() == Keeping::Stores {
         let wy = WyTune::at(&tree.knobs, plan);
