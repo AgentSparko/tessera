@@ -263,7 +263,7 @@ static inline void store_acc(
     uint m,
     uint n,
     uint mode) {
-    if (col >= n) {
+    if (col >= n || row0 >= m) {
         return;
     }
     uint code = mode & EPI_CODE_MASK;
@@ -459,7 +459,7 @@ static inline void bf16_v2_store_b8(
     vstore8((uint8)(w0, w1, w2, w3, w4, w5, w6, w7), 0, sb + off);
 }
 
-// Coalesced A staging for aligned interior tiles.
+// Coalesced A staging with row bounds padding.
 static inline void stage_a_bf16_v2(
     A_PTR x,
     local ushort *sa,
@@ -470,9 +470,8 @@ static inline void stage_a_bf16_v2(
     uint bm,
     uint nsg,
     uint sg,
-    uint lane,
-    bool full_m) {
-    if (full_m && (kb + 32u <= k) && ((k & 1u) == 0u)) {
+    uint lane) {
+    if ((kb + 32u <= k) && ((k & 1u) == 0u)) {
         uint rows_per_sg = bm / nsg;
         uint rl_base = sg * rows_per_sg;
 #ifdef X_BF16
@@ -482,8 +481,12 @@ static inline void stage_a_bf16_v2(
         #pragma unroll 1
         for (uint ri = 0u; ri < rows_per_sg; ri += 2u) {
             uint rl0 = rl_base + ri;
-            uint a0 = intel_sub_group_block_read(xu + (ulong)(r0 + rl0) * ku + kbu);
-            uint a1 = intel_sub_group_block_read(xu + (ulong)(r0 + rl0 + 1u) * ku + kbu);
+            uint a0 = (r0 + rl0 < m)
+                ? intel_sub_group_block_read(xu + (ulong)(r0 + rl0) * ku + kbu)
+                : 0u;
+            uint a1 = (r0 + rl0 + 1u < m)
+                ? intel_sub_group_block_read(xu + (ulong)(r0 + rl0 + 1u) * ku + kbu)
+                : 0u;
             bf16_v2_store_a_pair(sa, bm, rl0, a0, a1, lane);
         }
 #else
@@ -491,9 +494,13 @@ static inline void stage_a_bf16_v2(
         #pragma unroll 1
         for (uint ri = 0u; ri < rows_per_sg; ri++) {
             uint rl = rl_base + ri;
-            ulong roff = (ulong)(r0 + rl) * k + kb;
-            ushort b0 = f2bf(as_float(intel_sub_group_block_read(xfu + roff)));
-            ushort b1 = f2bf(as_float(intel_sub_group_block_read(xfu + roff + 16u)));
+            ushort b0 = 0u;
+            ushort b1 = 0u;
+            if (r0 + rl < m) {
+                ulong roff = (ulong)(r0 + rl) * k + kb;
+                b0 = f2bf(as_float(intel_sub_group_block_read(xfu + roff)));
+                b1 = f2bf(as_float(intel_sub_group_block_read(xfu + roff + 16u)));
+            }
             intel_sub_group_block_write_us(sa + rl * 16u, b0);
             intel_sub_group_block_write_us(sa + (bm + rl) * 16u, b1);
         }
@@ -574,7 +581,7 @@ static inline void store_acc_plain(
     uint col,
     uint m,
     uint n) {
-    if (col >= n) {
+    if (col >= n || row0 >= m) {
         return;
     }
     if (row0 + 8u <= m) {
@@ -608,7 +615,7 @@ static inline void store_acc_epi_compact(
     uint m,
     uint n,
     uint mode) {
-    if (col >= n) {
+    if (col >= n || row0 >= m) {
         return;
     }
     uint code = mode & EPI_CODE_MASK;
@@ -633,15 +640,14 @@ kernel void NAME(MM_KERNEL_ARGS) { \
     const uint BN_BLKS = (BN) >> 4u; \
     const uint KSTEPS = 2u; \
     MM_TILE_PROLOGUE(BM, BN, WN, TM, TN) \
-    bool full_m = (r0 + (BM) <= m); \
     bool full_n = (c0 + (BN) <= n); \
     local ushort sa[2u * KSTEPS * (BM) * 16u]; \
     local uint sb[2u * KSTEPS * BN_BLKS * 128u]; \
-    stage_a_bf16_v2(x, sa, r0, kbeg, m, k, BM, NSG, sg, lane, full_m); \
+    stage_a_bf16_v2(x, sa, r0, kbeg, m, k, BM, NSG, sg, lane); \
     stage_b_bf16_v2(w, sb, c0, kbeg, n, k, BN, NSG, sg, lane, full_n); \
     barrier(CLK_LOCAL_MEM_FENCE); \
     uint buf = 0u; \
-    if ((PREFETCH_REG) && full_m && full_n && ((k & 31u) == 0u) && ((kend - kbeg) >= 32u)) { \
+    if ((PREFETCH_REG) && full_n && ((k & 31u) == 0u) && ((kend - kbeg) >= 32u)) { \
         global const uint *wu = (global const uint *)w; \
         global const uint *xu = (global const uint *)x; \
         uint ku = k >> 1u; \
@@ -649,8 +655,9 @@ kernel void NAME(MM_KERNEL_ARGS) { \
         uint cols_per_sg = (BN) / NSG; \
         uint rl_base = sg * rows_per_sg; \
         uint c_base = sg * cols_per_sg; \
+        uint row_base = r0 + rl_base; \
         ulong wb_base = (ulong)(c0 + c_base) * ku; \
-        ulong xb_base = (ulong)(r0 + rl_base) * ku; \
+        ulong xb_base = (ulong)row_base * ku; \
         for (uint kb = kbeg; kb + 32u < kend; kb += 32u) { \
             uint kbu = (kb + 32u) >> 1u; \
             ulong wb = wb_base + kbu; \
@@ -666,18 +673,26 @@ kernel void NAME(MM_KERNEL_ARGS) { \
                 pb6 = intel_sub_group_block_read(wu + wb + 6ul * ku); \
                 pb7 = intel_sub_group_block_read(wu + wb + 7ul * ku); \
             } \
-            uint pa0 = intel_sub_group_block_read(xu + xb + 0ul * ku); \
-            uint pa1 = intel_sub_group_block_read(xu + xb + 1ul * ku); \
+            uint pa0 = (row_base + 0u < m) \
+                ? intel_sub_group_block_read(xu + xb + 0ul * ku) : 0u; \
+            uint pa1 = (row_base + 1u < m) \
+                ? intel_sub_group_block_read(xu + xb + 1ul * ku) : 0u; \
             uint pa2 = 0u, pa3 = 0u, pa4 = 0u, pa5 = 0u, pa6 = 0u, pa7 = 0u; \
             if (rows_per_sg >= 4u) { \
-                pa2 = intel_sub_group_block_read(xu + xb + 2ul * ku); \
-                pa3 = intel_sub_group_block_read(xu + xb + 3ul * ku); \
+                pa2 = (row_base + 2u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 2ul * ku) : 0u; \
+                pa3 = (row_base + 3u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 3ul * ku) : 0u; \
             } \
             if (rows_per_sg == 8u) { \
-                pa4 = intel_sub_group_block_read(xu + xb + 4ul * ku); \
-                pa5 = intel_sub_group_block_read(xu + xb + 5ul * ku); \
-                pa6 = intel_sub_group_block_read(xu + xb + 6ul * ku); \
-                pa7 = intel_sub_group_block_read(xu + xb + 7ul * ku); \
+                pa4 = (row_base + 4u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 4ul * ku) : 0u; \
+                pa5 = (row_base + 5u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 5ul * ku) : 0u; \
+                pa6 = (row_base + 6u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 6ul * ku) : 0u; \
+                pa7 = (row_base + 7u < m) \
+                    ? intel_sub_group_block_read(xu + xb + 7ul * ku) : 0u; \
             } \
             MM_DPAS_KSTEPS(sa, sb, buf, KSTEPS, BM, BN_BLKS, TM, TN, sg_r, sg_nb, acc); \
             local ushort *san = sa + (buf ^ 1u) * KSTEPS * (BM) * 16u; \
@@ -705,7 +720,7 @@ kernel void NAME(MM_KERNEL_ARGS) { \
             if (next < kend) { \
                 local ushort *san = sa + (buf ^ 1u) * KSTEPS * (BM) * 16u; \
                 local uint *sbn = sb + (buf ^ 1u) * KSTEPS * BN_BLKS * 128u; \
-                stage_a_bf16_v2(x, san, r0, next, m, k, BM, NSG, sg, lane, full_m); \
+                stage_a_bf16_v2(x, san, r0, next, m, k, BM, NSG, sg, lane); \
                 stage_b_bf16_v2(w, sbn, c0, next, n, k, BN, NSG, sg, lane, full_n); \
             } \
             MM_DPAS_KSTEPS(sa, sb, buf, KSTEPS, BM, BN_BLKS, TM, TN, sg_r, sg_nb, acc); \

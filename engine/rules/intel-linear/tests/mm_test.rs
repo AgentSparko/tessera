@@ -15,7 +15,10 @@ struct EnvReset;
 impl Drop for EnvReset {
     #[allow(clippy::disallowed_methods)]
     fn drop(&mut self) {
-        unsafe { std::env::remove_var("TESSERA_DISABLE_MM_BF16_V2") };
+        unsafe {
+            std::env::remove_var("TESSERA_DISABLE_MM_BF16_V2");
+            std::env::remove_var("TESSERA_DISABLE_MM_SMALLK");
+        }
     }
 }
 
@@ -101,6 +104,13 @@ fn bf16_floor_gap() {
 #[test]
 fn gemv_narrow_coop_lowering() {
     harness::gemv_narrow_coop_lowering();
+}
+
+/// Shallow-K wide-N BF16 routes uniformly to Tile::R16.
+#[test]
+fn mm_smallk_routing() {
+    let (_env, _reset) = (lock_env(), EnvReset);
+    harness::mm_smallk_gate();
 }
 
 fn bf16_inputs(

@@ -131,7 +131,7 @@ pub fn gemv_epi_accepts() {
     }
 }
 
-const CL_SHIM: &str = r#"
+pub(super) const CL_SHIM: &str = r#"
 #define OV __attribute__((overloadable))
 extern uint host_gid(uint d);
 extern uint host_lid(void);
@@ -192,7 +192,7 @@ static inline OV void vstore4(ushort4 v, size_t o, ushort *p) {
 #define __attribute__(x)
 "#;
 
-const PARITY_DRIVER: &str = r#"
+pub(super) const HOST_RT: &str = r#"
 #define _XOPEN_SOURCE 700
 #include <math.h>
 #include <stdint.h>
@@ -273,7 +273,9 @@ static void run_grid(uint g0, uint g1, int nt, void (*fn)(void)) {
         }
     }
 }
+"#;
 
+const ROWCHUNK_DRIVER: &str = r#"
 extern void mx_sk_m1(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint);
 extern void mx_sk_c4(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint);
 extern void nar_elem(const uchar*, const ushort*, const uchar*, uchar*, uint, uint, uint, uint, float, float, uint);
@@ -398,12 +400,6 @@ pub fn gemv_rowchunk_gate() {
     let (_, r2_b, _, _) = gemv_step(&plat, "bf16", 9, 2048, 2048, "", true);
     check_ze_limits(&r2_a, "bf16_r2_hc_up");
     check_ze_limits(&r2_b, "bf16_r2_m9");
-    if Command::new("clang").arg("--version").output().is_err() {
-        return;
-    }
-    let dir = Path::new("/tmp").join(format!("tessera-gemv-pr-cpu-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("temp dir");
     let common = include_str!("../common.kernel");
     let dots = include_str!("../gemv_dots.kernel");
     let gemv = include_str!("../gemv.kernel");
@@ -442,49 +438,44 @@ pub fn gemv_rowchunk_gate() {
             ),
         ),
     ];
+    cpu_parity("gemv-pr-cpu", units, &format!("{HOST_RT}{ROWCHUNK_DRIVER}"));
+}
+
+pub(super) fn cpu_parity(tag: &str, units: &[(&str, String)], driver: &str) {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = Path::new("/tmp").join(format!("tessera-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
     let clang = |cmd: &mut Command, what: &str| {
         let out = cmd.output().expect("run clang");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{what}:\n{err}");
     };
     let flags = ["-O2", "-fno-fast-math", "-ffp-contract=off"];
+    // Host targets may lack fp16 and the SPIR kernel convention.
+    let front = "-x cl -cl-std=CL2.0 -Xclang -cl-ext=+cl_khr_fp16 -S -emit-llvm";
     let mut objs = Vec::new();
     for (name, text) in units {
-        let cl = dir.join(format!("{name}.cl"));
-        let ll = dir.join(format!("{name}.ll"));
-        let obj = dir.join(format!("{name}.o"));
+        let f = |ext: &str| dir.join(format!("{name}.{ext}"));
+        let (cl, ll, obj) = (f("cl"), f("ll"), f("o"));
         std::fs::write(&cl, text).expect("write cl");
-        // Host targets may lack fp16 and the SPIR kernel convention.
-        let ext = ["-Xclang", "-cl-ext=+cl_khr_fp16", "-S", "-emit-llvm"];
-        let mut front = Command::new("clang");
-        front
-            .args(["-x", "cl", "-cl-std=CL2.0"])
-            .args(ext)
-            .args(flags);
-        clang(front.arg(&cl).arg("-o").arg(&ll), &format!("clang {name}"));
+        let mut c = Command::new("clang");
+        c.args(front.split(' ')).args(flags).arg(&cl).arg("-o");
+        clang(c.arg(&ll), &format!("clang {name}"));
         let ir = std::fs::read_to_string(&ll).expect("read ll");
         std::fs::write(&ll, ir.replace("spir_kernel ", "")).expect("write ll");
-        let mut back = Command::new("clang");
-        back.args(flags).arg("-c").arg(&ll).arg("-o").arg(&obj);
-        clang(&mut back, &format!("clang {name}.ll"));
+        let mut c = Command::new("clang");
+        c.args(flags).arg("-c").arg(&ll).arg("-o").arg(&obj);
+        clang(&mut c, &format!("clang {name}.ll"));
         objs.push(obj);
     }
-    let drv = dir.join("driver.c");
-    let exe = dir.join("runner");
-    std::fs::write(&drv, PARITY_DRIVER).expect("write driver");
-    let link = Command::new("clang")
-        .args(["-O2", "-fno-fast-math", "-ffp-contract=off"])
-        .arg(&drv)
-        .args(&objs)
-        .args(["-lm", "-o"])
-        .arg(&exe)
-        .output()
-        .expect("link");
-    assert!(
-        link.status.success(),
-        "link:\n{}",
-        String::from_utf8_lossy(&link.stderr)
-    );
+    let (drv, exe) = (dir.join("driver.c"), dir.join("runner"));
+    std::fs::write(&drv, driver).expect("write driver");
+    let mut c = Command::new("clang");
+    c.args(flags).arg(&drv).args(&objs).args(["-lm", "-o"]);
+    clang(c.arg(&exe), "link");
     let run = Command::new(&exe).output().expect("run");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(

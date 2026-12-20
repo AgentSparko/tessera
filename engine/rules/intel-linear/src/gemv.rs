@@ -576,9 +576,13 @@ fn check_gemv(tree: &Tree, mat: T) -> Option<Result<GemvSite, String>> {
     } else {
         Sched::WideM
     };
-    // Defer MXFP8 to XMX only when `intel_mm` accepts.
+    // Defer MXFP8 and shallow-K wide-N BF16 to XMX.
     let mm_min = tune.mxfp8_mm_min_m();
-    if kind == GemvForm::Mxfp8 && mm_min > 0 && m >= mm_min && crate::mm::mm_site_accepts(tree, mat)
+    if (kind == GemvForm::Mxfp8
+        && mm_min > 0
+        && m >= mm_min
+        && crate::mm::mm_site_accepts(tree, mat))
+        || (kind == GemvForm::Bf16 && crate::mm::mm_small_k(tree, mat))
     {
         return None;
     }

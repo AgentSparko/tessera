@@ -1,9 +1,9 @@
 //! Intel Xe2 XMX BF16 DPAS matmul lowering rule.
 
-use tessera_device::epilogue::{has_bias2, has_other, rocm_o_bf16};
+use tessera_device::epilogue::{EPI_BIAS_BF16, bias_bf16, has_bias2, has_other, per_col};
 use tessera_graph::Order;
 use tessera_linear::io::{epi_accepts, push_epi_reads, weight_x_accepts, x_accepts};
-use tessera_linear::{MatmulBase, MmDims, check_mm_base, match_epi_site};
+use tessera_linear::{MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_epi_site};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
@@ -19,13 +19,14 @@ const BK: usize = 32;
 const SPLIT_MAX_M: usize = 64;
 const RED_THREADS: usize = 256;
 const BF16_V2_KILL: &str = "TESSERA_DISABLE_MM_BF16_V2";
+const SMALLK_KILL: &str = "TESSERA_DISABLE_MM_SMALLK";
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "runtime kill switch for the v2 BF16 matmul schedule"
+    reason = "runtime kill switches for BF16 matmul variants"
 )]
-fn bf16_v2_enabled() -> bool {
-    std::env::var_os(BF16_V2_KILL).as_deref() != Some(std::ffi::OsStr::new("1"))
+fn env_on(kill: &str) -> bool {
+    std::env::var_os(kill).as_deref() != Some(std::ffi::OsStr::new("1"))
 }
 
 tessera_lower::knob_table! {
@@ -64,6 +65,10 @@ tessera_lower::knob_table! {
     split_k_wgs = 256, knob 0..=1024;
     split_k_max = 32, knob 1..=64;
     split_k_min_k = 1024, knob 0..=16_384;
+    // Shallow-K wide-N BF16 matmuls ride Tile::R16 from m=1.
+    bf16_small_k_min_n = 0, knob 0..=65536;
+    bf16_small_k_min_n = 4096, chip "0xe223";
+    bf16_small_k_max_k = 512, knob 0..=4096;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,7 +390,7 @@ fn mm_shape(k: &IntelMm) -> Shape {
 
 fn mm_accepts(k: &IntelMm, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
-        return epi_accepts(k.mode, input, 2, rocm_o_bf16(k.mode), form);
+        return crate::gemv::accepts_epi(k.mode, k.y_bf16, input, form);
     }
     weight_x_accepts(input, k.x_bf16, k.form, form)
 }
@@ -448,12 +453,38 @@ struct IntelSite {
     kind: MmForm,
     form: &'static dyn Stored,
     ks: usize,
+    small_k: bool,
 }
 
 impl MmDims for IntelSite {
     fn dims(&self) -> (usize, usize) {
         (self.m, self.n)
     }
+}
+
+fn mm_base(tree: &Tree, mat: T) -> Option<Result<MatmulBase, String>> {
+    let base = match check_mm_base_f16(tree, mat, false, 1)? {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    if tree.node(mat).form.name() == "f16" {
+        return Some(Err("output form f16 (requires f32 or bf16)".into()));
+    }
+    if base.x_f16 {
+        return Some(Err("input form f16 (requires f32 or bf16)".into()));
+    }
+    Some(Ok(base))
+}
+
+fn small_k_hit(tune: &Tune, kind: MmForm, n: usize, k: usize) -> bool {
+    kind == MmForm::Bf16
+        && tune.bf16_small_k_min_n() > 0
+        && env_on(SMALLK_KILL)
+        && n >= tune.bf16_small_k_min_n()
+        && k <= tune.bf16_small_k_max_k()
+        && k >= tune.min_k()
+        && k.is_multiple_of(32)
+        && n.is_multiple_of(64)
 }
 
 fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
@@ -470,12 +501,13 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         x_bf16,
         form,
         ..
-    } = match check_mm_base(tree, mat, true)? {
+    } = match mm_base(tree, mat)? {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
     let y_bf16 = tree.node(mat).form.name() == "bf16";
-    let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
+    let target = tessera_lower::plan_target(tree, m);
+    let tune = Tune::at(&tree.knobs, target);
     if n < tune.min_n() {
         return Some(Err(format!("n={n} is below min_n={}", tune.min_n())));
     }
@@ -501,11 +533,14 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         }
     };
     // MXFP8 shares the GEMV row floor for parity.
+    let small_k = small_k_hit(&tune, kind, n, k);
     let (m_floor, m_knob) = if kind == MmForm::Mxfp8 {
-        let gate = crate::gemv::Tune::at(&tree.knobs, tessera_lower::plan_target(tree, m))
+        let gate = crate::gemv::Tune::at(&tree.knobs, target)
             .mxfp8_mm_min_m()
             .max(tune.min_m_scaled());
         (gate, "mxfp8_mm_min_m")
+    } else if small_k {
+        (1, "bf16_small_k")
     } else {
         (tune.min_m(), "min_m")
     };
@@ -535,6 +570,7 @@ fn check_mm(tree: &Tree, mat: T) -> Option<Result<IntelSite, String>> {
         kind,
         form,
         ks,
+        small_k,
     }))
 }
 
@@ -545,6 +581,11 @@ fn mm_site(tree: &Tree, mat: T) -> Option<IntelSite> {
 /// True when `intel_mm` accepts this site.
 pub(crate) fn mm_site_accepts(tree: &Tree, mat: T) -> bool {
     check_mm(tree, mat).is_some_and(|r| r.is_ok())
+}
+
+/// True when `intel_mm` claims a shallow-K wide-N BF16 site.
+pub(crate) fn mm_small_k(tree: &Tree, mat: T) -> bool {
+    check_mm(tree, mat).is_some_and(|r| r.is_ok_and(|s| s.small_k))
 }
 
 /// Merge Split-K partial planes with the fused epilogue.
@@ -589,7 +630,14 @@ fn red_source(y_bf16: bool) -> Source {
 fn red_accepts(k: &IntelMmReduce, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form.name() == "f32",
-        _ => epi_accepts(k.mode, input, 1, rocm_o_bf16(k.mode), form),
+        _ => {
+            let o_bf16 = if per_col(k.mode) {
+                bias_bf16(k.mode)
+            } else {
+                k.y_bf16
+            };
+            epi_accepts(k.mode, input, 1, o_bf16, form)
+        }
     }
 }
 
@@ -632,12 +680,22 @@ fn red_launches(r: &IntelMmReduce, step: &Step) -> Vec<Launch> {
 }
 
 fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let (site, epi) = match_epi_site(tree, at, mm_site)?;
+    let (site, epi) =
+        match_epi_site(tree, at, mm_site).or_else(|| match_cuda_site(tree, at, mm_site))?;
     let ks = site.ks;
     let y_bf16 = if epi.mode == 0 {
         site.y_bf16
     } else {
         epi.y_bf16
+    };
+    // Per-output epilogue operands share `Y_BF16`, so reject mixed dtypes.
+    if epi.other.is_some() && !per_col(epi.mode) && epi.o_bf16 != y_bf16 {
+        return None;
+    }
+    let epi_mode = if per_col(epi.mode) && epi.o_bf16 {
+        epi.mode | EPI_BIAS_BF16
+    } else {
+        epi.mode
     };
     let kernel = IntelMm {
         m: site.m,
@@ -646,7 +704,7 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         // A split strip writes raw partials.
 
         // The epilogue rides the reduce pass.
-        mode: if ks > 1 { 0 } else { epi.mode },
+        mode: if ks > 1 { 0 } else { epi_mode },
         x_bf16: site.x_bf16,
         y_bf16: ks == 1 && y_bf16,
         band: site.band,
@@ -654,14 +712,14 @@ fn propose_intel_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         kind: site.kind,
         form: site.form,
         ks,
-        bf16_v2: site.kind == MmForm::Bf16 && bf16_v2_enabled(),
+        bf16_v2: site.kind == MmForm::Bf16 && env_on(BF16_V2_KILL),
     };
     if ks > 1 {
         let reduce = IntelMmReduce {
             m: site.m,
             n: site.n,
             ks,
-            mode: epi.mode,
+            mode: epi_mode,
             y_bf16,
         };
         let mut reads = vec![Read::Draft(0)];

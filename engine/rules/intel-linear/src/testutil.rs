@@ -967,8 +967,9 @@ pub use gemv_mxfp8_v2::{
 };
 pub use mm_harness::{
     bf16_floor_gap, dpas_hardware_parity, gemv_hardware_parity, gemv_narrow_coop_lowering,
-    mm_smem_bounds_hold, mxfp8_prefill_dense_tile, mxfp8_scale_fold_exact, n24_picks_narrow_tiles,
-    n24_tile_parity, narrow_tiles_compile_gate, xe2_plan_rows_scope, xe2_selection,
+    mm_smallk_gate, mm_smem_bounds_hold, mxfp8_prefill_dense_tile, mxfp8_scale_fold_exact,
+    n24_picks_narrow_tiles, n24_tile_parity, narrow_tiles_compile_gate, xe2_plan_rows_scope,
+    xe2_selection,
 };
 pub use mm_splitk_harness::{
     reduce_matches_cpu, splitk_compile_gate, splitk_covers_narrow_tiles, splitk_fills_low_m,

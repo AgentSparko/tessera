@@ -8,11 +8,12 @@ use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::{Act, Dim, Graph, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
-use tessera_lower::{Compute, Plan, Source, lower};
+use tessera_lower::{Compute, Plan, Shape, Source, lower};
 use tessera_run::open;
 use tessera_testkit::graphs::{gqa_attend_rows, linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
 
+use super::gemv_harness::{CL_SHIM, HOST_RT, cpu_parity};
 use super::{Device, Pins, b70_platform, check_linear_parity, has_prefix, intel_gpu};
 
 const FORMS: &[&str] = &["bf16", "f16", "fp8", "int4_g32", "q4_0", "q8_0", "mxfp8"];
@@ -596,4 +597,387 @@ pub fn gemv_narrow_coop_lowering() {
             }
         }
     }
+}
+
+const MM_CL_SHIM: &str = r#"
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+extern void host_blk_us8(const ushort *p, ushort *out);
+extern void host_blkw1(uint *p, uint v);
+extern void host_blkw_us1(ushort *p, ushort v);
+extern uint host_shuf_xor(uint v, uint mask);
+extern void host_dpas_bf16(const ushort *a, const uint *b, const float *c, float *out);
+static inline ushort8 intel_sub_group_block_read_us8(const ushort *p) {
+    ushort t[8];
+    host_blk_us8(p, t);
+    return (ushort8)(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
+}
+static inline void intel_sub_group_block_write(uint *p, uint v) { host_blkw1(p, v); }
+static inline void intel_sub_group_block_write_us(ushort *p, ushort v) { host_blkw_us1(p, v); }
+static inline uint intel_sub_group_shuffle_xor(uint v, uint mask) { return host_shuf_xor(v, mask); }
+static inline float8 intel_sub_group_bf16_bf16_matrix_mad_k16(short8 a, int8 b, float8 c) {
+    ushort au[8] = {(ushort)a.s0, (ushort)a.s1, (ushort)a.s2, (ushort)a.s3,
+                    (ushort)a.s4, (ushort)a.s5, (ushort)a.s6, (ushort)a.s7};
+    uint bu[8] = {(uint)b.s0, (uint)b.s1, (uint)b.s2, (uint)b.s3,
+                  (uint)b.s4, (uint)b.s5, (uint)b.s6, (uint)b.s7};
+    float cf[8] = {c.s0, c.s1, c.s2, c.s3, c.s4, c.s5, c.s6, c.s7};
+    float of[8];
+    host_dpas_bf16(au, bu, cf, of);
+    return (float8)(of[0], of[1], of[2], of[3], of[4], of[5], of[6], of[7]);
+}
+static inline OV uchar4 vload4(size_t o, const uchar *p) {
+    return (uchar4)(p[o*4], p[o*4+1], p[o*4+2], p[o*4+3]);
+}
+static inline OV half8 vload8(size_t o, const half *p) {
+    size_t b = o * 8;
+    return (half8)(p[b], p[b+1], p[b+2], p[b+3], p[b+4], p[b+5], p[b+6], p[b+7]);
+}
+static inline OV void vstore4(uint4 v, size_t o, uint *p) {
+    p[o*4]=v.x; p[o*4+1]=v.y; p[o*4+2]=v.z; p[o*4+3]=v.w;
+}
+static inline OV void vstore8(uint8 v, size_t o, uint *p) {
+    size_t b = o * 8;
+    p[b]=v.s0; p[b+1]=v.s1; p[b+2]=v.s2; p[b+3]=v.s3;
+    p[b+4]=v.s4; p[b+5]=v.s5; p[b+6]=v.s6; p[b+7]=v.s7;
+}
+"#;
+
+const MM_R16_DRIVER: &str = r#"
+#include <sys/mman.h>
+#include <unistd.h>
+static uint g_sg_u[16][2][16];
+static ushort g_sg_a[16][2][16][8];
+static int g_shuf_tog[MAX_T], g_dpas_tog[MAX_T];
+static float bf2f_d(ushort h) { uint u = (uint)h << 16u; float f; memcpy(&f, &u, 4); return f; }
+static ushort f2bf_d(float f) { uint u; memcpy(&u, &f, 4); return (ushort)((u + 0x7fffu + ((u >> 16u) & 1u)) >> 16u); }
+void host_blk_us8(const ushort *p, ushort *out) {
+    uint l = g_tid & 15u;
+    for (int i = 0; i < 8; i++) out[i] = p[i * 16 + l];
+}
+void host_blkw1(uint *p, uint v) { p[g_tid & 15u] = v; }
+void host_blkw_us1(ushort *p, ushort v) { p[g_tid & 15u] = v; }
+uint host_shuf_xor(uint v, uint mask) {
+    uint s = g_tid >> 4u, l = g_tid & 15u;
+    int b = g_shuf_tog[g_tid];
+    g_shuf_tog[g_tid] = b ^ 1;
+    g_sg_u[s][b][l] = v;
+    g_state[g_tid] = 1;
+    swapcontext(&g_ctx[g_tid], &g_sched);
+    return g_sg_u[s][b][l ^ mask];
+}
+void host_dpas_bf16(const ushort *a, const uint *b, const float *c, float *out) {
+    uint s = g_tid >> 4u, l = g_tid & 15u;
+    int bk = g_dpas_tog[g_tid];
+    g_dpas_tog[g_tid] = bk ^ 1;
+    for (int r = 0; r < 8; r++) g_sg_a[s][bk][l][r] = a[r];
+    g_state[g_tid] = 1;
+    swapcontext(&g_ctx[g_tid], &g_sched);
+    for (int r = 0; r < 8; r++) {
+        float acc = c[r];
+        for (int p = 0; p < 8; p++) {
+            float b0 = bf2f_d((ushort)(b[p] & 0xffffu));
+            float b1 = bf2f_d((ushort)(b[p] >> 16u));
+            acc += bf2f_d(g_sg_a[s][bk][2 * p][r]) * b0
+                 + bf2f_d(g_sg_a[s][bk][2 * p + 1][r]) * b1;
+        }
+        out[r] = acc;
+    }
+}
+extern void mm_r16_a(const ushort*, const uchar*, const ushort*, const uchar*, ushort*, uint, uint, uint, uint, uint, uint, uint);
+extern void mm_r16_x(const ushort*, const uchar*, const float*, const uchar*, float*, uint, uint, uint, uint, uint, uint, uint);
+static struct {
+    const ushort *x, *w, *oa;
+    const float *ox;
+    ushort *ya;
+    float *yx;
+    uint m, n, k, mode;
+    int y_bf16;
+} g_mm;
+static void call_mm(void) {
+    static const uchar zb[4] = {0};
+    if (g_mm.y_bf16) {
+        mm_r16_a(g_mm.x, (const uchar *)g_mm.w, g_mm.oa, zb, g_mm.ya, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
+    } else {
+        mm_r16_x(g_mm.x, (const uchar *)g_mm.w, g_mm.ox, zb, g_mm.yx, g_mm.m, g_mm.n, g_mm.k, g_mm.mode, 8u, 1u, g_mm.k);
+    }
+}
+typedef struct { void *base; size_t map_len; void *ptr; } GuardBuf;
+static GuardBuf guard_alloc(size_t bytes) {
+    size_t ps = (size_t)sysconf(_SC_PAGESIZE);
+    size_t data_pages = (bytes + ps - 1u) / ps;
+    if (data_pages == 0) data_pages = 1;
+    size_t map_len = (data_pages + 1u) * ps;
+    char *base = (char *)mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) exit(3);
+    if (mprotect(base + data_pages * ps, ps, PROT_NONE) != 0) exit(4);
+    GuardBuf g = { base, map_len, base + data_pages * ps - bytes };
+    return g;
+}
+static void guard_free(GuardBuf g) { munmap(g.base, g.map_len); }
+static uint g_rng = 0x51a7c3d1u;
+static uint next_u(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
+static ushort rnd_bf(void) {
+    uint u = next_u();
+    float v = ((float)(int)(u & 1023u) - 512.0f) * 0.001953125f;
+    return f2bf_d(v);
+}
+static int check_shape(uint n, uint k, uint mode, int y_bf16) {
+    const uint ms[9] = {1u, 2u, 3u, 4u, 7u, 8u, 16u, 17u, 33u};
+    ushort *x_all = (ushort *)malloc((size_t)33u * k * 2u);
+    ushort *w = (ushort *)malloc((size_t)n * k * 2u);
+    ushort *oa_all = (ushort *)malloc((size_t)33u * n * 2u);
+    float *ox_all = (float *)malloc((size_t)33u * n * 4u);
+    for (size_t i = 0; i < (size_t)33u * k; i++) x_all[i] = rnd_bf();
+    for (size_t i = 0; i < (size_t)n * k; i++) w[i] = rnd_bf();
+    for (size_t i = 0; i < (size_t)33u * n; i++) {
+        oa_all[i] = rnd_bf();
+        ox_all[i] = bf2f_d(oa_all[i]);
+    }
+    ushort *ref_r0_a = (ushort *)calloc(n, 2u);
+    float *ref_r0_x = (float *)calloc(n, 4u);
+    double max_err = 0.0;
+    for (int mi = 0; mi < 9; mi++) {
+        uint m = ms[mi];
+        GuardBuf gx = guard_alloc((size_t)m * k * 2u);
+        GuardBuf go = guard_alloc((size_t)m * n * (y_bf16 ? 2u : 4u));
+        GuardBuf gy = guard_alloc((size_t)m * n * (y_bf16 ? 2u : 4u));
+        memcpy(gx.ptr, x_all, (size_t)m * k * 2u);
+        if (y_bf16) memcpy(go.ptr, oa_all, (size_t)m * n * 2u);
+        else memcpy(go.ptr, ox_all, (size_t)m * n * 4u);
+        memset(gy.ptr, 0x5a, (size_t)m * n * (y_bf16 ? 2u : 4u));
+        memset(g_shuf_tog, 0, sizeof(g_shuf_tog));
+        memset(g_dpas_tog, 0, sizeof(g_dpas_tog));
+        g_mm.x = (const ushort *)gx.ptr;
+        g_mm.w = w;
+        g_mm.oa = (const ushort *)go.ptr;
+        g_mm.ox = (const float *)go.ptr;
+        g_mm.ya = (ushort *)gy.ptr;
+        g_mm.yx = (float *)gy.ptr;
+        g_mm.m = m; g_mm.n = n; g_mm.k = k; g_mm.mode = mode; g_mm.y_bf16 = y_bf16;
+        run_grid(((m + 15u) / 16u) * ((n + 63u) / 64u), 1u, 128, call_mm);
+        if (m == 1u) {
+            if (y_bf16) memcpy(ref_r0_a, gy.ptr, (size_t)n * 2u);
+            else memcpy(ref_r0_x, gy.ptr, (size_t)n * 4u);
+        } else {
+            int drift = y_bf16
+                ? memcmp(gy.ptr, ref_r0_a, (size_t)n * 2u)
+                : memcmp(gy.ptr, ref_r0_x, (size_t)n * 4u);
+            if (drift != 0) {
+                fprintf(stderr, "row0 drift n=%u k=%u mode=%u y_bf16=%d m=%u\n", n, k, mode, y_bf16, m);
+                return 1;
+            }
+        }
+        uint stride = (n > 256u) ? 64u : 1u;
+        for (uint r = 0; r < m; r++) {
+            for (uint c = 0; c < n; c += stride) {
+                double acc = 0.0;
+                for (uint kk = 0; kk < k; kk++) {
+                    acc += (double)bf2f_d(x_all[(size_t)r * k + kk])
+                         * (double)bf2f_d(w[(size_t)c * k + kk]);
+                }
+                float want_f = (float)acc;
+                if (mode == 9u) {
+                    want_f = (1.0f / (1.0f + expf(-want_f))) * ox_all[(size_t)r * n + c];
+                }
+                float got_f = y_bf16
+                    ? bf2f_d(((const ushort *)gy.ptr)[(size_t)r * n + c])
+                    : ((const float *)gy.ptr)[(size_t)r * n + c];
+                double err = fabs((double)got_f - (double)want_f);
+                if (err > max_err) max_err = err;
+                double tol = y_bf16 ? (fabs((double)want_f) * 0.01 + 1e-3) : 1e-4;
+                if (err > tol) {
+                    fprintf(stderr, "err n=%u m=%u r=%u c=%u got=%g want=%g\n", n, m, r, c, got_f, want_f);
+                    return 2;
+                }
+            }
+        }
+        guard_free(gx); guard_free(go); guard_free(gy);
+    }
+    printf("r16_cpu n=%u k=%u mode=%u y_bf16=%d max_err=%.3e row0_ulp=0\n", n, k, mode, y_bf16, max_err);
+    free(x_all); free(w); free(oa_all); free(ox_all); free(ref_r0_a); free(ref_r0_x);
+    return 0;
+}
+int main(void) {
+    if (check_shape(128u, 320u, 0u, 1)) return 1;
+    if (check_shape(128u, 320u, 9u, 1)) return 2;
+    if (check_shape(128u, 320u, 0u, 0)) return 3;
+    if (check_shape(10240u, 320u, 0u, 1)) return 4;
+    if (check_shape(10240u, 320u, 9u, 1)) return 5;
+    return 0;
+}
+"#;
+
+fn gated_linear(k: u64, n: u64) -> Graph {
+    let base = with_bf16_x(linear(&[Dim::bounded(Rows, 64)], k, n));
+    let sig = with_stage(base, Stage::Act(Act::Sigmoid), None);
+    let mut ty = sig.nodes[sig.entries[0].outputs[0].node.0 as usize]
+        .ty
+        .clone();
+    ty.dtype = tessera_graph::DType::Bf16;
+    with_stage(sig, Stage::Mul, Some(ty))
+}
+
+fn mm_smallk_cpu() {
+    let body = [
+        include_str!("../common.kernel"),
+        include_str!("../mm.kernel"),
+    ]
+    .concat();
+    let head = |entry: &str, y_def: &str| {
+        format!(
+            "#define FORM_BF16 1\n#define TILE_R16 1\n#define BF16_V2 1\n\
+             #define X_BF16 1\n{y_def}#define INTEL_MM_ENTRY {entry}\n\
+             #define INT4_BF16 INT4_BF16_{entry}\n"
+        )
+    };
+    let units = vec![
+        (
+            "mm_r16_a",
+            format!(
+                "{}{CL_SHIM}{MM_CL_SHIM}{body}",
+                head("mm_r16_a", "#define Y_BF16 1\n")
+            ),
+        ),
+        (
+            "mm_r16_x",
+            format!("{}{CL_SHIM}{MM_CL_SHIM}{body}", head("mm_r16_x", "")),
+        ),
+    ];
+    cpu_parity(
+        "mm-r16-smallk-cpu",
+        &units,
+        &format!("{HOST_RT}{MM_R16_DRIVER}"),
+    );
+}
+
+/// Shallow-K wide-N BF16 routing, compile, and row-invariance gate.
+#[allow(clippy::disallowed_methods)]
+pub fn mm_smallk_gate() {
+    let bf16 = named("bf16").unwrap();
+    let plat = b70_platform();
+    let dev_a = Device::default()
+        .on(plat.clone())
+        .pinned(Pins::all(bf16).activations(bf16).outputs(bf16))
+        .with_compute(Compute::Bf16);
+    let dev_f = Device::default()
+        .on(plat.clone())
+        .pinned(Pins::all(bf16))
+        .with_compute(Compute::Bf16);
+    let g_plain = with_bf16_x(linear(&[Dim::bounded(Rows, 64)], 320, 10240));
+    let g_epi = gated_linear(320, 10240);
+    let g_f32 = linear(&[Dim::bounded(Rows, 64)], 320, 10240);
+    // Reject mixed-dtype bf16 output with f32 gate input.
+    let g_mixed = {
+        let base = with_bf16_x(linear(&[Dim::bounded(Rows, 64)], 320, 10240));
+        let sig = with_stage(base, Stage::Act(Act::Sigmoid), None);
+        let mut ty = sig.nodes[sig.entries[0].outputs[0].node.0 as usize]
+            .ty
+            .clone();
+        ty.dtype = tessera_graph::DType::F32;
+        with_stage(sig, Stage::Mul, Some(ty))
+    };
+    let p_mixed = lower(&g_mixed, 0, &[(Rows, 4)], &dev_a).unwrap();
+    assert!(
+        !p_mixed
+            .steps
+            .iter()
+            .any(|s| s.kernel.entry().as_ref() == "intel_mm_bf16_a_r16" && s.reads.len() > 2),
+        "mixed f32/bf16 epilogue must not fuse into Y_BF16 intel_mm: {:?}",
+        names(&p_mixed)
+    );
+    unsafe { std::env::remove_var("TESSERA_DISABLE_MM_SMALLK") };
+    // Uniform R16 XMX selection across m = 1..=16 on 0xe223.
+    let mut r16_a_src = String::new();
+    for (tag, g) in [("plain", &g_plain), ("sigmoid_mul", &g_epi)] {
+        for m in [1u64, 2, 4, 8, 16] {
+            let plan = lower(g, 0, &[(Rows, m)], &dev_a).unwrap();
+            assert_eq!(plan.steps.len(), 1, "{tag} m={m} must stay split_k=1");
+            let step = &plan.steps[0];
+            assert_eq!(step.kernel.name(), "intel_mm_bf16", "{tag} m={m}");
+            assert_eq!(step.kernel.entry().as_ref(), "intel_mm_bf16_a_r16");
+            assert_eq!(step.kernel.needs().group_bytes, 10_240);
+            let Shape::Grid {
+                across, threads, ..
+            } = step.launches()[0].shape
+            else {
+                panic!("expected grid launch");
+            };
+            assert_eq!((across, threads), (160, 128), "{tag} m={m} grid");
+            if m == 4 && tag == "plain" {
+                let Source::Fixed { text, .. } = step.kernel.source() else {
+                    panic!("expected fixed source");
+                };
+                r16_a_src = text[Backend::Intel].to_string();
+            }
+        }
+    }
+    let p_f32 = lower(&g_f32, 0, &[(Rows, 4)], &dev_f).unwrap();
+    assert_eq!(p_f32.steps[0].kernel.entry().as_ref(), "intel_mm_bf16_r16");
+    let Source::Fixed { text: f32_txt, .. } = p_f32.steps[0].kernel.source() else {
+        panic!("expected fixed source");
+    };
+    let dev_x = Device::default()
+        .on(plat.clone())
+        .pinned(Pins::all(bf16).activations(bf16))
+        .with_compute(Compute::Bf16);
+    let p_x = lower(&g_plain, 0, &[(Rows, 4)], &dev_x).unwrap();
+    assert_eq!(p_x.steps[0].kernel.entry().as_ref(), "intel_mm_bf16_x_r16");
+    let Source::Fixed { text: x_txt, .. } = p_x.steps[0].kernel.source() else {
+        panic!("expected fixed source");
+    };
+    check_ze_limits(&r16_a_src, "intel_mm_bf16_a_r16");
+    check_ze_limits(x_txt[Backend::Intel], "intel_mm_bf16_x_r16");
+    check_ze_limits(f32_txt[Backend::Intel], "intel_mm_bf16_r16");
+    // Non-0xe223 chips stay on intel_gemv.
+    let mut other = plat.clone();
+    other.arch = "0x56a0".into();
+    let dev_other = Device::default()
+        .on(other)
+        .pinned(Pins::all(bf16).activations(bf16).outputs(bf16))
+        .with_compute(Compute::Bf16);
+    for m in [1u64, 4, 16] {
+        let p = lower(&g_plain, 0, &[(Rows, m)], &dev_other).unwrap();
+        assert!(p.steps[0].kernel.name().starts_with("intel_gemv_bf16"));
+    }
+    // Knob off and kill switch restore baseline GEMV.
+    let mut dev_off = dev_a.clone();
+    dev_off
+        .knobs
+        .parse("intel_mm:bf16_small_k_min_n=0")
+        .unwrap();
+    for m in [1u64, 4, 16] {
+        let p = lower(&g_plain, 0, &[(Rows, m)], &dev_off).unwrap();
+        assert!(p.steps[0].kernel.name().starts_with("intel_gemv_bf16"));
+    }
+    unsafe { std::env::set_var("TESSERA_DISABLE_MM_SMALLK", "1") };
+    for (tag, g) in [("plain", &g_plain), ("sigmoid_mul", &g_epi)] {
+        for m in [1u64, 4, 16] {
+            let p = lower(g, 0, &[(Rows, m)], &dev_a).unwrap();
+            assert!(
+                p.steps[0].kernel.name().starts_with("intel_gemv_bf16"),
+                "kill switch {tag} m={m}"
+            );
+        }
+    }
+    unsafe { std::env::remove_var("TESSERA_DISABLE_MM_SMALLK") };
+    // Deep-K and narrow-N shapes remain on GEMV.
+    for (n, k) in [
+        (62080u64, 2560u64),
+        (1536, 2560),
+        (2560, 1536),
+        (3072, 2560),
+        (324, 10240),
+        (4128, 320),
+        (10240, 336),
+    ] {
+        let g = with_bf16_x(linear(&[Dim::bounded(Rows, 64)], k, n));
+        for m in [1u64, 4, 16] {
+            let p = lower(&g, 0, &[(Rows, m)], &dev_a).unwrap();
+            assert!(
+                p.steps[0].kernel.name().starts_with("intel_gemv_bf16"),
+                "{m}x{n}x{k} left GEMV: {:?}",
+                names(&p)
+            );
+        }
+    }
+    mm_smallk_cpu();
 }
