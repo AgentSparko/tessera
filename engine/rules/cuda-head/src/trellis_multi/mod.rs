@@ -25,8 +25,11 @@ tessera_lower::knob_table! {
     kernel "cuda_trellis_multi" as MultiTune;
     target_groups = 288, knob 1..=1024;
     target_groups = 96, chip "sm_121";
+    target_groups = 188, rows 9..=16, chip "sm_120";
     max_rows = 16, knob 0..=16;
-    splits, knob 1..=16, unset;
+    splits, knob 1..=64, unset;
+    max_splits = 16, knob 1..=64;
+    max_splits = 28, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, rows 9..=16, chip "sm_121";
     evict, knob 0..=1, unset;
@@ -269,10 +272,10 @@ fn pick_ks(n_total: usize, k: usize, tune: MultiTune<'_>) -> usize {
     if ibs <= 1 {
         return 1;
     }
-    let cap = ibs.min(16);
     if let Some(want) = tune.splits() {
-        return pick_divisor(ibs, want.clamp(1, cap), cap);
+        return pick_divisor(ibs, want.clamp(1, ibs), ibs);
     }
+    let cap = ibs.min(tune.max_splits());
     let ob = n_total / BLOCK;
     let want = tune.target_groups().div_ceil(ob).clamp(1, cap);
     pick_divisor(ibs, want, cap)
