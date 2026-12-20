@@ -434,3 +434,65 @@ fn ple_sharded_tables() {
     assert!(PleShard::from_file(shards[0].path.clone(), 0, 0).is_err());
     assert!(PleShard::from_file(shards[0].path.clone(), u64::MAX, 4).is_err());
 }
+
+#[test]
+fn ple_shard_and_inv() {
+    use crate::ple::{pack_f32_bytes, scatter_head_shards};
+    let dir = Scratch::new("ple-shard-inv");
+    let (n_rows, dim) = (64usize, 32usize);
+    let mut raw = vec![0u8; n_rows * (dim + 1)];
+    for r in 0..n_rows {
+        for d in 0..dim {
+            raw[r * dim + d] = ((r * 7 + d * 3) % 120) as u8;
+        }
+        raw[n_rows * dim + r] = 120 + (r % 12) as u8;
+    }
+    let path = dir.join("e8m0.bin");
+    std::fs::write(&path, &raw).unwrap();
+    let shard = PleShard::new(path, 0, n_rows as u64).with_scale_offset((n_rows * dim) as u64);
+    let (fmt, mults, offs) = (
+        PleRowFormat::Fp8E8m0Group32,
+        vec![101, 211, 307],
+        vec![0, 16, 32, 48],
+    );
+    let tbl = PleTable {
+        row_dim: Some(dim),
+        cache_rows: Some(32),
+        ..ngram_tbl(vec![shard], fmt, mults, offs, vec![16; 4])
+    };
+    let cfg = PleConfig::single(tbl, 0, dim, 32);
+    let rows: Vec<_> = (0..8).map(|p| row(0, 10 + p * 3, p)).collect();
+    let want = PleStore::open(cfg.clone()).unwrap().fill(&rows, 8).unwrap();
+    let mut stores: Vec<_> = (0..4)
+        .map(|rk| {
+            let mut s = PleStore::open(cfg.clone()).unwrap();
+            s.set_rank_shard(rk, 4);
+            assert!(s.can_head_shard(4));
+            s
+        })
+        .collect();
+    let parts: Vec<_> = stores
+        .iter_mut()
+        .enumerate()
+        .map(|(rk, s)| pack_f32_bytes(&s.fill_head_shard(&rows, 8, rk, 4).unwrap()))
+        .collect();
+    let (meta, edim) = stores[0].shard_layout();
+    let got = scatter_head_shards(meta, &parts, 8, edim, 4).unwrap();
+    let wf = want.floats().unwrap();
+    assert_eq!(got.floats().unwrap(), wf);
+    let (perm, inv) = ([0, 1, 6, 7, 2, 3, 4, 5], [0, 1, 4, 5, 6, 7, 2, 3]);
+    let w = wf.len() / 8;
+    for (rk, &(lo, hi)) in [(0, 4), (4, 8)].iter().enumerate() {
+        let mut s = PleStore::open(cfg.clone()).unwrap();
+        s.set_rank_shard(rk, 2);
+        let t = s.fill_owned_inv(&rows, 8, Some((lo, hi)), Some(&inv));
+        let t = t.unwrap();
+        let gf = t.floats().unwrap();
+        for dst in lo..hi {
+            assert_eq!(
+                &gf[(dst - lo) * w..(dst - lo + 1) * w],
+                &wf[perm[dst] * w..(perm[dst] + 1) * w]
+            );
+        }
+    }
+}

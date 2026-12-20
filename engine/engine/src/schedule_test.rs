@@ -1,6 +1,7 @@
 use crate::schedule::Hold;
 use crate::testing::{
-    float_weights, host_settings, image, loopback_links, open_target, req, row, two_place,
+    answer, batch_events, collect_ids, float_weights, host_settings, image, kept_k, loopback_links,
+    open_engine, open_target, req, row, two_place,
 };
 use crate::{
     Allowed, Batch, Engine, Event, Fair, Fault, Guide, Read, Recipe, Request, Settings, Sink,
@@ -50,10 +51,13 @@ fn open_toy(slots: u64, ctx: usize, seed: u64, scored: bool, recipe: &Recipe) ->
         cfg.stack.steps = Steps::Scored;
     }
     let g = stepper::<Norm, Swiglu>(&cfg);
-    let w = float_weights(&g, seed);
-    let mut eng = Engine::open(g, ctx, recipe, &Settings::default()).unwrap();
-    eng.load(&w).unwrap();
-    eng
+    open_engine(
+        &g,
+        &weights(&g, &mut Noise(seed)),
+        ctx,
+        recipe,
+        &Settings::default(),
+    )
 }
 
 fn check_ranked_pool(want: &[Vec<u32>], run_all: impl Fn(&mut Engine) -> (Vec<Vec<u32>>, usize)) {
@@ -158,11 +162,7 @@ fn reuse_shrink_copy() {
             if reuse {
                 batch.reuse();
             }
-            let one = |&(t, m): &(&[u32], usize)| {
-                let b = submit_tokens(&mut batch, t.to_vec(), m);
-                drain(&mut batch);
-                b.lock().unwrap().clone()
-            };
+            let one = |&(t, m): &(&[u32], usize)| collect_ids(&batch_events(&mut batch, t, m));
             seq.iter().map(one).collect()
         };
         assert_eq!(run_seq(true), run_seq(false));
@@ -183,23 +183,9 @@ fn visual_kv_isolated() {
         visual,
         ..req(&prompt, 2)
     };
-    let run = |batch: &mut Batch<'_>, r: Request| -> (usize, Vec<u32>) {
-        let out = Arc::new(Mutex::new((0usize, Vec::new())));
-        let seen = out.clone();
-        batch.submit(
-            r,
-            Box::new(move |ev| {
-                let mut g = seen.lock().unwrap();
-                match ev {
-                    Event::Kept(n) => g.0 = n,
-                    Event::Token(t) => g.1.push(t),
-                    _ => {}
-                }
-                true
-            }),
-        );
-        drain(batch);
-        out.lock().unwrap().clone()
+    let run = |batch: &mut Batch<'_>, r: Request| {
+        let ev = answer(batch, r);
+        (kept_k(&ev).unwrap_or(0), collect_ids(&ev))
     };
     let fresh = |v: Option<VisualPrompt>| {
         let mut e = open_target(&step, &w, 16, &host_settings());
@@ -560,30 +546,6 @@ fn prefill_tail_fold() {
     eng.device.knobs = knobbed(&["batch:tail_fold_pad=0"]);
     let b = Batch::new(&mut eng, Box::new(Fair));
     assert_eq!(b.fold_take(1024, 0, 1056), Some(1056));
-}
-
-#[test]
-fn launch_clamps_prefill_picks() {
-    let rows: Vec<_> = (0..64).map(|i| row(i / 16, 1, i % 16)).collect();
-    let ctx = crate::ranks::Buckets::PLAIN;
-    let p = |r: &[crate::Row], n: usize, slots: usize| {
-        let picks: Vec<u32> = (0..n as u32).map(|i| i * 4).collect();
-        crate::launch_of(r, &picks, slots, 2048, ctx).1[1]
-    };
-    assert_eq!(p(&rows, 1, 4), 1);
-    assert_eq!(p(&rows, 2, 4), 4);
-    assert_eq!(p(&rows, 3, 4), 4);
-    assert_eq!(p(&rows, 5, 8), 8);
-    for slots in [2, 3] {
-        assert_eq!(p(&rows, 2, slots), slots);
-    }
-    for slots in 5..=7 {
-        assert_eq!(p(&rows, 5, slots), slots);
-    }
-    assert_eq!(p(&rows, 9, 10), 10);
-    assert_eq!(p(&rows[..10], 10, 10), 10);
-    assert_eq!(p(&rows[..10], 10, 1), 12);
-    assert_eq!(p(&rows[..2], 2, 4), 2);
 }
 
 struct BudgetSpy(Box<dyn Run>);

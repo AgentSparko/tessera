@@ -14,9 +14,11 @@ mod format_test;
 mod pool;
 #[cfg(test)]
 mod pool_test;
+mod shard;
 pub use format::{HEAD_SHARD_MAX_ROWS, PleShard, engram_tables, ple_table_in};
 use format::{check_shards, hash_all_tables, ple_disk_bytes, use_direct_io};
 use pool::{BgWorker, MultiSpan, ReadPool, Span, StoreState, open_shard_files, read_multi};
+pub use shard::{owned_slice, pack_f32_bytes, ple_is_owned, scatter_head_shards};
 use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};

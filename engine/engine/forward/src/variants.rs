@@ -7,12 +7,12 @@ use tessera_lower::{Device, Wants};
 use tessera_run::Ranks;
 
 /// Builds the two-microbatch overlap graph and its row threshold.
-pub fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
+pub(crate) fn build_split(graph: &Graph, entry: usize, min: usize) -> Option<(Graph, usize)> {
     crate::split_batch(graph, entry).ok().map(|g| (g, min))
 }
 
 /// Builds the row-owned graph and its minimum row threshold.
-pub fn build_owned(
+pub(crate) fn build_owned(
     graph: &Graph,
     min: usize,
     attn: bool,

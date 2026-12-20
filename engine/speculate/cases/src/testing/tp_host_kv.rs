@@ -547,7 +547,7 @@ fn tp_host_kv_wire() {
         (Move::Depart, vec![(3, 4)]),
         (Move::Settle, vec![]),
     ] {
-        let frame = encode_kv_moves(kind, &pairs);
+        let frame = encode_kv_moves(KV_MOVES_TAG, kind, &pairs);
         assert_eq!(
             u32::from_le_bytes(frame[..4].try_into().unwrap()),
             KV_MOVES_TAG

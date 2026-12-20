@@ -4,6 +4,7 @@ use crate::{Engine, Error, launch_of};
 use std::ops::Range;
 use std::sync::Arc;
 use tessera_engine_forward::probe::sample_segmented;
+use tessera_engine_forward::recipe;
 use tessera_engine_hooks::EXACT_TAIL_SPLIT;
 use tessera_graph::DimName::{self, Context, Segments};
 use tessera_lower::{Plan, Wants};
@@ -41,60 +42,13 @@ impl Engine {
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
-        let mut out = vec![context];
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
-        let chunk_b = prefill && rows == self.chunk(self.prefill_chunk);
-        let yoco_b = self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail);
-        let tail_b = rows == tessera_engine_hooks::EXACT_TAIL_SPLIT;
+        let wide = (prefill && rows == self.chunk(self.prefill_chunk))
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
+            || rows == EXACT_TAIL_SPLIT;
         let period_b = !prefill && period > 1 && rows == period;
-        let expand = if prefill {
-            (rows >= 1024 || chunk_b || yoco_b || tail_b) && context <= rows
-        } else {
-            context <= 2048
-        };
-        if expand {
-            let cur =
-                context.max(tessera_engine_hooks::context_bucket(context, self.context) as usize);
-            let full = if prefill {
-                rows >= 4096 || chunk_b || yoco_b || tail_b
-            } else {
-                rows == 1 || period_b
-            };
-            if full {
-                let mut deep = 4096usize;
-                while deep <= self.context {
-                    if deep > cur && !out.contains(&deep) {
-                        out.push(deep);
-                    }
-                    let Some(next) = deep.checked_mul(2) else {
-                        break;
-                    };
-                    deep = next;
-                }
-                if self.context > cur.max(2048) && !out.contains(&self.context) {
-                    out.push(self.context);
-                }
-            } else if prefill {
-                for deep in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
-                    if deep <= self.context && deep > cur && !out.contains(&deep) {
-                        out.push(deep);
-                    }
-                }
-                if self.context <= 262_144
-                    && self.context > cur.max(2048)
-                    && !out.contains(&self.context)
-                {
-                    out.push(self.context);
-                }
-            } else {
-                for deep in [8192, 32768, 65536] {
-                    if deep <= self.context && deep > cur && !out.contains(&deep) {
-                        out.push(deep);
-                    }
-                }
-            }
-        }
-        out
+        let max = self.context;
+        recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
 
     /// Builds the kernels of every `(rows, prefill, context)` at once.

@@ -9,7 +9,7 @@ pub use builder::{
     LogitsDraft, MarkovStep, build_gumbel, build_logits, build_logits_at, build_markov,
     build_markov_at, build_markov_gumbel,
 };
-pub use topology::SpecTree;
+pub use topology::{SpecTree, parents_from_meta};
 pub use verify::{
     ResidualTree, SampledVerify, TreeVerify, verify_direct, verify_greedy, verify_gumbel,
     verify_residual, verify_sampled,

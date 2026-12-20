@@ -4,7 +4,7 @@ use crate::{Error, Kept};
 use tessera_engine_comm::{Reader, Writer};
 pub use tessera_kv::Lanes;
 use tessera_kv::{PageCopy, RunId};
-use tessera_lower::{Device, Recipe};
+use tessera_lower::{Device, Plan, Recipe};
 
 /// Writes dirty table patches to `w`.
 pub fn encode_patches(w: &mut Writer, patches: &[(u32, &[u32])]) {
@@ -22,6 +22,18 @@ pub fn decode_patches(r: &mut Reader) -> Option<Vec<(u32, Vec<u32>)>> {
         out.push((r.u32()?, r.u32s()?));
     }
     Some(out)
+}
+
+/// Page lanes for `plan`'s table with `page` rows, if paged.
+pub fn plan_lanes(plan: &Plan, page: Option<usize>, slots: usize) -> Option<Lanes> {
+    let (table, page) = plan.table.zip(page)?;
+    let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
+    let pages = if pool > 0 { pool } else { table.len };
+    Some(if plan.index_table.is_some() && idx_pool > 0 {
+        Lanes::new_split(page, table.len, slots, pages, idx_pool)
+    } else {
+        Lanes::new(page, table.len, slots, pages)
+    })
 }
 
 /// Initial physical paged KV rows on Metal before growing.

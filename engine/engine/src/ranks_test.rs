@@ -1,40 +1,14 @@
-use crate::testing::{float_weights, host_settings, loopback_links, row, two_place};
+use crate::testing::{host_settings, loopback_links, open_on, row};
 use crate::{Engine, VisualPrompt, VisualSpan};
-use tessera_engine_comm::Transport;
+use tessera_engine_comm::Sockets;
 use tessera_engine_forward::probe::{Launch, Picked};
 use tessera_lower::Recipe;
 use tessera_models::hy4::{Config, PlainLatent, stepper};
 
-type Links = Option<[tessera_engine_comm::Sockets; 2]>;
-
-fn open_vis(g: tessera_graph::Graph, links: Links, periodic: Option<u64>) -> Engine {
+fn open_vis(g: tessera_graph::Graph, links: Option<[Sockets; 2]>, periodic: Option<u64>) -> Engine {
     let mut settings = host_settings();
     settings.profile = periodic;
     open_on(g, links, (16, &Recipe::default(), &settings), (13, false))
-}
-
-/// A float-weight engine, a rank over `links` if any.
-fn open_on(
-    g: tessera_graph::Graph,
-    links: Links,
-    (ctx, recipe, settings): (usize, &Recipe, &tessera_lower::Settings),
-    (seed, moe_tp): (u64, bool),
-) -> Engine {
-    let stored = float_weights(&g, seed);
-    let mut eng = match links {
-        Some([sums, ctrl]) => Engine::open_ranked(
-            g,
-            ctx,
-            (recipe, settings),
-            two_place(moe_tp),
-            sums,
-            Box::new(ctrl) as Box<dyn Transport>,
-        ),
-        None => Engine::open(g, ctx, recipe, settings),
-    }
-    .unwrap();
-    eng.load(&stored).unwrap();
-    eng
 }
 
 #[test]
@@ -71,7 +45,7 @@ fn multimodal_mla_ranks() {
     (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 64, true);
     let hidden = c.stack.hidden as usize;
     let g = mla::stepper::<mla::RotatedMoe>(&c);
-    let open = |g: tessera_graph::Graph, links: Links, on| {
+    let open = |g: tessera_graph::Graph, links: Option<[Sockets; 2]>, on| {
         let mut recipe = Recipe::default();
         if on {
             recipe.shape.parse("ranks:own_rows=4").unwrap();

@@ -507,3 +507,20 @@ impl SpecTree {
         Ok(moves)
     }
 }
+
+/// Nearest strict ancestor per row of `meta_u32` output, or `ROOT_PARENT`.
+pub fn parents_from_meta(meta: &[u32], rows: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let lo = u64::from(meta[r * 3 + 1]);
+        let hi = u64::from(meta[r * 3 + 2]);
+        let anc = lo | (hi << 32);
+        let strict = if r == 0 { 0 } else { anc & ((1u64 << r) - 1) };
+        out.push(if strict == 0 {
+            ROOT_PARENT
+        } else {
+            63 - strict.leading_zeros()
+        });
+    }
+    out
+}

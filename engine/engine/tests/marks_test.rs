@@ -1,10 +1,11 @@
 //! Tests for prefix mark saving and restoration.
 
 use tessera_engine::testing::{
-    batch_events, collect_ids, float_weights, host_settings, kept_k, req,
+    batch_events, collect_ids, float_weights, host_settings, kept_k, open_engine, req, small_band,
 };
-use tessera_engine::{Batch, BoundedKvConfig, BoundedKvMode, Engine, Event, Fair, Graph, Recipe};
+use tessera_engine::{Batch, BoundedKvConfig, Engine, Event, Fair, Graph, Recipe};
 use tessera_rules as _;
+use tessera_testkit::{Noise, weights};
 
 fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
     batch_events(batch, &tokens, 3)
@@ -13,7 +14,29 @@ fn answer(batch: &mut Batch, tokens: Vec<u32>) -> Vec<Event> {
 /// A shared prefix saved on one slot restores on another.
 #[test]
 fn marks_restore_prefixes() {
-    marks_case(16, 8, 4, true);
+    let open = small_inkling(3, 16, 43, "marks:grain=4");
+    let head: Vec<u32> = (0..8).map(|i| (i * 7 + 3) % 50 + 1).collect();
+    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
+    let mut engine = open();
+    let mut batch = marked(&mut engine, 1 << 30);
+    answer(&mut batch, ask([4, 9, 2]));
+    let (tx, rx) = std::sync::mpsc::channel();
+    batch.submit(
+        req(&ask([5, 1, 7]), 3),
+        Box::new(move |e| tx.send(e).is_ok()),
+    );
+    // Second answer still decodes while the third starts.
+    while !rx.try_iter().any(|e| matches!(e, Event::Token(_))) {
+        assert!(batch.step().unwrap());
+    }
+    let events = answer(&mut batch, ask([8, 3, 6]));
+    assert_eq!(kept_k(&events), Some(8));
+    assert_eq!(collect_ids(&events), fresh(&open, ask([8, 3, 6])));
+    // The shorter planned boundary saved too.
+    let head = [&head[..4], &[40, 41, 42][..]].concat();
+    let events = answer(&mut batch, head.clone());
+    assert_eq!(kept_k(&events), Some(4));
+    assert_eq!(collect_ids(&events), fresh(&open, head));
 }
 
 /// An evicted tail is saved and resumed on another slot.
@@ -99,51 +122,18 @@ fn marks_skip_images() {
     assert_eq!(collect_ids(&events), fresh(&open, text));
 }
 
-/// The second prompt's mark restores the third on another slot.
-fn marks_case(context: u64, shared: u32, grain: u32, short: bool) {
-    let open = small_inkling(3, context, 43, &format!("marks:grain={grain}"));
-    let head: Vec<u32> = (0..shared).map(|i| (i * 7 + 3) % 50 + 1).collect();
-    let ask = |tail: [u32; 3]| [&head[..], &tail[..]].concat();
-    let mut engine = open();
-    let mut batch = marked(&mut engine, 1 << 30);
-    answer(&mut batch, ask([4, 9, 2]));
-    let (tx, rx) = std::sync::mpsc::channel();
-    batch.submit(
-        req(&ask([5, 1, 7]), 3),
-        Box::new(move |e| tx.send(e).is_ok()),
-    );
-    // Second answer still decodes while the third starts.
-    while !rx.try_iter().any(|e| matches!(e, Event::Token(_))) {
-        assert!(batch.step().unwrap());
-    }
-    let events = answer(&mut batch, ask([8, 3, 6]));
-    assert_eq!(kept_k(&events), Some(shared as usize));
-    assert_eq!(collect_ids(&events), fresh(&open, ask([8, 3, 6])));
-    // The shorter planned boundary saved too.
-    if short {
-        let head = [&head[..grain as usize], &[40, 41, 42][..]].concat();
-        let events = answer(&mut batch, head.clone());
-        assert_eq!(kept_k(&events), Some(grain as usize));
-        assert_eq!(collect_ids(&events), fresh(&open, head));
-    }
-}
-
 /// Small Inkling 2 engines with `seqs` slots of `context` keys.
 fn small_inkling(seqs: u64, context: u64, seed: u64, shape: &str) -> impl Fn() -> Engine + use<> {
     use tessera_models::inkling2::{self, Plain};
     let mut c = inkling2::Config::small();
     (c.stack.max_seqs, c.stack.max_context) = (seqs, context);
     let g = inkling2::stepper::<Plain>(&c);
-    let w = float_weights(&g, seed);
+    let w = weights(&g, &mut Noise(seed));
     let mut recipe = Recipe::default();
     if !shape.is_empty() {
         recipe.shape.parse(shape).unwrap();
     }
-    move || {
-        let mut e = Engine::open(g.clone(), context as usize, &recipe, &host_settings()).unwrap();
-        e.load(&w).unwrap();
-        e
-    }
+    move || open_engine(&g, &w, context as usize, &recipe, &host_settings())
 }
 
 /// A reusing batch on `engine` with `budget` bytes of marks.
@@ -212,14 +202,7 @@ fn bounded_open(g: Graph, seed: u64, context: usize) -> impl Fn(Option<BoundedKv
 
 /// The third prompt starts on the band, or cold.
 fn band_case(open: &impl Fn(Option<BoundedKvConfig>) -> Engine, marks: bool, hit: Option<bool>) {
-    let cfg = BoundedKvConfig {
-        mode: BoundedKvMode::Merge,
-        sinks: 64,
-        merged: 64,
-        window: 64,
-        slack: 64,
-        ..BoundedKvConfig::default()
-    };
+    let cfg = small_band();
     let ask = |salt: u32| -> Vec<u32> {
         let at = |i: u32| if i < 100 { i * 7 + 3 } else { (i + 5) * salt };
         (0..320).map(|i| at(i) % 14 + 1).collect()

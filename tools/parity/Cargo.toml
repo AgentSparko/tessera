@@ -35,5 +35,6 @@ tessera-exlr8 = { workspace = true }
 tessera-chat = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-engine-settings = { workspace = true }
+tessera-gpukit = { workspace = true }
 tessera-models = { workspace = true }
 tessera-recipe = { workspace = true }

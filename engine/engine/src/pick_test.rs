@@ -49,7 +49,7 @@ fn tight_budget_picks() {
 
 #[test]
 fn launch_short_ids() {
-    use crate::testing::{float_weights, loopback_links, two_place};
+    use crate::testing::{loopback_links, open_on};
     use crate::{Engine, Error, Head, Slot, target::tap_fits};
     use tessera_engine_hooks::Pick;
     use tessera_graph::{DimExpr, Node, NodeId, Op, Shape, TensorType, View};
@@ -66,12 +66,13 @@ fn launch_short_ids() {
     cfg.stack.taps = vec![1];
     let g = hy4_stepper::<PlainLatent>(&cfg);
     let (rows, picks) = ([row(0, 1, 0), row(0, 2, 1)], [Pick::Top; 2]);
-    let open = |g: tessera_graph::Graph, s, c| {
-        let (r, st) = (Recipe::default(), host_settings());
-        let p = two_place(false);
-        let mut e = Engine::open_ranked(g.clone(), 32, (&r, &st), p, s, Box::new(c)).unwrap();
-        e.load(&float_weights(&g, 19)).unwrap();
-        e
+    let open = |g, s, c| {
+        open_on(
+            g,
+            Some([s, c]),
+            (32, &Recipe::default(), &host_settings()),
+            (19, false),
+        )
     };
     let run = move |e: &mut Engine, role: Role, fail_cb: bool| match role {
         Role::Tokens => e.verify_picks(&rows, &picks, None).map(drop),

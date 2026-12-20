@@ -18,8 +18,11 @@ mod model;
 mod offload;
 #[cfg(test)]
 mod offload_test;
+pub mod owned;
 pub mod probe;
 pub mod recipe;
+#[cfg(test)]
+mod recipe_test;
 pub mod retune;
 mod scorer;
 #[cfg(test)]
@@ -31,7 +34,7 @@ pub mod variants;
 
 pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
 pub use bounded_io::{chunk_picks, global_kept_bytes};
-pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};
 pub use live::{Live, LiveMark};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};

@@ -7,7 +7,8 @@ use serde::Deserialize;
 use tessera_engine_hooks::{DraftProbe, Error, Row, context_bucket, resolve_engine};
 use tessera_graph::DimName::{self, Context, EditWords, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
-use tessera_lower::{Cache, Device, Plan, Recipe, Report, Wants};
+use tessera_lower::{Cache, Device, Plan, Recipe, Report, Slot, Step, Wants};
+use tessera_run::Held;
 
 /// Single-row probe launch used when lowering a plan.
 pub const FIRST: [Row; 1] = [Row {
@@ -351,4 +352,27 @@ impl Probe {
         };
         variant.as_ref().map_or(&self.graph, |(g, _)| g)
     }
+}
+
+/// True when every buffer touched by `steps` is queue-safe.
+pub fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
+    !steps.iter().any(|s| {
+        s.kernel.crosses()
+            || s.reads
+                .iter()
+                .chain(std::iter::once(&s.write))
+                .chain(s.also.iter())
+                .chain(s.table.iter())
+                .chain(s.index_table.iter())
+                .any(|&slot| !held.get(slot).backing().queue_safe())
+    })
+}
+
+/// Checks tap slot size and device f32 fit.
+pub fn tap_fits(slot: Slot, rows: usize, width: usize) -> Result<(usize, bool), Error> {
+    let need = rows.checked_mul(width).ok_or(Error::Rows)?;
+    let bytes = need.checked_mul(4).ok_or(Error::Rows)?;
+    (slot.len >= need)
+        .then_some((need, slot.form.name() == "f32" && slot.bytes() >= bytes))
+        .ok_or(Error::Rows)
 }

@@ -1,6 +1,7 @@
 use tessera_graph::{PathSeg, TensorType};
 use tessera_interp::{Tensor, run};
-use tessera_lower::{Device, Settings, View, lower};
+use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::{Compute, Device, Dtype, Pins, Recipe, Settings, Site, View, lower};
 use tessera_models_encoders::glm53_vision::{Config, MERGED, vision_program};
 use tessera_rules as _;
 use tessera_run::open;
@@ -288,4 +289,89 @@ fn matches_ref_math() {
     let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
     let (rel, cos) = (max_abs_diff(got_f, &want) / scale, cosine_f32(got_f, &want));
     assert!(rel < 1e-5 && cos > 0.999_999, "rel {rel:e} cos {cos}");
+}
+
+/// Lowers a vision tower under its shipped native-exact recipe.
+fn native_exact(
+    g: &tessera_graph::Graph,
+    probe: &[(tessera_graph::DimName, u64)],
+    at: &[(tessera_graph::DimName, u64)],
+    gpus: &[(&str, &str, &str)],
+) -> Vec<(String, Vec<tessera_lower::Step>, Option<&'static str>)> {
+    use tessera_engine_hooks::resolve_activations;
+    use tessera_gpukit::Platform;
+    let mut recipe = Recipe {
+        pins: Pins::all(BF16_FORM)
+            .native_activations()
+            .site(Site::Residual, BF16_FORM),
+        dtype: vec![Dtype::new(":operand", "f32").unwrap()],
+        ..Recipe::default()
+    };
+    recipe.settle();
+    let mut plans = Vec::new();
+    for &(be, arch, kernel) in gpus {
+        let dev = Device::default()
+            .on(Platform::preset(be, arch).unwrap())
+            .with(&recipe);
+        let resolved = resolve_activations(&dev, g, 0, probe).unwrap();
+        let pins = &resolved.pins;
+        assert_eq!(pins.activations.name(), BF16_FORM.name(), "{be} {arch}");
+        assert_eq!(resolved.compute, Compute::Exact, "{be} {arch}");
+        let residual = pins.site_form(Site::Residual).map(|f| f.name());
+        assert_eq!(residual, Some(BF16_FORM.name()), "{be} {arch}");
+        let plan = lower(g, 0, at, &resolved).unwrap();
+        let packed = plan.steps.into_iter().filter(|s| s.kernel.name() == kernel);
+        let logits = pins.site_form(Site::Logits).map(|f| f.name());
+        plans.push((format!("{be} {arch}"), packed.collect(), logits));
+    }
+    let host = Device::default().with(&recipe);
+    let f32_devs = [("cuda", "sm_75"), ("metal", "applegpu_g15s")].map(|(be, arch)| {
+        Device::default()
+            .on(Platform::preset(be, arch).unwrap())
+            .with(&recipe)
+    });
+    for dev in f32_devs.iter().chain([&host]) {
+        let got = resolve_activations(dev, g, 0, probe).unwrap();
+        assert_eq!(got.pins.activations.name(), F32_FORM.name());
+        assert!(got.pins.site_form(Site::Residual).is_none());
+    }
+    plans
+}
+
+#[test]
+fn vision_native_exact() {
+    use tessera_models_encoders::nemotron_parse::{Config, MERGED, VisionConfig, vision_program};
+    let vcfg = VisionConfig {
+        depth: 2,
+        ..Config::nemotron_parse_vision(3200)
+    };
+    let g = vision_program::<Linear>(&vcfg);
+    let probe = [(MERGED, vcfg.max_merged)];
+    let gpus = [
+        ("cuda", "sm_121", "flash_packed_cuda"),
+        ("rocm", "gfx1151", "flash_packed_rocm"),
+    ];
+    for (name, packed, _) in native_exact(&g, &probe, &probe, &gpus) {
+        assert_eq!(packed.len(), vcfg.depth as usize, "{name}");
+        for s in packed {
+            assert_eq!(s.reads[0], s.reads[1], "{name}");
+            assert_eq!(s.reads[1], s.reads[2], "{name}");
+        }
+    }
+}
+
+#[test]
+fn glm53_vision_native_exact() {
+    let vcfg = Config::glm53(8000);
+    let g = vision_program::<Linear>(&vcfg);
+    let gpus = [
+        ("cuda", "sm_121", "flash_packed_cuda"),
+        ("cuda", "sm_120", "flash_packed_cuda"),
+        ("rocm", "gfx1151", "flash_packed_rocm"),
+    ];
+    let probe = [(MERGED, vcfg.max_merged)];
+    for (name, packed, logits) in native_exact(&g, &probe, &[(MERGED, 1369)], &gpus) {
+        assert_eq!(packed.len(), vcfg.depth as usize, "{name}");
+        assert_eq!(logits, Some(F32_FORM.name()), "{name}");
+    }
 }

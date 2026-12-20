@@ -40,21 +40,6 @@ pub struct MtpJob<'a> {
     pub tap_row_off: usize,
 }
 
-/// Top-k confidence width when the MTP graph exposes it.
-fn mtp_conf_k(graph: &Graph) -> Option<usize> {
-    let entry = graph.entries.first()?;
-    let cands = entry.outputs.iter().find(|o| o.role == Role::Candidates)?;
-    let _picks = entry.outputs.iter().find(|o| o.role == Role::Picks)?;
-    let k = graph
-        .node(cands.node)
-        .ty
-        .shape
-        .0
-        .get(1)?
-        .value(&graph.dims, &|_| None)? as usize;
-    (k > 0).then_some(k)
-}
-
 /// Runs an MTP one-layer drafter with kept KV caches.
 pub struct MtpDrafter {
     pub(crate) core: DraftCore,
@@ -179,7 +164,7 @@ impl MtpDrafter {
             })
             .ok_or(Error::Taps)?;
         let has_ple = graph.entries[0].inputs.iter().any(|p| p.role == Role::Ple);
-        let conf_k = mtp_conf_k(&graph);
+        let conf_k = tessera_engine_hooks::entries::conf_k(&graph, 0);
         let wants = if has_head {
             Wants::roles(&graph, 0, &[Role::Tokens, Role::Taps])
         } else {

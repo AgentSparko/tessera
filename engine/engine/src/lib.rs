@@ -13,6 +13,7 @@ use tessera_rules as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc;
 use std::time::Instant;
+use tessera_engine_forward::owned::{Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
 pub(crate) use tessera_engine_forward::probe::launch_of;
 use tessera_engine_forward::retune::Loaded;
@@ -51,8 +52,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, keep_bf16_kept,
-    layer_knobs, lower_recipe,
+    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs,
+    lower_recipe,
 };
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, LiveMark, Lower, Model, ModelInput, StepInput,
@@ -239,22 +240,6 @@ pub struct Engine {
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
 
-/// Packs `k` edits: ids, adds, reps. Pads are neutral.
-fn pack(edits: &[Edit], k: usize, out: &mut Vec<u32>) {
-    let sorted = guide::merged(edits.to_vec());
-    let pad = Edit {
-        id: u32::MAX,
-        add: 0.0,
-        rep: 1.0,
-    };
-    let all = sorted.iter().chain(std::iter::repeat(&pad)).take(k);
-    let at = out.len();
-    out.extend(all.clone().map(|e| e.id));
-    out.extend(all.clone().map(|e| e.add.to_bits()));
-    out.extend(all.map(|e| e.rep.to_bits()));
-    debug_assert_eq!(out.len(), at + 3 * k);
-}
-
 /// Each slot's last row in `rows`, in order.
 pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
     let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
@@ -341,7 +326,7 @@ impl Engine {
         if bounded_plan.is_some() {
             bounded::check_recipe(recipe)?;
         }
-        let found = tree::entries(&graph)?;
+        let found = tessera_engine_hooks::entries::step_entries(&graph)?;
         let (full, sparse, tree, compact) = (found.full, found.sparse, found.tree, found.compact);
         let Some(full) = full else {
             tessera_graph::trim(&graph, 0)?;
@@ -384,17 +369,7 @@ impl Engine {
         let device = resolve_engine(&device, &graph, full, &sizes)?;
         let plan = plans.lower(&graph, full, &sizes, &device)?;
         let loaded = Loaded::from_plan(&plan);
-        let lanes = plan.table.zip(recipe.kept.page());
-        let (pool, idx_pool) = (plan.pool_pages, plan.index_pool_pages);
-        let split_idx = plan.index_table.is_some() && idx_pool > 0;
-        let lanes = lanes.map(|(table, page)| {
-            let pages = if pool > 0 { pool } else { table.len };
-            if split_idx {
-                lanes::Lanes::new_split(page, table.len, slots, pages, idx_pool)
-            } else {
-                lanes::Lanes::new(page, table.len, slots, pages)
-            }
-        });
+        let lanes = lanes::plan_lanes(&plan, recipe.kept.page(), slots);
         let mut runner = run(plan)?;
         plans.set_unified(runner.platform().integrated);
         let device = stored_device(runner.as_mut(), recipe, settings, place, true)?
@@ -412,35 +387,23 @@ impl Engine {
         let zigzag_ratio = ranks::zigzag_pool_ratio(&graph);
         let stateful = recurrent || ring_chunk > 0;
         let own_src = uncoalesced.as_ref().unwrap_or(&graph);
-        let (own_rows, split_rows) = device.knobs.rank_thresholds();
-        let split = place.and_then(|_| ranks::build_split(own_src, full, split_rows));
-        let defer = !runner.device().contains("sizing");
-        let (owned, used_attn, pending, host_need) = match place {
-            Some(_) => owned::stage_owned(
-                (&graph, own_src, &split),
+        let Ranked {
+            split,
+            owned,
+            split_owned,
+            owned_sync,
+            used_attn,
+        } = match place {
+            Some(_) => stage_ranked(
+                (&graph, own_src),
                 full,
-                (slots, context, own_rows),
+                (slots, context),
                 &device,
                 runner.as_mut(),
-                defer,
+                schedule::buckets,
             )?,
-            None => (None, false, None, 0),
+            None => Ranked::default(),
         };
-        let max_unshard = tessera_engine_hooks::own_unshard_elems(&device.knobs);
-        let split_owned = split
-            .as_ref()
-            .zip(owned.as_ref())
-            .and_then(|((sg, smin), _)| ranks::build_owned(sg, *smin, used_attn, max_unshard));
-        let owned_sync = place.and_then(|_| {
-            owned::fallback_pair(
-                own_src,
-                &split,
-                (own_rows, max_unshard),
-                used_attn,
-                pending,
-                host_need,
-            )
-        });
         let engine = Self {
             graph,
             owned,
@@ -750,7 +713,7 @@ impl Engine {
             .min(self.edit_cap.unwrap_or(1));
         let mut packed = Vec::with_capacity(edits.len() * 3 * k);
         for e in edits {
-            pack(e, k, &mut packed);
+            guide::pack(e, k, &mut packed);
         }
         Ok(Head::Edited(bits, packed, k))
     }

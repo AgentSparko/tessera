@@ -9,6 +9,7 @@ use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
 pub mod coalesce;
+pub mod entries;
 pub mod guide;
 #[cfg(test)]
 mod guide_test;
@@ -22,6 +23,9 @@ mod place;
 pub mod ple;
 #[cfg(test)]
 mod ple_test;
+pub mod rank_wire;
+#[cfg(test)]
+mod rank_wire_test;
 pub mod recipe_key;
 #[cfg(test)]
 mod recipe_key_test;
