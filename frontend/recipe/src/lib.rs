@@ -236,17 +236,14 @@ impl Recipe {
         let Some(path) = self.module() else {
             return Ok(None);
         };
-        let file = match path.join("Cargo.toml").is_file() {
-            true if self.remote => {
-                return Err(Error::Source(
-                    self.name.clone(),
-                    "remote recipe cannot build a crate: clone and pass a local folder",
-                ));
-            }
-            true => build::module(&path, cache.ok_or(Error::NoCache)?)?,
-            false => path,
-        };
-        Ok(Some(std::fs::read(&file).map_err(io(&file))?))
+        match path.join("Cargo.toml").is_file() {
+            true if self.remote => Err(Error::Source(
+                self.name.clone(),
+                "remote recipe cannot build a crate: clone and pass a local folder",
+            )),
+            true => Ok(Some(build::module(&path, cache.ok_or(Error::NoCache)?)?)),
+            false => Ok(Some(std::fs::read(&path).map_err(io(&path))?)),
+        }
     }
 
     /// The weights directory, fetched into `cache` when remote.
