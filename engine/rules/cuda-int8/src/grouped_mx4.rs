@@ -22,6 +22,7 @@ const THREADS_96: usize = 384;
 const SMEM_GU96: usize = 77_568;
 const SMEM_GU96_S3: usize = 97_536;
 const SMEM_GU96_P: usize = 91_136;
+const SMEM_GU96_P64: usize = 43_520;
 
 tessera_lower::knob_table! {
     kernel "cuda_grouped_mx4" as Mx4Tune;
@@ -44,6 +45,7 @@ tessera_lower::knob_table! {
     dmix_evict = 2, rows 1..=1024, chip "sm_121";
     gu_bn96 = 0, knob 0..=2;
     gu_bn96 = 1, chip "sm_121";
+    gu_bm64_rpe = 65, knob 0..=4096;
     dmix_bn256 = 0, knob 0..=2;
     dmix_bn256 = 1, chip "sm_121";
     dmix_res = 0, knob 0..=3;
@@ -60,14 +62,6 @@ fn planar_dmix_ok(s: &PickSite, out: &dyn Stored, res3: bool) -> bool {
         && s.k() <= RES_MAX_K
 }
 
-fn use_dmix_res(tune: &Mx4Tune, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
-    use_dmix_res_raw(tune.dmix_res(), out, n, k, tm)
-}
-
-fn use_dmix_bn256(tune: &Mx4Tune, n: usize, tile_m: usize) -> bool {
-    use_dmix_bn256_raw(tune.dmix_bn256(), n, tile_m)
-}
-
 fn gemm_source(k: &GroupedMx4) -> Source {
     let entry = if k.gu_q {
         gu_entry(k.tile_m, k.r2w, k.relu2, k.planar, k.gu_bn96)
@@ -76,20 +70,14 @@ fn gemm_source(k: &GroupedMx4) -> Source {
     } else if k.dmw != 0 {
         dmw_entry(k.dmw, k.sorted_x, k.out_form.name() == "f32", k.tile_m)
     } else {
-        let mode = if k.fused {
-            1
-        } else if k.relu2 {
-            6
-        } else if k.dmix_topk > 0 {
-            if k.dmix_bn256 {
-                if k.sorted_x { 5 } else { 4 }
-            } else if k.sorted_x {
-                3
-            } else {
-                2
-            }
-        } else {
-            0
+        let mode = match (k.fused, k.relu2, k.dmix_topk > 0, k.dmix_bn256, k.sorted_x) {
+            (true, ..) => 1,
+            (_, true, ..) => 6,
+            (_, _, true, true, true) => 5,
+            (_, _, true, true, false) => 4,
+            (_, _, true, false, true) => 3,
+            (_, _, true, false, false) => 2,
+            _ => 0,
         };
         gemm_entry(k.out_form.name() == "f32", mode, k.tile_m)
     };
@@ -99,6 +87,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
         (k.dmix_gn > 0).then_some(("DS41_MX4_DMIX_GN", k.dmix_gn as usize)),
         (k.dmix_evict != 0).then_some(("DS41_MX4_DMIX_EVICT", k.dmix_evict as usize)),
         (k.dmix_res >= 2 && k.dmr_bm64).then_some(("DS41_MX4_DMR_BM", BM_SMALL)),
+        (k.planar && k.gu_q && k.tile_m == BM_SMALL).then_some(("DS41_MX4_GU_BM", BM_SMALL)),
         (k.x_mode == 1).then_some(("DS41_MX4_TILED_X", 1)),
         (k.x_mode == 2).then_some(("DS41_MX4_FLAT_ROW", 1)),
     ]
@@ -110,7 +99,7 @@ fn gemm_source(k: &GroupedMx4) -> Source {
 fn gemm_threads(k: &GroupedMx4) -> usize {
     if k.r2w || k.dmw != 0 || k.dmix_res == 2 {
         THREADS_RES256
-    } else if k.gu_bn96 != 0 {
+    } else if k.gu_bn96 != 0 && !(k.planar && k.tile_m == BM_SMALL) {
         THREADS_96
     } else {
         THREADS
@@ -119,30 +108,33 @@ fn gemm_threads(k: &GroupedMx4) -> usize {
 
 fn gemm_needs(k: &GroupedMx4) -> Needs {
     let wsm = wide_smem(k.r2w, k.dmw, k.tile_m);
-    let (smem, dyn_smem) = if k.planar && k.gu_q {
-        (0, SMEM_GU96_P)
+    let dyn_smem = if k.planar && k.gu_q {
+        if k.tile_m == BM_SMALL {
+            SMEM_GU96_P64
+        } else {
+            SMEM_GU96_P
+        }
     } else if wsm != 0 {
-        (0, wsm)
+        wsm
     } else if k.gu_bn96 != 0 {
-        (
-            0,
-            if k.gu_bn96 >= 2 {
-                SMEM_GU96_S3
-            } else {
-                SMEM_GU96
-            },
-        )
+        if k.gu_bn96 >= 2 {
+            SMEM_GU96_S3
+        } else {
+            SMEM_GU96
+        }
     } else if k.dmix_res >= 2 {
-        (
-            0,
-            if k.dmix_res == 3 {
-                SMEM_RES128
-            } else {
-                SMEM_RES256
-            },
-        )
+        if k.dmix_res == 3 {
+            SMEM_RES128
+        } else {
+            SMEM_RES256
+        }
     } else {
-        (mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res == 1), 0)
+        0
+    };
+    let smem = if dyn_smem != 0 {
+        0
+    } else {
+        mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res == 1)
     };
     Needs {
         mxfp8_tile: true,
@@ -540,7 +532,7 @@ fn build_drafts(
     } else if site.planar {
         2 + u8::from(tune.dmix_res() == 3)
     } else {
-        use_dmix_res(&tune, out_form, site.n(), site.k(), tile_m)
+        use_dmix_res_raw(tune.dmix_res(), out_form, site.n(), site.k(), tile_m)
     };
     let (mut drafts, max_tiles, x_mode) = prep_drafts(
         tree,
@@ -587,7 +579,7 @@ fn build_drafts(
             && dmix_res == 0
             && dmw == 0
             && dmix_topk > 0
-            && use_dmix_bn256(&tune, site.n(), tile_m),
+            && use_dmix_bn256_raw(tune.dmix_bn256(), site.n(), tile_m),
         dmix_res,
         dmr_bm64: dmix_res >= 2
             && use_dmr_bm64(tune.bm(), tune.bm128_rpe(), site.rows, site.count()),
@@ -818,7 +810,7 @@ fn match_routed_ffn(
     }
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
-    let raw_res = use_dmix_res(&tune, out_form, ds.n(), ds.k(), 64);
+    let raw_res = use_dmix_res_raw(tune.dmix_res(), out_form, ds.n(), ds.k(), 64);
     let is_swiglu = matches!(up, UpStage::Swiglu(..));
     let planar = gs.planar;
     if (planar && (!is_swiglu || !gs.n().is_multiple_of(BN_GU96) || !gs.k().is_multiple_of(512)))
@@ -827,7 +819,11 @@ fn match_routed_ffn(
         return None;
     }
     let tile_m = if planar {
-        TILE
+        if use_dmr_bm64(tune.bm(), Some(tune.gu_bm64_rpe()), gs.rows, gs.count()) {
+            BM_SMALL
+        } else {
+            TILE
+        }
     } else {
         pick_tile_m(
             &tune,
@@ -855,16 +851,12 @@ fn match_routed_ffn(
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
     let gu_bn96 = if planar {
         1
-    } else if is_swiglu && tile_m == TILE && gs.n().is_multiple_of(BN_GU96) {
-        if tune.gu_bn96() >= 2 && gs.k().is_multiple_of(512) {
-            2
-        } else if tune.gu_bn96() != 0 && gs.k().is_multiple_of(128) {
-            1
-        } else {
-            0
-        }
-    } else {
+    } else if !is_swiglu || tile_m != TILE || !gs.n().is_multiple_of(BN_GU96) {
         0
+    } else if tune.gu_bn96() >= 2 && gs.k().is_multiple_of(512) {
+        2
+    } else {
+        u8::from(tune.gu_bn96() != 0 && gs.k().is_multiple_of(128))
     };
     let (lim_bits, relu2_flags) = match &up {
         UpStage::Swiglu(_, _, lim) => (lim.to_bits(), 0u8),
@@ -916,7 +908,9 @@ fn match_routed_ffn(
         r2w: false,
         sorted_x: true,
         x_mode: 0,
-        dmix_bn256: dmix_res == 0 && dmw == 0 && use_dmix_bn256(&tune, ds.n(), tile_m),
+        dmix_bn256: dmix_res == 0
+            && dmw == 0
+            && use_dmix_bn256_raw(tune.dmix_bn256(), ds.n(), tile_m),
         dmix_res,
         dmr_bm64: dmix_res >= 2 && use_dmr_bm64(tune.bm(), tune.bm128_rpe(), ds.rows, ds.count()),
         dmw,

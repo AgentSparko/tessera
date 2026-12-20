@@ -912,3 +912,68 @@ fn flat_gather_parity() {
         }
     }
 }
+
+#[test]
+fn planar_guq_parity() {
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let d120 = cuda::mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true));
+    let d121 = sm121_dev(mx4p, BF16_FORM);
+    let g = mx4::moe_down_graph(16_384, [384, 6, 5120, 576], 10.0);
+    let lo = |d: &Device, r| lower(&g, 0, &[(Rows, r)], d).unwrap();
+    let has_def = |p: &Plan, def: &str| {
+        p.steps.iter().any(|s| {
+            matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains(def))
+        })
+    };
+    let gu_cfg = |p: &Plan| {
+        let s = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry() == "ds41_mx4_guq_bn96p")
+            .unwrap();
+        let m64 = matches!(s.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_GU_BM 64"));
+        let n = s.kernel.needs();
+        (m64, n.group_threads, n.dynamic_shared)
+    };
+    let want = |m| {
+        if m {
+            (true, 256, 43_520)
+        } else {
+            (false, 384, 91_136)
+        }
+    };
+    let d_off = mx4::with_knobs(d120.clone(), &["cuda_grouped_mx4:gu_bm64_rpe=0"]);
+    let d_64 = mx4::with_knobs(d120.clone(), &["cuda_grouped_mx4:bm=64"]);
+    for (d, r, m64) in [
+        (&d120, 3072, true),
+        (&d120, 4096, true),
+        (&d120, 8192, false),
+        (&d120, 16_384, false),
+        (&d121, 3072, true),
+        (&d121, 8192, false),
+        (&d_off, 3072, false),
+        (&d_64, 16_384, true),
+    ] {
+        assert_eq!(gu_cfg(&lo(d, r)), want(m64));
+    }
+    mx4::with_cuda(|cp, run_p| {
+        let (mut rng, pins) = (Noise(0x9664_1280), mx4::io_pins(mx4p, true));
+        for (r, h, lim, hot, ab, rpe, m64) in [
+            (40u64, 512u64, 10.0f32, true, false, 4096u32, true),
+            (193, 1024, 0.0, false, true, 4096, true),
+            (251, 512, 10.0, true, true, 0, false),
+            (193, 1024, 0.0, false, false, 0, false),
+        ] {
+            let b = mx4::moe_down_graph(r, [8, 6, h, 576], lim);
+            let gx = if ab { mx4::with_bias_out(b, h) } else { b };
+            let kr = format!("cuda_grouped_mx4:gu_bm64_rpe={rpe}");
+            let d = mx4::mx4_dev(&cp, pins.clone(), &[&kr]);
+            let plan = lower(&gx, 0, &[(Rows, r)], &d).unwrap();
+            assert_eq!(gu_cfg(&plan), want(m64));
+            assert_eq!(has_def(&plan, "DS41_MX4_DMR_BM 64"), r * 6 < 8 * 49);
+            let c = moe_cfg([r as usize, 8, 6, h as usize, 576], true, ab, hot);
+            let tag = format!("pgu r={r} m64={m64}");
+            mx4::check_moe_parity(&gx, run_p(plan), mx4, &mut rng, c, &tag);
+        }
+    });
+}
