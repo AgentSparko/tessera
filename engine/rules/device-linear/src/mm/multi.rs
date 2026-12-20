@@ -348,6 +348,15 @@ fn propose_mm_multi_for(tree: &Tree, at: T, r64_dbuf: bool) -> Option<Vec<Draft>
         return None;
     }
     let w8a16 = tier < 3 && super::tune::mx_w8a16(&tree.knobs, target, first.m);
+    let sliced_exact = tree.compute_at(at) == Compute::Exact
+        && group.iter().any(|&(t, w, _)| tree.node(t).args[1] != w);
+    if sliced_exact
+        && matches!(first.form.name(), "mxfp8" | "mxfp8p")
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 120)
+        && (tier == 3 || !w8a16)
+    {
+        return None;
+    }
     let min_blocks = match tier {
         3 => mx_tune.tall_min_blocks(),
         1 | 2 => mx_tune.wide_min_blocks(),

@@ -18,7 +18,7 @@ pub use product::{Product, Variant};
 pub use site::{
     BatchedSite, Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_f16, check_mm_base_with,
     epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site, match_epi_site,
-    match_f16_site, match_mm_site, match_trellis_site,
+    match_f16_site, match_mm_site, match_trellis_site, peel_row_prefix_weight,
 };
 pub use stacked::blocks;
 pub use tessera_device::{Dense, io, launch_args, trellis_form};

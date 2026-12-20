@@ -530,6 +530,7 @@ pub(super) struct MmSite {
     pub(super) form: &'static dyn Stored,
     /// Convert f32 input to BF16 once before an MXINT8 tile.
     pub(super) x_pairs: bool,
+    pub(super) sliced_exact: bool,
 }
 
 impl MmDims for MmSite {
@@ -539,6 +540,15 @@ impl MmDims for MmSite {
 }
 
 impl MmSite {
+    pub(super) fn is_lossy_on_exact(&self, chip: &str) -> bool {
+        self.sliced_exact
+            && ((self.kind.in_bf16_mm() && !self.x_bf16 && !self.x_f16)
+                || (matches!(self.form.name(), "mxfp8" | "mxfp8p")
+                    && !self.x_mx8
+                    && tessera_device::sm_arch(chip).is_some_and(|v| v >= 120)
+                    && (!self.kind.is_mx_small() || !self.w8a16)))
+    }
+
     pub(super) fn rebind(&mut self, tree: &Tree, kind: MmKind, ks: usize) {
         let target = crate::plan_target(tree, self.m);
         (self.kind, self.ks) = (kind, ks);
@@ -838,8 +848,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             )));
         }
     };
-    let min_blocks = kind.min_blocks(&tree.knobs, target);
-    let reduce_min_blocks = kind.reduce_min_blocks(&tree.knobs, target);
+    let sliced_exact = tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact;
     Some(Ok(MmSite {
         x,
         w,
@@ -848,9 +857,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         k,
         ks,
         kind,
-        min_blocks,
+        min_blocks: kind.min_blocks(&tree.knobs, target),
         prep_min_blocks: None,
-        reduce_min_blocks,
+        reduce_min_blocks: kind.reduce_min_blocks(&tree.knobs, target),
         evict: kind.evict(&tree.knobs, target),
         rms_eps,
         x_bf16,
@@ -864,6 +873,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         ) && !x_bf16
             && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80)
             && Mxfp8Tune::at(&tree.knobs, target).mxint8_bf16_x() == 1,
+        sliced_exact,
     }))
 }
 
@@ -891,11 +901,13 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
     let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
-    if (site.kind.is_mx_small()
+    let narrow = matches!(site.kind, F32Narrow | Bf16Narrow);
+    if ((site.kind.is_mx_small() || narrow)
         && (matches!(
             code,
-            EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD | EPI_BIAS_SILU
-        ) || has_bias2(epi.mode)))
+            EPI_GELU_TANH | EPI_GELU | EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_ROW_SCALE_ADD
+        ) || has_bias2(epi.mode)
+            || (narrow && epi.mode != code)))
         || (code == EPI_ROW_SCALE_ADD && !matches!(site.form.name(), "bf16" | "f16"))
     {
         return None;
@@ -917,7 +929,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
     }
-    Some(site.draft(epi))
+    (!site.is_lossy_on_exact(&tree.chip)).then(|| site.draft(epi))
 }
 
 fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
@@ -939,7 +951,7 @@ fn bf128_site(tree: &Tree, mat: T) -> Option<MmSite> {
         return None;
     }
     site.rebind(tree, MmKind::Bf16Wide, 1);
-    Some(site)
+    (!site.is_lossy_on_exact(&tree.chip)).then_some(site)
 }
 
 pub(crate) fn propose_mm_bf128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -957,7 +969,7 @@ pub(crate) fn propose_mm_r64_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> 
         return None;
     }
     site.rebind(tree, kind, site.ks);
-    Some(site.draft(epi))
+    (!site.is_lossy_on_exact(&tree.chip)).then(|| site.draft(epi))
 }
 
 fn why_mm(tree: &Tree, at: T) -> Option<String> {

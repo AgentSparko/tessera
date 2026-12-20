@@ -73,6 +73,62 @@ pub struct MatmulBase {
     pub form: &'static dyn Stored,
 }
 
+/// Row-prefix-safe weight forms. Planar forms excluded.
+const ROW_PREFIX_SAFE_FORMS: &[&str] = &[
+    "f32",
+    "bf16",
+    "f16",
+    "mxfp8",
+    "mxint8",
+    "int4_g32",
+    "q4_0",
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
+];
+
+/// Peel zero-offset axis-0 slice. Return base leaf if safe.
+pub fn peel_row_prefix_weight(tree: &Tree, w: T, n: usize, k: usize) -> Option<T> {
+    if tree.leaf(w) {
+        return Some(w);
+    }
+    let node = tree.node(w);
+    let Term::Op(Op::View(View::Slice {
+        axis: 0,
+        start,
+        len,
+    })) = &node.term
+    else {
+        return None;
+    };
+    // Constant zero start only. Runtime offsets shift prefix.
+    if start.value(&tree.g.dims, &|_| None) != Some(0) {
+        return None;
+    }
+    // Runtime width bakes bucket max in as launch n.
+    if node.extents.first().is_none_or(|e| e.runtime()) {
+        return None;
+    }
+    if node.args.len() != 1 || n == 0 || tree.eval(len) != Some(n as u64) {
+        return None;
+    }
+    let base = node.args[0];
+    if !tree.leaf(base) {
+        return None;
+    }
+    let base_node = tree.node(base);
+    let [base_n, base_k] = base_node.shape[..] else {
+        return None;
+    };
+    if base_k != k || n > base_n {
+        return None;
+    }
+    if !ROW_PREFIX_SAFE_FORMS.contains(&base_node.form.name()) {
+        return None;
+    }
+    Some(base)
+}
+
 /// Checks common 2D multi-row matmul preconditions.
 pub fn check_mm_base(
     tree: &Tree,
@@ -136,9 +192,11 @@ fn check_mm_base_io(
         let req = if io.bf16 { "f32 or bf16" } else { "f32" };
         return Some(Err(format!("output form {y_name} (requires {req})")));
     }
-    if !tree.leaf(w) {
-        return Some(Err("weight is not a direct leaf".into()));
-    }
+    let Some(w_leaf) = peel_row_prefix_weight(tree, w, n, k) else {
+        return Some(Err(
+            "weight is not a direct leaf or safe row-prefix slice".into()
+        ));
+    };
     let x_name = tree.node(x).form.name();
     let (x_bf16, x_f16, x_mx8) = match x_name {
         "f32" => (false, false, false),
@@ -152,14 +210,14 @@ fn check_mm_base_io(
     };
     Some(Ok(MatmulBase {
         x,
-        w,
+        w: w_leaf,
         m,
         n,
         k,
         x_bf16,
         x_f16,
         x_mx8,
-        form: tree.node(w).form,
+        form: tree.node(w_leaf).form,
     }))
 }
 

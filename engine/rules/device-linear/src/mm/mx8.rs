@@ -471,11 +471,16 @@ fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
         w8a16: false,
         form,
         x_pairs: false,
+        sliced_exact: tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact,
     })
 }
 
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
+    // Sliced weights must not bypass Exact with prep.
+    if site.sliced_exact && !site.x_mx8 {
+        return None;
+    }
     let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
@@ -754,11 +759,12 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
-fn wide_draft(site: MmSite, epi: Epi) -> Option<Vec<Draft>> {
+fn wide_draft(tree: &Tree, site: MmSite, epi: Epi) -> Option<Vec<Draft>> {
     let code = epilogue::code(epi.mode);
-    if !site.kind.is_split()
-        && !site.kind.takes_bias2()
-        && (code == EPI_BIAS_ADD || has_bias2(epi.mode))
+    if site.is_lossy_on_exact(&tree.chip)
+        || (!site.kind.is_split()
+            && !site.kind.takes_bias2()
+            && (code == EPI_BIAS_ADD || has_bias2(epi.mode)))
     {
         return None;
     }
@@ -778,7 +784,7 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    wide_draft(site, epi)
+    wide_draft(tree, site, epi)
 }
 
 pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -787,7 +793,7 @@ pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draf
         return None;
     }
     site.kind = site.kind.fallback_r64()?;
-    wide_draft(site, epi)
+    wide_draft(tree, site, epi)
 }
 
 crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);
