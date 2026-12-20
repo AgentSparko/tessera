@@ -60,7 +60,6 @@ tessera_lower::knob_table! {
     dmix_max_rpe = 4, knob 0..=64;
     dmix_max_rpe = 6, chip "sm_121";
     tc = 0, knob 0..=1;
-    tc = 1, rows 16..=4096, chip "sm_121";
     gu_tc = 0, knob 0..=1;
     evict, knob 0..=3, unset;
     gu_min_blocks, knob 1..=6, unset;

@@ -103,8 +103,17 @@ fn ds41_pmx4_parity() {
     assert!(
         has_k(&g_real, 1, "ds41_pmx4_dmix")
             && has_k(&g_real, 5, "ds41_pmx4_dgrp")
-            && has_k(&g_real, 96, "ds41_pmx4_dgrp_tc")
+            && has_k(&g_real, 96, "ds41_pmx4_dgrp")
             && has_k(&g_real, 384, "ds41_mx4_dmix")
+    );
+    let mut dev_tc = dev.clone();
+    dev_tc.knobs.parse("cuda_ds41_pmx4:tc=1").unwrap();
+    assert!(
+        lower(&g_real, 0, &[(Rows, 96)], &dev_tc)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "ds41_pmx4_dgrp_tc")
     );
     let Some((plat, s)) = cuda_env() else {
         return;
@@ -471,7 +480,7 @@ fn ds41_mxfp4p_parity() {
     assert!(
         has_e(&dev_d, &g_lo, 1, "ds41_pmx4_dmix")
             && has_e(&dev_d, &g_lo, 5, "ds41_pmx4_dgrp")
-            && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp_tc")
+            && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 640, "ds41_mx4_dmr256p_sq")
             && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmr256p_sq")
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")
