@@ -225,4 +225,15 @@ fn recall_tiers_gpu_scorer() {
     let q_ent = idx.score("Compare Meridian and Helios latency report status", scope);
     let p_ent = q_ent.iter().position(|&(d, _)| d == 19).unwrap();
     assert!(p_ent > 0 && p_ent < 6 && q_ent[p_ent].1 < q_ent[0].1);
+    let mut v = vec![vec![0.0f32; 24]; 24];
+    (0..24).for_each(|i| v[i][i] = 1.0);
+    (v[11][11], v[11][14]) = (0.9367, 0.35);
+    (16..20).for_each(|d| (v[d][d], v[d][14]) = (0.76, 0.65));
+    let f = |(i, d)| ((d, 10.0 - i as f32 * 0.5), (d, 0.95 - i as f32 * 0.05));
+    let (g, o) = (super::bm25::fuse_gated_mmr, [10, 14, 16, 17, 18, 19, 11]);
+    let (bm, dn): (Vec<_>, Vec<_>) = o.into_iter().enumerate().map(f).unzip();
+    let p = g(&bm, &dn, &dn, &v, None, 1.0, 0.2, 3);
+    assert!(p.contains(&10) && p.contains(&11));
+    let (b2, c2): (Vec<_>, Vec<_>) = (0..10).enumerate().map(f).unzip();
+    assert_eq!(g(&b2, &c2[..6], &c2, &v, None, 1.0, 0.2, 10).len(), 8);
 }

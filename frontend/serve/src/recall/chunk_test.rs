@@ -40,4 +40,8 @@ fn code_chunks() {
             .iter()
             .any(|c| c.starts_with("diff --git a/src/net.rs"))
     );
+    let s = chunk::sanitize_recalled_unicode;
+    assert_eq!(s("ok").as_ptr(), "ok".as_ptr());
+    let d = "A\u{00A0}b\u{200B} ca\u{00AD} pi\u{00AD}\ntal +1\u{202F}%\u{FEFF}";
+    assert_eq!(s(d), "A b capital +1 %");
 }

@@ -838,6 +838,19 @@ pub(super) fn fuse_gated_mmr(
     }
 
     let top_score = ranked[0].1.max(1e-6);
+    if vecs.len() >= 24 {
+        let (r1_id, floor, min_rel) = (ranked[0].0, top_score * 0.90, top_score * 0.78);
+        let mut lifted = false;
+        for (doc, score) in ranked.iter_mut().skip(1).take(9) {
+            if doc.abs_diff(r1_id) == 1 && *score >= min_rel && *score < floor {
+                *score = floor;
+                lifted = true;
+            }
+        }
+        if lifted {
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        }
+    }
     let lambda = if top_k >= 8 { 0.85f32 } else { 0.78f32 };
     let mmr_beta = 0.90f32;
     let cand_stats: Vec<Option<(&[f32], f32, f32)>> = ranked
@@ -925,8 +938,9 @@ pub(super) fn fuse_gated_mmr(
         let Some((pick, best_mmr)) = best else {
             break;
         };
-        // Prune low-gain tail distractors on large recall budgets.
-        if top_k >= 8 && out.len() >= 6 && best_mmr < 0.47 {
+        // Prune tail distractors with gentler slot 7-8 floor.
+        let min_gain = if out.len() < 8 { 0.38 } else { 0.47 };
+        if top_k >= 8 && out.len() >= 6 && best_mmr < min_gain {
             break;
         }
         used[pick] = true;

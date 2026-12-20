@@ -655,7 +655,7 @@ impl RecallInner {
         let mut out = String::from(RECALL_HEAD);
         for (_, text) in chosen {
             out.push_str("\n- ");
-            out.push_str(&text);
+            out.push_str(&chunk::sanitize_recalled_unicode(&text));
         }
         out.push('\n');
         out.push_str(RECALL_TAIL);
