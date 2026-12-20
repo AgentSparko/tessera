@@ -20,6 +20,7 @@ const ATTN_LOCAL: &[(&str, &str)] = &[
     ("attend_mx8_64.cuh", ATTN_MX8_64_CUH),
 ];
 const THREADS: usize = 256;
+const MERGE_THREADS: usize = 128;
 const SMEM_MX8_64: usize = 71 * 1024;
 const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
@@ -33,6 +34,7 @@ tessera_lower::knob_table! {
     split_cap = 48, chip "sm_121";
     split_wave, knob 1..=512, unset;
     split_wave = 192, chip "sm_121";
+    hg64_split_wave, knob 1..=512, unset;
     split_min_keys = 64, knob 16..=256;
     split_min_keys = 40, chip "sm_121";
     tc_min_rows = 4, knob 1..=256;
@@ -277,7 +279,7 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     work = self.lists.most() * self.splits * WIDTH,
     accepts = m_accepts,
     emits = m_emits,
-    needs = needs(Backend::Cuda, 0, THREADS),
+    needs = needs(Backend::Cuda, 512, MERGE_THREADS),
     order = Order::PerConfig,
     source = da_source("tessera_ds41_da_merge"),
     launches = m_launches,
@@ -310,15 +312,15 @@ fn m_launches(k: &Ds41DaMerge, step: &Step) -> Vec<Launch> {
         Arg::count(k.splits),
         Arg::count(usize::from(k.out_bf16)),
     ];
-    let grid = Shape::grid((k.lists.most().max(1), 1), THREADS);
+    let grid = Shape::grid((k.lists.most().max(1), 1), MERGE_THREADS);
     vec![Launch { args, shape: grid }]
 }
 
 fn m_load(k: &Ds41DaMerge, _: usize) -> Option<Load> {
     let bytes = (k.lists.most() * k.splits * STRIDE * 4) as f64;
     Some(Load {
-        threads: k.lists.most().max(1) * THREADS,
-        group: THREADS,
+        threads: k.lists.most().max(1) * MERGE_THREADS,
+        group: MERGE_THREADS,
         trips: k.splits as f64,
         trip: Ops::default(),
         reads: vec![bytes],
@@ -561,18 +563,19 @@ fn build_da(tree: &Tree, at: T, rope: Option<DaRopePlan>) -> Option<Result<Vec<D
         5 => rows * (heads / 64),
         _ => rows * heads,
     };
+    let wave = if mode == 5 {
+        tune.hg64_split_wave()
+            .or_else(|| tune.split_wave())
+            .unwrap_or(192)
+    } else {
+        tune.split_wave().unwrap_or(192)
+    };
     let splits = if mode == 2 {
         1
     } else if let Some(s) = tune.splits() {
         s.max(1)
     } else {
-        wave_splits(
-            groups,
-            seen,
-            tune.split_wave().unwrap_or(192),
-            tune.split_cap(),
-            tune.split_min_keys(),
-        )
+        wave_splits(groups, seen, wave, tune.split_cap(), tune.split_min_keys())
     };
     if let Some(r) = &rope
         && (mode != 5 || splits != 1 || r.rows != total_rows || r.heads != heads)

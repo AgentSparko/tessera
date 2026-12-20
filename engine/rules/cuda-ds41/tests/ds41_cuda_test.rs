@@ -636,6 +636,21 @@ fn da_hg64_parity() {
     let n64 = s64.kernel.needs();
     assert_eq!((n64.dynamic_shared, n64.group_threads), (71 * 1024, 256));
     assert_eq!(s64.kernel.source().entry(), "tessera_ds41_da_mx8n64");
+    let p96 = lower(&g64, 0, &sz(96), &d).unwrap();
+    let m96 = find_step(&p96, "fast_ds41_dual_merge").kernel.needs();
+    assert_eq!((m96.group_bytes, m96.group_threads), (512, 128));
+    d.knobs
+        .parse("fast_ds41_dual_attend:hg64_split_wave=48")
+        .unwrap();
+    let p96w = lower(&g64, 0, &sz(96), &d).unwrap();
+    assert!(
+        !p96w
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "fast_ds41_dual_merge")
+    );
+    let p16w = lower(&g16, 0, &sz(96), &d).unwrap();
+    find_step(&p16w, "fast_ds41_dual_merge");
     let rope_n = |p: &Plan| {
         p.steps
             .iter()
@@ -697,7 +712,11 @@ fn da_hg64_parity() {
                     .parse(&format!("fast_ds41_dual_attend:{k}"))
                     .unwrap();
             }
-            let mut exe = launch(lower(&g64r, 0, &sz(96), &dev).unwrap());
+            let plan = lower(&g64r, 0, &sz(96), &dev).unwrap();
+            if sp > 1 {
+                find_step(&plan, "fast_ds41_dual_merge");
+            }
+            let mut exe = launch(plan);
             ins.iter()
                 .map(|x| {
                     exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
@@ -728,6 +747,93 @@ fn da_hg64_parity() {
                 for (i, (w, got)) in unfused.iter().zip(eval(1, 1, 1)).enumerate() {
                     let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
                     assert!(cos >= 0.9999, "rope step={i} cos={cos}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn da_merge_parity() {
+    let g16 = ds41_pipeline_graph(PipeCfg(1, 256, 16, 512, 32, 128, 32, 2, 64, 8));
+    let sz = [(Rows, 4), (Seqs, 1), (Context, 256)];
+    let mk_dev = |base: &Device, act, sp: u32| {
+        let p = Pins::default()
+            .kept(BF16_FORM)
+            .activations(act)
+            .outputs(act);
+        let mut dev = base.clone().pinned(p);
+        for k in ["tc_min_rows=256", &format!("splits={sp}")] {
+            dev.knobs
+                .parse(&format!("fast_ds41_dual_attend:{k}"))
+                .unwrap();
+        }
+        dev
+    };
+    let check_plan = |plan: &Plan, act_name: &str, sp: u32| {
+        let da = find_step(plan, "fast_ds41_dual_attend");
+        assert_eq!(da.kernel.source().entry(), "tessera_ds41_da_dec512");
+        if sp > 1 {
+            let m = find_step(plan, "fast_ds41_dual_merge");
+            let mn = m.kernel.needs();
+            assert_eq!(
+                (mn.group_bytes, mn.group_threads, m.write.form.name()),
+                (512, 128, act_name)
+            );
+        }
+    };
+    for arch in ["sm_120", "sm_121"] {
+        let base = Device::default().on(Platform::preset("cuda", arch).unwrap());
+        for act in [BF16_FORM, F32_FORM] {
+            for sp in [1u32, 2, 48, 64] {
+                let plan = lower(&g16, 0, &sz, &mk_dev(&base, act, sp)).unwrap();
+                check_plan(&plan, act.name(), sp);
+            }
+        }
+    }
+    run_cuda_pipe(&g16, &sz, |_, base_dev, launch| {
+        let mut rng = Noise(0xDA73_4242);
+        let (norm, sinks) = (
+            fill_bf16(vec![512], &mut rng, 0.5),
+            fill_bf16(vec![16], &mut rng, 0.25),
+        );
+        // 160 positions populate 96 live keys across 64 splits.
+        let ins: Vec<_> = (0..40u32)
+            .map(|k| {
+                let b = k * 4;
+                pipe_step(
+                    [16, 512, 32, 128],
+                    (&norm, &sinks),
+                    (vec![0; 4], (b..b + 4).collect()),
+                    &mut rng,
+                )
+            })
+            .collect();
+        let run_sp = |act, sp: u32| {
+            let plan = lower(&g16, 0, &sz, &mk_dev(&base_dev, act, sp)).unwrap();
+            check_plan(&plan, act.name(), sp);
+            let mut exe = launch(plan);
+            ins.iter()
+                .map(|x| {
+                    exe.run(&x.iter().map(Tensor::view).collect::<Vec<_>>())
+                        .unwrap()
+                        .remove(0)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (act, tol) in [(BF16_FORM, 2e-2f32), (F32_FORM, 1e-4f32)] {
+            let base = run_sp(act, 1);
+            for sp in [2u32, 48, 64] {
+                for (i, (w, g)) in base.iter().zip(run_sp(act, sp)).enumerate() {
+                    let (err, cos) = (
+                        max_diff(w, &g),
+                        cosine_f32(g.floats().unwrap(), w.floats().unwrap()),
+                    );
+                    assert!(
+                        err <= tol && cos >= 0.99999,
+                        "merge {} sp={sp} step={i} err={err} cos={cos}",
+                        act.name()
+                    );
                 }
             }
         }
