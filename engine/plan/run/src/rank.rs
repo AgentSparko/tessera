@@ -217,6 +217,10 @@ impl From<Error> for Capture {
 /// A device runner that captures crossing steps in one graph.
 pub trait RankRun: Run {
     fn can_graph(&self, steps: Range<usize>) -> bool;
+    /// Whether the device runner holds a weight pager.
+    fn has_pager(&self) -> bool {
+        false
+    }
     fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error>;
     fn replan_with(
         &mut self,
@@ -237,6 +241,19 @@ pub trait RankRun: Run {
         cross: bool,
         sum: &mut (dyn Sum + 'static),
     ) -> Result<Option<usize>, Error>;
+    fn run_span_with(
+        &mut self,
+        steps: Range<usize>,
+        (wait, _maintain): (bool, bool),
+        cross: bool,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<Option<usize>, Error> {
+        match sum {
+            Some(grid) => self.run_with(steps, wait, cross, grid),
+            None if wait => self.submit(steps).map(|()| None),
+            None => self.queue(steps).map(|()| None),
+        }
+    }
     fn finish_device(&self) -> Result<(), Error>;
     fn cache_pressure(&self, _plans: usize, _steps: usize) -> crate::CacheTrim {
         crate::CacheTrim::None
@@ -490,14 +507,31 @@ impl<T: Transport> Rank<T> {
         let grid = self.grid.as_mut().expect("a grid");
         grid_cross(step, from, to, grid.as_mut())
     }
+    /// Whether `span` reaches the end of the plan's forward steps.
+    fn crosses_forward(&self, span: &Range<usize>) -> bool {
+        let end = self.runner.run().plan().forward().end;
+        !span.is_empty() && span.start < end && span.end >= end
+    }
+    /// Whether `span` launches on a device runner crossing forward end.
+    fn device_crosses(&self, span: &Range<usize>) -> bool {
+        matches!(self.runner, Inner::Device(_)) && self.crosses_forward(span)
+    }
+    /// Whether the device runner holds a weight pager.
+    fn has_pager(&self) -> bool {
+        matches!(&self.runner, Inner::Device(d) if d.has_pager())
+    }
     /// Runs `steps` with crossing steps inside device graphs.
-    fn submit_graphed(&mut self, steps: Range<usize>, wait: bool) -> Result<bool, Error> {
+    fn submit_graphed(
+        &mut self,
+        steps: Range<usize>,
+        wait: bool,
+    ) -> Result<Option<(bool, bool)>, Error> {
         let Inner::Device(dev) = &mut self.runner else {
-            return Ok(false);
+            return Ok(None);
         };
         dev.refresh_with(self.grid.as_deref_mut())?;
         if !dev.can_graph(steps.clone()) {
-            return Ok(false);
+            return Ok(None);
         }
         let plan_id = dev.plan().id;
         if self.host_gathers.0 != plan_id {
@@ -505,6 +539,7 @@ impl<T: Transport> Rank<T> {
         }
         let mut from = steps.start;
         let mut used_grid = false;
+        let (mut device_crossed, mut device_maintained) = (false, false);
         while from < steps.end {
             let next_host = self
                 .host_gathers
@@ -518,26 +553,32 @@ impl<T: Transport> Rank<T> {
                 let has_cross = span
                     .clone()
                     .any(|i| self.runner.run().plan().steps[i].kernel.crosses());
+                let crossed_now = self.crosses_forward(&span);
                 let Inner::Device(dev) = &mut self.runner else {
                     unreachable!()
                 };
                 let grid = self.grid.as_mut().expect("a grid");
                 let sync = wait || next_host.is_some();
-                let split = match dev.run_with(span, sync, has_cross, grid.as_mut()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if used_grid || has_cross || std::mem::take(&mut self.queued_sums) {
-                            let _ = grid.check();
+                let maintain = wait && sync;
+                let split =
+                    match dev.run_span_with(span, (sync, maintain), has_cross, Some(grid.as_mut()))
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if used_grid || has_cross || std::mem::take(&mut self.queued_sums) {
+                                let _ = grid.check();
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
-                    }
-                };
+                    };
                 if let Some(at) = split {
                     self.host_gathers.1.push(at);
                     self.host_gathers.1.sort_unstable();
                     self.host_gathers.1.dedup();
                     continue;
                 }
+                device_crossed |= crossed_now;
+                device_maintained |= crossed_now && maintain;
                 used_grid |= has_cross;
             }
             if let Some(at) = next_host {
@@ -558,12 +599,14 @@ impl<T: Transport> Rank<T> {
         } else if used_grid || std::mem::take(&mut self.queued_sums) {
             self.grid.as_mut().expect("a grid").check()?;
         }
-        Ok(true)
+        Ok(Some((device_crossed, device_maintained)))
     }
     /// Runs a plain span, pausing the grid on cold capture.
-    fn run_span(&mut self, span: Range<usize>, wait: bool) -> Result<(), Error> {
-        if let (Inner::Device(dev), Some(grid)) = (&mut self.runner, self.grid.as_deref_mut()) {
-            return dev.run_with(span, wait, false, grid).map(|_| ());
+    fn run_span(&mut self, span: Range<usize>, wait: bool, maintain: bool) -> Result<(), Error> {
+        if let Inner::Device(dev) = &mut self.runner {
+            return dev
+                .run_span_with(span, (wait, maintain), false, self.grid.as_deref_mut())
+                .map(|_| ());
         }
         match wait {
             true => self.runner.run_mut().submit(span),
@@ -583,8 +626,16 @@ impl<T: Transport> Rank<T> {
             grid.timing(timed);
         }
         if self.grid.as_ref().is_some_and(|g| g.capturable())
-            && self.submit_graphed(steps.clone(), wait)?
+            && let Some((device_crossed, device_maintained)) =
+                self.submit_graphed(steps.clone(), wait)?
         {
+            if self.crosses_forward(&steps)
+                && !device_maintained
+                && (wait || !device_crossed)
+                && let Inner::Device(dev) = &mut self.runner
+            {
+                dev.settle_forward(wait, !device_crossed, self.grid.as_deref_mut())?;
+            }
             if timed
                 && wait
                 && let Some(grid) = self.grid.as_mut()
@@ -597,6 +648,7 @@ impl<T: Transport> Rank<T> {
         }
         let mut from = steps.start;
         let mut sum_secs = 0.0f64;
+        let (mut device_crossed, mut device_maintained) = (false, false);
         for i in steps.clone() {
             let step = &self.runner.run().plan().steps[i];
             if !step.kernel.crosses() {
@@ -604,7 +656,13 @@ impl<T: Transport> Rank<T> {
             }
             let step = step.clone();
             let host_only = self.grid.is_none() || !matches!(self.runner, Inner::Device(_));
-            self.run_span(from..i, !(self.grid.is_some() && !timed))?;
+            let span = from..i;
+            let sync = !(self.grid.is_some() && !timed);
+            let span_maintain = wait && sync;
+            let crossed_now = self.device_crosses(&span);
+            self.run_span(span, sync, span_maintain)?;
+            device_crossed |= crossed_now;
+            device_maintained |= crossed_now && span_maintain;
             from = i + 1;
             let ran = if !host_only {
                 let start = timed.then(Instant::now);
@@ -626,11 +684,31 @@ impl<T: Transport> Rank<T> {
             }
         }
         let crossed = from > steps.start;
+        let tail = from..steps.end;
+        let tail_crossed = self.device_crosses(&tail);
         if !wait && !timed && (self.grid.is_some() || !crossed) {
             self.queued_sums |= crossed;
-            return self.run_span(from..steps.end, false);
+            self.run_span(tail, false, false)?;
+            device_crossed |= tail_crossed;
+            if self.crosses_forward(&steps)
+                && !device_maintained
+                && !device_crossed
+                && let Inner::Device(dev) = &mut self.runner
+            {
+                dev.settle_forward(false, true, self.grid.as_deref_mut())?;
+            }
+            return Ok(());
         }
-        self.run_span(from..steps.end, true)?;
+        self.run_span(tail, true, wait)?;
+        device_crossed |= tail_crossed;
+        device_maintained |= tail_crossed && wait;
+        if self.crosses_forward(&steps)
+            && !device_maintained
+            && (wait || !device_crossed)
+            && let Inner::Device(dev) = &mut self.runner
+        {
+            dev.settle_forward(wait, !device_crossed, self.grid.as_deref_mut())?;
+        }
         let need_check = crossed || std::mem::take(&mut self.queued_sums);
         let Some(grid) = self.grid.as_mut().filter(|_| need_check) else {
             return Ok(());

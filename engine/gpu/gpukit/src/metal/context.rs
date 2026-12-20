@@ -232,6 +232,7 @@ impl Drop for CaptureGuard {
 
 struct Inner {
     id: u64,
+    drain_failures: Arc<AtomicU64>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     arch: String,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
@@ -239,6 +240,12 @@ struct Inner {
     allocs: Mutex<Allocs>,
     msl_bfloat: OnceLock<bool>,
     tensor_ops: OnceLock<bool>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        super::forget_drain_failures(self.id);
+    }
 }
 
 // SAFETY: Metal objects are thread-safe, and the buffers are locked.
@@ -265,6 +272,7 @@ fn finish_pending(pending: MetalPending, ops: &mut MetalOps<'_>) -> Result<f64, 
         }
         Err(e) => {
             super::fail_ticket(owner, target);
+            super::note_drain_failure(owner);
             Err(e)
         }
     }
@@ -292,8 +300,12 @@ impl Context {
             .newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS)
             .or_else(|| device.newCommandQueue())
             .ok_or(Error::Gpu("failed to create Metal command queue"))?;
+        let id = NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let drain_failures = Arc::new(AtomicU64::new(0));
+        super::register_drain_failures(id, Arc::downgrade(&drain_failures));
         Ok(Self(Arc::new(Inner {
-            id: NEXT_CONTEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            drain_failures,
             arch: super::gpu_arch(&device),
             device,
             queue,
@@ -909,6 +921,10 @@ impl Device for Context {
                 Ok(None)
             }
         }
+    }
+
+    fn drain_failures(&self) -> u64 {
+        self.0.drain_failures.load(Ordering::Relaxed)
     }
 
     fn note_queued(&self) -> u64 {

@@ -1,16 +1,18 @@
 //! Hot-cold VRAM cache for stacked trellis expert weights.
 
 use crate::lanes::{Lending, Source, Staging};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ops::Range;
 use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
 use tessera_lower::kernels::{Ring, place};
 use tessera_lower::{Plan, Slot};
 use tessera_mem::Backing;
 use tessera_run::Error;
 use tessera_run::held::Held;
-use tessera_run::run::Base;
 use tessera_steps::paging::{
-    Decayed, Dense, Forecast, HEAD, Layout, Moves, Paged, Promote, Spec, TABLE, Unknown, shares,
+    Decayed, Dense, Forecast, HEAD, Layout, Moves, Moving, Paged, Promote, Spec, TABLE, Unknown,
+    shares,
 };
 
 mod host;
@@ -47,22 +49,19 @@ fn size_pool(
     let (mut ring, mut ring_bytes) = (Ring::default(), 0usize);
     let (mut counts, mut used) = shares(&sizes, avail);
     while forecast.parts() > 0 {
-        let cold = |(s, h): (&Spec, &usize)| s.experts - h;
         let slots = layout
             .specs
             .iter()
             .zip(&counts)
-            .map(cold)
+            .map(|(s, h)| s.experts - h)
             .max()
             .unwrap_or(0);
         let need = forecast.parts() * slots * widest;
         if need <= ring_bytes || need > ring_avail {
             break;
         }
-        ring = Ring {
-            parts: forecast.parts(),
-            slots,
-        };
+        let parts = forecast.parts();
+        ring = Ring { parts, slots };
         ring_bytes = need;
         (counts, used) = shares(&sizes, avail - ring_bytes);
     }
@@ -70,13 +69,7 @@ fn size_pool(
 }
 
 /// Shared pager opening decision and pool sizing.
-struct PagerFit {
-    counts: Vec<usize>,
-    pool_used: usize,
-    ring: Ring,
-    hits_bytes: usize,
-    widest: usize,
-}
+struct PagerFit(Vec<usize>, usize, Ring, usize, usize);
 
 /// Decides whether `plan` opens a pager at `limit`.
 fn open_fit(
@@ -103,13 +96,7 @@ fn open_fit(
     let hits_bytes = (total_experts * 4).max(16);
     let widest = layout.specs.iter().map(|s| s.stride).max().unwrap_or(0);
     let (counts, pool_used, ring) = size_pool(layout, avail, ring_avail, forecast);
-    Some(PagerFit {
-        counts,
-        pool_used,
-        ring,
-        hits_bytes,
-        widest,
-    })
+    Some(PagerFit(counts, pool_used, ring, hits_bytes, widest))
 }
 
 const PAGED_FLAG: u32 = 0x8000_0000;
@@ -125,9 +112,17 @@ struct Entry<D: Device> {
     hits_ptr: u64,
     desc_ptr: u64,
     slot_of: Vec<Option<usize>>,
+    /// Set until a complete replacement upload succeeds.
+    broken: bool,
 }
 
 impl<D: Device> Entry<D> {
+    fn host(&self) -> &[u8] {
+        self.host_buf
+            .mapped()
+            .expect("pinned buffer is host-mapped")
+    }
+
     /// Device address of expert `m`'s pinned host copy.
     fn host_at(&self, m: usize) -> u64 {
         self.host_buf.device_ptr() + (m * self.spec.stride) as u64
@@ -136,6 +131,28 @@ impl<D: Device> Entry<D> {
     /// Device address of VRAM `slot` in a pool at `pool_base`.
     fn pool_at(&self, pool_base: u64, slot: usize) -> u64 {
         pool_base + (self.vram_offset + slot * self.spec.stride) as u64
+    }
+}
+
+/// The current location of paged weight `idx`.
+fn source_of<'a, D: Device>(
+    entries: &'a [Entry<D>],
+    pool_base: u64,
+    lending: &'a Lending,
+    idx: usize,
+) -> Source<'a> {
+    let entry = &entries[idx];
+    Source {
+        desc: if entry.broken { 0 } else { entry.desc_ptr },
+        table: TABLE,
+        host: entry.host(),
+        mapped: entry.host_buf.device_ptr(),
+        stride: entry.spec.stride,
+        slots: &entry.slot_of,
+        pool: pool_base + entry.vram_offset as u64,
+        weight: idx,
+        loans: lending.loans(),
+        loan_base: lending.base(),
     }
 }
 
@@ -155,9 +172,13 @@ pub(crate) struct Pager<D: Device> {
     /// Per plan id: the size of its expert launches.
     sizes: HashMap<u64, u64>,
     /// Whether cross-rank sums share the bus with copies.
-    shared_bus: bool,
+    pub(crate) shared_bus: bool,
     lending: Lending,
     stale_desc: bool,
+    /// Whether queued copies may read host memory.
+    busy: Cell<bool>,
+    /// Context drain failure count last acknowledged by this pager.
+    seen_faults: u64,
 }
 
 impl<D: Device> Pager<D> {
@@ -187,13 +208,7 @@ impl<D: Device> Pager<D> {
                 budget,
             });
         }
-        let PagerFit {
-            counts,
-            pool_used,
-            ring,
-            hits_bytes,
-            widest,
-        } = fit;
+        let PagerFit(counts, pool_used, ring, hits_bytes, widest) = fit;
         let total_paged: usize = layout.specs.iter().map(|s| s.experts * s.stride).sum();
         let hits_buf = DeviceBuffer::alloc(ctx, hits_bytes)?;
         hits_buf.zero()?;
@@ -201,14 +216,11 @@ impl<D: Device> Pager<D> {
 
         // Ring and slot counts depend on each other.
         let staging = Staging::open(ctx, forecast, ring, widest)?;
-        let vram_pool = if pool_used > 0 {
-            Some(DeviceBuffer::alloc(ctx, pool_used)?)
-        } else {
-            None
-        };
+        let vram_pool = (pool_used > 0)
+            .then(|| DeviceBuffer::alloc(ctx, pool_used))
+            .transpose()?;
         let mut entries = Vec::with_capacity(layout.specs.len());
-        let mut vram_cur = 0usize;
-        let mut hits_cur = 0usize;
+        let (mut vram_cur, mut hits_cur) = (0usize, 0usize);
         for (s, resident) in layout.specs.iter().zip(counts) {
             let host_buf = DeviceBuffer::pinned(ctx, s.experts * s.stride)?;
             let mut slot_of = vec![None; s.experts];
@@ -224,6 +236,7 @@ impl<D: Device> Pager<D> {
                 hits_ptr: hits_base + (hits_cur * 4) as u64,
                 desc_ptr: 0,
                 slot_of,
+                broken: false,
             });
             vram_cur += resident * s.stride;
             hits_cur += s.experts;
@@ -253,7 +266,65 @@ impl<D: Device> Pager<D> {
             shared_bus: false,
             lending: Lending::default(),
             stale_desc: false,
+            busy: Cell::new(false),
+            seen_faults: ctx.drain_failures(),
         }))
+    }
+
+    fn has_fault(&self, ctx: &D) -> bool {
+        ctx.drain_failures() != self.seen_faults
+    }
+
+    fn sync_fault(&mut self, ctx: &D) {
+        let faults = ctx.drain_failures();
+        if faults != self.seen_faults {
+            self.invalidate(faults);
+        }
+    }
+
+    fn or_abort<T, E: Into<Error>>(&mut self, ctx: &D, r: Result<T, E>) -> Result<T, Error> {
+        r.map_err(|e| {
+            self.abort(ctx);
+            e.into()
+        })
+    }
+
+    fn sync_ready(&mut self, ctx: &D) -> Result<bool, Error> {
+        self.sync_fault(ctx);
+        if self.stale_desc {
+            self.repair_host_descs(ctx)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn finish_drain(&mut self, ctx: &D) -> Result<u64, Error> {
+        self.or_abort(ctx, ctx.finish())?;
+        self.busy.set(false);
+        Ok(ctx.drain_failures())
+    }
+
+    /// Drains pending work and checks whether any concurrent drain failed.
+    fn drain_clean(&mut self, ctx: &D) -> Result<bool, Error> {
+        let faults = self.finish_drain(ctx)?;
+        if faults != self.seen_faults {
+            self.invalidate(faults);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn land_move(&mut self, ctx: &D, pool_base: u64, m: &Moving) -> Result<(), Error> {
+        let e = &self.entries[m.weight];
+        let off = TABLE + m.cold * 8;
+        bound("land delta", off, 8, e.spec.desc_size);
+        let delta = e.pool_at(pool_base, m.slot).wrapping_sub(e.desc_ptr);
+        self.or_abort(
+            ctx,
+            ctx.upload(e.desc_ptr + off as u64, &delta.to_le_bytes()),
+        )?;
+        self.entries[m.weight].slot_of[m.cold] = Some(m.slot);
+        Ok(())
     }
 
     pub(crate) fn vram_bytes(&self) -> u64 {
@@ -306,13 +377,12 @@ impl<D: Device> Pager<D> {
         self.sizes.insert(plan.id, size);
         let (entries, staging) = (&self.entries, &mut self.staging);
         // Every plan gets the steps. Each launch decides to copy.
-        let pick = |idx: usize| {
-            let cold = |(m, slot): (usize, &Option<usize>)| slot.is_none().then_some(m);
-            entries[idx]
+        let pick = |i: usize| {
+            entries[i]
                 .slot_of
                 .iter()
                 .enumerate()
-                .filter_map(cold)
+                .filter_map(|(m, s)| s.is_none().then_some(m))
                 .collect()
         };
         let turns = staging.forecast.turns() && self.shared_bus;
@@ -333,16 +403,25 @@ impl<D: Device> Pager<D> {
         ctx: &D,
         tail: Option<(u64, usize, usize)>,
     ) -> Result<(), Error> {
-        if self.stale_desc {
-            self.repair_host_descs(ctx)?;
-        }
+        self.sync_ready(ctx)?;
         let mut lending = std::mem::take(&mut self.lending);
         let fitted = lending.fit(ctx, tail, |idx| self.source(idx));
         self.lending = lending;
-        if fitted.is_err() {
-            self.stale_desc = true;
+        match fitted {
+            Ok(pairs) => {
+                if !pairs.is_empty() {
+                    self.busy.set(false);
+                    self.sync_fault(ctx);
+                    if self.stale_desc {
+                        self.repair_host_descs(ctx)?;
+                    } else {
+                        self.retarget(pairs);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => (self.abort(ctx), Err(e)).1,
         }
-        fitted
     }
 
     /// Whether copies wait for cross-rank steps.
@@ -361,35 +440,147 @@ impl<D: Device> Pager<D> {
     }
 
     fn source(&self, idx: usize) -> Source<'_> {
-        let entry = &self.entries[idx];
-        let host = entry
-            .host_buf
-            .mapped()
-            .expect("pinned buffer is host-mapped");
-        Source {
-            desc: entry.desc_ptr,
-            table: TABLE,
-            host,
-            mapped: entry.host_buf.device_ptr(),
-            stride: entry.spec.stride,
-            slots: &entry.slot_of,
-            pool: self.vram_pool.as_ref().map_or(0, DeviceBuffer::device_ptr)
-                + entry.vram_offset as u64,
+        let pool_base = self.vram_pool.as_ref().map_or(0, DeviceBuffer::device_ptr);
+        source_of(&self.entries, pool_base, &self.lending, idx)
+    }
+
+    /// Whether any weight awaits a complete replacement upload.
+    pub(crate) fn has_broken(&self) -> bool {
+        self.entries.iter().any(|e| e.broken)
+    }
+
+    /// Whether descriptors or weights need repair before a launch.
+    #[cfg(test)]
+    pub(crate) fn stale(&self, ctx: &D) -> bool {
+        self.stale_desc || self.has_broken() || self.has_fault(ctx)
+    }
+
+    /// Marks queued copies as reading pinned host memory.
+    pub(crate) fn mark_busy(&self) {
+        self.busy.set(true);
+    }
+
+    /// Clears the queued-copy busy mark.
+    pub(crate) fn clear_busy(&self) {
+        self.busy.set(false);
+    }
+
+    /// Rejects broken weights and repairs stale descriptors before launches.
+    pub(crate) fn ensure_ready(&mut self, ctx: &D) -> Result<bool, Error> {
+        self.sync_fault(ctx);
+        if self.has_broken() {
+            return Err(Error::Inconsistent);
         }
+        let mut repaired = false;
+        if self.stale_desc {
+            self.repair_host_descs(ctx)?;
+            repaired = true;
+        }
+        if self.staging.pending_settle() {
+            self.settle_open(ctx)?;
+            repaired |= self.sync_ready(ctx)?;
+        }
+        Ok(repaired)
+    }
+
+    /// Whether entering `start` may sync or upload descriptors.
+    pub(crate) fn will_sync_enter(&self, ctx: &D, plan: u64, start: usize, in_fwd: bool) -> bool {
+        let open = in_fwd && self.stages(plan);
+        self.stale_desc
+            || self.has_fault(ctx)
+            || self.staging.will_settle(plan, start)
+            || (self.busy.get()
+                && (open || self.staging.is_open())
+                && self.staging.pending_aim(|i| self.source(i)))
     }
 
     /// Readies staged copies before steps from `start` run.
-    pub(crate) fn enter(&mut self, ctx: &D, start: usize, ends: bool) -> Result<(), Error> {
+    pub(crate) fn enter(
+        &mut self,
+        ctx: &D,
+        plan: u64,
+        start: usize,
+        in_forward: bool,
+    ) -> Result<bool, Error> {
+        let mut repaired = self.ensure_ready(ctx)?;
+        let open = in_forward && self.stages(plan);
+        if self.busy.get()
+            && (open || self.staging.is_open())
+            && self.staging.pending_aim(|i| self.source(i))
+            && !self.drain_clean(ctx)?
+        {
+            self.repair_host_descs(ctx)?;
+            repaired = true;
+        }
+        let run = |this: &mut Self| {
+            let mut st = std::mem::replace(&mut this.staging, Staging::idle());
+            let r = st.enter(ctx, plan, start, open, |idx| this.source(idx));
+            this.staging = st;
+            r
+        };
+        match run(self) {
+            Ok(true) => {
+                self.busy.set(false);
+                self.sync_fault(ctx);
+                if self.stale_desc {
+                    self.repair_host_descs(ctx)?;
+                    repaired = true;
+                    run(self).map_err(|e| (self.abort(ctx), e).1)?;
+                }
+                Ok(repaired)
+            }
+            Ok(false) => Ok(repaired),
+            Err(e) => (self.abort(ctx), Err(e)).1,
+        }
+    }
+
+    pub(crate) fn note_ran(&mut self, steps: &Range<usize>) {
+        self.staging.note_ran(steps);
+    }
+
+    pub(crate) fn needs_settle_on_close(&self) -> bool {
+        self.staging.needs_settle_on_close()
+    }
+
+    /// Closes staging after a full forward pass.
+    pub(crate) fn close(&mut self) {
+        self.staging.close();
+    }
+
+    /// Defers ring settlement after an unwaited external final step.
+    pub(crate) fn defer_settle(&mut self) {
+        self.staging.defer_settle();
+    }
+
+    /// Restores descriptors and closes any open staging ring.
+    pub(crate) fn settle_open(&mut self, ctx: &D) -> Result<(), Error> {
+        self.sync_fault(ctx);
         let mut staging = std::mem::replace(&mut self.staging, Staging::idle());
-        let entered = staging.enter(ctx, start, ends, |idx| self.source(idx));
+        let res = staging.settle_open(ctx, |idx| self.source(idx));
         self.staging = staging;
-        entered
+        match res {
+            Ok(true) => {
+                self.busy.set(false);
+                self.sync_fault(ctx);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(e) => (self.abort(ctx), Err(e)).1,
+        }
     }
 
     /// Queues one copy step's work on the active lane.
     pub(crate) fn stage(&self, ctx: &D, batch: usize, plan: u64) -> Result<(), Error> {
-        self.staging
-            .copy(ctx, batch, self.kind(plan), |idx| self.source(idx))
+        if self.has_broken() || self.has_fault(ctx) {
+            return Err(Error::Inconsistent);
+        }
+        let queued = self
+            .staging
+            .copy(ctx, batch, self.kind(plan), |idx| self.source(idx))?;
+        if queued {
+            self.busy.set(true);
+        }
+        Ok(())
     }
 
     pub(crate) fn slot_bytes(&self, weight: u32, part: Option<u8>) -> Option<usize> {
@@ -398,6 +589,21 @@ impl<D: Device> Pager<D> {
         }
         let &idx = self.layout.by_weight.get(&weight)?;
         Some(self.layout.specs[idx].desc_size)
+    }
+
+    /// Clears moves, loans and staging after a failed update.
+    pub(crate) fn invalidate(&mut self, seen_faults: u64) {
+        let _ = self.moves.land();
+        self.lending.reset();
+        self.staging.reaim();
+        self.stale_desc = true;
+        self.busy.set(false);
+        self.seen_faults = seen_faults;
+    }
+
+    /// Clears state after a failed update.
+    fn abort(&mut self, ctx: &D) {
+        self.invalidate(ctx.drain_failures());
     }
 
     /// Loads a paged weight into host, VRAM and descriptor.
@@ -413,31 +619,59 @@ impl<D: Device> Pager<D> {
         let Some(&idx) = self.layout.by_weight.get(&weight) else {
             return Ok(false);
         };
-        let entry = &mut self.entries[idx];
-        let payload = &bytes[HEAD..];
-        let expect = entry.spec.experts * entry.spec.stride;
-        if bytes.len() < HEAD || payload.len() != expect {
-            return Err(Error::WeightSize {
-                weight,
-                form: slot.form.name(),
-            });
+        let expect = self.entries[idx].spec.experts * self.entries[idx].spec.stride;
+        let err = Error::WeightSize {
+            weight,
+            form: slot.form.name(),
+        };
+        let payload = bytes.get(HEAD..).filter(|p| p.len() == expect).ok_or(err)?;
+        self.sync_ready(ctx)?;
+        if self.staging.is_open() {
+            self.settle_open(ctx)?;
+            self.sync_ready(ctx)?;
         }
-        // Copy all experts into pinned host backing memory.
+        // Drain copies before mutating host memory or landing moves.
+        let landed_moves = self.moves.land();
+        let need_drain = self.entries[idx].desc_ptr != 0
+            || self.busy.get()
+            || self.lending.has_pending()
+            || !landed_moves.is_empty();
+        let landed_moves = if need_drain && !self.drain_clean(ctx)? {
+            self.repair_host_descs(ctx)?;
+            Vec::new()
+        } else {
+            landed_moves
+        };
+        let pool_base = self.vram_pool.as_ref().map_or(0, DeviceBuffer::device_ptr);
+        for m in landed_moves {
+            if m.weight == idx || pool_base == 0 {
+                continue;
+            }
+            self.land_move(ctx, pool_base, &m)?;
+            self.retarget(vec![(m.weight, m.cold)]);
+        }
+        // Failures below leave the weight unusable until full replacement.
+        self.entries[idx].broken = true;
+        let entry = &mut self.entries[idx];
         let host = entry
             .host_buf
             .mapped_mut()
             .expect("pinned buffer is host-mapped");
         host.copy_from_slice(payload);
-        // Copy initial hot experts into VRAM cache slots.
+        entry.slot_of.fill(None);
+        for (m, slot) in entry.slot_of.iter_mut().enumerate().take(entry.resident) {
+            *slot = Some(m);
+        }
         if entry.resident > 0
             && let Some(pool) = &self.vram_pool
         {
             let hot_bytes = entry.resident * entry.spec.stride;
             bound("paged hot copy", entry.vram_offset, hot_bytes, pool.size());
             let dst = pool.device_ptr() + entry.vram_offset as u64;
-            ctx.upload(dst, &payload[..hot_bytes])?;
+            self.or_abort(ctx, ctx.upload(dst, &payload[..hot_bytes]))?;
         }
         // Build paged descriptor: 16-byte header, hits_ptr, then delta[E].
+        let entry = &self.entries[idx];
         bound("paged desc", 0, entry.spec.desc_size, held.span(slot));
         let mut desc = vec![0u8; entry.spec.desc_size];
         desc[..HEAD].copy_from_slice(&bytes[..HEAD]);
@@ -454,27 +688,31 @@ impl<D: Device> Pager<D> {
             let at = TABLE + m * 8;
             desc[at..at + 8].copy_from_slice(&delta.to_le_bytes());
         }
-        entry.desc_ptr = desc_ptr;
-        held.upload(slot, &desc)?;
+        self.or_abort(ctx, held.upload(slot, &desc))?;
+        self.entries[idx].desc_ptr = desc_ptr;
+        self.entries[idx].broken = false;
         self.lending.forget(|loan| loan.weight == idx);
+        self.staging.invalidate();
         Ok(true)
     }
 
     /// Rewrites expert descriptors to host buffers after failed shrink.
     fn repair_host_descs(&mut self, ctx: &D) -> Result<(), Error> {
-        ctx.finish()?;
-        self.moves.land();
-        for entry in &mut self.entries {
+        let faults = self.finish_drain(ctx)?;
+        let _ = self.moves.land();
+        for i in 0..self.entries.len() {
+            let entry = &mut self.entries[i];
             entry.slot_of.fill(None);
             entry.resident = 0;
-            if entry.desc_ptr == 0 {
+            if entry.broken || entry.desc_ptr == 0 {
                 continue;
             }
+            let desc_ptr = entry.desc_ptr;
             let mut deltas = Vec::with_capacity(entry.spec.experts * 8);
             for m in 0..entry.spec.experts {
-                deltas.extend(entry.host_at(m).wrapping_sub(entry.desc_ptr).to_le_bytes());
+                deltas.extend(entry.host_at(m).wrapping_sub(desc_ptr).to_le_bytes());
             }
-            ctx.upload(entry.desc_ptr + TABLE as u64, &deltas)?;
+            self.or_abort(ctx, ctx.upload(desc_ptr + TABLE as u64, &deltas))?;
         }
         if let Some(pool) = self.vram_pool.take() {
             self.vram_bytes = self.vram_bytes.saturating_sub(pool.size() as u64);
@@ -482,14 +720,13 @@ impl<D: Device> Pager<D> {
         self.staging.reaim();
         self.lending.reset();
         self.stale_desc = false;
+        self.seen_faults = faults;
         Ok(())
     }
 
     /// Shrinks the resident expert cache so `need + vram_bytes <= budget`.
     pub(crate) fn fit_need(&mut self, ctx: &D, need: u64, budget: u64) -> Result<(), Error> {
-        if self.stale_desc {
-            self.repair_host_descs(ctx)?;
-        }
+        self.sync_ready(ctx)?;
         let Some(pool) = &self.vram_pool else {
             return Ok(());
         };
@@ -505,8 +742,8 @@ impl<D: Device> Pager<D> {
             return Ok(());
         }
         // Copies in flight target the old slots.
-        ctx.finish()?;
-        self.moves.land();
+        let faults = self.finish_drain(ctx)?;
+        let _ = self.moves.land();
         self.stale_desc = true;
         self.vram_pool = None;
         self.vram_bytes = fixed;
@@ -529,6 +766,9 @@ impl<D: Device> Pager<D> {
             entry.slot_of.fill(None);
             (entry.vram_offset, entry.resident) = (offset, count);
             offset += count * stride;
+            if entry.broken {
+                continue;
+            }
             for (slot, (_, m)) in kept.into_iter().enumerate() {
                 entry.slot_of[m] = Some(slot);
             }
@@ -536,21 +776,14 @@ impl<D: Device> Pager<D> {
             if entry.desc_ptr == 0 {
                 continue;
             }
-            let host = entry
-                .host_buf
-                .mapped()
-                .expect("pinned buffer is host-mapped");
+            let host = entry.host();
             let mut spans = Vec::with_capacity(count);
             let mut deltas = Vec::with_capacity(entry.spec.experts * 8);
             for (m, slot) in entry.slot_of.iter().enumerate() {
                 let at = match slot {
                     Some(slot) => {
-                        bound(
-                            "reaim slot",
-                            entry.vram_offset + slot * stride,
-                            stride,
-                            used,
-                        );
+                        let off = entry.vram_offset + slot * stride;
+                        bound("reaim slot", off, stride, used);
                         let at = entry.pool_at(base, *slot);
                         spans.push((at, &host[m * stride..][..stride]));
                         at
@@ -568,6 +801,8 @@ impl<D: Device> Pager<D> {
         self.staging.reaim();
         self.lending.reset();
         self.stale_desc = false;
+        self.busy.set(false);
+        self.seen_faults = faults;
         if let Some(err) = alloc_err {
             return Err(err.into());
         }
@@ -589,43 +824,55 @@ impl<D: Device> Pager<D> {
         self.staging = staging;
     }
 
-    /// Hands each copied expert its VRAM slot.
-    fn land(&mut self, ctx: &D, pool_base: u64) -> Result<(), Error> {
-        let landed = self.moves.land();
-        if landed.is_empty() {
-            return Ok(());
-        }
-        ctx.finish()?;
-        let mut moved = Vec::with_capacity(landed.len());
-        for moving in landed {
-            let entry = &mut self.entries[moving.weight];
-            let hot_delta = entry
-                .pool_at(pool_base, moving.slot)
-                .wrapping_sub(entry.desc_ptr);
-            bound(
-                "land delta",
-                TABLE + moving.cold * 8,
-                8,
-                entry.spec.desc_size,
-            );
-            let at = entry.desc_ptr + (TABLE + moving.cold * 8) as u64;
-            ctx.upload(at, &hot_delta.to_le_bytes())?;
-            entry.slot_of[moving.cold] = Some(moving.slot);
-            moved.push((moving.weight, moving.cold));
-        }
-        self.retarget(moved);
-        Ok(())
-    }
-
     /// Reports hits, starts swaps. True when `plan`'s staging flips.
     pub(crate) fn maintain(&mut self, ctx: &D, plan: u64) -> Result<bool, Error> {
-        let Some(pool) = self.vram_pool.as_ref() else {
+        self.sync_fault(ctx);
+        if self.has_broken() {
+            return Err(Error::Inconsistent);
+        }
+        if self.stale_desc {
+            self.repair_host_descs(ctx)?;
+        }
+        // Land previous copies only after a clean covering drain.
+        let landed_moves = self.moves.land();
+        let has_pending = !landed_moves.is_empty() || self.lending.has_pending() || self.busy.get();
+        if has_pending && !self.drain_clean(ctx)? {
+            self.repair_host_descs(ctx)?;
+            self.or_abort(ctx, self.hits_buf.zero())?;
             return Ok(false);
+        }
+        let (pool_base, pool_bytes) = match &self.vram_pool {
+            Some(pool) => (pool.device_ptr(), pool.size()),
+            None => (0, 0),
         };
-        let (pool_base, pool_bytes) = (pool.device_ptr(), pool.size());
-        self.land(ctx, pool_base)?;
-        self.hits_buf.read_bytes(&mut self.raw_hits)?;
-        self.hits_buf.zero()?;
+        let mut moved = Vec::new();
+        if pool_base != 0 {
+            for m in landed_moves {
+                let (w, cold) = (m.weight, m.cold);
+                self.land_move(ctx, pool_base, &m)?;
+                moved.push((w, cold));
+            }
+        }
+        // A pool slot ends the expert's loan.
+        self.lending
+            .forget(|loan| self.entries[loan.weight].slot_of[loan.expert].is_some());
+        let mut lending = std::mem::take(&mut self.lending);
+        let landed = lending.land();
+        let mut pointed = Ok(());
+        for loan in &landed {
+            let s = source_of(&self.entries, pool_base, &lending, loan.weight);
+            pointed = Lending::point(ctx, loan, s, lending.base() + loan.at as u64);
+            if pointed.is_err() {
+                break;
+            }
+        }
+        self.lending = lending;
+        self.or_abort(ctx, pointed)?;
+        moved.extend(landed.iter().map(|loan| (loan.weight, loan.expert)));
+        self.retarget(moved);
+        let r = self.hits_buf.read_bytes(&mut self.raw_hits);
+        self.or_abort(ctx, r)?;
+        self.or_abort(ctx, self.hits_buf.zero())?;
         let (words, _) = self.raw_hits.as_chunks::<4>();
         let mut weights = Vec::with_capacity(self.entries.len());
         let (mut cold, mut read) = (0usize, 0usize);
@@ -648,33 +895,34 @@ impl<D: Device> Pager<D> {
             weights.push(Paged {
                 slots: &views[idx],
                 stride: entry.spec.stride,
-                ready: entry.resident > 0
-                    && entry.resident < entry.spec.experts
-                    && entry.desc_ptr != 0,
+                ready: entry.resident < entry.spec.experts && entry.desc_ptr != 0,
             });
         }
-        let plan = self.kind(plan);
-        let staged = self.staging.forecast.stages(plan);
+        let kind = self.kind(plan);
+        let staged = self.staging.forecast.stages(kind);
         if cold > 0 {
-            let share = read as f64 / cold as f64;
-            self.staging.forecast.observe(plan, share);
+            self.staging
+                .forecast
+                .observe(kind, read as f64 / cold as f64);
         }
-        let flipped = self.staging.forecast.stages(plan) != staged;
-        let swaps = self.policy.swaps(&weights);
-        let picks = self.policy.fills(&weights);
-        let (mut moved, mut ended) = (Vec::new(), Vec::new());
-        // The copies run beside the next step.
-        let lane = ctx.active_lane();
-        ctx.set_lane(COPY_LANE);
+        let flipped = self.staging.forecast.stages(kind) != staged;
+        let (swaps, mut picks) = (self.policy.swaps(&weights), self.policy.fills(&weights));
+        let (mut ended, mut in_flight) = (Vec::new(), Vec::new());
+        let (mut queued_swaps, mut moved) = (Vec::new(), Vec::new());
+        // All synchronous descriptor updates happen before any async copies.
         for swap in swaps {
             let (cold, hot) = (swap.cold, swap.hot);
             let entry = &mut self.entries[swap.weight];
-            let Some(slot) = self.moves.begin(&mut entry.slot_of, &swap) else {
+            if pool_base == 0 || entry.slot_of[hot].is_none() {
                 // A lent expert gives its slot to a later fill.
                 ended.push((swap.weight, hot));
                 continue;
+            }
+            let Some(slot) = self.moves.begin(&mut entry.slot_of, &swap) else {
+                ended.push((swap.weight, hot));
+                continue;
             };
-            let stride = entry.spec.stride;
+            let (stride, desc_ptr) = (entry.spec.stride, entry.desc_ptr);
             bound("swap delta", TABLE + hot * 8, 8, entry.spec.desc_size);
             bound(
                 "swap slot",
@@ -682,37 +930,58 @@ impl<D: Device> Pager<D> {
                 stride,
                 pool_bytes,
             );
-            let desc_ptr = entry.desc_ptr;
             // Point evicted expert back to its pinned host copy.
             let cold_delta = entry.host_at(hot).wrapping_sub(desc_ptr);
-            let queued = ctx.upload(
-                desc_ptr + (TABLE + hot * 8) as u64,
-                &cold_delta.to_le_bytes(),
-            );
-            // Copy promoted expert from pinned host into VRAM slot.
+            let at = desc_ptr + (TABLE + hot * 8) as u64;
             let vram_at = entry.pool_at(pool_base, slot);
-            let host_mem = entry
-                .host_buf
-                .mapped()
-                .expect("pinned buffer is host-mapped");
-            let off = cold * stride;
-            let queued =
-                queued.and_then(|_| ctx.queue_upload(vram_at, &host_mem[off..off + stride]));
-            if let Err(e) = queued {
-                // The freed slots hold stale bytes, so drop the moves.
-                self.moves.land();
-                ctx.set_lane(lane);
-                return Err(e.into());
-            }
+            self.or_abort(ctx, ctx.upload(at, &cold_delta.to_le_bytes()))?;
+            queued_swaps.push((swap.weight, cold, vram_at));
             moved.push((swap.weight, hot));
+            in_flight.push((swap.weight, cold));
         }
-        ctx.set_lane(lane);
-        self.retarget(moved);
         let mut lending = std::mem::take(&mut self.lending);
-        let filled = lending.end(ctx, &ended, |idx| self.source(idx));
-        let filled = filled.and_then(|_| lending.fill(ctx, picks, |idx| self.source(idx)));
+        let ended_loans = lending.end(ctx, &ended, |idx| self.source(idx));
         self.lending = lending;
-        filled.map(|_| flipped)
+        let ended_loans = self.or_abort(ctx, ended_loans)?;
+        self.retarget(ended_loans);
+        // The copies run beside the next step.
+        let (had_swaps, lane) = (!queued_swaps.is_empty(), ctx.active_lane());
+        if had_swaps {
+            ctx.set_lane(COPY_LANE);
+        }
+        let mut queued = Ok(());
+        for (weight, cold, vram_at) in queued_swaps {
+            let entry = &self.entries[weight];
+            let (stride, host_mem) = (entry.spec.stride, entry.host());
+            let off = cold * stride;
+            bound("swap host", off, stride, host_mem.len());
+            queued = ctx.queue_upload(vram_at, &host_mem[off..off + stride]);
+            if queued.is_err() {
+                break;
+            }
+        }
+        if had_swaps {
+            ctx.set_lane(lane);
+        }
+        self.or_abort(ctx, queued)?;
+        self.retarget(moved);
+        picks.retain(|pair| !in_flight.contains(pair));
+        let had_picks = !picks.is_empty();
+        let mut lending = std::mem::take(&mut self.lending);
+        let filled = lending.fill(ctx, picks, |idx| self.source(idx));
+        self.lending = lending;
+        self.or_abort(ctx, filled)?;
+        if had_swaps || had_picks {
+            self.busy.set(true);
+        }
+        Ok(flipped)
+    }
+}
+
+pub(crate) fn make_forecast(stages: bool) -> Box<dyn Forecast> {
+    match stages {
+        true => Box::new(Dense::default()),
+        false => Box::new(Unknown),
     }
 }
 
@@ -724,54 +993,8 @@ pub(crate) fn fixed_bytes(
     limit: u64,
     stages: bool,
 ) -> Option<u64> {
-    let forecast: Box<dyn Forecast> = match stages {
-        true => Box::new(Dense::default()),
-        false => Box::new(Unknown),
-    };
+    let forecast = make_forecast(stages);
     let fit = open_fit(layout, held, plan, limit, forecast.as_ref())?;
-    let ring_bytes = fit.ring.parts * fit.ring.slots * fit.widest;
-    Some((fit.hits_bytes + ring_bytes) as u64)
-}
-
-/// Opens `pager` if needed, returning the rewritten plan.
-pub(crate) fn prepare<'a, D: Device>(
-    pager: &mut Option<Pager<D>>,
-    ctx: &D,
-    plan: &'a Plan,
-    base: &Base,
-    reserve: u64,
-) -> Result<std::borrow::Cow<'a, Plan>, Error> {
-    if pager.is_none()
-        && !ctx.unified()
-        && let Some(limit) = base.avail_budget().map(|l| l.saturating_sub(reserve))
-    {
-        let forecast: Box<dyn Forecast> = match base.stages {
-            true => Box::new(Dense::default()),
-            false => Box::new(Unknown),
-        };
-        *pager = Pager::open(ctx, plan, &base.held, limit, base.streams, forecast)?;
-    }
-    match (pager.as_mut(), base.budget) {
-        (Some(p), Some(_)) => {
-            p.shared_bus = base.shared_bus;
-            Ok(std::borrow::Cow::Owned(p.rewrite(plan)))
-        }
-        _ => Ok(std::borrow::Cow::Borrowed(plan)),
-    }
-}
-
-/// Fits `pager` to `need` and `budget`, returning beside bytes.
-pub(crate) fn fit<D: Device>(
-    pager: &mut Option<Pager<D>>,
-    ctx: &D,
-    need: u64,
-    budget: Option<u64>,
-) -> Result<u64, Error> {
-    match (pager.as_mut(), budget) {
-        (Some(p), Some(limit)) => {
-            p.fit_need(ctx, need, limit)?;
-            Ok(p.vram_bytes())
-        }
-        _ => Ok(0),
-    }
+    let ring_bytes = fit.2.parts * fit.2.slots * fit.4;
+    Some((fit.3 + ring_bytes) as u64)
 }

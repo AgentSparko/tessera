@@ -920,3 +920,27 @@ pub(crate) fn kept_spans(items: &mut [(u32, usize)], total: usize) -> Vec<(u32, 
         })
         .collect()
 }
+
+/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
+pub const STATE_SNAPS: usize = 4;
+
+/// Bytes of one slot's recurrent state, staged for host snapshots.
+pub fn stage_bytes(plan: &Plan) -> usize {
+    recurrent_slices(plan, 0).1
+}
+
+/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
+pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
+    let (mut slices, mut total) = (Vec::new(), 0usize);
+    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
+        if info.context == 1 && slot < info.slots {
+            let off = s.form.offset(slot as usize * info.width as usize);
+            let len = s.form.bytes(info.width as usize);
+            if len > 0 {
+                slices.push((s, off, len));
+                total += len;
+            }
+        }
+    }
+    (slices, total)
+}

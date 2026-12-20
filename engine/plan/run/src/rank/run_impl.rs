@@ -209,7 +209,7 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
     fwd_run!(pause drop_extra_weights(base: &Plan) -> Result<(), Error>);
     fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
-        self.pause_if(crate::held::is_var_weight(s.form.name()))?;
+        self.pause_if(crate::held::is_var_weight(s.form.name()) || self.has_pager())?;
         self.runner.run_mut().upload_weight(w, s, b)
     }
     fn upload_held_weight(
@@ -220,7 +220,9 @@ impl<T: Transport> Run for Rank<T> {
         n: usize,
         b: &[u8],
     ) -> Result<(), Error> {
-        self.pause_if(p.is_none() && crate::held::is_var_weight(s.form.name()))?;
+        self.pause_if(
+            (p.is_none() && crate::held::is_var_weight(s.form.name())) || self.has_pager(),
+        )?;
         self.runner.run_mut().upload_held_weight(w, p, s, n, b)
     }
     fwd_run!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>);
@@ -437,6 +439,7 @@ impl<T: Transport> Run for Rank<T> {
             }
             return Ok(start.elapsed().as_secs_f64() / times.max(1) as f64);
         }
+        self.pause_if(true)?;
         self.runner.run_mut().repeat(step, times)
     }
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
@@ -444,13 +447,14 @@ impl<T: Transport> Run for Rank<T> {
             .clone()
             .any(|i| self.runner.run().plan().steps[i].kernel.crosses());
         if !has_cross {
+            self.pause_if(true)?;
             return self.runner.run_mut().clocked(steps);
         }
         self.submit(steps).map(|_| None)
     }
     fwd_run!(mut refresh() -> Result<Vec<crate::Reload>, Error>);
     fwd_run!(ref dump() -> Result<Vec<std::path::PathBuf>, Error>);
-    fwd_run!(mut marks(step: usize) -> Result<Option<crate::Marks>, Error>);
+    fwd_run!(pause marks(step: usize) -> Result<Option<crate::Marks>, Error>);
     fwd_run!(ref step_attrs(step: usize) -> Option<tessera_gpukit::device::KernelAttrs>);
     fwd_run!(ref device() -> String);
     fwd_run!(ref compiled() -> (usize, usize));

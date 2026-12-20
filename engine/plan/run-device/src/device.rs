@@ -14,18 +14,17 @@ use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
 use tessera_graph::DimName;
-use tessera_lower::Dialect;
-use tessera_lower::{Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
+use tessera_lower::{Dialect, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
-use tessera_run::grid::{self, Grid};
-use tessera_run::kernels::{self, Kernels};
-use tessera_run::marks;
-use tessera_run::overrides::{self, Overrides};
-use tessera_run::rank::{Capture, Sum};
-use tessera_run::run::{Base, Reload, Run};
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
+    grid::{self, Grid},
+    kernels::{self, Kernels},
+    marks,
+    overrides::{self, Overrides},
+    rank::{Capture, Sum},
+    run::{Base, Reload, Run},
 };
 use tessera_steps::hazard::Waves;
 
@@ -38,6 +37,7 @@ mod fuse_ar_test;
 mod io_stage;
 mod kv_shift;
 mod l2;
+mod pager;
 mod replan;
 #[cfg(test)]
 mod replay_test;
@@ -71,7 +71,7 @@ pub(crate) struct Runner<D: Device> {
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
     /// Inactive plans' compiled tables, bounded by LRU and step budget.
-    plans: Lru<u64, Prepared<D::Kernel>>,
+    pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
@@ -361,6 +361,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.fence.sync(self.ctx)?;
         }
         self.fence.clear();
+        self.note_pager_sync(true);
         Ok(())
     }
 
@@ -404,45 +405,25 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && self.base.plan.id != 0
     }
 
-    /// Promotes hot experts after a completed full-plan step.
-    fn maintain_pager(&mut self, wait: bool, end: usize) -> Result<(), Error> {
-        if wait
-            && end == self.base.plan.steps.len()
-            && let Some(pager) = &mut self.pager
-        {
-            let swapped = match pager.maintain(self.ctx, self.base.plan.id) {
-                Ok(s) => s,
-                Err(e) => return self.settle_run(true, Err(e)).map(|_| ()),
-            };
-            // Recorded graphs hold the old choice to copy.
-            if swapped {
-                self.drop_graphs();
-            }
-        }
-        Ok(())
-    }
-
     /// Launches every step, as a recorded graph when eligible.
     pub(crate) fn run(
         &mut self,
         steps: Range<usize>,
         timed: bool,
-        wait: bool,
+        (wait, maintain): (bool, bool),
         cross: bool,
         mut sums: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(Option<f64>, Option<usize>), Error> {
         self.check_ready()?;
+        self.pager_ready()?;
         self.reread_with(sums.as_deref_mut())?;
         self.ensure_mx4_kn(sums.as_deref_mut())?;
-        let (end, profiled) = (steps.end, self.base.profile.is_some());
-        if let Some(pager) = &mut self.pager {
-            let ends = end >= self.base.plan.forward().end;
-            pager.enter(self.ctx, steps.start, ends)?;
-        }
         if steps.is_empty() {
-            self.maintain_pager(wait, end)?;
+            self.maintain_pager(maintain, &steps, sums)?;
             return Ok((None, None));
         }
+        let profiled = self.base.profile.is_some();
+        self.enter_pager(steps.start, sums.as_deref_mut())?;
         let rows =
             self.base.plan.batch_rows.unwrap_or_else(|| {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
@@ -453,25 +434,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.flush_stamps()?;
                 let res = self
                     .ctx
-                    .with_l2_persist(l2, || self.profiled(steps, sums))
+                    .with_l2_persist(l2, || self.profiled(steps.clone(), sums.as_deref_mut()))
                     .map(|()| None);
                 self.settle_run(true, res)?;
+                self.note_pager_sync(true);
                 self.io_stage.borrow_mut().note_synced();
-                self.maintain_pager(wait, end)?;
+                self.maintain_pager(maintain, &steps, sums)?;
                 return Ok((None, None));
             }
             let drain = wait || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
                 r.ctx.with_l2_persist(l2, || {
-                    r.launch_all(steps, None, false)
+                    r.launch_all(steps.clone(), None, false)
                         .map_err(Capture::into_error)
                 })
             };
             let secs = self.settle_run(drain, self.waited(drain, timed, plain))?;
             if drain {
+                self.note_pager_sync(true);
                 self.io_stage.borrow_mut().note_synced();
             }
-            self.maintain_pager(wait, end)?;
+            self.maintain_pager(maintain, &steps, sums)?;
             return Ok((secs, None));
         }
         if profiled {
@@ -532,7 +515,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 );
             }
         }
-        if cross && let Some(grid) = sums {
+        if cross && let Some(grid) = sums.as_deref_mut() {
             grid.sum(0, 0, 0, DType::F32)?;
         }
         let chunks = replay_chunks_for(&self.knobs, &self.chip, rows);
@@ -542,13 +525,14 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .with_l2_persist(l2, || Ok(r.ctx.replay_chunks(graph, chunks)?))
         };
         let secs = self.settle_run(wait, self.waited(wait, timed, replay))?;
+        self.note_pager_sync(wait);
         if wait {
             self.io_stage.borrow_mut().note_synced();
         }
         if profiled && let Some(stamps) = &mut self.stamps {
             stamps.record(self.base.plan.id, steps.start, steps.end);
         }
-        self.maintain_pager(wait, end)?;
+        self.maintain_pager(maintain, &steps, sums)?;
         Ok((secs, None))
     }
 
@@ -816,19 +800,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
         self.check_ready()?;
+        self.ensure_pager_ready()?;
         self.reread_with(None)?;
         self.ensure_mx4_kn(None)?;
-        self.ctx.finish()?;
+        if let Err(e) = self.drain_ctx() {
+            return self.settle_run(true, Err(e)).map(|_| 0.0);
+        }
         let start = Instant::now();
         let launches = self.base.launches(step)?;
-        let clocked = self.waited(true, true, |r| {
+        let res = self.waited(true, true, |r| {
             for _ in 0..times {
                 for launch in &launches {
                     r.launch(step, launch)?;
                 }
             }
             Ok(())
-        })?;
+        });
+        let clocked = self.settle_run(true, res)?;
+        self.note_pager_sync(true);
         let seconds = clocked.unwrap_or_else(|| start.elapsed().as_secs_f64());
         Ok(seconds / times as f64)
     }
@@ -971,10 +960,20 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(trim)
     }
     fn submit(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, true, false, None).map(|_| ())
+        self.run(steps, false, (true, true), false, None)
+            .map(|_| ())
+    }
+    fn settle_forward(
+        &mut self,
+        maintain: bool,
+        restore_ring: bool,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<(), Error> {
+        self.settle_forward_impl(maintain, restore_ring, sum)
     }
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
-        self.run(steps, false, false, false, None).map(|_| ())
+        self.run(steps, false, (false, false), false, None)
+            .map(|_| ())
     }
     fn supports_overlap(&self) -> bool {
         self.ctx.has_lanes()
@@ -989,6 +988,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         Ok(self.ctx.wait_lane(lane, slot)?)
     }
     fn clocked(&mut self, steps: Range<usize>) -> Result<Option<f64>, Error> {
-        self.run(steps, true, true, false, None).map(|(s, _)| s)
+        self.run(steps, true, (true, true), false, None)
+            .map(|(s, _)| s)
     }
 }

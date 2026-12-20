@@ -148,6 +148,30 @@ pub(crate) fn read_ticket(id: u64) -> u64 {
     TICKETS.with(|t| t.borrow().get(&id).map_or(0, |v| v.1))
 }
 
+static DRAIN_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<u64, std::sync::Weak<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+pub(crate) fn register_drain_failures(
+    owner: u64,
+    counter: std::sync::Weak<std::sync::atomic::AtomicU64>,
+) {
+    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    map.insert(owner, counter);
+}
+
+pub(crate) fn forget_drain_failures(owner: u64) {
+    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    map.remove(&owner);
+}
+
+pub(crate) fn note_drain_failure(owner: u64) {
+    let map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(c) = map.get(&owner).and_then(std::sync::Weak::upgrade) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(super) fn check_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Error> {
     let status = cmd.status();
     if status != MTLCommandBufferStatus::Completed {

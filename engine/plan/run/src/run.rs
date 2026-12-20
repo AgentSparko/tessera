@@ -55,27 +55,7 @@ pub struct Base {
     /// Shared live reservation slot, absent on passive sizers.
     lease: Option<Lease>,
 }
-/// Fixed per-slot recurrent state snapshot capacity (`0..STATE_SNAPS`).
-pub const STATE_SNAPS: usize = 4;
-/// Bytes of one slot's recurrent state, staged for host snapshots.
-pub fn stage_bytes(plan: &Plan) -> usize {
-    recurrent_slices(plan, 0).1
-}
-/// Byte slices of `slot`'s recurrent kept buffers and total bytes.
-pub fn recurrent_slices(plan: &Plan, slot: u32) -> (Vec<(Slot, usize, usize)>, usize) {
-    let (mut slices, mut total) = (Vec::new(), 0usize);
-    for (&(_, s), info) in plan.kept.iter().zip(&plan.kept_info) {
-        if info.context == 1 && slot < info.slots {
-            let off = s.form.offset(slot as usize * info.width as usize);
-            let len = s.form.bytes(info.width as usize);
-            if len > 0 {
-                slices.push((s, off, len));
-                total += len;
-            }
-        }
-    }
-    (slices, total)
-}
+pub use crate::held::{STATE_SNAPS, recurrent_slices, stage_bytes};
 impl Base {
     /// Empty, with the plan budget `memory` gives on `platform`.
     pub fn new(memory: Memory, platform: &Platform) -> Self {
@@ -626,6 +606,15 @@ pub trait Run {
     /// Queues these steps in order without waiting when supported.
     fn queue(&mut self, steps: Range<usize>) -> Result<(), Error> {
         self.submit(steps)
+    }
+    /// Finishes a forward pass after an external step.
+    fn settle_forward(
+        &mut self,
+        _maintain: bool,
+        _restore_ring: bool,
+        _sum: Option<&mut (dyn crate::rank::Sum + 'static)>,
+    ) -> Result<(), Error> {
+        Ok(())
     }
     /// Whether this runner supports side-lane overlap events.
     fn supports_overlap(&self) -> bool {

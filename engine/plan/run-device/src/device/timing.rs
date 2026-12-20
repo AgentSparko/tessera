@@ -287,7 +287,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         match done {
             Ok(done) => Ok((done, self.ctx.stamps()?)),
             Err(e) => {
-                _ = self.ctx.stamps();
+                let _ = self.ctx.stamps();
                 Err(e)
             }
         }
@@ -377,7 +377,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(());
         };
         let profile = self.base.profile.as_mut();
-        Ok(stamps.flush(self.ctx, &self.base.plan, &self.attrs, profile)?)
+        let res = stamps.flush(self.ctx, &self.base.plan, &self.attrs, profile);
+        if res.is_err() {
+            self.invalidate_pager();
+        }
+        Ok(res?)
     }
 
     pub(super) fn note_cold(&mut self, phase: &str, since: Instant, detail: impl fmt::Display) {
@@ -445,6 +449,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 } else {
                     self.fence.clear();
                 }
+                if let Some(p) = &mut self.pager {
+                    p.invalidate(self.ctx.drain_failures());
+                }
                 Err(e)
             }
         }
@@ -464,7 +471,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if self.evicted.is_empty() && self.retired.is_empty() {
             return Ok(());
         }
-        self.finish_ctx()?;
+        self.drain_ctx()?;
         // Drop graphs before freeing buffers their captures referenced.
         self.evicted.clear();
         self.retired.clear();
@@ -659,7 +666,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.evicted.is_empty() || !self.retired.is_empty() {
             return self.finish_evicted();
         }
-        self.finish_ctx()
+        self.drain_ctx()
     }
 
     /// Pauses `sum`, evicts stale graphs, syncs, then drops retired state.
@@ -830,9 +837,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.flush_stamps()?;
             // Recorded launches and eager kernels must finish before unload.
             if self.graphs.is_empty() && self.evicted.is_empty() {
-                if let Err(e) = self.ctx.finish() {
+                if let Err(e) = self.drain_ctx() {
                     self.dirty = true;
-                    return Err(e.into());
+                    return Err(e);
                 }
             } else {
                 self.clear_graphs()?;
@@ -883,13 +890,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !was_profiling && let Some(grid) = self.grid.get_mut().as_mut() {
             grid.profiling(false);
         }
+        if ran.is_err() {
+            self.invalidate_pager();
+        }
         ran?;
         Ok(Some(marks::merge(taken.into_iter().map(|(_, m)| m))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resident_grid(
+        &mut self,
+        step: usize,
+        grid: Option<Box<dyn tessera_run::grid::Grid>>,
+    ) {
+        self.resident[step] = grid.is_some();
+        *self.grid.get_mut() = grid;
     }
 
     /// Times `TS_MARK()` gaps for `step` on CUDA devices.
     pub(super) fn marks_impl(&mut self, step: usize) -> Result<Option<Marks>, Error> {
         self.check_ready()?;
+        self.ensure_pager_ready()?;
         if Dialect::of(D::BACKEND) != Dialect::Cuda {
             return Ok(None);
         }
@@ -908,7 +929,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut ran = false;
         for (launch, a) in launches.iter().zip(&mut args) {
             let (shape, sh) = overrides::apply_launch(launch.shape, shared, over.as_ref());
-            let one = marks::step_marks(
+            let one = match marks::step_marks(
                 ctx,
                 &mut self.marked,
                 &mut self.ledger,
@@ -917,7 +938,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     ctx.programmatic(false);
                     fire_shape(ctx, k, shape, sh, a)
                 },
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.invalidate_pager();
+                    return Err(e);
+                }
+            };
             let Some(one) = one else {
                 return Ok(None);
             };
