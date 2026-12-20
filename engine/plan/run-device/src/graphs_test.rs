@@ -1,9 +1,10 @@
 //! Multi-plan graph retention and scratch buffer stability on device runners.
 
+use crate::paged_test::{rd, step};
 use crate::testing::device;
 use crate::tiny_test::{
     CountTransport, MockSum, SumLog, TinyDevice, graphed, kept_info, lock_ctx, make_plan,
-    open_runner, rank_on, settings, step_of,
+    open_runner, rank_on, settings,
 };
 use std::{
     cell::RefCell,
@@ -11,10 +12,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use tessera_engine_settings::{Backend, Pick, Settings};
-use tessera_gpukit::device::{Device, KernelAttrs};
+use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
-use tessera_lower::kernels::{AllGather, AllReduce, Map};
+use tessera_lower::kernels::{AllGather, AllReduce};
 use tessera_lower::{
     Cache, Device as LowerDevice, Draft, KernelRef, Knobs, Plan, Slot, Step, T, Tree, Wants,
 };
@@ -25,18 +26,12 @@ use tessera_trace::{EntryKind, Model, Port, Role};
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
     ctx.state().last_replayed.clone()
 }
-fn read_u64(ctx: &TinyDevice, ptr: u64) -> u64 {
-    let mut b = [0u8; 8];
-    ctx.download(ptr, &mut b).unwrap();
-    u64::from_le_bytes(b)
-}
-fn copy_step(buffer: u32, len: usize) -> Step {
-    let s = Slot::floats(buffer, len);
-    step_of(0, KernelRef::new(Map::plain(vec![])), vec![s], s)
-}
 fn scratch_plan(sizes: &[usize]) -> Plan {
-    let step = |(i, &b): (usize, &usize)| copy_step(i as u32, (b / 4).max(1));
-    make_plan(sizes.to_vec(), sizes.iter().enumerate().map(step).collect())
+    let st = |(i, &b): (usize, &usize)| {
+        let s = Slot::floats(i as u32, (b / 4).max(1));
+        step(vec![s], s)
+    };
+    make_plan(sizes.to_vec(), sizes.iter().enumerate().map(st).collect())
 }
 fn open_mock(plan: Plan) -> (MutexGuard<'static, ()>, Box<dyn Run>, &'static TinyDevice) {
     let (guard, ctx) = lock_ctx();
@@ -126,12 +121,12 @@ fn ranked_plan(scratch_bytes: usize) -> Plan {
         widths: vec![],
     });
     let steps = vec![
-        copy_step(0, 4),
+        step(vec![a], a),
         ar(a, b),
-        copy_step(1, 4),
+        step(vec![b], b),
         ar(b, a),
         st(ag, "all_gather", vec![a], c),
-        copy_step(2, 8),
+        step(vec![c], c),
     ];
     let mut p = make_plan(
         vec![scratch_bytes, scratch_bytes, scratch_bytes.max(32)],
@@ -172,13 +167,13 @@ fn sums_capture_once() {
     rank.write(plan.steps[0].write, input.view()).unwrap();
     rank.submit(0..plan.steps.len()).unwrap();
     // All 6 steps capture into 1 graph.
-    assert!(cr() == (1, 1) && read_u64(ctx, job) == 3);
+    assert!(cr() == (1, 1) && rd(ctx, job) == 3);
     assert!(rank.read(plan.steps[5].write).unwrap().floats().unwrap() == want);
     // Replays reuse the graph and keep the grid up.
     for pass in 2..=3 {
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..plan.steps.len()).unwrap();
-        assert!(cr() == (1, pass) && read_u64(ctx, job) == pass as u64 * 3);
+        assert!(cr() == (1, pass) && rd(ctx, job) == pass as u64 * 3);
     }
     assert_eq!(sum_counts(&log), (1, 0, 3));
     // Scratch growth pauses first, invalidates, then re-captures cleanly.
@@ -187,7 +182,7 @@ fn sums_capture_once() {
     assert_eq!(sum_counts(&log), (1, 1, 3));
     rank.write(large.steps[0].write, input.view()).unwrap();
     rank.submit(0..large.steps.len()).unwrap();
-    assert!(cr() == (2, 4) && read_u64(ctx, job) == 13 && sum_counts(&log) == (2, 1, 4));
+    assert!(cr() == (2, 4) && rd(ctx, job) == 13 && sum_counts(&log) == (2, 1, 4));
     // Warm replan reuses buffers and graphs without pausing.
     let small = ranked_plan(256);
     rank.replan(&small).unwrap();
@@ -216,10 +211,10 @@ fn sums_split_fallbacks() {
         let (_g, mut rank, ctx, _, meta) = open_rank(plan.clone(), Some((false, true)));
         let (log, job) = meta.unwrap();
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (3, 3) && read_u64(ctx, job) == 5 && sum_counts(&log) == (2, 2, 1));
+        assert!(cr(ctx) == (3, 3) && rd(ctx, job) == 5 && sum_counts(&log) == (2, 2, 1));
         // Second pass hits all 3 graphs with zero pauses.
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (3, 6) && read_u64(ctx, job) == 8 && sum_counts(&log) == (3, 2, 2));
+        assert!(cr(ctx) == (3, 6) && rd(ctx, job) == 8 && sum_counts(&log) == (3, 2, 2));
     }
     // Profiling captures a stamped graph and keeps the grid warm.
     {
@@ -258,7 +253,7 @@ fn sums_split_fallbacks() {
         let (log, job) = meta.unwrap();
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..n).unwrap();
-        assert!(cr(ctx) == (2, 2) && *ex.lock().unwrap() == 1 && read_u64(ctx, job) == 3);
+        assert!(cr(ctx) == (2, 2) && *ex.lock().unwrap() == 1 && rd(ctx, job) == 3);
         let want = [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0];
         assert!(rank.read(plan.steps[5].write).unwrap().floats().unwrap() == want);
         // Second pass reuses the cached split with zero pauses.
@@ -295,7 +290,7 @@ fn rank_oom_evicts() {
     let dropped: Vec<_> = ev.iter().filter(|e| e.starts_with("drop_graph:")).collect();
     assert_eq!(dropped, [&format!("drop_graph:{tight_ptr:#x}")], "{ev:?}");
     // The eviction had to quiesce the peer's running grid.
-    assert!(hot && sum_counts(&log).1 > paused && read_u64(ctx, job) > 0);
+    assert!(hot && sum_counts(&log).1 > paused && rd(ctx, job) > 0);
     // Peer replays warm, the evicted rank recaptures its graph.
     let (cap, rep) = (ctx.counts().3, ctx.counts().4);
     peer.submit(0..steps).unwrap();

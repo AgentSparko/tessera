@@ -46,12 +46,7 @@ fn collectives_serialize() {
         };
         step_of(lane, KernelRef::new(k), vec![r], w)
     };
-    let (s0, s1, s2, s3) = (
-        Slot::floats(0, 4),
-        Slot::floats(1, 4),
-        Slot::floats(2, 4),
-        Slot::floats(3, 4),
-    );
+    let [s0, s1, s2, s3] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let steps = vec![ar(1, s0, s1), ar(0, s2, s3)];
     let s = LaneSync::plan(&steps, false);
     assert!(s.waits[1] == [s.records[0].unwrap()] && s.joins.is_empty());

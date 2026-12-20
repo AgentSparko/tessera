@@ -1,5 +1,6 @@
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
+use super::timing::unified_pressure_level;
 use super::{Runner, replay_chunks_for};
 use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
 use std::sync::{Arc, MutexGuard};
@@ -9,7 +10,8 @@ use tessera_gpukit::device::Device;
 use tessera_lower::{
     Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
 };
-use tessera_run::{Backed, Error as RunError, HostPool, Run};
+use tessera_run::cache::{CRITICAL_FLOOR_MAX, PRESSURE_FLOOR_MAX};
+use tessera_run::{Backed, CacheTrim, Error as RunError, HostPool, Run};
 
 #[test]
 fn replay_knobs_scoped() {
@@ -24,6 +26,23 @@ fn replay_knobs_scoped() {
     assert_eq!(replay_chunks_for(&k, "apple9", 4096), (128, 1024));
     assert_eq!(replay_chunks_for(&k, "apple9", 16384), (64, 1024));
     assert_eq!(replay_chunks_for(&k, "apple8", 1), (8, 512));
+}
+
+#[test]
+fn pressure_levels() {
+    // Moderate pressure trims, critical headroom wipes caches.
+    for (tot, avail, want) in [
+        (0, Some(0), CacheTrim::None),
+        (128 << 30, None, CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX), CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
+        (64 << 30, Some(512 << 20), CacheTrim::Partial),
+        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
+    ] {
+        assert_eq!(unified_pressure_level(tot, avail), want);
+    }
 }
 
 /// The locked mock in queue mode.
@@ -158,12 +177,7 @@ fn unified_queue_fence() {
     use tessera_mem::Backing;
     let (_guard, ctx) = lanes_ctx();
     ctx.state().unified = true;
-    let (ctl, tbl, wt, out) = (
-        Slot::floats(0, 4),
-        Slot::floats(1, 4),
-        Slot::floats(2, 4),
-        Slot::floats(3, 4),
-    );
+    let [ctl, tbl, wt, out] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let plan = Plan {
         inputs: vec![ctl],
         table: Some(tbl),
@@ -339,25 +353,14 @@ impl Kernel for NormLaunch {
         self.0
     }
     fn source(&self) -> Source {
-        Source::Fixed {
-            entry: self.0,
-            text: ByBackend::only(Backend::Cuda, "mock"),
-        }
+        OneLaunch(self.0).source()
     }
     fn launches(&self, step: &Step) -> Vec<Launch> {
-        let mut args: Vec<Arg> = step
-            .reads
-            .iter()
-            .chain(std::iter::once(&step.write))
-            .map(|&s| Arg::at(s, 0))
-            .collect();
-        args.push(Arg::value(&self.1));
-        args.push(Arg::value(&self.2));
-        args.push(Arg::value(&self.3));
-        vec![Launch {
-            args,
-            shape: Shape::Line(1),
-        }]
+        let mut l = OneLaunch(self.0).launches(step);
+        for v in [self.1, self.2, self.3] {
+            l[0].args.push(Arg::value(&v));
+        }
+        l
     }
 }
 
@@ -557,8 +560,8 @@ fn kn_plan() -> (Plan, Slot) {
         dims,
         shape,
     };
-    let mut s = mk_step(0, vec![w, w], Slot::floats(2, 768), None);
-    s.kernel = KernelRef::new(OneLaunch("kn"));
+    let k = KernelRef::new(OneLaunch("kn"));
+    let s = step_of(0, k, vec![w, w], Slot::floats(2, 768));
     let plan = Plan {
         steps: vec![s],
         buffers: vec![64, w.start() + w.bytes(), 768 * 4],
@@ -621,7 +624,25 @@ fn kn_runner() -> Runner<TinyDevice> {
 fn mx4_kn_bind_budget() {
     // Alloc retry, then a rounded weight, under a tight budget.
     for fail_alloc in [true, false] {
-        check_bind_budget(fail_alloc);
+        let _guard = lanes_ctx();
+        let mut r = kn_runner();
+        tap_seed(&mut r);
+        // A two-byte weight needs a four-byte minimum physical allocation.
+        let mut slot = Slot::floats(0, 1);
+        slot.form = tessera_lower::form::BF16_FORM;
+        let mut next = Plan::default();
+        (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
+        let estimated = r.base.held.plan_bytes(&next, |_, _| None);
+        let mx4 = r.mx4_kn.bytes();
+        let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4;
+        r.base.budget = Some(budget);
+        r.ctx.state().fail_alloc = fail_alloc;
+        r.replan(&next).unwrap();
+        assert!(!r.ctx.state().fail_alloc);
+        assert_eq!(r.base.held.total(), estimated);
+        // Retry reclaims MX4 after failed alloc.
+        assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
+        assert_eq!(r.tap_stage.alloc_bytes(), 4096);
     }
 }
 
@@ -640,27 +661,6 @@ fn tap_seed(r: &mut Runner<TinyDevice>) {
         src: &[7],
     })
     .unwrap();
-}
-fn check_bind_budget(fail_alloc: bool) {
-    let _guard = lanes_ctx();
-    let mut r = kn_runner();
-    tap_seed(&mut r);
-    // A two-byte weight needs a four-byte minimum physical allocation.
-    let mut slot = Slot::floats(0, 1);
-    slot.form = tessera_lower::form::BF16_FORM;
-    let mut next = Plan::default();
-    (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
-    let estimated = r.base.held.plan_bytes(&next, |_, _| None);
-    let mx4 = r.mx4_kn.bytes();
-    let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4;
-    r.base.budget = Some(budget);
-    r.ctx.state().fail_alloc = fail_alloc;
-    r.replan(&next).unwrap();
-    assert!(!r.ctx.state().fail_alloc);
-    assert_eq!(r.base.held.total(), estimated);
-    // Retry reclaims MX4 after failed alloc.
-    assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
-    assert_eq!(r.tap_stage.alloc_bytes(), 4096);
 }
 #[test]
 fn mx4_kn_cache_dirty() {

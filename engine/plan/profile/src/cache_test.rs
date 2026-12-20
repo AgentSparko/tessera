@@ -1,12 +1,10 @@
 use crate::cache::{
-    CRITICAL_FLOOR_MAX, GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES,
-    Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS,
-    PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS,
-    discrete_plan_budget, graph_budget, host_excess, prepared_budget, store_graph, unified_budget,
-    unified_excess, unified_pressure_level,
+    GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
+    MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS, PRESSURE_FLOOR_MAX,
+    UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS, discrete_plan_budget,
+    graph_budget, host_excess, prepared_budget, store_graph, unified_budget, unified_excess,
 };
 use tessera_graph::DimName;
-use tessera_run::CacheTrim;
 
 #[test]
 fn graph_budget_memory() {
@@ -29,19 +27,6 @@ fn graph_budget_memory() {
         (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
     );
     assert_eq!(prepared_budget(gb10.integrated), UNIFIED_PREPARED_STEPS);
-    // Moderate pressure trims, critical headroom wipes caches.
-    for (tot, avail, want) in [
-        (0, Some(0), CacheTrim::None),
-        (128 << 30, None, CacheTrim::None),
-        (128 << 30, Some(PRESSURE_FLOOR_MAX), CacheTrim::None),
-        (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
-        (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
-        (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
-        (64 << 30, Some(512 << 20), CacheTrim::Partial),
-        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
-    ] {
-        assert_eq!(unified_pressure_level(tot, avail), want);
-    }
     // Headroom-scaled unified budget preserves tight floors and caps growth.
     assert_eq!(unified_excess(0, Some(64 << 30)), 0);
     assert_eq!(unified_excess(128 << 30, None), 0);

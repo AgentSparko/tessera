@@ -2,7 +2,6 @@
 
 use super::Runner;
 use super::tally::Tally;
-use crate::cache::Prepared;
 use crate::tap_stage::is_alloc_oom;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -13,6 +12,7 @@ use tessera_gpukit::device::{Device, DeviceBuffer, cached_prefixed, cached_sourc
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
+use tessera_run::cache::Prepared;
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;

@@ -1,6 +1,5 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph};
 use crate::lanes::{LaneEvents, LaneSync};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
@@ -19,6 +18,7 @@ use tessera_mem::{Buffer, DType, Tensor, View};
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
+    cache::{GraphKey, GraphSet, Lru, Prepared, graph_budget, prepared_budget, store_graph},
     grid::{self, Grid},
     kernels::{self, Kernels},
     marks,

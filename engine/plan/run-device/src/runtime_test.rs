@@ -125,16 +125,12 @@ fn plain_kernel(name: &'static str, entry: &'static str, dim: Option<DimName>) -
         ..Default::default()
     }
 }
-fn made_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
+fn one_plan(bytes: usize, name: &'static str, entry: &'static str, made: bool) -> Plan {
     let k = FixedKernel {
-        made: true,
+        made,
         ..plain_kernel(name, entry, None)
     };
     make_plan(vec![bytes], vec![make_step(k, 0, 16)])
-}
-fn one_plan(bytes: usize, name: &'static str, entry: &'static str) -> Plan {
-    let st = make_step(plain_kernel(name, entry, None), 0, 16);
-    make_plan(vec![bytes], vec![st])
 }
 fn scratch_dir(tag: &str) -> PathBuf {
     let dir = tessera_testkit::scratch(&format!("{tag}-{}", std::process::id()));
@@ -151,7 +147,12 @@ fn open_rank(
     let fails = sum.fail_pause.clone();
     (rank_on(plan, kernels, Some(Box::new(sum))).0, log, fails)
 }
-fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
+fn ranked_plan(buffers: Vec<usize>, entry: &'static str, made: bool) -> Plan {
+    let name = if made { "rm" } else { "ov" };
+    let k = FixedKernel {
+        made,
+        ..plain_kernel(name, entry, None)
+    };
     let ar = KernelRef::new(AllReduce {
         len: 16,
         wire: DType::F32,
@@ -161,16 +162,6 @@ fn ranked_kernel(buffers: Vec<usize>, k: FixedKernel) -> Plan {
     let mut plan = make_plan(buffers, vec![make_step(k, 0, 16), s1]);
     (plan.rank, plan.ranks) = (0, 2);
     plan
-}
-fn ranked_plan(buffers: Vec<usize>, entry: &'static str) -> Plan {
-    ranked_kernel(buffers, plain_kernel("ov", entry, None))
-}
-fn ranked_made(buffers: Vec<usize>, entry: &'static str) -> Plan {
-    let k = FixedKernel {
-        made: true,
-        ..plain_kernel("rm", entry, None)
-    };
-    ranked_kernel(buffers, k)
 }
 #[test]
 fn attrs_use_shared() {
@@ -232,9 +223,9 @@ fn commit_keeps_graph() {
 #[test]
 fn cold_plan_timers() {
     let (_g, _ctx) = lock_ctx();
-    let mut r = open_runner(one_plan(64, "a", "a_k"), true);
+    let mut r = open_runner(one_plan(64, "a", "a_k", false), true);
     r.profiling(true);
-    r.replan(&one_plan(65_536, "b", "b_k")).unwrap();
+    r.replan(&one_plan(65_536, "b", "b_k", false)).unwrap();
     r.submit(0..1).unwrap();
     let cold = r.take_profile().unwrap();
     r.submit(0..1).unwrap();
@@ -246,8 +237,8 @@ fn cold_plan_timers() {
 #[test]
 fn prebuild_skips_compile() {
     let (_g, ctx) = lock_ctx();
-    let mut r = open_runner(made_plan(64, "a", "pre_a"), true);
-    let (pb, pc) = (made_plan(64, "b", "pre_b"), made_plan(64, "c", "pre_c"));
+    let mut r = open_runner(one_plan(64, "a", "pre_a", true), true);
+    let [pb, pc] = [("b", "pre_b"), ("c", "pre_c")].map(|(n, e)| one_plan(64, n, e, true));
     let plans = [&pb, &pc, &pb];
     let mut jobs = vec![];
     for p in plans {
@@ -273,23 +264,17 @@ fn assert_retained(ev: &[String]) {
     let ps = ["drop_graph:", "free:", "drop_module:"];
     assert!(!ev.iter().any(|e| ps.iter().any(|p| e.starts_with(p))));
 }
-fn assert_retired_order(ev: &[String], ptr: u64) {
+fn assert_retired_order(ctx: &TinyDevice, ev: &[String], ptr: u64) {
     let (d, f) = (pos(ev, "drop_graph:"), pos(ev, &format!("free:{ptr:#x}")));
+    assert!(pos(ev, "pause_ok") < pos(ev, "finish_ok") && !ctx.state().mem.contains_key(&ptr));
     assert!(pos(ev, "finish_ok") < d && d < f);
-}
-fn assert_dirty(r: &mut dyn Run, slot: Slot, data: &tessera_mem::Tensor) {
-    assert!(r.address(slot).is_none() && matches!(r.read(slot), Err(RunError::Inconsistent)));
-    assert!(matches!(
-        r.write(slot, data.view()),
-        Err(RunError::Inconsistent)
-    ));
 }
 #[test]
 fn retire_pause_error() {
     let (_g, ctx) = lock_ctx();
     let (p1, p2) = (
-        ranked_plan(vec![64, 64], "rp_k"),
-        ranked_plan(vec![65_536, 64], "rp_k"),
+        ranked_plan(vec![64, 64], "rp_k", false),
+        ranked_plan(vec![65_536, 64], "rp_k", false),
     );
     let (mut rank, _, fails) = open_rank(ctx, p1, None);
     rank.submit(0..2).unwrap();
@@ -304,12 +289,12 @@ fn retire_pause_error() {
     assert!(matches!(rank.submit(0..2), Err(RunError::Inconsistent)));
     let data = tessera_mem::Tensor::f32(vec![16], vec![2.5; 16]);
     let s0 = Slot::floats(0, 16);
-    assert_dirty(&mut rank, s0, &data);
+    assert!(rank.address(s0).is_none() && matches!(rank.read(s0), Err(RunError::Inconsistent)));
+    let w = rank.write(s0, data.view());
+    assert!(matches!(w, Err(RunError::Inconsistent)));
     // Retry replan once pause recovers.
     rank.replan(&p2).unwrap();
-    let ev = take_events(ctx);
-    assert!(pos(&ev, "pause_ok") < pos(&ev, "finish_ok") && !ctx.state().mem.contains_key(&old0));
-    assert_retired_order(&ev, old0);
+    assert_retired_order(ctx, &take_events(ctx), old0);
     rank.write(s0, data.view()).unwrap();
     assert_eq!(rank.read(s0).unwrap().floats().unwrap(), &[2.5; 16]);
     rank.submit(0..2).unwrap();
@@ -318,8 +303,8 @@ fn retire_pause_error() {
 fn override_pause_retry() {
     let (_g, ctx) = lock_ctx();
     let dir = scratch_dir("pause-retry");
-    let (mut rank, log, fails) =
-        open_rank(ctx, ranked_plan(vec![64, 64], "pr_k"), Some(dir.clone()));
+    let plan = ranked_plan(vec![64, 64], "pr_k", false);
+    let (mut rank, log, fails) = open_rank(ctx, plan, Some(dir.clone()));
     rank.submit(0..2).unwrap();
     let (_, _, c0, cap0, _) = ctx.counts();
     let cc = || (ctx.counts().2, ctx.counts().3);
@@ -356,10 +341,12 @@ fn sizer_guard_order() {
     const { assert!(!Check::<sizer::SizerGuard>::IS_SEND && Check::<sizer::Scope>::IS_SEND) };
     // Out-of-order drop: dropping outer never clobbers or resurrects.
     let (outer, inner) = (sizer::sizing(), sizer::sizing());
-    assert!(tessera_run::open(one_plan(2048, "s", "s_k"), &host()).is_ok());
+    assert!(tessera_run::open(one_plan(2048, "s", "s_k", false), &host()).is_ok());
     assert!(inner.sized().scratch >= 2048 && outer.sized().scratch == 0);
     drop(outer);
-    assert!(sizer::counting() && tessera_run::open(one_plan(4096, "s", "s_k"), &host()).is_ok());
+    assert!(
+        sizer::counting() && tessera_run::open(one_plan(4096, "s", "s_k", false), &host()).is_ok()
+    );
     assert!(inner.sized().scratch >= 4096);
     drop(inner);
     assert!(!sizer::counting());
@@ -369,16 +356,16 @@ fn drop_retains_unquiesced() {
     let (_g, ctx) = lock_ctx();
     let live_mod = |id| ctx.state().modules.contains(&id);
     // Failed finish retains active, cached-plan, and buffer owners.
-    let mut r = open_runner(made_plan(64, "d0", "d0_k"), true);
+    let mut r = open_runner(one_plan(64, "d0", "d0_k", true), true);
     let m0 = ctx.state().next_mod;
     r.submit(0..1).unwrap();
-    r.replan(&made_plan(64, "d1", "d1_k")).unwrap();
+    r.replan(&one_plan(64, "d1", "d1_k", true)).unwrap();
     let m1 = ctx.state().next_mod;
     r.submit(0..1).unwrap();
     let old0 = r.address(Slot::floats(0, 16)).unwrap();
     take_events(ctx);
     ctx.state().fail_finish = 2;
-    assert!(r.replan(&made_plan(65_536, "d1", "d1_k")).is_err());
+    assert!(r.replan(&one_plan(65_536, "d1", "d1_k", true)).is_err());
     drop(r);
     let ev = take_events(ctx);
     let n_err = ev.iter().filter(|e| *e == "finish_err").count();
@@ -387,7 +374,8 @@ fn drop_retains_unquiesced() {
     assert!(live_mod(m0) && live_mod(m1));
     // Failed rank pause retains planned and override modules.
     let dir = scratch_dir("drop-retain");
-    let (mut rank, _, fails) = open_rank(ctx, ranked_made(vec![64, 64], "dp_k"), Some(dir.clone()));
+    let plan = ranked_plan(vec![64, 64], "dp_k", true);
+    let (mut rank, _, fails) = open_rank(ctx, plan, Some(dir.clone()));
     let rm0 = ctx.state().next_mod;
     std::fs::write(dir.join("dp_k.cu"), "__global__ void dp_k() { /* ov */ }").unwrap();
     rank.submit(0..2).unwrap();
@@ -396,7 +384,8 @@ fn drop_retains_unquiesced() {
     let r_old = rank.address(Slot::floats(0, 16)).unwrap();
     take_events(ctx);
     fails.lock().unwrap().extend([false, true, true]);
-    assert!(rank.replan(&ranked_made(vec![65_536, 64], "dp_k")).is_err());
+    let grown = rank.replan(&ranked_plan(vec![65_536, 64], "dp_k", true));
+    assert!(grown.is_err());
     drop(rank);
     let ev = take_events(ctx);
     let n_err = ev.iter().filter(|e| *e == "pause_err").count();
@@ -601,7 +590,7 @@ fn mapped_kept_evicts() {
     let (_g, ctx) = lock_ctx();
     ctx.state().mapped = true;
     let plan_of = |id, kept_bytes| {
-        let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k");
+        let mut plan = ranked_plan(vec![kept_bytes, 64], "mk_k", false);
         (plan.id, plan.kept) = (id, vec![(0, Slot::floats(0, kept_bytes / 4))]);
         plan
     };
@@ -619,13 +608,9 @@ fn mapped_kept_evicts() {
     let ev = take_events(ctx);
     assert!(ev.iter().any(|e| e == "pause_err") && ctx.state().mem.contains_key(&old_ptr));
     assert_retained(&ev);
-    let ok_ev = |ev: &[String], p| {
-        assert!(pos(ev, "pause_ok") < pos(ev, "finish_ok") && !ctx.state().mem.contains_key(&p));
-        assert_retired_order(ev, p);
-    };
     // Shrink evicts the graph before dropping the old kept buffer.
     rank.replan(&small).unwrap();
-    ok_ev(&take_events(ctx), old_ptr);
+    assert_retired_order(ctx, &take_events(ctx), old_ptr);
     let mut got = vec![0u8; prefix.len()];
     rank.held().download(s256, 0, &mut got).unwrap();
     assert_eq!(got, prefix);
@@ -634,7 +619,7 @@ fn mapped_kept_evicts() {
     let mid_ptr = rank.address(s256).unwrap();
     take_events(ctx);
     rank.replan(&plan_of(3, 8192)).unwrap();
-    ok_ev(&take_events(ctx), mid_ptr);
+    assert_retired_order(ctx, &take_events(ctx), mid_ptr);
 }
 #[cfg(target_os = "macos")]
 #[test]
@@ -671,8 +656,8 @@ fn metal_kept_shrink() {
 #[test]
 fn cold_events_track_phases() {
     let (_g, ctx) = lock_ctx();
-    let p1 = ranked_plan(vec![256, 64], "cold_k1");
-    let mut p2 = ranked_plan(vec![512, 64], "cold_k2");
+    let p1 = ranked_plan(vec![256, 64], "cold_k1", false);
+    let mut p2 = ranked_plan(vec![512, 64], "cold_k2", false);
     p2.id = 2;
     let (mut rank, _, _) = open_rank(ctx, p1.clone(), None);
     let c0 = rank.cold_events();

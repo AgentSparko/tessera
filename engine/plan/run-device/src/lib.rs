@@ -1,8 +1,5 @@
 //! Runs lowered plans on a live GPU.
 
-mod cache;
-#[cfg(test)]
-mod cache_test;
 mod device;
 mod frame;
 #[cfg(test)]

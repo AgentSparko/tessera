@@ -10,33 +10,23 @@ use tessera_lower::{Arg, Extent, KernelRef, Output, Plan, Slot, Step};
 use tessera_mem::DType;
 use tessera_run::{Error as RunError, Sum};
 
-fn kr(k: &'static str, w: Slot) -> KernelRef {
-    let len = w.len;
-    let wire = DType::F32;
-    let bf16 = w.form.name() == "bf16";
-    let ar = AllReduce { len, wire, bf16 };
-    if k.is_empty() {
-        KernelRef::new(ar)
+fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
+    let (len, wire, bf16) = (w.len, DType::F32, w.form.name() == "bf16");
+    let kr = if k.is_empty() {
+        KernelRef::new(AllReduce { len, wire, bf16 })
     } else {
         KernelRef::new(OneLaunch(k))
-    }
-}
-
-fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
+    };
     let also = a.into();
     Step {
         also,
-        ..Step::new(kr(k, w), "t", r.into(), w)
+        ..Step::new(kr, "t", r.into(), w)
     }
 }
 
-fn out(slot: Slot) -> Output {
-    let shape = vec![6144];
-    Output { slot, shape }
-}
-
 fn pl(steps: Vec<Step>, o: Option<Slot>) -> Plan {
-    let outputs = o.into_iter().map(out).collect();
+    let shape = vec![6144];
+    let outputs = o.map(|slot| Output { slot, shape }).into_iter().collect();
     Plan {
         outputs,
         steps,

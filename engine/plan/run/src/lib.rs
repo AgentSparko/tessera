@@ -31,7 +31,7 @@ pub use rank::{
     AddNorm, GatherOp, HcPostSum, Rank, RankRun, SharedSum, SharedTransport, SliceOp, Sum, sum_wire,
 };
 pub use tessera_jit::ops::{dot_f32, mix_f32};
-pub use tessera_profile::{kernels, marks, overrides};
+pub use tessera_profile::{cache, kernels, marks, overrides};
 
 /// Epilogue-direct staging slots inside the RDMA send region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

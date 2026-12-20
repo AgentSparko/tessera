@@ -3688,6 +3688,7 @@ dependencies = [
  "libc",
  "serde",
  "tessera-gpukit",
+ "tessera-graph",
  "tessera-lower",
  "tessera-testkit",
  "toml",
