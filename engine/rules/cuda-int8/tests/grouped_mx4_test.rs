@@ -622,8 +622,8 @@ fn dmix_res2_parity() {
     let mg = |r, ex, h, f| mx4::moe_down_graph(r, [ex, 6, h, f], 10.0);
     let g = mg(512, 16, 2048, 576);
     for (d, ent, want) in [
-        (&d2, "ds41_mx4_dmr256_sq", (96_768usize, 512usize)),
-        (&d3, "ds41_mx4_dmr128_sq", (49_152, 256)),
+        (&d2, "ds41_mx4_dmr256_sq", (97_024usize, 512usize)),
+        (&d3, "ds41_mx4_dmr128_sq", (49_408, 256)),
     ] {
         let pl = lower(&g, 0, &[(Rows, 256)], d).unwrap();
         let st = pl
@@ -654,16 +654,50 @@ fn dmix_res2_parity() {
         !mx4::has_entry(&pk, "ds41_mx4_dmr256_sq")
             && !mx4::has_entry(&pk, "ds41_mx4_dmres_sq_bf16")
     );
+    let d120 = cuda::mx_dev("sm_120", named("mxfp4p").unwrap(), Compute::Bf16)
+        .pinned(mx4::io_pins(named("mxfp4p").unwrap(), true));
+    let g384 = mg(16_384, 384, 5120, 576);
+    let is_bm64 = |r| {
+        let p = lower(&g384, 0, &[(Rows, r)], &d120).unwrap();
+        let dm = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry() == "ds41_mx4_dmr256p_sq")
+            .unwrap();
+        matches!(dm.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_DMR_BM 64"))
+    };
+    assert!(is_bm64(2048) && !is_bm64(4096) && !is_bm64(8192) && !is_bm64(16_384));
+    let d120_np = cuda::mx_dev("sm_120", mx4, Compute::Bf16).pinned(mx4::io_pins(mx4, true));
+    assert!(mx4::has_entry(
+        &lower(&g384, 0, &[(Rows, 2048)], &d120_np).unwrap(),
+        "ds41_mx4_dmix_sq_bf16"
+    ));
+    let pre_len = |d: &Device| {
+        lower(&mg(512, 16, 2048, 576), 0, &[(Rows, 256)], d)
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.kernel.source().entry() == "ds41_mx4_sort_prefix")
+            .unwrap()
+            .write
+            .len
+    };
+    let d0 = mx4::with_knobs(sm121_dev(mx4, BF16_FORM), &["cuda_grouped_mx4:dmix_res=0"]);
+    assert!(pre_len(&d0) < pre_len(&d2));
     mx4::with_cuda(|cp, run_p| {
         let (mut rng, pins) = (Noise(0xD256_5120), mx4::io_pins(mx4, true));
-        for (res, r, h, f, add_b, hot, rt, gn, ent) in [
-            (2, 400, 256, 256, false, true, 1, 2, "ds41_mx4_dmr256_sq"),
-            (2, 96, 512, 576, true, false, 1, 1, "ds41_mx4_dmr256_sq"),
-            (2, 64, 256, 576, false, true, 0, 1, "ds41_mx4_dmr256_bf16"),
-            (3, 400, 384, 256, false, true, 1, 4, "ds41_mx4_dmr128_sq"),
-            (3, 96, 512, 576, true, false, 1, 2, "ds41_mx4_dmr128_sq"),
-            (3, 64, 256, 576, false, true, 0, 3, "ds41_mx4_dmr128_bf16"),
-        ] {
+        #[rustfmt::skip]
+        let cases = [
+            (2, 800, 256, 256, false, true, 1, 2, 0, 64, "ds41_mx4_dmr256_sq"),
+            (2, 96, 512, 576, true, false, 1, 1, 1, 64, "ds41_mx4_dmr256_sq"),
+            (2, 800, 512, 576, true, true, 1, 40, 2, 128, "ds41_mx4_dmr256_sq"),
+            (2, 64, 256, 576, false, true, 0, 1, 1, 64, "ds41_mx4_dmr256_bf16"),
+            (3, 800, 384, 256, false, true, 1, 4, 0, 64, "ds41_mx4_dmr128_sq"),
+            (3, 96, 512, 576, true, false, 1, 2, 1, 64, "ds41_mx4_dmr128_sq"),
+            (3, 800, 512, 576, true, true, 1, 40, 2, 128, "ds41_mx4_dmr128_sq"),
+            (3, 64, 256, 576, false, true, 0, 3, 1, 64, "ds41_mx4_dmr128_bf16"),
+        ];
+        for (res, r, h, f, add_b, hot, rt, gn, ev, bm, ent) in cases {
             let mut gx = mg(r, 8, h, f);
             if add_b {
                 gx = mx4::with_bias_out(gx, h);
@@ -671,9 +705,17 @@ fn dmix_res2_parity() {
             let kms = format!("cuda_grouped_mx4:dmix_res={res}");
             let kr = format!("cuda_grouped_mx4:routed_ffn={rt}");
             let kg = format!("cuda_grouped_mx4:dmix_gn={gn}");
-            let dc = mx4::mx4_dev(&cp, pins.clone(), &[&kms, &kr, &kg]);
+            let ke = format!("cuda_grouped_mx4:dmix_evict={ev}");
+            let kb = format!("cuda_grouped_mx4:bm={bm}");
+            let dc = mx4::mx4_dev(&cp, pins.clone(), &[&kms, &kr, &kg, &ke, &kb]);
             let plan = lower(&gx, 0, &[(Rows, r)], &dc).unwrap();
-            assert!(mx4::has_entry(&plan, ent));
+            let st = plan
+                .steps
+                .iter()
+                .find(|s| s.kernel.source().entry() == ent)
+                .unwrap();
+            let got_bm64 = matches!(st.kernel.source(), tessera_lower::Source::Fixed { text, .. } if text[Backend::Cuda].contains("DS41_MX4_DMR_BM 64"));
+            assert_eq!(got_bm64, bm == 64, "bm mismatch {ent} r={r}");
             let c = moe_cfg([r as usize, 8, 6, h as usize, f as usize], true, add_b, hot);
             mx4::check_moe_parity(
                 &gx,
@@ -681,7 +723,7 @@ fn dmix_res2_parity() {
                 mx4,
                 &mut rng,
                 c,
-                &format!("res={res} r={r} rt={rt}"),
+                &format!("res={res} r={r} rt={rt} ev={ev} bm={bm}"),
             );
         }
     });
