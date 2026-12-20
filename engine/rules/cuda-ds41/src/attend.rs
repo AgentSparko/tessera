@@ -21,7 +21,9 @@ const ATTN_LOCAL: &[(&str, &str)] = &[
 ];
 const THREADS: usize = 256;
 const MERGE_THREADS: usize = 128;
+const THREADS_W16: usize = 512;
 const SMEM_MX8_64: usize = 71 * 1024;
+const SMEM_MX8_64_W16: usize = 92 * 1024;
 const WIDTH: usize = 512;
 const STRIDE: usize = WIDTH + 4;
 
@@ -39,7 +41,7 @@ tessera_lower::knob_table! {
     split_min_keys = 40, chip "sm_121";
     tc_min_rows = 4, knob 1..=256;
     mx8 = 1, knob 0..=1;
-    hg64 = 0, knob 0..=1;
+    hg64 = 0, knob 0..=2;
     fuse_rope = 0, knob 0..=1;
 }
 
@@ -58,6 +60,7 @@ fn da_entry(mode: u8) -> &'static str {
         3 => "tessera_ds41_da_mx8n",
         4 => "tessera_ds41_da_mx8f",
         5 => "tessera_ds41_da_mx8n64",
+        6 => "tessera_ds41_da_mx8n64_w16",
         _ => "tessera_ds41_da_gen",
     }
 }
@@ -110,19 +113,20 @@ struct Ds41DaStep {
 }
 
 fn da_needs(k: &Ds41DaStep) -> Needs {
-    let (smem, dyn_smem) = match k.mode {
-        0 => (17 * 1024, 0),
-        1 => (26 * 1024, 0),
-        3 => (45 * 1024, 0),
-        4 => (43 * 1024, 0),
-        5 => (0, SMEM_MX8_64),
-        _ => (64, 0),
+    let (smem, dyn_smem, thr) = match k.mode {
+        0 => (17 * 1024, 0, THREADS),
+        1 => (26 * 1024, 0, THREADS),
+        3 => (45 * 1024, 0, THREADS),
+        4 => (43 * 1024, 0, THREADS),
+        5 => (0, SMEM_MX8_64, THREADS),
+        6 => (0, SMEM_MX8_64_W16, THREADS_W16),
+        _ => (64, 0, THREADS),
     };
     Needs {
         fp16_tile: k.mode == 1,
-        mxfp8_tile: matches!(k.mode, 3..=5),
+        mxfp8_tile: matches!(k.mode, 3..=6),
         dynamic_shared: dyn_smem,
-        ..needs(Backend::Cuda, smem, THREADS)
+        ..needs(Backend::Cuda, smem, thr)
     }
 }
 
@@ -184,7 +188,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
     let blocks = match k.mode {
         0 => rows * k.splits,
         1 | 3 | 4 => rows * (k.heads / 16) * k.splits,
-        5 => rows * (k.heads / 64) * k.splits,
+        5 | 6 => rows * (k.heads / 64) * k.splits,
         _ => rows * k.heads,
     };
     let mut args = vec![
@@ -226,7 +230,7 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             usize::from(k.out_bf16)
         }),
     ];
-    if k.mode == 5 {
+    if matches!(k.mode, 5 | 6) {
         let cos_i = 5 + 2 * usize::from(k.ragged) + usize::from(k.has_dep);
         let (cos_arg, sin_arg) = if k.rope_flags != 0 {
             (step.read(cos_i), step.read(cos_i + 1))
@@ -240,9 +244,10 @@ fn da_launches(k: &Ds41DaStep, step: &Step) -> Vec<Launch> {
             Arg::count(k.rope_cos_off),
         ]);
     }
+    let thr = if k.mode == 6 { THREADS_W16 } else { THREADS };
     vec![Launch {
         args,
-        shape: Shape::grid((blocks.max(1), 1), THREADS),
+        shape: Shape::grid((blocks.max(1), 1), thr),
     }]
 }
 
@@ -541,7 +546,9 @@ fn build_da(tree: &Tree, at: T, rope: Option<DaRopePlan>) -> Option<Result<Vec<D
     let mode: u8 = if dim == WIDTH {
         if heads.is_multiple_of(16) && rows >= tune.tc_min_rows() {
             if sm120 && tune.mx8() != 0 && swa_fmt == 4 && comp_fmt == 4 {
-                if tune.hg64() != 0 && heads.is_multiple_of(64) {
+                if tune.hg64() >= 2 && heads.is_multiple_of(64) {
+                    6
+                } else if tune.hg64() != 0 && heads.is_multiple_of(64) {
                     5
                 } else {
                     3
@@ -560,10 +567,10 @@ fn build_da(tree: &Tree, at: T, rope: Option<DaRopePlan>) -> Option<Result<Vec<D
     let groups = match mode {
         0 => rows,
         1 | 3 | 4 => rows * (heads / 16),
-        5 => rows * (heads / 64),
+        5 | 6 => rows * (heads / 64),
         _ => rows * heads,
     };
-    let wave = if mode == 5 {
+    let wave = if matches!(mode, 5 | 6) {
         tune.hg64_split_wave()
             .or_else(|| tune.split_wave())
             .unwrap_or(192)
@@ -578,7 +585,7 @@ fn build_da(tree: &Tree, at: T, rope: Option<DaRopePlan>) -> Option<Result<Vec<D
         wave_splits(groups, seen, wave, tune.split_cap(), tune.split_min_keys())
     };
     if let Some(r) = &rope
-        && (mode != 5 || splits != 1 || r.rows != total_rows || r.heads != heads)
+        && (!matches!(mode, 5 | 6) || splits != 1 || r.rows != total_rows || r.heads != heads)
     {
         return None;
     }

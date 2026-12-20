@@ -658,14 +658,18 @@ fn da_hg64_parity() {
             .count()
     };
     #[rustfmt::skip]
-    let cases: &[(&Graph, &[&str], &str, usize)] = &[
-        (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", 2),
-        (&g64r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64", 0),
-        (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", 2),
-        (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", 2),
-        (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", 2),
+    let cases: &[(&Graph, &[&str], &str, [usize; 3])] = &[
+        (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
+        (&g64r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [0, 71 * 1024, 256]),
+        (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
+        (&g64r, &["hg64=2", "splits=1"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
+        (&g64r, &["hg64=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [0, 92 * 1024, 512]),
+        (&g64r, &["hg64=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
+        (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
+        (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
+        (&g16r, &["hg64=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
     ];
-    for &(g, cfgs, entry, want_rope) in cases {
+    for &(g, cfgs, entry, [want_rope, smem, thr]) in cases {
         let mut dr = gb10_dev(NVFP4_FORM);
         for k in cfgs {
             dr.knobs
@@ -673,11 +677,20 @@ fn da_hg64_parity() {
                 .unwrap();
         }
         let pr = lower(g, 0, &sz(128), &dr).unwrap();
-        let src = find_step(&pr, "fast_ds41_dual_attend").kernel.source();
-        assert_eq!((src.entry(), rope_n(&pr)), (entry, want_rope));
+        let st = find_step(&pr, "fast_ds41_dual_attend");
+        let nd = st.kernel.needs();
+        assert_eq!(
+            (
+                st.kernel.source().entry(),
+                rope_n(&pr),
+                nd.dynamic_shared,
+                nd.group_threads
+            ),
+            (entry, want_rope, smem, thr)
+        );
     }
     run_cuda_pipe(&g64r, &sz(1), |plat, base_dev, launch| {
-        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 71 * 1024 {
+        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 92 * 1024 {
             return;
         }
         let pins = Pins::default().kept(NVFP4_FORM).activations(BF16_FORM);
@@ -726,27 +739,30 @@ fn da_hg64_parity() {
                 .collect::<Vec<_>>()
         };
         for sp in [1u32, 2] {
-            let (want, unfused) = (eval(sp, 0, 0), eval(sp, 1, 0));
-            for (i, (w, got)) in want.iter().zip(&unfused).enumerate() {
-                let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
-                let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
-                    let d = (a - b).abs();
-                    if d <= 0.008 * a.abs().max(b.abs()) + 1e-4 {
-                        m
-                    } else {
-                        m.max(d)
+            let want = eval(sp, 0, 0);
+            for hg in [1u32, 2] {
+                let unfused = eval(sp, hg, 0);
+                for (i, (w, got)) in want.iter().zip(&unfused).enumerate() {
+                    let (wf, gf) = (w.floats().unwrap(), got.floats().unwrap());
+                    let bad = wf.iter().zip(gf).fold(0.0f32, |m, (&a, &b)| {
+                        let d = (a - b).abs();
+                        if d <= 0.008 * a.abs().max(b.abs()) + 1e-4 {
+                            m
+                        } else {
+                            m.max(d)
+                        }
+                    });
+                    let cos = cosine_f32(gf, wf);
+                    assert!(
+                        bad == 0.0 && cos >= 0.999999,
+                        "sp={sp} hg={hg} step={i} bad={bad} cos={cos}"
+                    );
+                }
+                if sp == 1 {
+                    for (i, (w, got)) in unfused.iter().zip(eval(1, hg, 1)).enumerate() {
+                        let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
+                        assert!(cos >= 0.9999, "rope hg={hg} step={i} cos={cos}");
                     }
-                });
-                let cos = cosine_f32(gf, wf);
-                assert!(
-                    bad == 0.0 && cos >= 0.999999,
-                    "sp={sp} step={i} bad={bad} cos={cos}"
-                );
-            }
-            if sp == 1 {
-                for (i, (w, got)) in unfused.iter().zip(eval(1, 1, 1)).enumerate() {
-                    let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
-                    assert!(cos >= 0.9999, "rope step={i} cos={cos}");
                 }
             }
         }
