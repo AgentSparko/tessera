@@ -17,7 +17,10 @@ crate::metal_module! {
     file = "wide_residual_metal/wide_residual_metal.metal",
     rule = "metal_wide_residual",
     check = propose,
-    define = threads: MWR_THREADS = 256,
+    define = threads: MWR_THREADS = 256, knob 32..=1024,
+    entries {
+        threads = 768, chip "applegpu_g17d";
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +35,7 @@ enum OpKind {
     MixNorm(f32),
     Update(WriteGate),
     FusedNorm(WriteGate, f32, bool),
+    FusedNorm2(WriteGate, f32, f32, bool),
 }
 
 /// Fused Metal wide-residual stream read, write, and RMSNorm kernel.
@@ -56,16 +60,17 @@ struct MetalWide {
     rows: usize,
     streams: usize,
     dim: usize,
-    mask: u8,
+    mask: u16,
     tune: base::Tune,
 }
 
 impl MetalWide {
-    const TABLE: [(&'static str, &'static str, usize); 4] = [
+    const TABLE: [(&'static str, &'static str, usize); 5] = [
         ("metal_wide_read", "mwr_read", 2),
         ("metal_wide_read_norm", "mwr_read_norm", 3),
         ("metal_wide_write", "mwr_write", 4),
         ("metal_wide_write_read_norm", "mwr_wr_norm", 6),
+        ("metal_wide_write_read_norm2", "mwr_wr_norm2", 8),
     ];
 
     fn tag(&self) -> usize {
@@ -74,6 +79,7 @@ impl MetalWide {
             OpKind::MixNorm(_) => 1,
             OpKind::Update(_) => 2,
             OpKind::FusedNorm(..) => 3,
+            OpKind::FusedNorm2(..) => 4,
         }
     }
 
@@ -82,11 +88,17 @@ impl MetalWide {
     }
 
     fn is_norm(&self) -> bool {
-        matches!(self.kind, OpKind::MixNorm(_) | OpKind::FusedNorm(..))
+        matches!(
+            self.kind,
+            OpKind::MixNorm(_) | OpKind::FusedNorm(..) | OpKind::FusedNorm2(..)
+        )
     }
 
     fn emits_streams(&self) -> bool {
-        matches!(self.kind, OpKind::FusedNorm(_, _, true))
+        matches!(
+            self.kind,
+            OpKind::FusedNorm(_, _, true) | OpKind::FusedNorm2(_, _, _, true)
+        )
     }
 
     fn threads(&self) -> usize {
@@ -101,10 +113,11 @@ impl MetalWide {
     }
 
     fn smem_bytes(&self) -> usize {
-        if self.is_norm() {
-            (self.tune.threads() / 32) * 4
-        } else {
-            0
+        let warps = self.tune.threads().div_ceil(32);
+        match self.kind {
+            OpKind::FusedNorm2(..) => warps * 8,
+            _ if self.is_norm() => warps * 4,
+            _ => 0,
         }
     }
 
@@ -115,12 +128,14 @@ impl MetalWide {
             OpKind::MixNorm(_) => s * 2 + self.rows * self.dim * 3,
             OpKind::Update(_) => s * 3,
             OpKind::FusedNorm(..) => s * 5 + self.rows * self.dim * 3,
+            OpKind::FusedNorm2(..) => s * 7 + self.rows * self.dim * 6,
         }
     }
 
     fn guess_cost(&self) -> f64 {
         match self.kind {
             OpKind::FusedNorm(..) => GUESS * 0.04,
+            OpKind::FusedNorm2(..) => GUESS * 0.05,
             _ => GUESS * 0.1,
         }
     }
@@ -152,11 +167,12 @@ impl MetalWide {
     }
 
     fn check_output(&self, idx: usize, form: &dyn Stored) -> bool {
-        match idx {
-            0 => form_bf16(form) == Some(self.bit_bf16(self.meta().2)),
-            1 if self.emits_streams() => form_bf16(form) == Some(self.bit_bf16(7)),
-            _ => false,
-        }
+        let valid = match self.kind {
+            OpKind::FusedNorm(_, _, emit) => idx == 0 || (emit && idx == 1),
+            OpKind::FusedNorm2(_, _, _, emit) => idx == 0 || idx == 1 || (emit && idx == 2),
+            _ => idx == 0,
+        };
+        valid && form_bf16(form) == Some(self.bit_bf16(self.meta().2 + idx))
     }
 
     fn build_launches(&self, step: &Step) -> Vec<Launch> {
@@ -246,6 +262,38 @@ impl MetalWide {
                     },
                 )
             }
+            OpKind::FusedNorm2(g, eps_a, eps_b, emit) => {
+                let s_out = if emit { step.out_at(2) } else { step.out_at(0) };
+                (
+                    vec![
+                        step.read(0),
+                        step.read(1),
+                        step.read(2),
+                        step.read(3),
+                        step.read(4),
+                        step.read(5),
+                        step.read(6),
+                        step.read(7),
+                        step.out_at(1),
+                        step.out_at(0),
+                        s_out,
+                        Arg::count(self.rows),
+                        Arg::count(self.streams),
+                        Arg::count(self.dim),
+                        Arg::value(&g.scale),
+                        Arg::value(&g.forget),
+                        Arg::value(&eps_a),
+                        Arg::value(&eps_b),
+                        Arg::count(usize::from(emit)),
+                        mask_arg,
+                    ],
+                    Shape::Grid {
+                        across: self.rows,
+                        down: 1,
+                        threads,
+                    },
+                )
+            }
         };
         vec![Launch { args, shape }]
     }
@@ -273,6 +321,16 @@ impl MetalWide {
                 (
                     rd_s + self.bytes(1, u_elems) + self.bytes(5, self.dim),
                     self.bytes(6, u_elems) + wr_s,
+                    self.rows,
+                )
+            }
+            OpKind::FusedNorm2(_, _, _, emit) => {
+                let wr_s = if emit { self.bytes(10, s_elems) } else { 0.0 };
+                (
+                    rd_s + self.bytes(1, u_elems)
+                        + self.bytes(5, self.dim)
+                        + self.bytes(7, self.dim),
+                    self.bytes(8, u_elems) + self.bytes(9, u_elems) + wr_s,
                     self.rows,
                 )
             }
@@ -318,16 +376,16 @@ fn parse_shape(shape: &[usize]) -> Option<[usize; 3]> {
     valid.then_some([rows, streams, dim])
 }
 
-fn mask_for(tree: &Tree, inputs: &[T], outputs: &[T]) -> Option<u8> {
-    let mut out = 0u8;
+fn mask_for(tree: &Tree, inputs: &[T], outputs: &[T]) -> Option<u16> {
+    let mut out = 0u16;
     for (bit, &id) in inputs.iter().enumerate() {
         if form_bf16(tree.node(id).form)? {
-            out |= 1u8 << bit;
+            out |= 1u16 << bit;
         }
     }
     for (idx, &id) in outputs.iter().enumerate() {
         if form_bf16(writable(tree.node(id).form))? {
-            out |= 1u8 << (inputs.len() + idx);
+            out |= 1u16 << (inputs.len() + idx);
         }
     }
     Some(out)
@@ -340,6 +398,7 @@ fn peel_sigmoid(tree: &Tree, id: T) -> Option<T> {
     Some(tree.node(id).args[0])
 }
 
+#[derive(Clone, Copy)]
 struct ReadSite {
     streams_in: T,
     read_logit: T,
@@ -492,7 +551,7 @@ fn build_kernel(
     port: &'static base::Port,
     kind: OpKind,
     [rows, streams, dim]: [usize; 3],
-    mask: u8,
+    mask: u16,
 ) -> MetalWide {
     let tune = port.tune(&tree.knobs, &plan_target(tree, rows));
     MetalWide {
@@ -538,6 +597,96 @@ fn propose_fused(
     })
 }
 
+struct SiblingRead {
+    norm: T,
+    read: ReadSite,
+    gain: T,
+    eps: f32,
+}
+
+fn find_sibling_read(tree: &Tree, at: T, mix_t: T, rm: &ReadSite) -> Option<SiblingRead> {
+    let mut best: Option<SiblingRead> = None;
+    for &u in tree.users(rm.streams_in) {
+        if u == mix_t || u.0 >= at.0 {
+            continue;
+        }
+        let Some(rm2) = find_read(tree, u) else {
+            continue;
+        };
+        if rm2.streams_in != rm.streams_in || rm2.dims != rm.dims {
+            continue;
+        }
+        for &v in tree.users(u) {
+            if v.0 >= at.0 {
+                continue;
+            }
+            let Term::Stage(Stage::RmsNorm { eps }) = tree.node(v).term else {
+                continue;
+            };
+            if tree.node(v).args[0] != u {
+                continue;
+            }
+            let gain = peel_broadcast(tree, tree.node(v).args[1]);
+            if tree.node(gain).shape != [rm.dims[2]] {
+                continue;
+            }
+            let cand = SiblingRead {
+                norm: v,
+                read: rm2,
+                gain,
+                eps,
+            };
+            if best.as_ref().is_none_or(|b| cand.norm.0 > b.norm.0) {
+                best = Some(cand);
+            }
+        }
+    }
+    best
+}
+
+fn propose_fused2(
+    tree: &Tree,
+    at: T,
+    mix_t: T,
+    rm: &ReadSite,
+    (gain_b, eps_b): (T, f32),
+    port: &'static base::Port,
+) -> Option<Draft> {
+    let sib = find_sibling_read(tree, at, mix_t, rm)?;
+    let wm = find_write(tree, rm.streams_in)?;
+    if wm.dims != rm.dims {
+        return None;
+    }
+    let emit = tree.root(rm.streams_in);
+    let reads = [
+        wm.streams_in,
+        wm.update,
+        wm.write_logit,
+        wm.retention_logit,
+        sib.read.read_logit,
+        sib.gain,
+        rm.read_logit,
+        gain_b,
+    ];
+    let outs: &[T] = if emit {
+        &[at, sib.norm, rm.streams_in]
+    } else {
+        &[at, sib.norm]
+    };
+    let mask = mask_for(tree, &reads, outs)?;
+    let kind = OpKind::FusedNorm2(wm.gate, sib.eps, eps_b, emit);
+    let kernel = build_kernel(tree, port, kind, rm.dims, mask);
+    let [rows, streams, dim] = rm.dims;
+    let draft = Draft::new(kernel, reads, rows * dim)
+        .choice(2)
+        .also(sib.norm, rows * dim);
+    Some(if emit {
+        draft.also(rm.streams_in, rows * streams * dim)
+    } else {
+        draft
+    })
+}
+
 fn propose_read(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
     let end = tree.node(at);
     let (mix_t, norm) = match end.term {
@@ -555,9 +704,12 @@ fn propose_read(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dra
         if tree.node(gain).shape != [dim] {
             return None;
         }
-        let mut drafts = Vec::with_capacity(2);
+        let mut drafts = Vec::with_capacity(3);
         if let Some(fused) = propose_fused(tree, at, &rm, (gain, eps), port) {
             drafts.push(fused);
+        }
+        if let Some(dual) = propose_fused2(tree, at, mix_t, &rm, (gain, eps), port) {
+            drafts.push(dual);
         }
         let reads = [rm.streams_in, rm.read_logit, gain];
         let mask = mask_for(tree, &reads, &[at])?;
