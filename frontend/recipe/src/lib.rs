@@ -602,9 +602,10 @@ pub(crate) fn safe_extra_magnets(extra_magnets: &BTreeMap<String, String>) -> bo
     })
 }
 
-/// Rejects disallowed scripts, serve, or extra weights remotely.
+/// Rejects disallowed scripts, serve, config, or extra weights remotely.
 pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
     let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
+    let safe_cfg = |table: &toml::Table| table.keys().all(|k| safe_path(k));
     let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
     let extras_ok = safe_extras(&recipe.weights.extra)
         && safe_extra_magnets(&recipe.weights.extra_magnets)
@@ -615,6 +616,8 @@ pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
         });
     if has_script
         || !extras_ok
+        || !safe_cfg(&recipe.config)
+        || !recipe.profile.values().all(|p| safe_cfg(&p.config))
         || !allowed(&recipe.serve)
         || !recipe.profile.values().all(|p| allowed(&p.serve))
     {

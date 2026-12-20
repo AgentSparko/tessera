@@ -164,6 +164,8 @@ fn v2_runtime() {
         arch: "sm_121",
         version: Some("0.8.2"),
         bytes: 96u64 << 30,
+        host_bytes: None,
+        host_free_bytes: None,
     };
     let open = |id| {
         crate::kindling::open(&format!("{id}@{pin}"), &km, Some(&cache))
@@ -212,7 +214,7 @@ fn v2_runtime() {
     // Explicit ask.variant filters unrelated variant notes in require_recipe.
     (pb.model, pb.overlays) = (model.clone(), vec![]);
     pb.model["variants"][0]["min_kv"] = json!("bf16");
-    let mut small = m1;
+    let mut small = m1.clone();
     (small.device_memory_bytes, small.room_bytes) = (18 << 30, 18 << 30);
     let ask: Ask = serde_json::from_value(json!({"variant": "k4", "kv_dtype": "fp8"})).unwrap();
     let msg =
@@ -223,4 +225,89 @@ fn v2_runtime() {
         msg.contains("does not fit") && !msg.contains("min_kv"),
         "{msg}"
     );
+
+    // Local overlay cannot disable remote model validation.
+    let loc = [crate::v2::OverlayDoc {
+        doc: json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"serve": {"host": "0.0.0.0"}}}}),
+        remote: false,
+    }];
+    let def = Ask::default();
+    pb.model = model.clone();
+    let r = resolve(&pb, &loc, &m1, &def).unwrap().recipe.unwrap();
+    assert!(r.serve.get("host").and_then(|v| v.as_str()) == Some("0.0.0.0"));
+    for bad in json!([{"serve":{"host":"0.0.0.0"}},{"weights":{"hf":"a/b@main"}},{"weights":{"file":"../x"}},{"config":{"../etc":{}}},{"config":{"/etc":{}}},{"config":{"a\\b":{}}},{"config":{"a\0b":{}}},{"draft":{"path":"/tmp/x"}},{"draft":{"lower":{"shape":[["spec:len",4]]}}}]).as_array().unwrap() {
+        (pb.model, pb.model["base"]) = (model.clone(), bad.clone());
+        assert!(resolve(&pb, &loc, &m1, &def).is_err(), "{bad}");
+    }
+    pb.model = model.clone();
+    pb.model["base"]["draft"] = json!({"lower": {"pins": {"kept": "bf16"}}});
+    pb.model["base"]["config"] = json!({"draft/config.json": {"quant": "bf16"}});
+    assert!(resolve(&pb, &loc, &m1, &def).is_ok());
+    // Prototype-sensitive keys, non-object draft.lower, and cross-field remote checks.
+    let mut s = Script::load("resolve.js", crate::RESOLVE_JS, Limits::default()).unwrap();
+    for key in ["__proto__", "constructor", "prototype"] {
+        let mut bm = model.clone();
+        bm["base"]["serve"] = json!({key: {"x": 1}});
+        let bo = json!({"schema": "2.0.0", "kind": "overlays", "overlays": {"cuda": {"serve": {key: 1}}}});
+        let inp = json!({"model": &bm, "overlays": [], "machine": &m1, "ask": {}});
+        assert!(
+            crate::v2::check_model(&bm, "g").is_err()
+                && check_overlay(&bo, "g").is_err()
+                && s.call("resolve", &inp, &mut []).is_err(),
+            "{key}"
+        );
+    }
+    let ov_doc = |doc, remote| crate::v2::OverlayDoc { doc, remote };
+    let empty_loc = [ov_doc(
+        json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {}}),
+        false,
+    )];
+    (pb.model, pb.model["base"]) = (model.clone(), json!({"draft": {"lower": []}}));
+    assert!(resolve(&pb, &loc, &m1, &def).is_err());
+    for bad in [
+        json!({"asr_batch": 4}),
+        json!({"task": "live"}),
+        json!({"max_model_len": 1024, "max-model-len": 2048}),
+    ] {
+        (pb.model, pb.model["base"]["serve"]) = (model.clone(), bad);
+        assert!(resolve(&pb, &empty_loc, &m1, &def).is_err());
+    }
+    pb.model = model.clone();
+    pb.model["base"]["serve"] = json!({"max_model_len": 1024});
+    pb.overlays = vec![ov_doc(
+        json!({"schema": "2.0.0", "kind": "overlays", "model_id": "demo-llm", "overlays": {"cuda": {"serve": {"max-model-len": 2048}}}}),
+        true,
+    )];
+    assert!(resolve(&pb, &empty_loc, &m1, &def).is_err());
+    // Explicit min_context takes precedence over allow_below_floor.
+    let two_var = json!({"schema": "2.0.0", "kind": "model", "model": {"id": "two", "native_max_model_len": 131072, "min_context": 131072, "target_context": 131072, "max_slots": 4}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1024}}, "variants": [{"name": "big", "default": true, "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 16u64 << 20}}, {"name": "small", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 2u64 << 20}}]});
+    let mut tight = m1.clone();
+    (
+        tight.device_memory_bytes,
+        tight.host_memory_bytes,
+        tight.room_bytes,
+        tight.host_room_bytes,
+        tight.reserve_bytes,
+    ) = (20 << 20, 20 << 20, 20 << 20, 20 << 20, Some(0));
+    let mut tb = pb.clone();
+    (tb.remote, tb.model, tb.overlays) = (false, two_var, vec![]);
+    let a1: Ask =
+        serde_json::from_value(json!({"min_context": 8192, "allow_below_floor": true})).unwrap();
+    let a2: Ask = serde_json::from_value(json!({"allow_below_floor": true})).unwrap();
+    assert_eq!(
+        resolve(&tb, &[], &tight, &a1).unwrap().raw["chosen"]["variant"],
+        "small"
+    );
+    assert_eq!(
+        resolve(&tb, &[], &tight, &a2).unwrap().raw["chosen"]["variant"],
+        "big"
+    );
+    let mut bs = pb.clone();
+    (bs.remote, bs.model) = (
+        false,
+        json!({"schema": "9.0.0", "kind": "model", "model": {"id": "x"}, "variants": []}),
+    );
+    assert!(resolve(&bs, &[], &m1, &def).is_err() && classify(&m1).unwrap().ram_step == 128);
+    (pb.model, pb.overlays) = (model.clone(), vec![]);
+    assert!(resolve(&pb, &[], &m1, &def).unwrap().recipe.is_some());
 }

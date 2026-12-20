@@ -1,7 +1,8 @@
 //! `recipe`: inspect a recipe's profiles and print its effective configuration.
 
+use crate::machine::{cap_room, v2_machine};
 use crate::size::Specs;
-use crate::source::{OpenedRecipe, Origin, Stop, cap_room, open_any, synthetic, v2_machine};
+use crate::source::{OpenedRecipe, Origin, Stop, open_any};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use tessera_engine::Memory;
@@ -89,59 +90,76 @@ fn build_v2_machine(
     machine_from(&specs, args, bundle, settings.memory)
 }
 
+fn infer_backend(arch: Option<&str>) -> Option<&'static str> {
+    let arch = arch?;
+    if arch.starts_with("sm_") {
+        Some("cuda")
+    } else if arch.starts_with("gfx") {
+        Some("rocm")
+    } else if arch.starts_with("applegpu") {
+        Some("metal")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn machine_from(
     specs: &Specs,
     args: &RecipeCmd,
     bundle: &Bundle,
     memory: Memory,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
-    let mut m = v2_machine(specs, None, None, Some(bundle), memory)?;
-    let switch = args.backend.as_ref().filter(|b| **b != m.backend);
-    if switch.is_some() || m.backend != specs.backend {
-        if let Some(b) = switch {
-            m.backend = b.clone();
-            m.device_arch = String::new();
-            m.device = String::new();
+    let want_backend = args.backend.as_deref().or(bundle.spec_backend.as_deref());
+    let switched = want_backend.is_some_and(|b| b != specs.backend);
+    let synth_mode = args.backend.is_some()
+        || args.arch.is_some()
+        || args.vram_gib.is_some()
+        || args.host_gib.is_some()
+        || args.integrated.is_some()
+        || switched;
+    let mut m = if synth_mode {
+        let backend = want_backend
+            .or_else(|| infer_backend(args.arch.as_deref()))
+            .unwrap_or(&specs.backend)
+            .to_string();
+        let arch = args.arch.clone().unwrap_or_default();
+        let unified = args.integrated.unwrap_or(
+            matches!(backend.as_str(), "metal" | "host")
+                || matches!(arch.as_str(), "sm_121" | "gfx1151"),
+        );
+        let memory_gib = args.vram_gib.unwrap_or_else(|| {
+            if unified {
+                args.host_gib.unwrap_or(64.0)
+            } else {
+                32.0
+            }
+        });
+        let nodes = args
+            .gpus
+            .or_else(|| bundle.spec_count.map(|n| n as u32))
+            .map(|n| n.max(1));
+        let mut s = v2::synthetic_machine(&v2::Synthetic {
+            backend,
+            device_arch: arch,
+            memory_gib,
+            shares_host_memory: args.integrated,
+            host_memory_gib: args.host_gib,
+            nodes,
+            fabric: args.fabric.clone(),
+            tesserax: crate::source::release().map(String::from),
+            reserve_bytes: None,
+        })?;
+        if let Some(d) = &args.device {
+            s.device = d.clone();
         }
-        // With `--integrated`, the backend alone sets the default.
-        let arch = args.arch.as_deref().filter(|_| args.integrated.is_none());
-        let s = synthetic(&m.backend, arch.unwrap_or(""), None, m.host_memory_bytes)?;
-        m.shares_host_memory = s.shares_host_memory;
-        if args.vram_gib.is_none() && args.host_gib.is_none() && m.shares_host_memory {
-            m.device_memory_bytes = s.device_memory_bytes;
-            m.room_bytes = s.room_bytes;
+        s
+    } else {
+        let mut m = v2_machine(specs, args.gpus, args.fabric.clone(), Some(bundle), memory)?;
+        if let Some(d) = &args.device {
+            m.device = d.clone();
         }
-    }
-    if let Some(a) = &args.arch {
-        m.device_arch = a.clone();
-    }
-    if let Some(d) = &args.device {
-        m.device = d.clone();
-    }
-    if let Some(g) = args.gpus {
-        m.nodes = g.max(1);
-    }
-    if let Some(f) = &args.fabric {
-        m.fabric = Some(f.clone());
-    }
-    if let Some(i) = args.integrated {
-        m.shares_host_memory = i;
-    }
-    if let Some(h) = args.host_gib {
-        let bytes = (h.max(0.0) * GIB).round() as u64;
-        m.host_memory_bytes = bytes;
-        m.host_room_bytes = bytes;
-        if m.shares_host_memory && args.vram_gib.is_none() {
-            let s = synthetic(&m.backend, &m.device_arch, Some(true), bytes)?;
-            m.device_memory_bytes = s.device_memory_bytes;
-            m.room_bytes = s.room_bytes;
-        }
-    }
-    if let Some(v) = args.vram_gib {
-        let bytes = (v.max(0.0) * GIB).round() as u64;
-        m.device_memory_bytes = bytes;
-        m.room_bytes = bytes;
-    }
+        m
+    };
     cap_room(&mut m, memory);
     Ok(m)
 }

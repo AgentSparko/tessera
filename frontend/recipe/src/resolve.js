@@ -20,6 +20,19 @@ const SCHEMA_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
+const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+function safeKey(k) {
+  if (PROTO_KEYS.has(k)) throw new Error(`disallowed key ${JSON.stringify(k)}`);
+  return k;
+}
+
+function assertSafeKeys(v) {
+  if (Array.isArray(v)) { for (const x of v) assertSafeKeys(x); return; }
+  if (isObj(v)) for (const k of Object.keys(v)) { safeKey(k); assertSafeKeys(v[k]); }
+}
+
 function isObj(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -28,7 +41,7 @@ function deepClone(v) {
   if (Array.isArray(v)) return v.map(deepClone);
   if (isObj(v)) {
     const out = {};
-    for (const k of Object.keys(v)) out[k] = deepClone(v[k]);
+    for (const k of Object.keys(v)) { safeKey(k); out[k] = deepClone(v[k]); }
     return out;
   }
   return v;
@@ -39,10 +52,11 @@ export function mergePatch(base, patch) {
   if (!isObj(patch)) return deepClone(patch);
   const out = isObj(base) ? deepClone(base) : {};
   for (const k of Object.keys(patch)) {
+    safeKey(k);
     const v = patch[k];
     if (v === null) {
       delete out[k];
-    } else if (isObj(v) && isObj(out[k])) {
+    } else if (isObj(v) && hasOwn(out, k) && isObj(out[k])) {
       out[k] = mergePatch(out[k], v);
     } else {
       out[k] = deepClone(v);
@@ -155,41 +169,25 @@ export function syntheticMachine(spec) {
   if (typeof gib !== "number" || !Number.isFinite(gib) || gib < 0) {
     throw new Error(`machine: invalid memory_gib ${JSON.stringify(gib)}`);
   }
-  if (
-    spec.host_memory_gib !== undefined &&
-    spec.host_memory_gib !== null &&
-    (typeof spec.host_memory_gib !== "number" ||
-      !Number.isFinite(spec.host_memory_gib) ||
-      spec.host_memory_gib < 0)
-  ) {
+  const hasHost = spec.host_memory_gib !== undefined && spec.host_memory_gib !== null;
+  if (hasHost && (typeof spec.host_memory_gib !== "number" || !Number.isFinite(spec.host_memory_gib) || spec.host_memory_gib < 0)) {
     throw new Error(`machine: invalid host_memory_gib ${JSON.stringify(spec.host_memory_gib)}`);
   }
   const backend = spec.backend;
-  const shares =
-    typeof spec.shares_host_memory === "boolean"
-      ? spec.shares_host_memory
-      : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
+  const shares = typeof spec.shares_host_memory === "boolean"
+    ? spec.shares_host_memory
+    : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
   const bytes = Math.round(gib * GIB);
   let room = bytes;
   if (shares && backend === "metal") {
-    room = Math.max(
-      0,
-      bytes -
-        Math.min(
-          20 * GIB,
-          Math.max(Math.round(bytes * 0.28), Math.min(Math.round(4.5 * GIB), Math.round(bytes * 0.35))),
-        ),
-    );
+    room = Math.max(0, bytes - Math.min(20 * GIB, Math.max(Math.round(bytes * 0.28), Math.min(Math.round(4.5 * GIB), Math.round(bytes * 0.35)))));
   } else if (shares) {
-    room = Math.max(
-      0,
-      bytes - Math.min(8 * GIB, Math.max(Math.min(2 * GIB, Math.round(bytes * 0.1)), Math.round(bytes * 0.05))),
-    );
+    room = Math.max(0, bytes - Math.min(8 * GIB, Math.max(Math.min(2 * GIB, Math.round(bytes * 0.1)), Math.round(bytes * 0.05))));
   }
-  const hostBytes = shares
-    ? bytes
-    : Math.round((spec.host_memory_gib ?? Math.max(64, gib * 2)) * GIB);
-  const hostRoom = shares ? room : defaultHostRoom(hostBytes);
+  const hostBytes = hasHost
+    ? Math.round(spec.host_memory_gib * GIB)
+    : shares ? bytes : Math.round(Math.max(64, gib * 2) * GIB);
+  const hostRoom = shares && (!hasHost || hostBytes === bytes) ? room : defaultHostRoom(hostBytes);
   const nodes = Number.isInteger(spec.nodes) && spec.nodes >= 1 ? spec.nodes : 1;
   const fabric = typeof spec.fabric === "string" && spec.fabric ? spec.fabric : null;
   const tesserax = typeof spec.tesserax === "string" && spec.tesserax ? spec.tesserax : null;
@@ -284,16 +282,13 @@ function matchesScope(scope, variantName, nodes, fabric) {
 function applyRecipePatch(recipe, patch) {
   let changed = false;
   for (const k of PATCH_KEYS) {
-    if (patch[k] === undefined) continue;
+    if (!hasOwn(patch, k) || patch[k] === undefined) continue;
     changed = true;
-    if (patch[k] === null) {
-      delete recipe[k];
-      continue;
-    }
-    recipe[k] = mergePatch(recipe[k], patch[k]);
+    if (patch[k] === null) { delete recipe[k]; continue; }
+    recipe[k] = mergePatch(hasOwn(recipe, k) ? recipe[k] : undefined, patch[k]);
     if (k === "weights") {
       for (const ek of ["extra", "extra_magnets"]) {
-        if (isObj(recipe.weights?.[ek]) && Object.keys(recipe.weights[ek]).length === 0) {
+        if (hasOwn(recipe.weights, ek) && isObj(recipe.weights[ek]) && Object.keys(recipe.weights[ek]).length === 0) {
           delete recipe.weights[ek];
         }
       }
@@ -306,9 +301,9 @@ function applyRecipePatch(recipe, patch) {
 function applyKvPatch(kv, patch) {
   if (!isObj(patch)) return kv;
   const out = kv ? deepClone(kv) : { ladder: [], opt_in: [], bytes_per_token: {} };
-  if (Array.isArray(patch.ladder)) out.ladder = [...patch.ladder];
-  if (Array.isArray(patch.opt_in)) out.opt_in = [...patch.opt_in];
-  if (isObj(patch.bytes_per_token)) {
+  if (hasOwn(patch, "ladder") && Array.isArray(patch.ladder)) out.ladder = [...patch.ladder];
+  if (hasOwn(patch, "opt_in") && Array.isArray(patch.opt_in)) out.opt_in = [...patch.opt_in];
+  if (hasOwn(patch, "bytes_per_token") && isObj(patch.bytes_per_token)) {
     out.bytes_per_token = mergePatch(out.bytes_per_token ?? {}, patch.bytes_per_token);
   }
   return out;
@@ -317,22 +312,24 @@ function applyKvPatch(kv, patch) {
 function applySizePatch(size, patch) {
   if (!isObj(patch)) return size;
   const out = { ...size };
-  if (patch.device_bytes !== undefined) out.device_bytes = patch.device_bytes;
-  if (patch.host_bytes !== undefined) out.host_bytes = patch.host_bytes;
-  if (patch.disk_bytes !== undefined) out.disk_bytes = patch.disk_bytes;
+  for (const k of ["device_bytes", "host_bytes", "disk_bytes"]) {
+    if (hasOwn(patch, k) && patch[k] !== undefined) out[k] = patch[k];
+  }
   return out;
 }
 
 function applyComponentOverrides(components, compMap) {
   for (const compName of Object.keys(compMap)) {
+    safeKey(compName);
     const comp = components.find((c) => c.name === compName);
     const rungMap = compMap[compName];
     if (!comp || !isObj(rungMap)) continue;
     for (const rungName of Object.keys(rungMap)) {
+      safeKey(rungName);
       const rung = comp.ladder.find((r) => r.name === rungName);
       const patch = rungMap[rungName];
       if (!rung || !isObj(patch)) continue;
-      if (isObj(patch.size)) rung.size = applySizePatch(rung.size ?? {}, patch.size);
+      if (hasOwn(patch, "size") && isObj(patch.size)) rung.size = applySizePatch(rung.size ?? {}, patch.size);
       applyRecipePatch(rung, patch);
     }
   }
@@ -344,7 +341,7 @@ function roundDownPage(rows) {
 }
 
 function poolFor(budgetBytes, kv, dtype) {
-  if (budgetBytes <= 0 || !kv || !isObj(kv.bytes_per_token)) return 0;
+  if (budgetBytes <= 0 || !kv || !isObj(kv.bytes_per_token) || !hasOwn(kv.bytes_per_token, dtype)) return 0;
   const bpt = kv.bytes_per_token[dtype];
   if (typeof bpt !== "number" || !(bpt > 0)) return 0;
   return roundDownPage(budgetBytes / bpt);
@@ -371,14 +368,7 @@ function bestContext(pool, slotList, nativeMax) {
 function makePoint(slots, pool, dtype, nativeMax, lossy) {
   const kv_cache_tokens = allocatedPool(pool, slots, nativeMax);
   const context = kv_cache_tokens > 0 ? Math.min(nativeMax, Math.floor(kv_cache_tokens / slots)) : 0;
-  return {
-    slots,
-    context,
-    kv_dtype: dtype,
-    kv_cache_tokens,
-    lossy,
-    opt_in: lossy,
-  };
+  return { slots, context, kv_dtype: dtype, kv_cache_tokens, lossy, opt_in: lossy };
 }
 
 function globSpecificity(pattern) {
@@ -404,7 +394,7 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
       notes.push({ kind: "overlay_model_mismatch", doc: docLabel, expected: modelId, got: doc.model_id });
       continue;
     }
-    const root = doc.overlays?.[m.backend];
+    const root = isObj(doc.overlays) && hasOwn(doc.overlays, m.backend) ? doc.overlays[m.backend] : null;
     if (!isObj(root)) continue;
 
     const nodes = [];
@@ -509,23 +499,23 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   for (const docPath of overlayPaths) {
     for (const { path, node } of docPath.nodes) {
       const src = node.source ?? docPath.defaultSource;
-      if (isObj(node.kv)) kv = applyKvPatch(kv, node.kv);
-      if (PATCH_KEYS.some((k) => node[k] !== undefined)) {
+      if (hasOwn(node, "kv") && isObj(node.kv)) kv = applyKvPatch(kv, node.kv);
+      if (PATCH_KEYS.some((k) => hasOwn(node, k) && node[k] !== undefined)) {
         matchedOverlayEntries.push({ doc: docPath.doc, path, source: src, patch: node });
       }
       if (Array.isArray(node.scoped)) {
         for (let si = 0; si < node.scoped.length; si++) {
           const sp = node.scoped[si];
           if (!matchesScope(sp.for, vName, m.nodes, m.fabric)) continue;
-          if (isObj(sp.kv)) kv = applyKvPatch(kv, sp.kv);
-          if (isObj(sp.components)) applyComponentOverrides(applicableComponents, sp.components);
-          if (isObj(sp.size)) {
+          if (hasOwn(sp, "kv") && isObj(sp.kv)) kv = applyKvPatch(kv, sp.kv);
+          if (hasOwn(sp, "components") && isObj(sp.components)) applyComponentOverrides(applicableComponents, sp.components);
+          if (hasOwn(sp, "size") && isObj(sp.size)) {
             size = applySizePatch(size, sp.size);
             if (m.nodes > 1 && sp.for.nodes !== undefined && sp.size.device_bytes > 0) {
               hasMultiNodeSize = true;
             }
           }
-          if (PATCH_KEYS.some((k) => sp[k] !== undefined)) {
+          if (PATCH_KEYS.some((k) => hasOwn(sp, k) && sp[k] !== undefined)) {
             matchedOverlayEntries.push({ doc: docPath.doc, path: `${path}/scoped[${si}]`, source: src, patch: sp });
           }
         }
@@ -581,7 +571,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     if (!smallest.hostOk || smallest.budget < 0) return null;
 
     for (const comp of applicableComponents) {
-      const asked = askComps[comp.name];
+      const asked = hasOwn(askComps, comp.name) ? askComps[comp.name] : undefined;
       if (asked !== undefined) {
         if (asked === "none" || asked === null) {
           if (!comp.required) selection.set(comp.name, null);
@@ -635,10 +625,10 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     return null;
   }
   const floor =
-    ask.allow_below_floor === true
-      ? Math.min(KV_PAGE_ROWS, nativeMax)
-      : Number.isInteger(ask.min_context) && ask.min_context > 0
-        ? Math.min(ask.min_context, nativeMax)
+    Number.isInteger(ask.min_context) && ask.min_context > 0
+      ? Math.min(ask.min_context, nativeMax)
+      : ask.allow_below_floor === true
+        ? Math.min(KV_PAGE_ROWS, nativeMax)
         : Math.min(modelMeta.min_context ?? DEFAULT_MIN_CONTEXT, nativeMax);
   const target = Math.min(modelMeta.target_context ?? DEFAULT_TARGET_CONTEXT, nativeMax);
   const maxSlots = modelMeta.max_slots ?? DEFAULT_MAX_SLOTS;
@@ -669,7 +659,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
           : { kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv },
       );
       invalidAsk = true;
-    } else if (!(kv.bytes_per_token?.[askedKv] > 0)) {
+    } else if (!(hasOwn(kv.bytes_per_token ?? {}, askedKv) && kv.bytes_per_token[askedKv] > 0)) {
       notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
       invalidAsk = true;
     }
@@ -711,7 +701,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   // Step 5: lock explicit ask.components, then promote remaining.
   const locked = new Set();
   for (const comp of applicableComponents) {
-    const asked = askComps[comp.name];
+    const asked = hasOwn(askComps, comp.name) ? askComps[comp.name] : undefined;
     if (asked === undefined) continue;
     if (asked === "none" || asked === null) {
       if (comp.required) {
@@ -911,6 +901,7 @@ function summarizeComponents(applicableComponents, selection) {
 }
 
 function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
+  assertSafeKeys(modelDoc);
   assertSchemaVersion(modelDoc, "model");
   if (modelDoc.kind !== "model") {
     throw new Error(`model: expected kind "model", got ${JSON.stringify(modelDoc.kind)}`);
@@ -918,6 +909,8 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
   const m = classifyMachine(machine);
   const ask = isObj(askInput) ? askInput : {};
   const overlayDocs = Array.isArray(overlaysInput) ? overlaysInput : overlaysInput ? [overlaysInput] : [];
+  assertSafeKeys(overlayDocs);
+  assertSafeKeys(ask);
   const notes = [];
   const knownVariants = new Set((modelDoc.variants ?? []).map((v) => v.name));
   const overlayPaths = collectOverlayPaths(overlayDocs, modelDoc.model?.id, knownVariants, m, notes);
@@ -973,8 +966,8 @@ export function resolve(modelOrInput, overlays, machine, ask) {
     arguments.length === 1 &&
     isObj(modelOrInput) &&
     modelOrInput.kind !== "model" &&
-    "model" in modelOrInput &&
-    "machine" in modelOrInput
+    hasOwn(modelOrInput, "model") &&
+    hasOwn(modelOrInput, "machine")
   ) {
     return resolveImpl(
       modelOrInput.model,
