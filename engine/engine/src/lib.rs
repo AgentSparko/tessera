@@ -706,8 +706,7 @@ impl Engine {
             self.fill_wants()
         };
         let (_, plan, runner) = self.planned(&sample, &picks, wants)?;
-        let extra = runner.base().beside + runner.base().stage;
-        runner.base().validate(plan, extra).map_err(Error::Run)
+        runner.validate_plan(plan).map_err(Error::Run)
     }
 
     /// The graph, plan and runner for `rows`, `picks` and `wants`.

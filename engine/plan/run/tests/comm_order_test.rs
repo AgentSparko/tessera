@@ -452,6 +452,7 @@ macro_rules! fwd_fail {
 impl Run for FailRun {
     fwd_fail!(ref base() -> &Base);
     fwd_fail!(mut base_mut() -> &mut Base);
+    fwd_fail!(ref validate_plan(p: &Plan) -> Result<(), RunError>);
     fwd_fail!(mut replan(p: &Plan) -> Result<(), RunError>);
     fwd_fail!(mut repeat(s: usize, t: usize) -> Result<f64, RunError>);
     fwd_fail!(ref device() -> String);

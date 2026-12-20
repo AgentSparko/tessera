@@ -18,6 +18,7 @@ use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;
 use tessera_run::{Error, marks};
+use tessera_steps::paging::Layout;
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Uploads packed bytes into `slot`, reallocating variable-size buffers.
@@ -300,6 +301,67 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.ready(plan)?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// Checks `plan` fits without changing runner state.
+    pub(super) fn validate_plan_impl(&self, plan: &Plan) -> Result<(), Error> {
+        if plan.zoned() {
+            return Err(Error::Zones);
+        }
+        let Some(budget) = self.base.budget else {
+            return Ok(());
+        };
+        let min_plan = self.base.held.split_var_weights(plan, false);
+        let stage_alloc =
+            (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage);
+        let live_tap = self.tap_stage.live_bytes();
+        let fixed_reserve = stage_alloc + live_tap;
+        let raw: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        let open_reserve = if raw + fixed_reserve > budget {
+            fixed_reserve + self.stash.live_bytes()
+        } else {
+            fixed_reserve
+        };
+        let open_limit = budget.saturating_sub(open_reserve);
+        let (staged, pager_min) = self.validated_stage(plan, open_limit);
+        let split = self.base.held.split_var_weights(staged.as_ref(), false);
+        let pager = self.pager.as_ref();
+        let sized = |w, p| pager.and_then(|g| g.slot_bytes(w, p));
+        let reused = self.base.held.reuse_weights(split.as_ref(), sized);
+        let expanded = self.base.held.plan_bytes(reused.as_ref(), sized);
+        let drop_saves = self.base.held.scratch_reclaimable(reused.as_ref());
+        let pre_after = if live_tap > 0 {
+            self.base
+                .held
+                .total()
+                .saturating_sub(self.base.held.scratch_bytes())
+                .max(expanded - drop_saves)
+        } else {
+            expanded - drop_saves
+        };
+        self.base
+            .check_budget(plan, pre_after + pager_min + fixed_reserve)
+    }
+
+    /// Picks the staged plan and pager bytes for validation.
+    fn validated_stage<'a>(&self, plan: &'a Plan, limit: u64) -> (Cow<'a, Plan>, u64) {
+        if let Some(pager) = &self.pager {
+            let pager_min = pager.fixed_vram_bytes();
+            return (Cow::Owned(pager.rewrite_layout(plan)), pager_min);
+        }
+        let raw: u64 = plan.buffers.iter().map(|&b| b as u64).sum();
+        if !self.base.streams || self.ctx.unified() || raw <= limit {
+            return (Cow::Borrowed(plan), self.base.beside);
+        }
+        let Some(layout) = Layout::build(plan) else {
+            return (Cow::Borrowed(plan), self.base.beside);
+        };
+        let Some(fixed) =
+            paged::fixed_bytes(&layout, &self.base.held, plan, limit, self.base.stages)
+        else {
+            return (Cow::Borrowed(plan), self.base.beside);
+        };
+        (Cow::Owned(layout.rewrite(plan)), fixed)
     }
 
     /// Replans, pausing `sum` before any allocation or compilation.

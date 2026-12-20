@@ -48,6 +48,14 @@ impl<D: Device> FrameStash<D> {
         self.buf.as_ref().map_or(0, |b| b.size() as u64)
     }
 
+    /// Allocated bytes held by a live stash token.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        match self.token {
+            Some(_) => self.alloc_bytes(),
+            None => 0,
+        }
+    }
+
     fn ensure(&mut self, ctx: &D, need: usize, headroom: Option<usize>) -> Option<u64> {
         if need == 0 {
             if headroom.is_some_and(|h| self.alloc_bytes() > h as u64) {

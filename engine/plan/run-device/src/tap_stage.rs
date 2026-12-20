@@ -37,6 +37,15 @@ impl<D: Device> TapStage<D> {
         self.slots.values().map(|s| s.buf.size() as u64).sum()
     }
 
+    /// Bytes held by live slot staging buffers.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        self.slots
+            .values()
+            .filter(|s| s.live)
+            .map(|s| s.buf.size() as u64)
+            .sum()
+    }
+
     /// Drops idle slot staging buffers after finishing queued work.
     pub(crate) fn drop_idle(
         &mut self,

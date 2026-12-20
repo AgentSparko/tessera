@@ -685,6 +685,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         &mut self.base
     }
 
+    fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
+        self.validate_plan_impl(plan)
+    }
+
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         self.replan_with(plan, None)
     }

@@ -301,6 +301,11 @@ pub fn line(count: usize) -> (usize, usize) {
 pub trait Run {
     fn base(&self) -> &Base;
     fn base_mut(&mut self) -> &mut Base;
+    /// Checks whether `plan` fits this runner's memory budget.
+    fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
+        let base = self.base();
+        base.validate(plan, base.beside + base.stage)
+    }
     fn plan(&self) -> &Plan {
         &self.base().plan
     }

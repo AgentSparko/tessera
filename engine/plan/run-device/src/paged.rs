@@ -35,6 +35,83 @@ fn spec_sizes(layout: &Layout) -> Vec<(usize, usize)> {
     layout.specs.iter().map(|s| (s.experts, s.stride)).collect()
 }
 
+/// Shares slots and ring bytes across paged weights.
+fn size_pool(
+    layout: &Layout,
+    avail: usize,
+    ring_avail: usize,
+    forecast: &dyn Forecast,
+) -> (Vec<usize>, usize, Ring) {
+    let widest = layout.specs.iter().map(|s| s.stride).max().unwrap_or(0);
+    let sizes = spec_sizes(layout);
+    let (mut ring, mut ring_bytes) = (Ring::default(), 0usize);
+    let (mut counts, mut used) = shares(&sizes, avail);
+    while forecast.parts() > 0 {
+        let cold = |(s, h): (&Spec, &usize)| s.experts - h;
+        let slots = layout
+            .specs
+            .iter()
+            .zip(&counts)
+            .map(cold)
+            .max()
+            .unwrap_or(0);
+        let need = forecast.parts() * slots * widest;
+        if need <= ring_bytes || need > ring_avail {
+            break;
+        }
+        ring = Ring {
+            parts: forecast.parts(),
+            slots,
+        };
+        ring_bytes = need;
+        (counts, used) = shares(&sizes, avail - ring_bytes);
+    }
+    (counts, used, ring)
+}
+
+/// Shared pager opening decision and pool sizing.
+struct PagerFit {
+    counts: Vec<usize>,
+    pool_used: usize,
+    ring: Ring,
+    hits_bytes: usize,
+    widest: usize,
+}
+
+/// Decides whether `plan` opens a pager at `limit`.
+fn open_fit(
+    layout: &Layout,
+    held: &Held,
+    plan: &Plan,
+    limit: u64,
+    forecast: &dyn Forecast,
+) -> Option<PagerFit> {
+    if layout.by_weight.keys().any(|&w| held.has_weight(w)) {
+        return None;
+    }
+    let rewritten = layout.rewrite(plan);
+    let non_paged_worst = planned(&rewritten);
+    let non_paged_est = planned(&held.split_var_weights(&rewritten, true));
+    let non_paged_min = planned(&held.split_var_weights(&rewritten, false));
+    let reserve = RESERVE.min(limit / 8);
+    let non_paged = [non_paged_worst, non_paged_est, non_paged_min]
+        .into_iter()
+        .find(|&n| n.saturating_add(reserve) < limit)?;
+    let avail = (limit - non_paged - reserve) as usize;
+    let ring_avail = limit.saturating_sub(non_paged_worst + reserve) as usize;
+    let total_experts: usize = layout.specs.iter().map(|s| s.experts).sum();
+    let hits_bytes = (total_experts * 4).max(16);
+    let widest = layout.specs.iter().map(|s| s.stride).max().unwrap_or(0);
+    let (counts, pool_used, ring) = size_pool(layout, avail, ring_avail, forecast);
+    Some(PagerFit {
+        counts,
+        pool_used,
+        ring,
+        hits_bytes,
+        widest,
+    })
+}
+
 const PAGED_FLAG: u32 = 0x8000_0000;
 const RESERVE: u64 = 512 << 20;
 
@@ -101,18 +178,7 @@ impl<D: Device> Pager<D> {
         let Some(layout) = Layout::build(plan) else {
             return Ok(None);
         };
-        if layout.by_weight.keys().any(|&w| held.has_weight(w)) {
-            return Ok(None);
-        }
-        let rewritten = layout.rewrite(plan);
-        let non_paged_worst = planned(&rewritten);
-        let non_paged_est = planned(&held.split_var_weights(&rewritten, true));
-        let non_paged_min = planned(&held.split_var_weights(&rewritten, false));
-        let reserve = RESERVE.min(budget / 8);
-        let non_paged = [non_paged_worst, non_paged_est, non_paged_min]
-            .into_iter()
-            .find(|&n| n.saturating_add(reserve) < budget);
-        let Some(non_paged) = non_paged else {
+        let Some(fit) = open_fit(&layout, held, plan, budget, forecast.as_ref()) else {
             return Ok(None);
         };
         if !streams {
@@ -121,40 +187,19 @@ impl<D: Device> Pager<D> {
                 budget,
             });
         }
-        let avail = (budget - non_paged - reserve) as usize;
-        let ring_avail = budget.saturating_sub(non_paged_worst + reserve) as usize;
+        let PagerFit {
+            counts,
+            pool_used,
+            ring,
+            hits_bytes,
+            widest,
+        } = fit;
         let total_paged: usize = layout.specs.iter().map(|s| s.experts * s.stride).sum();
-        let total_experts: usize = layout.specs.iter().map(|s| s.experts).sum();
-        let hits_bytes = (total_experts * 4).max(16);
         let hits_buf = DeviceBuffer::alloc(ctx, hits_bytes)?;
         hits_buf.zero()?;
         let hits_base = hits_buf.device_ptr();
 
         // Ring and slot counts depend on each other.
-        let widest = layout.specs.iter().map(|s| s.stride).max().unwrap_or(0);
-        let (mut ring, mut ring_bytes) = (Ring::default(), 0usize);
-        let sizes = spec_sizes(&layout);
-        let (mut counts, mut pool_used) = shares(&sizes, avail);
-        while forecast.parts() > 0 {
-            let cold = |(s, h): (&Spec, &usize)| s.experts - h;
-            let slots = layout
-                .specs
-                .iter()
-                .zip(&counts)
-                .map(cold)
-                .max()
-                .unwrap_or(0);
-            let need = forecast.parts() * slots * widest;
-            if need <= ring_bytes || need > ring_avail {
-                break;
-            }
-            ring = Ring {
-                parts: forecast.parts(),
-                slots,
-            };
-            ring_bytes = need;
-            (counts, pool_used) = shares(&sizes, avail - ring_bytes);
-        }
         let staging = Staging::open(ctx, forecast, ring, widest)?;
         let vram_pool = if pool_used > 0 {
             Some(DeviceBuffer::alloc(ctx, pool_used)?)
@@ -218,6 +263,17 @@ impl<D: Device> Pager<D> {
     /// Non-shrinkable pager VRAM (hits table and staging ring).
     pub(crate) fn fixed_vram_bytes(&self) -> u64 {
         self.vram_bytes - self.vram_pool.as_ref().map_or(0, |p| p.size() as u64)
+    }
+
+    /// Cached launch size of `plan`, if any.
+    #[cfg(test)]
+    pub(crate) fn cached_size(&self, plan: u64) -> Option<u64> {
+        self.sizes.get(&plan).copied()
+    }
+
+    /// Rewrites `plan` to descriptors without changing staging state.
+    pub(crate) fn rewrite_layout(&self, plan: &Plan) -> Plan {
+        self.layout.rewrite(plan)
     }
 
     /// Drops retained metadata when a plan is evicted.
@@ -658,6 +714,23 @@ impl<D: Device> Pager<D> {
         self.lending = lending;
         filled.map(|_| flipped)
     }
+}
+
+/// Fixed pager bytes if `open` admits `plan`, without allocating.
+pub(crate) fn fixed_bytes(
+    layout: &Layout,
+    held: &Held,
+    plan: &Plan,
+    limit: u64,
+    stages: bool,
+) -> Option<u64> {
+    let forecast: Box<dyn Forecast> = match stages {
+        true => Box::new(Dense::default()),
+        false => Box::new(Unknown),
+    };
+    let fit = open_fit(layout, held, plan, limit, forecast.as_ref())?;
+    let ring_bytes = fit.ring.parts * fit.ring.slots * fit.widest;
+    Some((fit.hits_bytes + ring_bytes) as u64)
 }
 
 /// Opens `pager` if needed, returning the rewritten plan.

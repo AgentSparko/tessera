@@ -148,6 +148,9 @@ impl Run for BulkRunner {
         base_mut(&mut self) -> &mut Base; replan(&mut self, p: &Plan) -> Result<(), RunError>;
         submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError>; repeat(&mut self, s: usize, t: usize) -> Result<f64, RunError>;
     }
+    fn validate_plan(&self, p: &Plan) -> Result<(), RunError> {
+        self.0.validate_plan(p)
+    }
     fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, RunError> {
         if !self.1 {
             return Ok(false);

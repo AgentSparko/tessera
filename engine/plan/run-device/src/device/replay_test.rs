@@ -3,7 +3,7 @@ use super::l2::l2_persist_bytes_for;
 use super::{Runner, replay_chunks_for};
 use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
 use std::sync::{Arc, MutexGuard};
-use tessera_engine_settings::Settings;
+use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::device::Device;
 use tessera_lower::{
@@ -652,10 +652,8 @@ fn mx4_kn_bind_budget() {
     }
 }
 
-fn check_bind_budget(fail_alloc: bool) {
+fn tap_seed(r: &mut Runner<TinyDevice>) {
     use tessera_run::{TapStageOp, TapStageOut};
-    let _guard = lanes_ctx();
-    let mut r = kn_runner();
     let TapStageOut::Addr { epoch, .. } = r
         .tap_stage(TapStageOp::Alloc { slot: 0, bytes: 8 })
         .unwrap()
@@ -669,37 +667,34 @@ fn check_bind_budget(fail_alloc: bool) {
         src: &[7],
     })
     .unwrap();
+}
+fn check_bind_budget(fail_alloc: bool) {
+    let _guard = lanes_ctx();
+    let mut r = kn_runner();
+    tap_seed(&mut r);
     // A two-byte weight needs a four-byte minimum physical allocation.
-    let slot = Slot {
-        form: tessera_lower::form::BF16_FORM,
-        ..Slot::floats(0, 1)
-    };
-    let next = Plan {
-        buffers: vec![2],
-        zones: vec![0],
-        weights: vec![weight0(slot)],
-        ..Default::default()
-    };
+    let mut slot = Slot::floats(0, 1);
+    slot.form = tessera_lower::form::BF16_FORM;
+    let mut next = Plan::default();
+    (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
     let estimated = r.base.held.plan_bytes(&next, |_, _| None);
-    let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + r.mx4_kn.bytes();
+    let mx4 = r.mx4_kn.bytes();
+    let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4;
     r.base.budget = Some(budget);
     r.ctx.state().fail_alloc = fail_alloc;
     r.replan(&next).unwrap();
     assert!(!r.ctx.state().fail_alloc);
-    assert_eq!(r.base.held.total(), estimated + 2);
-    assert_eq!(r.mx4_kn.bytes(), 0);
+    assert_eq!(r.base.held.total(), estimated);
+    // Retry reclaims MX4 after failed alloc.
+    assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
     assert_eq!(r.tap_stage.alloc_bytes(), 4096);
 }
-
 #[test]
 fn mx4_kn_cache_dirty() {
     let _guard = lanes_ctx();
     let mut r = kn_runner();
-    let next = Plan {
-        buffers: vec![8192],
-        zones: vec![0],
-        ..Default::default()
-    };
+    let mut next = Plan::default();
+    (next.buffers, next.zones) = (vec![8192], vec![0]);
     let bytes = r.mx4_kn.bytes();
     arm(r.ctx, 0, usize::MAX);
     assert!(r.replan(&next).is_err());
@@ -711,4 +706,141 @@ fn mx4_kn_cache_dirty() {
     arm(r.ctx, 0, 0);
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
+}
+
+/// Plan with one pageable weight and extra scratch.
+fn page_plan(id: u64, stride: usize, extra: usize) -> Plan {
+    expert_plan(id, 8, stride, extra)
+}
+
+/// Plan with `experts` pageable experts and extra scratch.
+fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
+    let len = 2 * experts as usize * stride;
+    let weight = Slot {
+        buffer: 0,
+        offset: 0,
+        len,
+        form: tessera_lower::form::named("trellis_k4").unwrap(),
+        dims: 3,
+        shape: [experts, 128, (stride / 64) as u32, 0],
+    };
+    let out = Slot::floats(if extra > 0 { 2 } else { 1 }, 16);
+    let b = weight.bytes();
+    let buffers = if extra > 0 {
+        vec![b, extra, 64]
+    } else {
+        vec![b, 64]
+    };
+    let step = step_of(0, KernelRef::new(OneLaunch("step")), vec![weight], out);
+    let mut plan = make_plan(buffers, vec![step]);
+    plan.id = id;
+    plan.weights.push(weight0(weight));
+    plan
+}
+fn stream_settings(memory: u64, staging: bool) -> Settings {
+    let mut s = Settings::default();
+    (s.memory, s.weight_streaming, s.weight_staging) = (Memory::Bytes(memory), true, staging);
+    s
+}
+#[test]
+fn validate_plan_paged() {
+    let (_guard, _ctx) = lock_ctx();
+    let plan = page_plan(Plan::fresh(), 1024, 0);
+    let r = Runner::<TinyDevice>::new(plan.clone(), &stream_settings(4096, false)).unwrap();
+    assert!(r.pager.is_some());
+    let (vram, held) = (r.pager.as_ref().unwrap().vram_bytes(), r.base.held.total());
+    let mut raw = plan.clone();
+    raw.id = Plan::fresh();
+    r.validate_plan(&raw).unwrap();
+    let scratch = page_plan(Plan::fresh(), 1024, 2000);
+    r.validate_plan(&scratch).unwrap();
+    let big = page_plan(Plan::fresh(), 8192, 8192);
+    let raw_sum: u64 = big.buffers.iter().map(|&b| b as u64).sum();
+    let err = r.validate_plan(&big).unwrap_err();
+    let RunError::OverBudget { planned, budget } = err else {
+        panic!("expected over budget, got {err:?}");
+    };
+    assert_eq!(budget, 4096);
+    assert!(planned < raw_sum, "{planned} >= {raw_sum}");
+    let p = r.pager.as_ref().unwrap();
+    assert_eq!((p.vram_bytes(), r.base.held.total()), (vram, held));
+    assert_eq!(p.cached_size(raw.id), None);
+    assert_eq!(p.cached_size(scratch.id), None);
+    assert_eq!(p.cached_size(big.id), None);
+}
+fn small_runner(memory: u64) -> Runner<TinyDevice> {
+    let plan = make_plan(vec![64], Vec::new());
+    Runner::<TinyDevice>::new(plan, &stream_settings(memory, false)).unwrap()
+}
+fn check_one(res: Result<(), RunError>, fits: bool) {
+    match res {
+        Ok(()) => assert!(fits),
+        Err(RunError::OverBudget { .. }) => assert!(!fits),
+        Err(e) => panic!("unexpected {e:?}"),
+    }
+}
+fn check_parity(r: &mut Runner<TinyDevice>, plan: &Plan, fits: bool) {
+    check_one(r.validate_plan(plan), fits);
+    check_one(r.replan(plan), fits);
+}
+fn fixed_runner(budget: u64) -> Runner<TinyDevice> {
+    let settings = stream_settings(16400, true);
+    let mut r = Runner::new(expert_plan(Plan::fresh(), 16, 1024, 0), &settings).unwrap();
+    let fixed = r.pager.as_ref().unwrap().fixed_vram_bytes();
+    assert!(fixed > 64, "expected a non-empty staging ring");
+    let p = r.pager.as_mut().unwrap();
+    p.fit_need(r.ctx, 0, fixed + 512).unwrap();
+    assert_eq!(p.vram_bytes(), fixed);
+    r.base.budget = Some(budget);
+    r
+}
+#[test]
+fn validate_plan_parity() {
+    let (_guard, _ctx) = lock_ctx();
+    let mut r = small_runner(8192);
+    assert!(r.stash_spans(&[(0, 0, 1)]).unwrap().is_some());
+    let paged = page_plan(Plan::fresh(), 1024, 3584);
+    check_parity(&mut r, &paged, false);
+    r.clear_stash();
+    check_parity(&mut r, &paged, true);
+    let mut slot = Slot::floats(1, 1);
+    slot.buffer = 1;
+    slot.form = tessera_lower::form::BF16_FORM;
+    let mut tap = Plan::default();
+    (tap.buffers, tap.zones, tap.weights) = (vec![64, 2], vec![0, 0], vec![weight0(slot)]);
+    for (memory, fits) in [(4164, true), (4163, false)] {
+        let mut r = small_runner(memory);
+        tap_seed(&mut r);
+        check_parity(&mut r, &tap, fits);
+        if fits {
+            assert_eq!(r.base.held.total() + r.tap_stage.alloc_bytes(), 4164);
+        }
+    }
+    let next = expert_plan(Plan::fresh(), 16, 1024, 0);
+    let probe = fixed_runner(0);
+    let p = probe.pager.as_ref().unwrap();
+    let rewritten = p.rewrite_layout(&next);
+    let split = probe.base.held.split_var_weights(&rewritten, false);
+    let sized = |w, part| p.slot_bytes(w, part);
+    let reused = probe.base.held.reuse_weights(split.as_ref(), sized);
+    let expanded = probe.base.held.plan_bytes(reused.as_ref(), sized);
+    let pre = expanded - probe.base.held.scratch_reclaimable(reused.as_ref());
+    let stage = (tessera_run::run::stage_bytes(reused.as_ref()) as u64).max(probe.base.stage);
+    let fixed = pre + p.fixed_vram_bytes() + stage;
+    drop(probe);
+    for (budget, fits) in [(fixed, true), (fixed - 1, false)] {
+        let mut r = fixed_runner(budget);
+        let snap = |r: &Runner<TinyDevice>| {
+            let p = r.pager.as_ref().unwrap();
+            (r.base.held.total(), p.vram_bytes(), p.cached_size(next.id))
+        };
+        let before = snap(&r);
+        check_one(r.validate_plan(&next), fits);
+        assert_eq!(snap(&r), before);
+        check_one(r.replan(&next), fits);
+        if fits {
+            assert_eq!(snap(&r).1, before.1);
+            assert_eq!(r.base.held.total() + before.1, fixed);
+        }
+    }
 }

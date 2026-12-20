@@ -183,6 +183,7 @@ macro_rules! fwd_run {
 impl<T: Transport> Run for Rank<T> {
     fwd_run!(ref base() -> &Base);
     fwd_run!(mut base_mut() -> &mut Base);
+    fwd_run!(ref validate_plan(plan: &Plan) -> Result<(), Error>);
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         let res = carried(plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
             Inner::Device(dev) => dev.replan_with(plan, self.grid.as_deref_mut()),

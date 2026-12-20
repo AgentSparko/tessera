@@ -161,7 +161,7 @@ impl Held {
                         total = total.saturating_add(self.all[ob].bytes() as u64);
                     }
                 } else {
-                    total = total.saturating_add(bytes as u64);
+                    total = total.saturating_add(need as u64);
                 }
             } else if !kept[b].is_empty() {
                 let entries = crate::held::kept_spans(&mut kept[b], bytes);
