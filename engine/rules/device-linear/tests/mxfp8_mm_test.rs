@@ -493,31 +493,40 @@ fn mxfp8_multi_siblings() {
 fn check_planar(
     ctx: &(Settings, Platform),
     g: &Graph,
-    (m, yb, rule): (u64, bool, Option<&str>),
+    (m, yb, bf, rule): (u64, bool, u8, Option<&str>),
     ws: &[&Tensor],
     x: &Tensor,
 ) {
-    if m > 32 && ctx.1.mxfp8_tile().is_none() {
+    if (m > 32 || bf > 0) && ctx.1.mxfp8_tile().is_none() {
         return;
     }
     let go = |nm| {
         let mut p = Pins::all(named(nm).unwrap());
+        if bf == 2 {
+            p = p.site(Site::Norm, named("mxfp8").unwrap());
+        }
         if yb {
             p = p.site(Site::Matmul, BF16_FORM).outputs(BF16_FORM);
         }
         let d = Device::default().on(ctx.1.clone()).pinned(p);
-        let d = if let Some(r) = rule { d.favoring(r) } else { d };
+        let d = if bf > 0 {
+            d.with_compute(Compute::Bf16)
+        } else {
+            d
+        };
+        let d = rule.map_or(d.clone(), |r| d.favoring(r));
         let plan = lower(g, 0, &[(Rows, m)], &d).unwrap();
-        let e = find_multi(&plan)
-            .unwrap_or(&plan.steps[0])
-            .kernel
-            .source()
-            .entry()
-            .to_string();
+        let st = find_multi(&plan).unwrap_or_else(|| {
+            plan.steps
+                .iter()
+                .find(|s| s.kernel.name() != "fast_mm_mxfp8_prep")
+                .unwrap()
+        });
+        let e = st.kernel.source().entry().to_string();
         let mut r = tessera_run::open(plan, &ctx.0).unwrap();
-        for (i, w) in ws.iter().enumerate() {
-            r.load(i as u32, w.view()).unwrap();
-        }
+        ws.iter()
+            .enumerate()
+            .for_each(|(i, w)| r.load(i as u32, w.view()).unwrap());
         (e, r.run(&[x.view()]).unwrap())
     };
     let ((we, want), (e, got)) = (go("mxfp8"), go("mxfp8p"));
@@ -529,24 +538,57 @@ fn check_planar(
 
 #[test]
 fn planar_mm_bits() {
+    let rows = [Dim::bounded(Rows, 2048)];
+    let (sp, rx) = (
+        cuda_plat("sm_121", 48, 273e9, 99 * 1024),
+        cuda_plat("sm_120", 170, 1792e9, 99 * 1024),
+    );
+    for (p, m, n, k, rule, sfx) in cases![
+        (&sp, 40u64, 5120u64, 8192u64, None, "r64_mx8"); (&rx, 32, 2048, 3072, None, "r64_mx8_sk");
+        (&rx, 32, 2560, 3072, None, "r64_mx8_k256_sk");
+        (&rx, 40, 2560, 5120, Some("fast_mm_mx8_r64_wide"), "r64_mx8_k256_sk");
+        (&sp, 129, 2048, 2048, Some("fast_mm_mx8"), "mx8");
+        (&rx, 129, 512, 2048, Some("fast_mm_mx8"), "mx8_sk")
+    ] {
+        let mut d = Device::default()
+            .on(p.clone())
+            .pinned(Pins::all(named("mxfp8p").unwrap()));
+        d = d.with_compute(Compute::Bf16);
+        if let Some(r) = rule {
+            d = d.favoring(r);
+        }
+        let pl = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &d).unwrap();
+        let st = pl
+            .steps
+            .iter()
+            .find(|s| s.kernel.name().starts_with("fast_mm_mxfp8_mx8"));
+        assert_eq!(
+            st.unwrap().kernel.source().entry(),
+            format!("tessera_mm_mxfp8p_{sfx}")
+        );
+    }
     let Some(ctx) = cuda_platform() else { return };
-    let (rows, mut rng) = ([Dim::bounded(Rows, 2048)], Noise(0x0BAD_F8F8));
-    for (k, n, m, xb, yb, rule) in [
-        (2048, 4096, 2, false, false, "fast_mm"),
-        (8192, 256, 2, true, true, "fast_mm"),
-        (2048, 4096, 13, false, false, "fast_mm"),
-        (2048, 576, 11, true, true, "fast_mm"),
-        (2048, 3072, 24, false, false, "fast_mm"),
-        (4096, 2048, 8, true, false, "fast_mm_mxfp8_wide"),
-        (2048, 2048, 48, true, true, "fast_mm"),
-        (8192, 256, 40, false, false, "fast_mm"),
+    let mut rng = Noise(0x0BAD_F8F8);
+    for (k, n, m, xb, yb, bf, rule) in cases![
+        (2048, 4096, 2, false, false, 0u8, "fast_mm"); (8192, 256, 2, true, true, 0, "fast_mm");
+        (2048, 4096, 13, false, false, 0, "fast_mm"); (2048, 576, 11, true, true, 0, "fast_mm");
+        (2048, 3072, 24, false, false, 0, "fast_mm"); (4096, 2048, 8, true, false, 0, "fast_mm_mxfp8_wide");
+        (2048, 2048, 48, true, true, 0, "fast_mm"); (8192, 256, 40, false, false, 0, "fast_mm");
+        (8192, 5120, 40, true, true, 1, "fast_mm_mx8_r64"); (3072, 2048, 32, false, false, 1, "fast_mm_mx8_r64_wide");
+        (3072, 2560, 32, true, false, 1, "fast_mm_mx8_r64_wide"); (5120, 2560, 40, true, true, 1, "fast_mm_mx8_r64_wide");
+        (2048, 2048, 129, true, true, 1, "fast_mm_mx8"); (2048, 512, 129, false, false, 1, "fast_mm_mx8");
+        (2048, 2048, 129, false, false, 2, "fast_mm_mx8")
     ] {
         let (ms, ns, ks) = (m as usize, n as usize, k as usize);
         let g = linear(&rows, k, n);
-        let g = if xb { with_bf16_x(g) } else { g };
-        let x = x_pair_of(vec![ms, ks], draw(ms * ks, 0.5, &mut rng), xb).1;
+        let g = match (bf == 2, xb) {
+            (true, _) => with_rms_x(g, 1e-6),
+            (_, true) => with_bf16_x(g),
+            _ => g,
+        };
+        let x = x_pair_of(vec![ms, ks], draw(ms * ks, 0.5, &mut rng), xb && bf != 2).1;
         let w = Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng));
-        check_planar(&ctx, &g, (m, yb, Some(rule)), &[&w], &x);
+        check_planar(&ctx, &g, (m, yb, bf, Some(rule)), &[&w], &x);
     }
 }
 
@@ -554,16 +596,11 @@ fn planar_mm_bits() {
 fn planar_multi_bits() {
     let Some(ctx) = cuda_platform() else { return };
     let (mr, mut rng) = ([Dim::bounded(Rows, 64)], Noise(0x0BAD_3333));
-    for (m, n, k) in [
-        (2, 2048, 2048),
-        (8, 512, 4096),
-        (16, 1024, 2048),
-        (40, 512, 2048),
-    ] {
+    for (m, n, k) in cases![(2, 2048, 2048); (8, 512, 4096); (16, 1024, 2048); (40, 512, 2048)] {
         let (ms, ns, ks) = (m as usize, n as usize, k as usize);
         let g = multi_graph(&mr, k, &[n; 3], None, false);
         let ws = [0, 1, 2].map(|_| Tensor::f32(vec![ns, ks], draw(ns * ks, 0.5, &mut rng)));
         let x = Tensor::f32(vec![ms, ks], draw(ms * ks, 0.5, &mut rng));
-        check_planar(&ctx, &g, (m, false, None), &[&ws[0], &ws[1], &ws[2]], &x);
+        check_planar(&ctx, &g, (m, false, 0, None), &[&ws[0], &ws[1], &ws[2]], &x);
     }
 }
