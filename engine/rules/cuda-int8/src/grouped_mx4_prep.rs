@@ -427,29 +427,49 @@ fn has_mx8_reader(tree: &Tree, x: T, k: usize) -> bool {
 fn shared_prep(
     tree: &Tree,
     (x, in_rows, k, x_f32): (T, usize, usize, bool),
-    can_tile: bool,
-) -> Option<(Draft, bool)> {
-    if in_rows < TILE
-        || !k.is_multiple_of(TILE)
-        || pf::check_bounds(in_rows, 16, k, 1).is_none()
-        || !has_mx8_reader(tree, x, k)
-    {
+    (can_tile, can_flat_row): (bool, bool),
+) -> Option<(Vec<Draft>, u8)> {
+    if in_rows < TILE || !k.is_multiple_of(TILE) || pf::check_bounds(in_rows, 16, k, 1).is_none() {
         return None;
     }
     let kp = pf::prefill_knobs(tree, in_rows);
     if in_rows < kp.min_rows_128 {
         return None;
     }
+    if can_flat_row
+        && kp.flat_prep >= 2
+        && let Some(fg) = pf::flat_gather_info(tree, x, in_rows, k, !x_f32)
+    {
+        let [prep, gather] = pf::flat_gather_drafts(fg, k, !x_f32, kp.evict, kp.prep_blk);
+        return Some((vec![prep, gather], 2));
+    }
+    if !has_mx8_reader(tree, x, k) {
+        return None;
+    }
     if can_tile {
         return Some((
-            pf::prep_draft_for(x, in_rows, k, !x_f32, kp.evict, kp.prep_blk),
-            true,
+            vec![pf::prep_draft_for(
+                x,
+                in_rows,
+                k,
+                !x_f32,
+                kp.evict,
+                kp.prep_blk,
+            )],
+            1,
         ));
     }
-    (kp.flat_prep && k.is_multiple_of(256)).then(|| {
+    (kp.flat_prep >= 1 && k.is_multiple_of(256)).then(|| {
         (
-            pf::flat_prep_draft_for(x, in_rows, k, !x_f32, kp.evict, kp.prep_blk),
-            false,
+            vec![pf::flat_prep_draft_for(
+                x,
+                in_rows,
+                k,
+                !x_f32,
+                kp.evict,
+                kp.prep_blk,
+            )],
+            0,
         )
     })
 }
@@ -459,8 +479,8 @@ pub(crate) fn prep_drafts_raw(
     tree: &Tree,
     (x, ids): (T, T),
     (rows, in_rows, k, count, first, x_f32): (usize, usize, usize, usize, usize, bool),
-    (sort_blocks, tile_m, can_tile): (usize, usize, bool),
-) -> (Vec<Draft>, usize, bool) {
+    (sort_blocks, tile_m, can_tile, can_flat_row): (usize, usize, bool, bool),
+) -> (Vec<Draft>, usize, u8) {
     let max_tiles = count + rows.div_ceil(tile_m);
     let q_words = in_rows * (k / 4) + (in_rows * (k / BK)).div_ceil(4);
     let prefix_len = sort_blocks * count + count + 1 + 1 + 2 * max_tiles;
@@ -469,39 +489,41 @@ pub(crate) fn prep_drafts_raw(
         sort_blocks,
         pass,
     };
-    let mut drafts = vec![
-        Draft::new(
-            QuantX {
-                x_rows: in_rows,
-                k,
-                x_f32,
-            },
-            [Read::Node(x)],
-            q_words,
-        ),
-        Draft::new(
-            sort(SortPass::Hist { rows, first }),
-            [Read::Node(ids)],
-            sort_blocks * count,
-        ),
-        Draft::new(
-            sort(SortPass::Prefix { max_tiles, tile_m }),
-            [Read::Draft(1)],
-            prefix_len,
-        ),
-        Draft::new(
-            sort(SortPass::Scatter { rows, first }),
-            [Read::Node(ids), Read::Draft(2)],
-            rows,
-        ),
-    ];
-    let tiled = if let Some((d, is_tiled)) = shared_prep(tree, (x, in_rows, k, x_f32), can_tile) {
-        drafts[0] = d;
-        is_tiled
+    let (mut drafts, x_mode) = if let Some((x_drafts, mode)) =
+        shared_prep(tree, (x, in_rows, k, x_f32), (can_tile, can_flat_row))
+    {
+        (x_drafts, mode)
     } else {
-        false
+        (
+            vec![Draft::new(
+                QuantX {
+                    x_rows: in_rows,
+                    k,
+                    x_f32,
+                },
+                [Read::Node(x)],
+                q_words,
+            )],
+            0,
+        )
     };
-    (drafts, max_tiles, tiled)
+    let hist = drafts.len();
+    drafts.push(Draft::new(
+        sort(SortPass::Hist { rows, first }),
+        [Read::Node(ids)],
+        sort_blocks * count,
+    ));
+    drafts.push(Draft::new(
+        sort(SortPass::Prefix { max_tiles, tile_m }),
+        [Read::Draft(hist)],
+        prefix_len,
+    ));
+    drafts.push(Draft::new(
+        sort(SortPass::Scatter { rows, first }),
+        [Read::Node(ids), Read::Draft(hist + 1)],
+        rows,
+    ));
+    (drafts, max_tiles, x_mode)
 }
 
 pub struct PickSite {

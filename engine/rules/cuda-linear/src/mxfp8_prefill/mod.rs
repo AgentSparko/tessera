@@ -12,10 +12,11 @@ use tessera_device::epilogue::{
     has_other,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
-use tessera_graph::{Op, Order};
+use tessera_graph::{DType, Op, Order, Select, Stage};
 use tessera_linear::io::{PrepSpec, epi_accepts, push_epi_reads, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
+use tessera_lower::kernels::GatherRows;
 use tessera_lower::module::Target;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -258,7 +259,7 @@ tessera_kernel_registry::knob_table! {
     min_groups_128 = 192, chip "sm_120";
     target_sk_groups = 376, chip "sm_120";
     fold = 1, knob 0..=1;
-    flat_prep = 0, knob 0..=1;
+    flat_prep = 0, knob 0..=2;
 }
 
 pub struct PrefillKnobs {
@@ -269,7 +270,7 @@ pub struct PrefillKnobs {
     pub prep_blk: Option<u32>,
     pub mm_blk: Option<u32>,
     pub red_blk: Option<u32>,
-    pub flat_prep: bool,
+    pub flat_prep: u8,
 }
 
 pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
@@ -287,7 +288,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
         prep_blk: opt(tune.prep_min_blocks()),
         mm_blk: opt(tune.mm128_min_blocks()),
         red_blk: opt(tune.red_min_blocks()),
-        flat_prep: tune.flat_prep() != 0,
+        flat_prep: tune.flat_prep() as u8,
     }
 }
 
@@ -297,6 +298,119 @@ pub(crate) fn pre_len(m: usize, k: usize) -> usize {
 
 pub(crate) fn flat_prep_len(m: usize, k: usize) -> usize {
     m * (k / 4) + (m * (k / 32)).div_ceil(4)
+}
+
+pub(crate) fn flat_row_words(m: usize, k: usize) -> usize {
+    m * (k / 4 + k / 128)
+}
+
+/// Multi-rank pre-gather row-interleaved MXFP8 prep descriptor.
+#[derive(Clone, Copy)]
+pub struct FlatGather {
+    pub x_own: T,
+    pub local_m: usize,
+    pub start_words: usize,
+    pub local_words: usize,
+    pub total_words: usize,
+}
+
+/// Matches a rank-gathered activation whose readers all consume flat MXFP8.
+pub fn flat_gather_info(
+    tree: &Tree,
+    x_all: T,
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+) -> Option<FlatGather> {
+    let (ranks, rank, _) = tree.overlap_info(1024, 1)?;
+    if !k.is_multiple_of(512) || !m.is_multiple_of(ranks) || m < prefill_knobs(tree, m).min_rows_128
+    {
+        return None;
+    }
+    if tree.outputs.iter().any(|&(o, _)| o == x_all) {
+        return None;
+    }
+    let xnode = tree.node(x_all);
+    if xnode.term != Term::Stage(Stage::GatherRows) || xnode.args.len() != 1 {
+        return None;
+    }
+    let x_own = xnode.args[0];
+    if tree.node(x_own).form.name() != xnode.form.name()
+        || tessera_device::form_bf16(tree.node(x_own).form) != Some(x_bf16)
+    {
+        return None;
+    }
+    let local_m = m / ranks;
+    if local_m == 0
+        || tree.node(x_own).shape.first() != Some(&local_m)
+        || tree.elements(x_own) != local_m.checked_mul(k)?
+        || check_bounds(local_m, 16, k, 1).is_none()
+        || check_bounds(m, 16, k, 1).is_none()
+    {
+        return None;
+    }
+    let row_words = k / 4 + k / 128;
+    let local_words = local_m.checked_mul(row_words)?;
+    let total_words = m.checked_mul(row_words)?;
+    u32::try_from(local_words).ok()?;
+    let start_words = rank.checked_mul(local_words)?;
+    let readers = tree.readers_of(x_all);
+    if readers.is_empty() {
+        return None;
+    }
+    let (mut mx8_cnt, mut mx8_forms): (usize, Option<(&str, &str)>) = (0, None);
+    for u in readers {
+        let n = tree.node(u);
+        if n.term != Term::Op(Op::Matmul)
+            || n.args.first() != Some(&x_all)
+            || tree.compute_at(u) != Compute::Bf16
+        {
+            return None;
+        }
+        let &rhs = n.args.get(1)?;
+        let rnode = tree.node(rhs);
+        let is_mx8 = matches!(rnode.form.name(), "mxfp8" | "mxfp8p")
+            && rnode
+                .shape
+                .first()
+                .is_some_and(|&rn| rn >= 16 && rn.is_multiple_of(16));
+        let is_mx4 = rnode.term == Term::Op(Op::Select(Select::Gather))
+            && rnode.args.len() == 2
+            && !tree
+                .readers_of(u)
+                .into_iter()
+                .any(|v| matches!(tree.node(v).term, Term::Op(Op::Mix(_))))
+            && rnode.args.first().is_some_and(|&w| {
+                let wn = tree.node(w);
+                matches!(wn.form.name(), "mxfp4" | "mxfp4p")
+                    && wn.shape.len() == 3
+                    && wn.shape[1].is_multiple_of(64)
+                    && tree.elements(rnode.args[1]) >= wn.shape[0].saturating_mul(6)
+            });
+        if is_mx8 {
+            let pair = (rnode.form.name(), n.form.name());
+            if mx8_forms.is_some_and(|p| p != pair)
+                || !matches!(pair.1, "bf16" | "f32")
+                || tree.outputs.iter().any(|&(o, _)| o == u)
+            {
+                return None;
+            }
+            mx8_forms = Some(pair);
+            mx8_cnt += 1;
+        } else if !is_mx4 {
+            return None;
+        }
+    }
+    if mx8_cnt != 0 && !multi::MULTI_COUNTS.contains(&mx8_cnt) {
+        return None;
+    }
+    Some(FlatGather {
+        x_own,
+        local_m,
+        start_words,
+        local_words,
+        total_words,
+    })
 }
 
 fn u32_only<K>(_: &K, form: &dyn Stored) -> bool {
@@ -339,46 +453,46 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     Some(())
 }
 
-/// Streaming MXFP8 activation quantizer (tiled TMA or flat MoE-shared layout).
+/// Streaming MXFP8 activation quantizer (tiled, flat, or row-interleaved).
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.flat { "cuda_mm_mxfp8_flat_prep" } else { "cuda_mm_mxfp8_prep" },
+    name = match self.flat { 2 => "cuda_mm_mxfp8_flat_row_prep", 1 => "cuda_mm_mxfp8_flat_prep", _ => "cuda_mm_mxfp8_prep" },
     sizes = [self.spec.m, self.spec.k],
     work = (self.spec.m as f64) * (self.spec.k as f64),
     accepts = x_accepts(self.spec.x_bf16, form),
-    emits = if self.flat { u32_only(self, form) } else { f32_only(self, form) },
+    emits = if self.flat == 1 { u32_only(self, form) } else { f32_only(self, form) },
     needs = Needs {
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, if self.flat { 0 } else { 128 }, 256)
+        ..needs(Backend::Cuda, if self.flat != 0 { 0 } else { 128 }, 256)
     },
     order = Order::PerConfig,
     source = prep_source(&self.spec, self.flat),
     launches = prep_launches,
-    shape = Shape::grid(prep_grid(self.spec.m, self.spec.k, self.flat), 256),
+    shape = Shape::grid(prep_grid(self.spec.m, self.spec.k, self.flat != 0), 256),
     load = prep_load,
     load_key = load_key((self.flat, self.spec.load_key())),
     shared,
-    row_plan = (!self.flat).then_some(tessera_lower::RowPlan { rows: self.spec.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
-    slice_rows = (!self.flat).then(|| (tessera_lower::KernelRef::new(Self { spec: PrepSpec { m: rows, evict: if rows <= 512 { self.spec.evict.or(Some(0)) } else { self.spec.evict }, ..self.spec }, flat: false }), vec![pre_len(rows, self.spec.k)])),
+    row_plan = (self.flat == 0).then_some(tessera_lower::RowPlan { rows: self.spec.m, align: 128, min_rows: 128, row_reads: 1, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
+    slice_rows = (self.flat == 0).then(|| (tessera_lower::KernelRef::new(Self { spec: PrepSpec { m: rows, evict: if rows <= 512 { self.spec.evict.or(Some(0)) } else { self.spec.evict }, ..self.spec }, flat: 0 }), vec![pre_len(rows, self.spec.k)])),
     unproven,
 )]
 struct CudaMxfp8Prep {
     spec: PrepSpec,
-    flat: bool,
+    flat: u8,
 }
 
-fn prep_source(p: &PrepSpec, flat: bool) -> Source {
+fn prep_source(p: &PrepSpec, flat: u8) -> Source {
     let defs = [
         p.evict.map(|v| ("CMX_EVICT", v as usize)),
         p.min_blocks.map(|v| ("CMX_PREP_MIN_BLK", v as usize)),
-        (!flat && is_k32(p.k)).then_some(("CMX_K32", 1)),
+        (flat == 0 && is_k32(p.k)).then_some(("CMX_K32", 1)),
     ]
     .into_iter()
     .flatten();
-    let entry = if flat {
-        "cuda_mxfp8_flat_prep"
-    } else {
-        "cuda_mxfp8_prep"
+    let entry = match flat {
+        2 => "cuda_mxfp8_flat_row_prep",
+        1 => "cuda_mxfp8_flat_prep",
+        _ => "cuda_mxfp8_prep",
     };
     mxfp8_prefill_source_with(entry, io_defs(defs, p.x_bf16, false, false))
 }
@@ -392,12 +506,12 @@ fn prep_launches(p: &CudaMxfp8Prep, step: &Step) -> Vec<Launch> {
 }
 
 fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
-    let (gx, gy) = prep_grid(p.spec.m, p.spec.k, p.flat);
+    let (gx, gy) = prep_grid(p.spec.m, p.spec.k, p.flat != 0);
     // Flat prep writes shared output to global memory.
-    let written = if p.flat {
-        (4 * flat_prep_len(p.spec.m, p.spec.k)) as f64
-    } else {
-        0.0
+    let written = match p.flat {
+        2 => (4 * flat_row_words(p.spec.m, p.spec.k)) as f64,
+        1 => (4 * flat_prep_len(p.spec.m, p.spec.k)) as f64,
+        _ => 0.0,
     };
     p.spec.load(gx * gy, written)
 }
@@ -412,7 +526,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     emits = x_accepts(self.y_bf16, form),
     needs = Needs { mxfp8_tile: true, dynamic_shared: if self.big { smem_256(self.k) } else { 0 }, ..needs(Backend::Cuda, if self.big { 0 } else { smem_128(self.k) }, if self.big { 512 } else { 256 }) },
     order = Order::PerConfig,
-    source = mm128_source(mm_entry(self), self.k, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.form.name() == "mxfp8p"], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
+    source = mm128_source(mm_entry(self), self.k, [self.inline_x && self.x_bf16, self.y_bf16, self.o_bf16, self.form.name() == "mxfp8p", false], self.min_blocks, self.inline_x.then_some(self.evict).flatten()),
     launches = mm_prefill_launches(step, self.shape().expect("a grid"), self.m, self.n, self.k, self.ks, self.mode),
     shape = Shape::grid((self.n.div_ceil(128) * self.ks, self.m.div_ceil(if self.big { 256 } else { 128 })), if self.big { 512 } else { 256 }),
     load = mm_load,
@@ -442,7 +556,7 @@ pub struct CudaMxfp8Mm {
 pub(crate) fn mm128_source(
     entry: &'static str,
     k: usize,
-    [x_bf16, y_bf16, o_bf16, planar]: [bool; 4],
+    [x_bf16, y_bf16, o_bf16, planar, flat_row]: [bool; 5],
     min_blocks: Option<u32>,
     evict: Option<u32>,
 ) -> Source {
@@ -451,6 +565,7 @@ pub(crate) fn mm128_source(
         is_k32(k).then_some(("CMX_K32", 1)),
         evict.map(|v| ("CMX_EVICT", v as usize)),
         planar.then_some(("CMX_PLANAR", 1)),
+        flat_row.then_some(("CMX_FLAT_ROW", 1)),
     ];
     mxfp8_prefill_source_with(
         entry,
@@ -597,6 +712,12 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
                 .get(1)
                 .is_some_and(|&w| tree.node(w).form.name() == b.form.name())
     });
+    if tune.flat_prep() >= 2
+        && has_siblings
+        && flat_gather_info(tree, b.x, b.m, b.k, b.x_bf16).is_some()
+    {
+        return None;
+    }
     let inline_x =
         !big && !is_k32(b.k) && b.k >= 512 && b.n <= tune.inline_max_n() && !has_siblings;
     let opt = |v: Option<usize>| v.map(|x| x as u32);
@@ -630,11 +751,11 @@ pub fn epi_supported(tree: &Tree, at: T, mat: T, epi: &Epi) -> bool {
             }))
 }
 
-fn make_prep_draft(x: T, spec: PrepSpec, flat: bool) -> Draft {
-    let words = if flat {
-        flat_prep_len(spec.m, spec.k)
-    } else {
-        pre_len(spec.m, spec.k)
+fn make_prep_draft(x: T, spec: PrepSpec, flat: u8) -> Draft {
+    let words = match flat {
+        2 => flat_row_words(spec.m, spec.k),
+        1 => flat_prep_len(spec.m, spec.k),
+        _ => pre_len(spec.m, spec.k),
     };
     Draft::new(CudaMxfp8Prep { spec, flat }, [Read::Node(x)], words)
 }
@@ -654,7 +775,7 @@ pub fn prep_draft_for(
         evict,
         min_blocks,
     };
-    make_prep_draft(x, spec, false)
+    make_prep_draft(x, spec, 0)
 }
 
 pub fn flat_prep_draft_for(
@@ -672,7 +793,32 @@ pub fn flat_prep_draft_for(
         evict,
         min_blocks,
     };
-    make_prep_draft(x, spec, true)
+    make_prep_draft(x, spec, 1)
+}
+
+/// Shared `[local_flat_row_prep, gather_rows]` drafts replacing `x_all`.
+pub fn flat_gather_drafts(
+    fg: FlatGather,
+    k: usize,
+    x_bf16: bool,
+    evict: Option<u32>,
+    min_blocks: Option<u32>,
+) -> [Draft; 2] {
+    let spec = PrepSpec {
+        m: fg.local_m,
+        k,
+        x_bf16,
+        evict,
+        min_blocks,
+    };
+    let prep = make_prep_draft(fg.x_own, spec, 2);
+    let gather = GatherRows {
+        len: fg.total_words,
+        start: fg.start_words,
+        wire: DType::F32,
+        bf16: false,
+    };
+    [prep, Draft::new(gather, [Read::Draft(0)], fg.total_words)]
 }
 
 fn prep_draft(s: &PrefillSite) -> Draft {

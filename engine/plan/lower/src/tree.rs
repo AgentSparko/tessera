@@ -921,6 +921,16 @@ impl<'a> Tree<'a> {
         pin::absorbs(self, t, reads, writes)
     }
 
+    /// Roots inside a cover with `(used, total)` shares.
+    pub(crate) fn absorbs_shares(
+        &self,
+        t: T,
+        reads: &[T],
+        writes: &[T],
+    ) -> Option<Vec<(T, usize, usize)>> {
+        pin::absorbs_shares(self, t, reads, writes)
+    }
+
     /// Tree nodes a cover computes, with extra writes.
     pub(crate) fn inside_with(&self, t: T, reads: &[T], writes: &[T]) -> Vec<T> {
         let mut nodes = Vec::new();

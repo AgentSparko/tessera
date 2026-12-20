@@ -133,6 +133,120 @@ pub fn moe_down_graph(max_rows: u64, dims: [u64; 4], lim: f32) -> Graph {
     attach_down_mix(g, dims)
 }
 
+fn splice_gather(mut g: Graph) -> (Graph, NodeId, NodeId) {
+    use tessera_graph::{Node, Numerics};
+    let (row_op, x_ty) = (|s| Op::Row(Row(vec![s])), g.nodes[1].ty.clone());
+    let num = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Numerics::default()
+    });
+    let mk_row = |s, a, numerics| Node {
+        op: row_op(s),
+        args: vec![NodeId(a)],
+        ty: x_ty.clone(),
+        numerics,
+    };
+    let mut nodes = vec![
+        g.nodes[0].clone(),
+        g.nodes[1].clone(),
+        mk_row(Stage::OwnRows, 1, None),
+        mk_row(Stage::GatherRows, 2, num),
+    ];
+    for mut n in g.nodes.into_iter().skip(2) {
+        for a in &mut n.args {
+            a.0 = if a.0 == 1 {
+                3
+            } else if a.0 >= 2 {
+                a.0 + 2
+            } else {
+                a.0
+            };
+        }
+        nodes.push(n);
+    }
+    g.nodes = nodes;
+    for o in &mut g.entries[0].outputs {
+        o.node = NodeId(o.node.0 + 2);
+    }
+    (g, NodeId(2), NodeId(3))
+}
+
+pub fn flat_gather_graph(k: usize, ns: usize, extra_bf16: bool) -> Graph {
+    use tessera_graph::{DimExpr, Node, Numerics, Output};
+    let (mut fg, x_own, x_all) = splice_gather(moe_down_graph(512, [8, 1, k as u64, 576], 10.0));
+    let (row_op, x_ty) = (|s| Op::Row(Row(vec![s])), fg.nodes[1].ty.clone());
+    let num = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Numerics::default()
+    });
+    let mut outs = vec![fg.entries[0].outputs[0].node];
+    let loc = push_node(
+        &mut fg,
+        row_op(Stage::Scale(0.5)),
+        vec![x_own],
+        x_ty.clone(),
+    );
+    fg.nodes.push(Node {
+        op: row_op(Stage::GatherRows),
+        args: vec![loc],
+        ty: x_ty,
+        numerics: num,
+    });
+    outs.push(NodeId(fg.nodes.len() as u32 - 1));
+    let (kd, nd) = (DimExpr::Const(k as u64), DimExpr::Const(ns as u64));
+    let mk_ty = |a, b| TensorType::new(vec![a, b], DType::F32);
+    let add_mm = |fg: &mut Graph, nm: &str, m_n: DimExpr| {
+        let wi = fg.weights.len() as u32;
+        let wty = mk_ty(m_n.clone(), kd.clone());
+        fg.weights.push(GWeight {
+            path: vec![PathSeg::Field(nm.into())],
+            ty: wty.clone(),
+        });
+        let w = push_node(fg, Op::Weight(wi), vec![], wty);
+        push_node(fg, Op::Matmul, vec![x_all, w], mk_ty(Rows.into(), m_n))
+    };
+    let mms = ["ws0", "ws1"].map(|nm| add_mm(&mut fg, nm, nd.clone()));
+    for mm in mms {
+        outs.push(push_node(
+            &mut fg,
+            row_op(Stage::Scale(0.75)),
+            vec![mm],
+            mk_ty(Rows.into(), nd.clone()),
+        ));
+    }
+    if extra_bf16 {
+        outs.push(add_mm(&mut fg, "extra", 16u64.into()));
+    }
+    fg.entries[0].outputs = outs
+        .into_iter()
+        .map(|node| Output {
+            role: Role::Logits,
+            node,
+        })
+        .collect();
+    fg
+}
+
+pub fn dmix_gather_graph(k: usize) -> Graph {
+    let (mut g, _, _) = splice_gather(picked_ffn(512, [8, 1, k as u64, k as u64], false, false));
+    let down = g.entries[0].outputs[0].node;
+    let gp = g.entries[0].inputs.len() as u32;
+    let g_ty = TensorType::new(vec![Rows.into(), 1u64.into()], DType::F32);
+    g.entries[0].inputs.push(Port {
+        role: Role::Tokens,
+        ty: g_ty.clone(),
+    });
+    let gates = push_node(&mut g, Op::Input { entry: 0, port: gp }, vec![], g_ty);
+    let out = push_node(
+        &mut g,
+        Op::Mix(1),
+        vec![down, gates],
+        TensorType::new(vec![Rows.into(), (k as u64).into()], DType::F32),
+    );
+    g.entries[0].outputs[0].node = out;
+    g
+}
+
 pub fn with_bias_out(mut g: Graph, hid: u64) -> Graph {
     let bp = g.entries[0].inputs.len() as u32;
     let ty = TensorType::new(vec![Rows.into(), hid.into()], DType::F32);

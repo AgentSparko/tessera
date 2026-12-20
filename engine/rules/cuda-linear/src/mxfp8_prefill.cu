@@ -21,6 +21,9 @@ using namespace tessera;
 #ifndef CMX_K32
 #define CMX_K32 0
 #endif
+#ifndef CMX_FLAT_ROW
+#define CMX_FLAT_ROW 0
+#endif
 namespace {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define CMX_BLACKWELL 1
@@ -436,23 +439,28 @@ TESSERA_FN void cmx_issue_flat(
     {
         u32 m = ep->m, k = ep->k, r0 = ep->r0;
         const u8* xq = static_cast<const u8*>(ep->xp);
+        u64 rb = CMX_FLAT_ROW ? (u64(k) + u64(k >> 5u)) : u64(k);
         u32 rl = tid >> 2u, c16 = tid & 3u, col = (s << 6u) + (c16 << 4u);
         u32 sw = lu_swiz16(rl, c16), row0 = r0 + rl, row1 = row0 + 64u;
         if constexpr (FULL_M) {
-            cmx_cp16_full(&sx_st[rl][sw], xq + u64(row0) * k + col);
-            cmx_cp16_full(&sx_st[rl + 64u][sw], xq + u64(row1) * k + col);
+            cmx_cp16_full(&sx_st[rl][sw], xq + u64(row0) * rb + col);
+            cmx_cp16_full(&sx_st[rl + 64u][sw], xq + u64(row1) * rb + col);
         } else {
             bool ok0 = row0 < m, ok1 = row1 < m;
-            matmul::cp16(&sx_st[rl][sw], ok0 ? (xq + u64(row0) * k + col) : xq, ok0);
-            matmul::cp16(&sx_st[rl + 64u][sw], ok1 ? (xq + u64(row1) * k + col) : xq, ok1);
+            matmul::cp16(&sx_st[rl][sw], ok0 ? (xq + u64(row0) * rb + col) : xq, ok0);
+            matmul::cp16(&sx_st[rl + 64u][sw], ok1 ? (xq + u64(row1) * rb + col) : xq, ok1);
         }
         if constexpr (LOAD_SXS) {
             bool k512 = (k & 511u) == 0u;
             u32 pair = s >> 1u, gm = k512 ? 3u : 1u;
             if ((pair & gm) == 0u && tid < 128u) {
                 u32 sb = (pair >> (k512 ? 2u : 1u)) & 1u, row = r0 + tid;
-                const u32* xs = reinterpret_cast<const u32*>(xq + u64(m) * k);
-                const u32* xp = xs + u64(row) * (k >> 7u) + pair;
+                const u32* xs = CMX_FLAT_ROW
+                    ? reinterpret_cast<const u32*>(xq + u64(k))
+                    : reinterpret_cast<const u32*>(xq + u64(m) * k);
+                const u32* xp = CMX_FLAT_ROW
+                    ? (reinterpret_cast<const u32*>(xq + u64(row) * rb + u64(k)) + pair)
+                    : (xs + u64(row) * (k >> 7u) + pair);
                 if (k512) {
                     if constexpr (FULL_M) cmx_cp16_full(&sxs_st[sb][tid << 2u], xp);
                     else matmul::cp16(&sxs_st[sb][tid << 2u], (row < m) ? xp : xs, row < m);
@@ -615,12 +623,8 @@ TESSERA_FN void cmx_multi_reduce_run(const float* __restrict__ part, mma::y_t* _
     }
     prefill_st_cs4(dst + off, acc);
 }
-#endif  // CMX_BLACKWELL
-}  // namespace
-// Flat row-major MXFP8 quantizer matching ds41_mx4_quant layout.
-extern "C" __global__ __launch_bounds__(CMX_PREP_THREADS, CMX_PREP_MIN_BLK)
-void cuda_mxfp8_flat_prep(const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k) {
-#if CMX_BLACKWELL
+template <bool ROW_INT>
+TESSERA_FN void cmx_flat_prep_run(const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k) {
     u32 pair = blockIdx.x, tid = threadIdx.x;
     u32 row = (blockIdx.y << 5u) | (tid >> 3u), sub8 = tid & 7u, e = 127u;
     u32 col = (pair << 7u) + (sub8 << 4u);
@@ -637,11 +641,31 @@ void cuda_mxfp8_flat_prep(const mma::x_t* __restrict__ x, u32* __restrict__ out,
     u32 sc4 = mma::pack_sc4<2u>(e);
     if (!ok) return;
     u8* dst = reinterpret_cast<u8*>(out);
-    *reinterpret_cast<uint4*>(dst + idx) = q;
-    if (sub8 == 0u) {
-        u32* xs = reinterpret_cast<u32*>(dst + u64(m) * u64(k));
-        xs[u64(row) * (k >> 7u) + pair] = sc4;
+    if constexpr (ROW_INT) {
+        u8* row_p = dst + u64(row) * (u64(k) + u64(k >> 5u));
+        *reinterpret_cast<uint4*>(row_p + u64(col)) = q;
+        if (sub8 == 0u) reinterpret_cast<u32*>(row_p + u64(k))[pair] = sc4;
+    } else {
+        *reinterpret_cast<uint4*>(dst + idx) = q;
+        if (sub8 == 0u) reinterpret_cast<u32*>(dst + u64(m) * u64(k))[u64(row) * (k >> 7u) + pair] = sc4;
     }
+}
+#endif  // CMX_BLACKWELL
+}  // namespace
+// Flat row-major MXFP8 quantizer matching ds41_mx4_quant layout.
+extern "C" __global__ __launch_bounds__(CMX_PREP_THREADS, CMX_PREP_MIN_BLK)
+void cuda_mxfp8_flat_prep(const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k) {
+#if CMX_BLACKWELL
+    cmx_flat_prep_run<false>(x, out, m, k);
+#else
+    (void)x; (void)out; (void)m; (void)k;
+#endif
+}
+// Row-interleaved MXFP8 quantizer for pre-gather multi-rank sharing.
+extern "C" __global__ __launch_bounds__(CMX_PREP_THREADS, CMX_PREP_MIN_BLK)
+void cuda_mxfp8_flat_row_prep(const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k) {
+#if CMX_BLACKWELL
+    cmx_flat_prep_run<true>(x, out, m, k);
 #else
     (void)x; (void)out; (void)m; (void)k;
 #endif

@@ -686,3 +686,187 @@ fn dmix_res2_parity() {
         }
     });
 }
+
+#[test]
+fn flat_gather_parity() {
+    use tessera_lower::{Cluster, ZoneKind, kernels::GatherRows};
+    let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
+    let (mx8, mx8p) = (named("mxfp8").unwrap(), named("mxfp8p").unwrap());
+    let mut pins_p = mx4::io_pins(mx4, true).pin("ws0", mx8p).pin("ws1", mx8p);
+    pins_p
+        .named
+        .extend(["gate", "up", "wd"].map(|k| (k.into(), mx4p)));
+    let pins_m = mx4::io_pins(mx4, true).pin("ws0", mx8).pin("ws1", mx8);
+    let base_ks = [
+        "cuda_mm_mxfp8_prefill:min_rows_128=128",
+        "cuda_mm_mxfp8_prefill:wide_min_rows_128=128",
+        "cuda_mm_mxfp8_prefill:min_groups_128=1",
+        "cuda_grouped_mx4:share_prep=0",
+        "cuda_grouped_mx4:gu_bn96=2",
+    ];
+    let (rows, k, ns, ranks) = (512usize, 512usize, 512usize, 4usize);
+    let mk_dev = |dev: Device, p: &tessera_lower::Pins, fp: u8| {
+        let mut c = Cluster::mesh(4, ZoneKind::Gpu);
+        c.links
+            .iter_mut()
+            .for_each(|l| (l.latency, l.rate) = (5e-6, 2.4e10));
+        let fpk = format!("cuda_mm_mxfp8_prefill:flat_prep={fp}");
+        let mut ks: Vec<&str> = base_ks.to_vec();
+        ks.push(&fpk);
+        mx4::with_knobs(dev.zoned(c).pinned(p.clone()).ranked(vec![0, 1, 2, 3]), &ks)
+    };
+    let (row_words, fg) = (k / 4 + k / 128, mx4::flat_gather_graph(k, ns, false));
+    let cnt = |p: &Plan, e| mx4::count_entry(p, e);
+    for (p, w_mm, w_gu) in [
+        (&pins_m, "cuda_mxfp8_128_m2_flat", "ds41_mx4_guq_bn96s3"),
+        (&pins_p, "cuda_mxfp8p_128_m2_flat", "ds41_mx4_guq_bn96p"),
+    ] {
+        let base2 = mk_dev(sm121_dev(mx4, BF16_FORM), p, 2);
+        let base1 = mk_dev(sm121_dev(mx4, BF16_FORM), p, 1);
+        for rk in 0..ranks as u32 {
+            let p2 = lower(&fg, 0, &[(Rows, rows as u64)], &base2.clone().as_rank(rk)).unwrap();
+            let es = [
+                "cuda_mxfp8_flat_row_prep",
+                "cuda_mxfp8_flat_prep",
+                "ds41_mx4_quant_bf16",
+                w_mm,
+                w_gu,
+            ];
+            assert_eq!(es.map(|e| cnt(&p2, e)), [1, 0, 0, 1, 1]);
+            let grs: Vec<_> = p2
+                .steps
+                .iter()
+                .filter(|s| s.kernel.name() == GatherRows::NAME)
+                .collect();
+            let flat: Vec<_> = grs
+                .iter()
+                .filter(|s| s.write.len == rows * row_words)
+                .collect();
+            assert_eq!((grs.len(), flat.len()), (2, 1));
+            assert_eq!(
+                flat[0].kernel.sizes(),
+                vec![(rk as usize) * (rows / ranks) * row_words]
+            );
+            assert_eq!(flat[0].kernel.work(0), (rows * row_words) as f64);
+            assert_eq!(flat[0].kernel.crossing().unwrap().len, rows * row_words);
+        }
+        let p1 = lower(&fg, 0, &[(Rows, rows as u64)], &base1.as_rank(0)).unwrap();
+        assert_eq!(
+            [
+                "cuda_mxfp8_flat_row_prep",
+                "cuda_mxfp8_flat_prep",
+                w_mm,
+                w_gu
+            ]
+            .map(|e| cnt(&p1, e)),
+            [0, 1, 1, 1]
+        );
+    }
+    let d_ex = mk_dev(
+        sm121_dev(mx4, BF16_FORM),
+        &pins_m.clone().pin("extra", BF16_FORM),
+        2,
+    );
+    let p_ex = lower(
+        &mx4::flat_gather_graph(k, ns, true),
+        0,
+        &[(Rows, rows as u64)],
+        &d_ex,
+    )
+    .unwrap();
+    let ex_grs: Vec<_> = p_ex
+        .steps
+        .iter()
+        .filter(|s| s.kernel.name() == GatherRows::NAME)
+        .collect();
+    assert_eq!(
+        (
+            cnt(&p_ex, "cuda_mxfp8_flat_row_prep"),
+            ex_grs.len(),
+            ex_grs
+                .iter()
+                .filter(|s| s.write.len == rows * row_words)
+                .count()
+        ),
+        (0, 2, 0)
+    );
+    // Standalone dmix skips flat-row pre-gather.
+    let d_dm = mx4::with_knobs(
+        mk_dev(sm121_dev(mx4, BF16_FORM), &mx4::io_pins(mx4, true), 2),
+        &[
+            "cuda_grouped_mx4:dmix_res=0",
+            "cuda_grouped_mx4:dmix_bn256=2",
+        ],
+    );
+    let p_dm = lower(&mx4::dmix_gather_graph(k), 0, &[(Rows, rows as u64)], &d_dm).unwrap();
+    assert_eq!(cnt(&p_dm, "cuda_mxfp8_flat_row_prep"), 0);
+    let Some((cplat, settings)) = mx4::cuda_env().filter(|(p, _)| p.mxfp8_tile().is_some()) else {
+        return;
+    };
+    for (p, m4, m8, tag) in [(&pins_m, mx4, mx8, "std"), (&pins_p, mx4p, mx8p, "planar")] {
+        let mut rng = Noise(0x5353_4D58);
+        let pack_m4 = |s: [usize; 3], rng: &mut Noise| {
+            let raw: Vec<f32> = (0..s.iter().product::<usize>())
+                .map(|_| rng.draw() * 0.25)
+                .collect();
+            (
+                Tensor::f32(s.into(), mx4.unpack_all(&mx4.pack(&raw))),
+                Weight::Packed(m4, m4.pack_shape(&s, &raw)),
+            )
+        };
+        let [(wg_r, wg), (wu_r, wu), (wd_r, wd)] =
+            [[8, 576, k], [8, 576, k], [8, k, 576]].map(|s| pack_m4(s, &mut rng));
+        let [(s0_r, s0), (s1_r, s1)] =
+            [[ns, k], [ns, k]].map(|s| cuda::pack_wt(m8, s.into(), &mut rng));
+        let xr: Vec<f32> = (0..rows * k).map(|_| rng.draw() * 0.5).collect();
+        let ins = vec![
+            Tensor::f32(vec![rows, k], BF16_FORM.roundtrip(&xr)),
+            Tensor::u32(
+                vec![rows, 1],
+                (0..rows).map(|i| ((i * 7 + 3) % 8) as u32).collect(),
+            ),
+            Tensor::f32(
+                vec![rows, 1],
+                (0..rows).map(|i| 0.1 + 0.05 * (i % 5) as f32).collect(),
+            ),
+        ];
+        let wants = run(&fg, &[wg_r, wu_r, wd_r, s0_r, s1_r], 0, &ins).unwrap();
+        let run_fp = |fp: u8| {
+            let base = mk_dev(
+                Device::default()
+                    .on(cplat.clone())
+                    .with_compute(Compute::Bf16),
+                p,
+                fp,
+            );
+            let plans: Vec<Plan> = (0..ranks as u32)
+                .map(|rk| lower(&fg, 0, &[(Rows, rows as u64)], &base.clone().as_rank(rk)).unwrap())
+                .collect();
+            let mut lb = tessera_run::Loopback::open(&plans, &settings).unwrap();
+            for (i, w) in [&wg, &wu, &wd, &s0, &s1].into_iter().enumerate() {
+                lb.load_weight(i as u32, w).unwrap();
+            }
+            lb.run(&ins.iter().map(Tensor::view).collect::<Vec<_>>())
+                .unwrap()
+        };
+        let (got1, got2) = (run_fp(1), run_fp(2));
+        for (oi, ((w, g1), g2)) in wants.iter().zip(&got1).zip(&got2).enumerate() {
+            assert_eq!(
+                g2.bytes(),
+                g1.bytes(),
+                "flat_gather {tag} fp2 vs fp1 bitwise out={oi}"
+            );
+            let (wf, gf) = (w.floats().unwrap(), g2.floats().unwrap());
+            let cos = cosine_f32(gf, wf);
+            let max_abs = gf
+                .iter()
+                .zip(wf)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "flat_gather {tag} out={oi}: fp2==fp1 bitwise=exact cos={cos:.6} max_abs={max_abs:.6}"
+            );
+            assert!(cos > 0.998, "flat_gather {tag} out={oi} cos={cos}");
+        }
+    }
+}

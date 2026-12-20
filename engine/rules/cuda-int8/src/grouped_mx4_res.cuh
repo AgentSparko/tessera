@@ -20,6 +20,9 @@ constexpr u32 DS41_MX4_MIN_BLK_96 = 1u;
 #ifndef DS41_MX4_TILED_X
 #define DS41_MX4_TILED_X 0u
 #endif
+#ifndef DS41_MX4_FLAT_ROW
+#define DS41_MX4_FLAT_ROW 0u
+#endif
 
 static __device__ __forceinline__ float mx4_silu(float v) {
     return v / (1.0f + expf(-v));
@@ -146,20 +149,20 @@ static __device__ __forceinline__ u32 mx4_u4(float4 a) {
     return max(x, y);
 }
 
-static __device__ __forceinline__ const u8* mx4_x_q_ptr(
-    const u8* x_q, u32 sr, u32 kb, u32 c16, u32 k) {
+static __device__ __forceinline__ u64 mx4_xq_stride(u32 k) { return DS41_MX4_FLAT_ROW ? (u64(k) + u64(k >> 5u)) : u64(k); }
+static __device__ __forceinline__ u64 mx4_xs_stride(u32 k_blks) { return DS41_MX4_FLAT_ROW ? (u64(k_blks) * 33ull) : u64(k_blks); }
+static __device__ __forceinline__ const u8* mx4_x_q_ptr(const u8* x_q, u32 sr, u32 kb, u32 c16, u32 k) {
 #if DS41_MX4_TILED_X != 0u
     u32 by = sr >> 7u, ri = sr & 127u, ns = k >> 6u, s = (kb >> 1u) + (c16 >> 2u);
     const u32* tile = reinterpret_cast<const u32*>(x_q) + (u64(by) * ns + s) * 2048ull;
     return reinterpret_cast<const u8*>(&tile[(ri << 4u) + mx4_swiz16(ri, c16 & 3u)]);
 #else
-    return x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u));
+    return x_q + u64(sr) * mx4_xq_stride(k) + u64((kb << 5u) + (c16 << 4u));
 #endif
 }
 
 template <u32 BM>
-static __device__ __forceinline__ u32 mx4_fetch_x_s(
-    const u8* x_s, const u32 src_rows[BM], u32 kb, u32 nb, u32 k_blks) {
+static __device__ __forceinline__ u32 mx4_fetch_x_s(const u8* x_s, const u32 src_rows[BM], u32 kb, u32 nb, u32 k_blks) {
     u32 r = threadIdx.x;
     if (r >= BM) return 0u;
     u32 sr = src_rows[r];
@@ -170,10 +173,9 @@ static __device__ __forceinline__ u32 mx4_fetch_x_s(
     u32 sc4 = __ldg(reinterpret_cast<const u32*>(x_s) + (u64(by) * np + pair) * 128ull + ri);
     return ((kb & 2u) != 0u) ? (sc4 >> 16u) : (sc4 & 0xFFFFu);
 #else
-    u64 off = u64(sr) * u64(k_blks) + u64(kb);
-    if (nb > 1u && ((k_blks & 1u) == 0u) && ((reinterpret_cast<u64>(x_s) & 1ull) == 0ull)) {
+    u64 off = u64(sr) * mx4_xs_stride(k_blks) + u64(kb);
+    if (nb > 1u && ((k_blks & 1u) == 0u) && ((reinterpret_cast<u64>(x_s) & 1ull) == 0ull))
         return u32(__ldg(reinterpret_cast<const u16*>(x_s + off)));
-    }
     u32 s0 = u32(__ldg(x_s + off));
     u32 s1 = (nb > 1u) ? u32(__ldg(x_s + off + 1ull)) : 127u;
     return s0 | (s1 << 8u);
@@ -778,7 +780,7 @@ static __device__ __forceinline__ void mx4_gu_q_bn96_k(
                      + (u64(sr >> 7u) * u64(k_blks >> 2u) + u64(kb >> 2u)) * 128ull
                      + u64(sr & 127u));
 #else
-        return __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * u64(k_blks) + u64(kb)));
+        return __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * mx4_xs_stride(k_blks) + u64(kb)));
 #endif
     };
     auto commit_slab = [&](u32 st, u32 sx) {
@@ -902,7 +904,7 @@ static __device__ __forceinline__ void mx4_gu_q_bn96_s3_k(
 #if DS41_MX4_TILED_X != 0u
         ? (x_s + (u64(sm.rows[tid] >> 7u) * u64(k_blks >> 2u) * 128ull + u64(sm.rows[tid] & 127u)) * 4ull)
 #else
-        ? (x_s + u64(sm.rows[tid]) * u64(k_blks))
+        ? (x_s + u64(sm.rows[tid]) * mx4_xs_stride(k_blks))
 #endif
         : nullptr;
     if (tid < 128u && !xs_ptr) for (u32 s = 0u; s < 3u; s++) sm.a_s[s][tid] = 0x7F7F7F7Fu;

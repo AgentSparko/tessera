@@ -243,12 +243,12 @@ static __device__ __forceinline__ void mx4_ev_x_ld(
     if constexpr (BM == 64u) {
         u32 r = tid >> 2u, c16 = tid & 3u, sr = src_rows[r];
         bool ok = (sr != 0xFFFFFFFFu) && (c16 < (nb << 1u));
-        x0 = ok ? mx4_ld_evict4(x_q + u64(sr) * k + u64((kb << 5u) + (c16 << 4u)), pol)
+        x0 = ok ? mx4_ld_evict4(x_q + u64(sr) * mx4_xq_stride(k) + u64((kb << 5u) + (c16 << 4u)), pol)
                 : make_uint4(0u, 0u, 0u, 0u);
     } else {
         u32 r = tid >> 1u, sub = tid & 1u, sr = src_rows[r];
         bool r_ok = (sr != 0xFFFFFFFFu);
-        const u8* base = r_ok ? (x_q + u64(sr) * k + u64(kb << 5u)) : x_q;
+        const u8* base = r_ok ? (x_q + u64(sr) * mx4_xq_stride(k) + u64(kb << 5u)) : x_q;
         x0 = r_ok ? mx4_ld_evict4(base + (sub << 4u), pol) : make_uint4(0u, 0u, 0u, 0u);
         x1 = (r_ok && nb > 1u) ? mx4_ld_evict4(base + 32u + (sub << 4u), pol) : make_uint4(0u, 0u, 0u, 0u);
     }

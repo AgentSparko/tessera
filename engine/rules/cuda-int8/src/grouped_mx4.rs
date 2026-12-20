@@ -113,7 +113,8 @@ fn gemm_source(k: &GroupedMx4) -> Source {
         k.group_m.map(|gm| ("DS41_MX4_GM", gm as usize)),
         (k.dmix_gn > 0).then_some(("DS41_MX4_DMIX_GN", k.dmix_gn as usize)),
         (k.dmix_evict != 0).then_some(("DS41_MX4_DMIX_EVICT", k.dmix_evict as usize)),
-        k.tiled_x.then_some(("DS41_MX4_TILED_X", 1)),
+        (k.x_mode == 1).then_some(("DS41_MX4_TILED_X", 1)),
+        (k.x_mode == 2).then_some(("DS41_MX4_FLAT_ROW", 1)),
     ]
     .into_iter()
     .flatten();
@@ -194,7 +195,7 @@ fn gemm_n_tile(k: &GroupedMx4) -> usize {
     load = gemm_load,
     load_key = load_key((
         (self.rows, self.n, self.k, self.count, self.stride, self.offset, self.repeat),
-        (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.dmix_gn, self.dmix_evict, self.tiled_x),
+        (self.tile_m, self.max_tiles, self.sort_blocks, self.min_blocks, self.group_m, self.dmix_gn, self.dmix_evict, self.x_mode),
         (self.fused, self.relu2, self.relu2_flags, self.gu_q, self.gu_bn96, self.r2w, self.sorted_x, self.dmix_bn256),
         (self.dmix_res, self.dmw, self.shared, self.planar, self.swiglu_lim, self.dmix_topk, self.g_bf16, self.bias_mode, self.out_form.name()),
     )),
@@ -210,7 +211,7 @@ struct GroupedMx4 {
     planar: bool,
     r2w: bool,
     sorted_x: bool,
-    tiled_x: bool,
+    x_mode: u8,
     dmix_bn256: bool,
     dmix_res: u8,
     dmw: u8,
@@ -238,7 +239,7 @@ struct GroupedMx4 {
 fn gemm_accepts(k: &GroupedMx4, input: usize, form: &dyn Stored) -> bool {
     let sort_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     if input == 0 {
-        form.name() == if k.tiled_x { "f32" } else { "u32" }
+        form.name() == if k.x_mode != 0 { "f32" } else { "u32" }
     } else if input == 2 && k.dmix_topk > 0 {
         form.name() == if k.g_bf16 { "bf16" } else { "f32" }
     } else if input == 5 && k.bias_mode > 0 {
@@ -328,7 +329,7 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
     load_key = load_key((
         (self.0.rows, self.0.n, self.0.k, self.0.count, self.0.stride, self.0.offset, self.0.repeat),
         (self.0.tile_m, self.0.max_tiles, self.0.sort_blocks, self.0.min_blocks, self.0.group_m, self.0.dmix_gn, self.0.dmix_evict),
-        (self.0.sorted_x, self.0.tiled_x, self.0.dmix_bn256, self.0.dmix_res, self.0.dmw, self.0.shared, self.0.planar, self.0.dmix_topk, self.0.g_bf16, self.0.out_form.name()),
+        (self.0.sorted_x, self.0.x_mode, self.0.dmix_bn256, self.0.dmix_res, self.0.dmw, self.0.shared, self.0.planar, self.0.dmix_topk, self.0.g_bf16, self.0.out_form.name()),
     )),
     overwrites,
     unproven,
@@ -402,12 +403,11 @@ fn gemm_launches_at(k: &GroupedMx4, step: &Step, in_place: bool) -> Vec<Launch> 
     let pre_idx = if k.fused || k.dmix_topk > 0 { 3 } else { 2 };
     let off_start = k.sort_blocks * k.count;
     let in_rows = k.rows / k.repeat;
-    let in_rows_p = if k.tiled_x {
-        in_rows.div_ceil(TILE) * TILE
-    } else {
-        in_rows
+    let xs_off = match k.x_mode {
+        2 => k.k / 4,
+        1 => in_rows.div_ceil(TILE) * TILE * (k.k / 4),
+        _ => in_rows * (k.k / 4),
     };
-    let xs_off = in_rows_p * (k.k / 4);
     let lim = f32::from_bits(k.swiglu_lim);
     let make_args = |k_arg: usize, repeat_arg: usize| {
         let mut args = vec![
@@ -503,8 +503,8 @@ fn prep_drafts(
     in_rows: usize,
     tune: &Mx4Tune,
     tile_m: usize,
-    can_tile: bool,
-) -> (Vec<Draft>, usize, bool) {
+    (can_tile, can_flat_row): (bool, bool),
+) -> (Vec<Draft>, usize, u8) {
     let dims = (
         site.rows,
         in_rows,
@@ -517,6 +517,7 @@ fn prep_drafts(
         tune.sort_blocks(),
         tile_m,
         can_tile && tune.share_prep() != 0,
+        can_flat_row,
     );
     prep_drafts_raw(tree, (site.x, site.ids), dims, cfg)
 }
@@ -537,14 +538,15 @@ fn build_drafts(
     let u = |v: Option<usize>| v.map(|x| x as u32);
     let sort_blocks = tune.sort_blocks();
     let tile_m = pick_tile_m(&tune, site.rows, site.count(), false);
-    let (mut drafts, max_tiles, tiled_x) = prep_drafts(
+    let (mut drafts, max_tiles, x_mode) = prep_drafts(
         tree,
         site,
         site.rows / site.repeat,
         &tune,
         tile_m,
-        dmix.is_none(),
+        (dmix.is_none(), dmix.is_none()),
     );
+    let sh = usize::from(x_mode == 2);
     let (g_bf16, dmix_topk, bias) = dmix.map_or((false, 0, None), |(_, gb, tk, b)| (gb, tk, b));
     let dmix_res = if site.planar {
         2 + u8::from(tune.dmix_res() == 3)
@@ -578,8 +580,9 @@ fn build_drafts(
         planar: site.planar,
         r2w: false,
         sorted_x: false,
-        tiled_x,
-        dmix_bn256: dmix_res == 0
+        x_mode,
+        dmix_bn256: x_mode != 2
+            && dmix_res == 0
             && dmw == 0
             && dmix_topk > 0
             && use_dmix_bn256(&tune, site.n(), tile_m),
@@ -592,13 +595,13 @@ fn build_drafts(
         dmix_topk,
         out_form,
     };
-    let mut gemm_reads = vec![Read::Draft(0), Read::Node(site.w)];
+    let mut gemm_reads = vec![Read::Draft(sh), Read::Node(site.w)];
     if let Some(wu) = w_up {
         gemm_reads.push(Read::Node(wu));
     } else if let Some((g, _, _, _)) = dmix {
         gemm_reads.push(Read::Node(g));
     }
-    gemm_reads.extend([Read::Draft(2), Read::Draft(3)]);
+    gemm_reads.extend([Read::Draft(2 + sh), Read::Draft(3 + sh)]);
     let out_elems = if dmix_topk > 0 {
         x_rows * site.n()
     } else {
@@ -836,7 +839,9 @@ fn match_routed_ffn(
     } else {
         raw_res
     };
-    let (mut drafts, max_tiles, tiled_x) = prep_drafts(tree, gs, m.x_rows, &tune, tile_m, !planar);
+    let (mut drafts, max_tiles, x_mode) =
+        prep_drafts(tree, gs, m.x_rows, &tune, tile_m, (!planar, true));
+    let sh = usize::from(x_mode == 2);
     let mid_words = gs.rows * (gs.n() / 4) + (gs.rows * (gs.n() / BK)).div_ceil(4);
     let gu_bn96 = if planar {
         1
@@ -866,7 +871,7 @@ fn match_routed_ffn(
         planar,
         r2w: !is_swiglu && use_r2w(tune.w4a8_wide(), m.x_rows, gs.n(), gs.k(), tile_m),
         sorted_x: false,
-        tiled_x,
+        x_mode,
         dmix_bn256: false,
         dmix_res: 0,
         dmw: 0,
@@ -899,7 +904,7 @@ fn match_routed_ffn(
         planar: ds.planar,
         r2w: false,
         sorted_x: true,
-        tiled_x: false,
+        x_mode: 0,
         dmix_bn256: dmix_res == 0 && dmw == 0 && use_dmix_bn256(&tune, ds.n(), tile_m),
         dmix_res,
         dmw,
@@ -915,18 +920,18 @@ fn match_routed_ffn(
         repeat: 1,
         ..gu
     };
-    let mut gu_reads = vec![Read::Draft(0), Read::Node(gs.w)];
+    let mut gu_reads = vec![Read::Draft(sh), Read::Node(gs.w)];
     if let UpStage::Swiglu(_, w_up, _) = up {
         gu_reads.push(Read::Node(w_up));
     }
-    gu_reads.extend([Read::Draft(2), Read::Draft(3)]);
+    gu_reads.extend([Read::Draft(2 + sh), Read::Draft(3 + sh)]);
     drafts.push(Draft::new(gu, gu_reads, mid_words));
     let dmix_reads = vec![
-        Read::Draft(4),
+        Read::Draft(4 + sh),
         Read::Node(ds.w),
         Read::Node(m.gates),
-        Read::Draft(2),
-        Read::Draft(3),
+        Read::Draft(2 + sh),
+        Read::Draft(3 + sh),
     ];
     drafts.push(dmix_draft(
         tree,

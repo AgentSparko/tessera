@@ -611,15 +611,17 @@ impl<'a> Cover<'a> {
         cost += below;
         // Roots a cover absorbs no longer cost their own.
         writes_into(drafts, write_buf);
-        let absorbed = self.tree.absorbs(t, read_buf, write_buf);
-        let absorbed = absorbed.ok_or(Why::Absorbs)?;
-        if !rule.propose.regions() && absorbed.iter().any(|r| self.tree.end(*r)) {
+        let absorbed = self
+            .tree
+            .absorbs_shares(t, read_buf, write_buf)
+            .ok_or(Why::Absorbs)?;
+        if !rule.propose.regions() && absorbed.iter().any(|&(r, u, n)| u == n && self.tree.end(r)) {
             return Err(Why::EndAbsorbed);
         }
         // The zone must also cover each root the drafts absorb.
         let mut own = 0.0;
-        for r in absorbed {
-            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))?;
+        for (r, u, n) in absorbed {
+            own += self.solve(r, zone).ok_or(Why::Unsolved(r.0))? * (u as f64 / n as f64);
         }
         // Restore credit a read took for a recomputed non-root.
         cost += self.recomputed(t, zone, read_buf, write_buf);

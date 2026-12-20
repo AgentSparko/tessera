@@ -70,7 +70,7 @@ static __device__ __forceinline__ u32 mx4_xs_k128(
                  + (u64(sr >> 7u) * u64(k_blks >> 2u) + u64(kb >> 2u)) * 128ull
                  + u64(sr & 127u));
 #else
-    return __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * u64(k_blks) + u64(kb)));
+    return __ldg(reinterpret_cast<const u32*>(x_s + u64(sr) * mx4_xs_stride(k_blks) + u64(kb)));
 #endif
 }
 

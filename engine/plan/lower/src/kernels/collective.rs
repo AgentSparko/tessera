@@ -73,7 +73,7 @@ impl ReduceScatter {
 #[launch(crate = crate, name = "gather_rows", sizes = [self.start], work = self.len,
     crossing = Crossing { ring: Ring::Half, len: self.len },
     wire = self.wire, source = Map::plain(Vec::new()).source(), launches = Vec::new(),
-    accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form))]
+    accepts = io_ok(self.bf16, form), emits = io_ok(self.bf16, form), shared)]
 pub struct GatherRows {
     pub len: usize,
     pub start: usize,

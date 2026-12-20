@@ -744,6 +744,21 @@ fn is_moe_mix(tree: &Tree, mut t: T) -> bool {
 
 /// Roots inside a cover at `t`. `None` if one leaks.
 pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
+    Some(
+        absorbs_shares(tree, t, reads, writes)?
+            .into_iter()
+            .filter_map(|(r, u, n)| (u == n).then_some(r))
+            .collect(),
+    )
+}
+
+/// Roots inside a cover with `(used, total)` shares.
+pub(super) fn absorbs_shares(
+    tree: &Tree,
+    t: T,
+    reads: &[T],
+    writes: &[T],
+) -> Option<Vec<(T, usize, usize)>> {
     let args = &tree.node(t).args;
     if writes.is_empty() && args.iter().all(|a| tree.leaf(*a) || reads.contains(a)) {
         return Some(Vec::new());
@@ -762,18 +777,27 @@ pub(super) fn absorbs(tree: &Tree, t: T, reads: &[T], writes: &[T]) -> Option<Ve
             if us.iter().any(early) || (tree.joins(n) && us.iter().any(ch)) {
                 return None;
             }
-            absorbed.push(n);
+            absorbed.push((n, 1, 1));
             continue;
         }
         let ok = |m: &&T| !kept.contains(m) && inside.contains(m);
-        let view = matches!(
-            tree.node(n).term,
-            Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+        let is_gr = matches!(tree.node(n).term, Term::Stage(Stage::GatherRows));
+        let view = is_gr
+            || matches!(
+                tree.node(n).term,
+                Term::Op(Op::View(View::Expand { .. } | View::Reshape(_)))
+            );
+        let (used, total) = (
+            us.iter().filter(ok).count(),
+            tree.readers[n.0 as usize] as usize,
         );
-        if us.iter().filter(ok).count() == tree.readers[n.0 as usize] as usize {
-            absorbed.extend(tree.root(n).then_some(n));
+        if used == total {
+            absorbed.extend(tree.root(n).then_some((n, 1, 1)));
         } else if !tree.output(n) && view {
             kept.push(n);
+            if is_gr && tree.root(n) && used > 0 {
+                absorbed.push((n, used, total));
+            }
         } else {
             return None;
         }

@@ -45,7 +45,7 @@ ds41_mx4_guq_bn96p(
             } else if (tid < 320u) {
                 u32 xr = tid - 192u, sr = sm.rows[xr];
                 if (sr != 0xFFFFFFFFu) {
-                    sp = x_s + u64(sr) * s_rb;
+                    sp = x_s + u64(sr) * mx4_xs_stride(k_blks);
                 } else {
                     for (u32 s = 0u; s < 3u; s++) sm.a_s[s][xr] = 0x7F7F7F7Fu;
                 }
@@ -62,7 +62,7 @@ ds41_mx4_guq_bn96p(
                     u32 r = u >> 3u, c16 = u & 7u, sr = sm.rows[r];
                     akh[j] = c16 >> 2u; ar[j] = r; asw[j] = mx4_swiz16(r, c16 & 3u);
                     if (sr != 0xFFFFFFFFu) {
-                        ap[j] = x_q + u64(sr) * k + (c16 << 4u);
+                        ap[j] = x_q + u64(sr) * mx4_xq_stride(k) + (c16 << 4u);
                     } else {
                         for (u32 s = 0u; s < 3u; s++)
                             *reinterpret_cast<uint4*>(&sm.a_q[s][akh[j]][r][asw[j]]) = make_uint4(0u, 0u, 0u, 0u);
