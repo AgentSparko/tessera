@@ -84,8 +84,7 @@ TESSERA_FN float4 kar_fma4(float4 a, float s, float4 c) {
 }
 
 TESSERA_FN bool kar_w_ok(float w) {
-    float a = fabsf(w);
-    return isfinite(w) && (a == 0.0f || (a >= 1e-12f && a <= 1e12f));
+    return isfinite(w) && fabsf(w) <= 1e12f;
 }
 
 TESSERA_FN bool kar_w4_ok(float4 w) {
