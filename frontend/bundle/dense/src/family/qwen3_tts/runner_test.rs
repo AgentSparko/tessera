@@ -1,5 +1,6 @@
 //! Synthetic multi-slot integration tests for `Qwen3TtsRunner`.
 
+use super::cp_offer::CpShapeOffer;
 use super::sample::{Rng, codebook_sample_row, sample_codebook, sample_talker};
 use super::{
     PromptInputs, Q3Sampling, Qwen3TtsMeta, Qwen3TtsRunner, VoicePrompt, code_predictor_rules,
@@ -310,4 +311,41 @@ fn runner_sizing_proj() {
             .unwrap();
     let sized = guard.sized();
     assert!(sized.weights > 0 && sized.largest > 0);
+}
+
+struct AlignOffer;
+
+impl Offer for AlignOffer {
+    fn slices(&self) -> Vec<Slice> {
+        vec![
+            Slice {
+                name: "talker.code_predictor.model.codec_embedding.0.weight".into(),
+                shape: vec![8, 16],
+                stored: Stored::F32,
+            },
+            Slice {
+                name: "other.weight".into(),
+                shape: vec![8, 16],
+                stored: Stored::F32,
+            },
+        ]
+    }
+    fn share_align(&self, _name: &str) -> Option<[usize; 2]> {
+        Some([64, 128])
+    }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, CkptError> {
+        Err(CkptError::Missing(name.into()))
+    }
+    fn packed(&self, name: &str) -> Result<Vec<u8>, CkptError> {
+        Err(CkptError::Missing(name.into()))
+    }
+}
+
+#[test]
+fn cp_align_overrides() {
+    let inner = AlignOffer;
+    let o = CpShapeOffer::new(&inner, 2, 32);
+    let shaped = "talker.code_predictor.model.codec_embedding.0.weight";
+    assert_eq!(o.share_align(shaped), None);
+    assert_eq!(o.share_align("other.weight"), Some([64, 128]));
 }

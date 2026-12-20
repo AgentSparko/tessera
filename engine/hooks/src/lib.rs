@@ -23,6 +23,8 @@ pub mod ple;
 #[cfg(test)]
 mod ple_test;
 pub mod recipe_key;
+#[cfg(test)]
+mod recipe_key_test;
 pub mod sample;
 #[cfg(test)]
 mod sample_test;

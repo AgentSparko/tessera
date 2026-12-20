@@ -404,6 +404,12 @@ impl Offer for DsparkOffer {
         self.backend(name).mixed_widths(name)
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        (!self.is_virt(name))
+            .then(|| self.backend(name).share_align(name))
+            .flatten()
+    }
+
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         (!self.is_virt(name))
             .then(|| self.backend(name).filed(name))

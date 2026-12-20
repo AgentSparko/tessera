@@ -565,6 +565,13 @@ impl Offer for ErgoOffer {
         self.inner.mixed_widths(name)
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        match self.qkv.get(name) {
+            Some(p) => self.inner.share_align(&p.src),
+            None => self.inner.share_align(name),
+        }
+    }
+
     fn is_decoded_float(&self, name: &str) -> bool {
         match self.qkv.get(name) {
             Some(p) => self.inner.is_decoded_float(&p.src),

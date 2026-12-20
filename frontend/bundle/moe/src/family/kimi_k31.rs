@@ -93,6 +93,8 @@ impl Offer for KimiOffer {
         self.inner.mixed_widths(name)
     }
 
+    tessera_checkpoint::forward_offer!(self.inner, name => name; share_align);
+
     fn is_decoded_float(&self, name: &str) -> bool {
         self.inner.is_decoded_float(name)
     }

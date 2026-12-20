@@ -451,6 +451,20 @@ impl Offer for FitqOffer {
         self.slices.clone()
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        let (rot_out, rot_in) = match self.entries.get(name)? {
+            Entry::Experts(grp) => (grp.rot_out, grp.rot_in),
+            Entry::Direct(rname) => {
+                let rec = &self.file.records[rname];
+                if !matches!(rec.kind.as_str(), "packed" | "plain8") {
+                    return None;
+                }
+                (rec.rot_out, rec.rot_in)
+            }
+        };
+        Some([rot_out.max(16), rot_in.max(16)])
+    }
+
     fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
         match self.get_entry(name)? {
             Entry::Experts(grp) => {

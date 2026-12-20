@@ -802,6 +802,13 @@ impl Offer for Quant {
         }
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.recipes.contains_key(name) {
+            return None;
+        }
+        self.shards.share_align(name)
+    }
+
     crate::forward_offer!(self.shards, name => name; i64s, origin, notes, max_readers);
 
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {

@@ -84,6 +84,11 @@ pub trait Offer: Send + Sync {
     fn mixed_widths(&self, _name: &str) -> Option<Vec<u32>> {
         None
     }
+    /// Required `[out, in]` share alignment.
+    /// Zero is invalid.
+    fn share_align(&self, _name: &str) -> Option<[usize; 2]> {
+        None
+    }
     /// True if `name` decodes quantized bytes to float.
     fn is_decoded_float(&self, _name: &str) -> bool {
         false
@@ -165,6 +170,9 @@ macro_rules! forward_offer {
     };
     (@one mixed_widths, $($t:tt)*) => {
         $crate::forward_offer!(@fn mixed_widths() -> Option<Vec<u32>>, $($t)*);
+    };
+    (@one share_align, $($t:tt)*) => {
+        $crate::forward_offer!(@fn share_align() -> Option<[usize; 2]>, $($t)*);
     };
     (@one is_decoded_float, $($t:tt)*) => {
         $crate::forward_offer!(@fn is_decoded_float() -> bool, $($t)*);
@@ -356,6 +364,7 @@ impl Offer for OfferOverlay {
     fwd_pick! {
         input_scale() -> Option<f32>;
         mixed_widths() -> Option<Vec<u32>>;
+        share_align() -> Option<[usize; 2]>;
         is_decoded_float() -> bool;
         floats() -> Result<Vec<f32>, Error>;
         float_rows(rows: (usize, usize)) -> Result<Vec<f32>, Error>;

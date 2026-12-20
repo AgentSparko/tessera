@@ -76,7 +76,11 @@ pub fn draft_recipe(
     } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
         pins.override_floats(base.pins)
     } else {
-        base.pins
+        let mut out = base.pins;
+        if out.share_align.is_empty() {
+            out.share_align = pins.share_align;
+        }
+        out
     };
     base.pins = match kv_dtype {
         Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
@@ -117,6 +121,9 @@ pub fn lower_recipe(
             if pat.contains("overlay") {
                 recipe.pins = recipe.pins.pin(&pat, form);
             }
+        }
+        if recipe.pins.share_align.is_empty() {
+            recipe.pins.share_align = base.share_align;
         }
     }
     if let Some(form) = lower_kept {

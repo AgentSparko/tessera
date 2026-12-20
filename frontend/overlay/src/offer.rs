@@ -104,6 +104,10 @@ impl Offer for OverlayOffer {
         self.base.mixed_widths(name)
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        self.base.share_align(name)
+    }
+
     fn is_decoded_float(&self, name: &str) -> bool {
         self.base.is_decoded_float(name)
     }

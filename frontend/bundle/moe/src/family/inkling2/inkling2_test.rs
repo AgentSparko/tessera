@@ -1,5 +1,6 @@
 use super::*;
 use tessera_bundle_core::testing::{St, slice};
+use tessera_checkpoint::Error as E;
 
 const TEXT: &str = concat!(
     r#"{"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"],"text_config":{"#,
@@ -307,4 +308,21 @@ fn turned_bf16_rows() {
     assert_eq!(offer.packed_axis(name, 0, (1, 2)).unwrap(), full[2..6]);
     assert!(offer.packed_axis(name, 0, (3, 2)).is_err());
     assert!(offer.packed_axis(name, 1, (0, 1)).is_err());
+}
+
+struct AlignMock;
+
+#[rustfmt::skip]
+impl Offer for AlignMock {
+    fn slices(&self) -> Vec<Slice> { vec![slice("_sconv..static_w", [4, 4], Stored::F32)] }
+    fn share_align(&self, _name: &str) -> Option<[usize; 2]> { Some([64, 128]) }
+    fn floats(&self, n: &str) -> Read<Vec<f32>> { Err(E::Missing(n.into())) }
+    fn packed(&self, n: &str) -> Read<Vec<u8>> { Err(E::Missing(n.into())) }
+}
+
+#[test]
+fn turned_share_align() {
+    let o = Inkling2Offer::new(Box::new(AlignMock));
+    assert_eq!(o.share_align("_sconv..static_w"), None);
+    assert_eq!(o.share_align("plain.weight"), Some([64, 128]));
 }

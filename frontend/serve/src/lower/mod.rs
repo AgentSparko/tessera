@@ -63,6 +63,7 @@ pub(crate) fn merge_recipe(
     recipe.settle();
     recipe.pins.input_scales = now.pins.input_scales.clone();
     recipe.pins.mixed = now.pins.mixed.clone();
+    recipe.pins.share_align = now.pins.share_align.clone();
     recipe.rules = now.rules.clone();
     recipe.config = now.config.clone();
     Ok(recipe)

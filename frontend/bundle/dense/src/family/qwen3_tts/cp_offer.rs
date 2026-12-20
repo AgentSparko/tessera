@@ -71,6 +71,12 @@ impl Offer for CpShapeOffer<'_> {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.overrides.contains_key(name) {
+            return None;
+        }
+        self.inner.share_align(name)
+    }
 
     fn is_decoded_float(&self, name: &str) -> bool {
         self.inner.is_decoded_float(name)

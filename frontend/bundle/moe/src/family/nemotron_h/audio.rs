@@ -189,6 +189,13 @@ impl Offer for CtcOffer<'_> {
         }
         self.inner.packed(name)
     }
+
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if name == CTC_UPSAMPLE && self.dims.is_some() {
+            return None;
+        }
+        self.inner.share_align(name)
+    }
 }
 
 fn pull_stage(

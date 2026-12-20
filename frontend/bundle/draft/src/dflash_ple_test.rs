@@ -23,6 +23,9 @@ impl Offer for Mem {
     fn packed(&self, n: &str) -> Result<Vec<u8>, Error> {
         Ok(self.get(n).1.clone())
     }
+    fn share_align(&self, _: &str) -> Option<[usize; 2]> {
+        Some([64, 128])
+    }
     fn packed_axis(&self, n: &str, ax: u32, (s, c): (usize, usize)) -> Result<Vec<u8>, Error> {
         let (sl, b) = self.get(n);
         assert_eq!(ax, 1);
@@ -158,6 +161,8 @@ fn overlay_d2t_head() {
             .unwrap()[0],
         90
     );
+    assert_eq!(ov.share_align(h), Some([1, 128]));
+    assert_eq!(ov.share_align(e), Some([64, 128]));
 }
 
 #[test]

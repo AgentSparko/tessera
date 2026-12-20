@@ -133,7 +133,7 @@ pub fn pins(
         }
     }
     let pins = crate::names::pins(graph, &forms, layers);
-    Ok(crate::attach_mixed(pins, graph, offer, &claims))
+    Ok(crate::names::attach_mixed(pins, graph, offer, &claims))
 }
 
 /// Streamed weights from any `Offer`, repacking weights to match `pins`.

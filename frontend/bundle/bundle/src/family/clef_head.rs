@@ -187,6 +187,12 @@ impl Offer for SplitCross {
             None => self.inner.is_decoded_float(name),
         }
     }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        match self.map.get(name) {
+            Some((src, ..)) => self.inner.share_align(src),
+            None => self.inner.share_align(name),
+        }
+    }
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
         let Some((src, off, len, _, elems, _)) = self.map.get(name) else {
             return self.inner.floats(name);

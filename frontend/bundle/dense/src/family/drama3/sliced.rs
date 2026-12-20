@@ -18,6 +18,9 @@ impl Offer for ArcOffer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.0.mixed_widths(name)
     }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        self.0.share_align(name)
+    }
     fn is_decoded_float(&self, name: &str) -> bool {
         self.0.is_decoded_float(name)
     }
@@ -224,6 +227,7 @@ impl Offer for SlicedHeadOffer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+    tessera_checkpoint::forward_offer!(self.inner, name => name; share_align);
     fn is_decoded_float(&self, name: &str) -> bool {
         self.inner.is_decoded_float(name)
     }

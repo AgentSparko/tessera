@@ -20,4 +20,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 [dev-dependencies]
 tessera-bundle-core = { workspace = true, features = ["testing"] }
 tessera-chat-formats = { workspace = true }
+tessera-fitq = { workspace = true, features = ["testing"] }
 tessera-testkit = { workspace = true }

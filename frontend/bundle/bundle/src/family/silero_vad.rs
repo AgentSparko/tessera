@@ -121,6 +121,13 @@ impl Offer for SileroVadOffer<'_> {
         }
         self.inner.filed(self.real_name(name))
     }
+
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.conv1d.contains_key(name) {
+            return None;
+        }
+        self.inner.share_align(self.real_name(name))
+    }
 }
 
 fn vad_rules() -> Vec<Rule> {

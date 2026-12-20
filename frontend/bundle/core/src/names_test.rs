@@ -118,3 +118,10 @@ fn rules_decide() {
             .contains("norm: model.layers.0.self_attn.query.weight")
     );
 }
+
+#[test]
+fn combine_align_safe() {
+    let c = crate::names::combine_align;
+    assert_eq!(c([0, 128], [2, 4]), [0, 128]);
+    assert_eq!(c([usize::MAX, 1], [2, 1]), [0, 1]);
+}

@@ -197,7 +197,7 @@ impl Offer for ErnieOffer {
 
     tessera_checkpoint::forward_offer!(
         self.inner, name => name;
-        notes, origin, mixed_widths, i64s, max_readers,
+        notes, origin, mixed_widths, share_align, i64s, max_readers,
     );
 }
 

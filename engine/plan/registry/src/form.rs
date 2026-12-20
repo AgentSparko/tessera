@@ -87,6 +87,8 @@ pub struct Pins {
     pub input_scales: Arc<BTreeMap<String, f32>>,
     /// Per-expert widths for mixed trellis weights.
     pub mixed: BTreeMap<String, Vec<u32>>,
+    /// Per-weight `[out, in]` share alignment requirements, by graph path.
+    pub share_align: Arc<BTreeMap<String, [usize; 2]>>,
 }
 
 /// Forms for the nodes whose region label fits `at`.
@@ -119,6 +121,7 @@ impl Pins {
             spots: Vec::new(),
             input_scales: Arc::default(),
             mixed: BTreeMap::new(),
+            share_align: Arc::default(),
         }
     }
 
@@ -152,8 +155,23 @@ impl Pins {
     /// Whether a weight of `g` shares a part as bytes.
     pub fn shares(&self, g: &Graph) -> impl Fn(u32, &[usize], usize, usize) -> bool {
         move |w, shape, axis, count| {
-            let form = self.form(&g.weights[w as usize].path);
-            form.screen().is_none() && form.shares(shape, axis, count)
+            let path = &g.weights[w as usize].path;
+            let form = self.form(path);
+            if form.screen().is_some() || !form.shares(shape, axis, count) {
+                return false;
+            }
+            if self.share_align.is_empty() {
+                return true;
+            }
+            let Some(&[out_a, in_a]) = self.share_align.get(&PathSeg::dotted(path)) else {
+                return true;
+            };
+            let step = match (shape.len(), axis) {
+                (2, 0) | (3, 1) => out_a,
+                (2, 1) | (3, 2) => in_a,
+                _ => 1,
+            };
+            step == 1 || (step > 1 && count.is_multiple_of(step))
         }
     }
 
@@ -271,6 +289,7 @@ impl Pins {
             spots: Vec::new(),
             input_scales: self.input_scales.clone(),
             mixed: self.mixed.clone(),
+            share_align: self.share_align.clone(),
             ..*self
         };
         for s in self.spots.iter().filter(|s| in_scope(&s.at, label)) {
