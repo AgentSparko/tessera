@@ -2,6 +2,7 @@ use crate::recipe::{RecipeCmd, machine_from, render, render_v2};
 use crate::size::Specs;
 use crate::source::{OpenedRecipe, Origin, open_any, split};
 use std::path::Path;
+use tessera_engine::Memory;
 use tessera_recipe::{Host, REMOTE_ALLOW, REMOTE_CHECKED, REMOTE_EXTRA, Recipe};
 use tessera_tasks::task::Task as _;
 
@@ -67,29 +68,37 @@ fn v2_render() {
         let (f, want) = rest.split_once('|').unwrap();
         let mut bundle = state.bundle.clone();
         bundle.spec_backend = head.get(2..).map(String::from);
-        let m = machine_from(&probe(&head[..1]), &flags(f), &bundle).unwrap();
+        let m = machine_from(&probe(&head[..1]), &flags(f), &bundle, Memory::Device).unwrap();
         let g = [m.device_memory_bytes, m.host_memory_bytes].map(|x| x >> 30);
         let r = [m.room_bytes, m.host_room_bytes].map(|x| x >> 30);
         let (b, a, d, s) = (&m.backend, &m.device_arch, &m.device, m.shares_host_memory);
         let (n, fab) = (m.nodes, m.fabric.as_deref().unwrap_or("-"));
-        assert_eq!(
-            format!("{b} {a} {d} {n} {fab} {s} {g:?} {r:?}"),
-            want,
-            "{row}"
-        );
+        let got = format!("{b} {a} {d} {n} {fab} {s} {g:?} {r:?}");
+        assert_eq!(got, want, "{row}");
     }
     let empty = RecipeCmd::parse(&["--backend".into(), String::new()], &|_| None).unwrap();
-    let err = machine_from(&probe("d"), &empty, &state.bundle).unwrap_err();
+    let err = machine_from(&probe("d"), &empty, &state.bundle, Memory::Device).unwrap_err();
     assert!(err.to_string().contains("backend is required"), "{err}");
-    let m = machine_from(&probe("d"), &flags(""), &state.bundle).unwrap();
-    let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
-    let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
-    let js: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(js["class"] == "cuda.sm_120.32g.1x" && js["ram_step"] == 32);
-    let full = |k: &str| !js[k].as_array().unwrap().is_empty();
-    assert!(full("options") && full("envelope") && full("layers"));
-    let toml = render_v2(&state.bundle, &out, &state.ask, false, false).unwrap();
-    assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
+    let disc = "--backend cuda --arch sm_86 --vram-gib 24";
+    for (f, mem, d, r, cls) in [
+        ("", Memory::Device, 32u64, 30u64, "cuda.sm_120.32g.1x"),
+        (disc, Memory::Bytes(14 << 30), 24, 14, "cuda.sm_86.24g.1x"),
+        (disc, Memory::Bytes(32 << 30), 24, 24, "cuda.sm_86.24g.1x"),
+    ] {
+        let m = machine_from(&probe("d"), &flags(f), &state.bundle, mem).unwrap();
+        let out = tessera_recipe::v2::resolve(&state.bundle, &state.extra, &m, &state.ask).unwrap();
+        let json = render_v2(&state.bundle, &out, &state.ask, false, true).unwrap();
+        let js: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let (db, rb, jm) = (d << 30, r << 30, &js["machine"]);
+        assert!(m.device_memory_bytes == db && m.room_bytes == rb && js["ram_step"] == d);
+        assert!(js["class"] == cls && jm["device_memory_bytes"] == db && jm["room_bytes"] == rb);
+        if f.is_empty() {
+            let full = |k: &str| !js[k].as_array().unwrap().is_empty();
+            assert!(full("options") && full("envelope") && full("layers"));
+            let toml = render_v2(&state.bundle, &out, &state.ask, false, false).unwrap();
+            assert!(toml.contains("# class: cuda.sm_120.32g.1x"));
+        }
+    }
 }
 
 #[test]
@@ -104,7 +113,6 @@ fn renders_effective() {
         host_bytes: 256u64 << 30,
         integrated: false,
     };
-
     let toml_out = render(&raw, None, &host_p1, false, false).unwrap();
     for s in "# profile: p1 (auto)|# filter: matched|slots = 4|mtp = 3".split('|') {
         assert!(toml_out.contains(s), "{s}");

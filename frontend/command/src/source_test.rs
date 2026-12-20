@@ -1,8 +1,8 @@
 use crate::source::{
     Origin, P2pFlags, Source, kindling_arch, kindling_bytes, peers_count, router_origin, split,
-    split_flags,
+    split_flags, v2_machine,
 };
-use tessera_engine::progress::Progress;
+use tessera_engine::{Memory::*, progress::Progress};
 
 const GLM53: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -133,6 +133,11 @@ fn parses_router_origin() {
     (specs.free, specs.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
     assert_eq!(kindling_bytes("m:host", &specs), 100 << 30);
     assert_eq!(kindling_bytes("m:cuda", &specs), 20 << 30);
+    (specs.backend, specs.memory) = ("cuda".into(), 24 << 30);
+    let m = |mem| v2_machine(&specs, None, None, None, mem).unwrap();
+    let got = [Bytes(14 << 30), Bytes(32 << 30), Device, Off]
+        .map(|x| (m(x).device_memory_bytes >> 30, m(x).room_bytes >> 30));
+    assert_eq!(got, [(24, 14), (24, 20), (24, 20), (24, 20)]);
 }
 
 #[test]

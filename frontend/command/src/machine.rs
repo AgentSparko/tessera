@@ -17,8 +17,9 @@ fn gb(bytes: u64) -> f64 {
 
 impl Run<()> for Machine {
     fn run(self, _: (), sink: &mut dyn Sink) -> Result<(), Error> {
-        let specs = specs(&tessera_frontend_settings::read());
-        let v2m = crate::source::v2_machine(&specs, None, None, None)
+        let settings = tessera_frontend_settings::read();
+        let specs = specs(&settings);
+        let v2m = crate::source::v2_machine(&specs, None, None, None, settings.memory)
             .map_err(crate::source::Stop::from)?;
         let classified = tessera_recipe::v2::classify(&v2m).map_err(crate::source::Stop::from)?;
         // A device on host memory shares the host's free bytes.

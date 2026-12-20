@@ -1,9 +1,10 @@
 //! `recipe`: inspect a recipe's profiles and print its effective configuration.
 
 use crate::size::Specs;
-use crate::source::{OpenedRecipe, Origin, Stop, open_any, synthetic, v2_machine};
+use crate::source::{OpenedRecipe, Origin, Stop, cap_room, open_any, synthetic, v2_machine};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
+use tessera_engine::Memory;
 use tessera_recipe::v2::{self, Ask, Bundle, Output};
 use tessera_recipe::{Host, Recipe, Resolved, Selection};
 use tessera_tasks::Error;
@@ -83,16 +84,18 @@ fn build_v2_machine(
     args: &RecipeCmd,
     bundle: &Bundle,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
-    let specs = crate::size::specs(&tessera_frontend_settings::read());
-    machine_from(&specs, args, bundle)
+    let settings = tessera_frontend_settings::read();
+    let specs = crate::size::specs(&settings);
+    machine_from(&specs, args, bundle, settings.memory)
 }
 
 pub(crate) fn machine_from(
     specs: &Specs,
     args: &RecipeCmd,
     bundle: &Bundle,
+    memory: Memory,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
-    let mut m = v2_machine(specs, None, None, Some(bundle))?;
+    let mut m = v2_machine(specs, None, None, Some(bundle), memory)?;
     let switch = args.backend.as_ref().filter(|b| **b != m.backend);
     if switch.is_some() || m.backend != specs.backend {
         if let Some(b) = switch {
@@ -139,6 +142,7 @@ pub(crate) fn machine_from(
         m.device_memory_bytes = bytes;
         m.room_bytes = bytes;
     }
+    cap_room(&mut m, memory);
     Ok(m)
 }
 

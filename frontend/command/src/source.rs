@@ -171,12 +171,20 @@ pub(crate) fn release() -> Option<&'static str> {
     Some(env!("CARGO_PKG_VERSION")).filter(|v| *v != UNSTAMPED)
 }
 
+/// Caps `m.room_bytes` to a `TESSERA_MEMORY` byte budget.
+pub(crate) fn cap_room(m: &mut v2::Machine, memory: tessera_engine::Memory) {
+    if let tessera_engine::Memory::Bytes(budget) = memory {
+        m.room_bytes = m.room_bytes.min(budget);
+    }
+}
+
 /// Builds a v2 machine description from probed hardware specs.
 pub(crate) fn v2_machine(
     specs: &crate::size::Specs,
     nodes: Option<u32>,
     fabric: Option<String>,
     bundle: Option<&Bundle>,
+    memory: tessera_engine::Memory,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
     let want_backend = bundle.and_then(|b| b.spec_backend.as_deref());
     let switched = want_backend.is_some_and(|b| b != specs.backend);
@@ -205,7 +213,7 @@ pub(crate) fn v2_machine(
         Some(s) if s.shares_host_memory => (s.device_memory_bytes, s.room_bytes),
         _ => (specs.memory, crate::size::room(specs)),
     };
-    Ok(v2::Machine {
+    let mut m = v2::Machine {
         backend,
         device_arch,
         device,
@@ -217,7 +225,9 @@ pub(crate) fn v2_machine(
         room_bytes: room,
         host_room_bytes: specs.host[1],
         tesserax: release().map(String::from),
-    })
+    };
+    cap_room(&mut m, memory);
+    Ok(m)
 }
 
 /// A machine for `backend` with `bytes` of memory, from `resolve.js`.
@@ -712,8 +722,9 @@ impl Source {
                 (Some(resolved), profile, None)
             }
             Some(OpenedRecipe::V2(state)) => {
-                let specs = crate::size::specs(&tessera_frontend_settings::read());
-                let m = v2_machine(&specs, None, None, Some(&state.bundle))?;
+                let settings = tessera_frontend_settings::read();
+                let specs = crate::size::specs(&settings);
+                let m = v2_machine(&specs, None, None, Some(&state.bundle), settings.memory)?;
                 let out = v2::resolve(&state.bundle, &state.extra, &m, &state.ask)?;
                 (out.recipe, None, Some(*state))
             }
@@ -757,12 +768,14 @@ impl Source {
         let Some(state) = &self.v2 else {
             return Ok(None);
         };
-        let specs = crate::size::specs(&tessera_frontend_settings::read());
+        let settings = tessera_frontend_settings::read();
+        let specs = crate::size::specs(&settings);
         let machine = v2_machine(
             &specs,
             peers_count(rest),
             fabric_flag(rest),
             Some(&state.bundle),
+            settings.memory,
         )?;
         let rest_slots = flag_value(rest, "--slots").and_then(|s| s.parse::<u32>().ok());
         let rest_kv = flag_value(rest, "--kv-dtype");
