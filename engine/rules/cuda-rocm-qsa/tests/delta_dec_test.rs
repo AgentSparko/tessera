@@ -187,15 +187,16 @@ fn delta_dec_lowering() {
         |g: &Graph, r, d: &Device| low(g, &[(Rows, r)], d).steps[0].kernel.name().to_owned();
     let g_prod = ragged_delta(30, [24, 8, 128, 128], 64);
 
-    // Small seqs, rows>32, dk!=128, dv%16!=0 decline fast decode.
+    // Small seqs, rows>dec_max_rows, dk!=128, dv%16!=0 decline fast decode.
     for (g, r) in [
         (ragged_delta(2, [4, 2, 128, 128], 64), 4u64),
-        (g_prod.clone(), 33),
+        (g_prod.clone(), 64),
         (ragged_delta(16, [24, 8, 64, 128], 32), 4),
         (ragged_delta(16, [24, 8, 128, 24], 32), 4),
     ] {
         assert_ne!(kname(&g, r, &dev), "cuda_delta_dec_fast");
     }
+    assert_eq!(kname(&g_prod, 48, &dev), "cuda_delta_dec_fast");
 
     for (r, a) in [
         (1u64, 96),
@@ -294,6 +295,8 @@ fn delta_dec_parity() {
         let c8 = ([0, 2, 3, 5, 7, 11, 17, 19], [2, 0, 3, 0, 2, 0, 0, 2]);
         let s32 = [3u32; 32];
         let p32: [u32; 32] = std::array::from_fn(|i| 7 + i as u32);
+        let s48: [u32; 48] = std::array::from_fn(|i| [0, 3, 7, 19][i % 4]);
+        let p48: [u32; 48] = std::array::from_fn(|i| (i / 4) as u32);
         let steps: &[(&str, &[u32], &[u32], u64)] = &[
             ("seed_r8", &s16[..8], &[0, 0, 0, 0, 1, 1, 1, 1], 101),
             ("c1_r1", &[3], &[2], 102),
@@ -301,6 +304,7 @@ fn delta_dec_parity() {
             ("c8_r8", &c8.0, &c8.1, 104),
             ("r16", &s16, &p16, 105),
             ("r32", &s32, &p32, 106),
+            ("r48", &s48, &p48, 107),
         ];
 
         let mut runner = open(low(&g_f32, &[(Rows, 8)], &dev), &settings).unwrap();
@@ -469,18 +473,33 @@ fn delta_dec_parity() {
                 );
             }
         }
-        let g_vbf = delta_graph_typed(4, [16, 16, 128, 128], 32, DType::Bf16, true);
+        let g_vbf = delta_graph_typed(4, [16, 16, 128, 128], 64, DType::Bf16, true);
+        let g_vdf = delta_graph_typed(4, [16, 16, 128, 128], 64, DType::F32, true);
         let d_vbf = dev.clone().pinned(p_in.outputs(BF16_FORM));
-        let p_vbf = low(&g_vbf, &[(Rows, 8)], &d_vbf);
+        let p_vbf = low(&g_vbf, &[(Rows, 48)], &d_vbf);
         assert_eq!(entry_of(&p_vbf, 0), V4_VD_BF);
-        let (sl8, po8) = (&[0, 1, 0, 1, 2, 3, 0, 2], &[0, 0, 1, 1, 0, 0, 2, 1]);
-        let (vbi, vbr) = gen_b(vd_d, sl8, po8, (true, true), 620);
+        let sl48: [u32; 48] = std::array::from_fn(|i| (i % 4) as u32);
+        let po48: [u32; 48] = std::array::from_fn(|i| (i / 4) as u32);
+        let (vbi, vbr) = gen_b(vd_d, &sl48, &po48, (true, true), 620);
         let gvb = run_one(open(p_vbf, &settings).unwrap().as_mut(), &vbi);
         check_t(
             &gvb,
-            &ref_one(&g_vd, &mut Store::default(), &vbr),
+            &ref_one(&g_vdf, &mut Store::default(), &vbr),
             (5e-3, 0.9995),
-            "vd_bf16",
+            "vd_bf16_r48",
+        );
+        let g_s64 = ragged_delta(64, [24, 8, 128, 128], 64);
+        let sl_w: [u32; 48] =
+            std::array::from_fn(|i| [2, 11, 2, 41, 11, if i >= 32 { 60 } else { 55 }][i % 6]);
+        let po_w: [u32; 48] = std::array::from_fn(|i| if i == 35 { 0 } else { (i / 6) as u32 });
+        let (wi, _) = gen_b(dims, &sl_w, &po_w, (false, false), 622);
+        let p_s64 = low(&g_s64, &[(Rows, 48)], &dev);
+        assert_eq!(entry_of(&p_s64, 0), V4);
+        check_t(
+            &run_one(open(p_s64, &settings).unwrap().as_mut(), &wi),
+            &ref_one(&g_s64, &mut Store::default(), &wi),
+            lim,
+            "seqs_gt_rows_48",
         );
         let g_v48 = delta_graph_typed(4, [16, 16, 128, 48], 32, DType::F32, true);
         assert_eq!(entry_of(&low(&g_v48, &[(Rows, 4)], &dev), 0), FAST_VD);
