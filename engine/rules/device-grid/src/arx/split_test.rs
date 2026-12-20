@@ -31,6 +31,9 @@ fn split_phase_eligibility() {
     assert!(!can_rs_norm(510, 6144, DType::Fp8, 4));
     assert!(!can_rs_norm(512, 6160, DType::Fp8, 4));
     assert!(!can_rs_norm(512, 8208, DType::Bf16, 4));
+    assert!(!can_rs_norm(2048, 6144, DType::Bf16, 2));
+    assert!(!can_rs_norm(512, 9216, DType::Bf16, 2));
+    assert!(!can_rs_norm(16, 6144, DType::F16, 2));
     let a = AddNorm {
         from: 0,
         resid: 0,
@@ -47,15 +50,17 @@ fn split_phase_eligibility() {
         out_bf16: true,
         save_bf16: false,
         ar_round_bf16: false,
+        plus_one: false,
     };
-    assert_eq!(norm_flags(&a), 0b10101);
-    assert_eq!(
-        norm_flags(&AddNorm {
-            ar_round_bf16: true,
-            ..a
-        }),
-        0b110101
-    );
+    let f = |p, r| {
+        let mut x = a;
+        (x.plus_one, x.ar_round_bf16) = (p, r);
+        norm_flags(&x)
+    };
+    assert_eq!(f(false, false), 0b10101);
+    assert_eq!(f(false, true), 0b110101);
+    assert_eq!(f(true, false), 0b1010101);
+    assert_eq!(f(true, true), 0b1110101);
     // 3-row 4096 BF16 (24 KiB) collapses add_norm to 1 CTA.
     assert_eq!(one_norm_grid(3 * 4096 * 2, SINGLE_CTA_BYTES, 3, 48), 1);
     assert_eq!(one_norm_grid(4 * 4096 * 2, SINGLE_CTA_BYTES, 4, 48), 1);

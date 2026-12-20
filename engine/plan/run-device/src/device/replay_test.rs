@@ -332,15 +332,15 @@ fn host_kv_reused() {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct NormLaunch(u32, u32, u32);
+pub(super) struct NormLaunch(pub &'static str, pub u32, pub u32, pub u32);
 
 impl Kernel for NormLaunch {
     fn name(&self) -> &'static str {
-        "block_norm"
+        self.0
     }
     fn source(&self) -> Source {
         Source::Fixed {
-            entry: "block_norm",
+            entry: self.0,
             text: ByBackend::only(Backend::Cuda, "mock"),
         }
     }
@@ -351,9 +351,9 @@ impl Kernel for NormLaunch {
             .chain(std::iter::once(&step.write))
             .map(|&s| Arg::at(s, 0))
             .collect();
-        args.push(Arg::value(&self.0));
         args.push(Arg::value(&self.1));
         args.push(Arg::value(&self.2));
+        args.push(Arg::value(&self.3));
         vec![Launch {
             args,
             shape: Shape::Line(1),
@@ -410,8 +410,8 @@ impl tessera_run::Sum for SplitMockSum {
         if !self.allow_norm {
             return Ok(false);
         }
-        self.events
-            .push(("sum_wait_norm", self.ctx.active_lane(), a.from));
+        let kind = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
+        self.events.push((kind, self.ctx.active_lane(), a.from));
         Ok(true)
     }
 }
@@ -429,17 +429,7 @@ fn split_phase_overlap() {
         ..Slot::floats(buf, len)
     };
     let n = 4 * 3584;
-    let [
-        h,
-        routed,
-        ar_out,
-        w,
-        sh_mid,
-        sh_out,
-        norm_out,
-        final_in,
-        final_out,
-    ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|b| bf(b, if b == 3 { 3584 } else { n }));
+    let q = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| bf(i, if i == 3 { 3584 } else { n }));
     let ar_k = || {
         KernelRef::new(AllReduce {
             len: n,
@@ -447,51 +437,44 @@ fn split_phase_overlap() {
             bf16: true,
         })
     };
+    let norm = |name| KernelRef::new(NormLaunch(name, 4, 3584, 1e-5f32.to_bits()));
+    let ol = |s| KernelRef::new(OneLaunch(s));
     // MoE diamond: routed, AR, shared, norm, up+add, final AR.
-    let steps = vec![
-        step_of(0, KernelRef::new(OneLaunch("routed")), vec![h], routed),
-        step_of(COMM_LANE, ar_k(), vec![routed], ar_out),
-        step_of(0, KernelRef::new(OneLaunch("sh_gate")), vec![h], sh_mid),
-        step_of(
-            0,
-            KernelRef::new(OneLaunch("sh_down")),
-            vec![sh_mid],
-            sh_out,
-        ),
-        step_of(
-            0,
-            KernelRef::new(NormLaunch(4, 3584, 1e-5f32.to_bits())),
-            vec![ar_out, w],
-            norm_out,
-        ),
-        step_of(
-            0,
-            KernelRef::new(OneLaunch("up_add")),
-            vec![norm_out, sh_out],
-            final_in,
-        ),
-        step_of(0, ar_k(), vec![final_in], final_out),
-    ];
-    let plan = make_plan(vec![n * 2; 9], steps);
-    let r = Runner::<TinyDevice>::new(plan.clone(), &Settings::default()).unwrap();
+    let steps = |name| {
+        vec![
+            step_of(0, ol("routed"), vec![q[0]], q[1]),
+            step_of(COMM_LANE, ar_k(), vec![q[1]], q[2]),
+            step_of(0, ol("sh_gate"), vec![q[0]], q[4]),
+            step_of(0, ol("sh_down"), vec![q[4]], q[5]),
+            step_of(0, norm(name), vec![q[2], q[3]], q[6]),
+            step_of(0, ol("up_add"), vec![q[6], q[5]], q[7]),
+            step_of(0, ar_k(), vec![q[7]], q[8]),
+        ]
+    };
     let ds = tessera_run::DirectStage {
         base: 0x9000_0000,
         stride: 256 << 10,
         slots: 3,
         max_bytes: 256 << 10,
     };
-    // Split + fused routed_norm + direct_stage: zero lane-1 launches, norm skipped.
-    let mut sum = SplitMockSum {
-        ctx,
-        allow_split: true,
-        allow_norm: true,
-        direct: Some(ds),
-        events: Vec::new(),
+    let run_split = |name, allow_split, direct| {
+        let plan = make_plan(vec![n * 2; 9], steps(name));
+        let r = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+        let mut sum = SplitMockSum {
+            ctx,
+            allow_split,
+            allow_norm: true,
+            direct,
+            events: Vec::new(),
+        };
+        arm(ctx, 0, 0);
+        r.launch_all(0..7, Some(&mut sum), false)
+            .map_err(tessera_run::rank::Capture::into_error)
+            .unwrap();
+        sum
     };
-    arm(ctx, 0, 0);
-    r.launch_all(0..7, Some(&mut sum), false)
-        .map_err(tessera_run::rank::Capture::into_error)
-        .unwrap();
+    // Split + fused routed_norm + direct_stage: zero lane-1 launches, norm skipped.
+    let sum = run_split("block_norm", true, Some(ds));
     assert_eq!(
         sum.events,
         vec![
@@ -501,28 +484,18 @@ fn split_phase_overlap() {
         ]
     );
     let ev = ctx.state().events.clone();
-    assert!(
-        ev.iter()
-            .filter(|e| e.starts_with("la"))
-            .all(|e| e.ends_with(":0"))
-    );
+    let mut ok = ev.iter().filter(|e| e.starts_with("la"));
+    assert!(ok.all(|e| e.ends_with(":0")));
     assert_eq!(ev.iter().filter(|e| e.starts_with("launch:")).count(), 4);
 
     // Split disabled: falls back to monolithic COMM_LANE AR.
-    let r3 = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
-    let mut sum3 = SplitMockSum {
-        ctx,
-        allow_split: false,
-        allow_norm: true,
-        direct: None,
-        events: Vec::new(),
-    };
-    arm(ctx, 0, 0);
-    r3.launch_all(0..7, Some(&mut sum3), false)
-        .map_err(tessera_run::rank::Capture::into_error)
-        .unwrap();
+    let sum3 = run_split("block_norm", false, None);
     let kinds3: Vec<_> = sum3.events.iter().map(|&(k, l, _)| (k, l)).collect();
     assert_eq!(kinds3, vec![("sum_bf16", COMM_LANE), ("sum_bf16", 0)]);
+    // Norm kernel name picks unit-offset semantics.
+    let sum1 = run_split("block_norm1", true, Some(ds));
+    assert_eq!(sum1.events.len(), 3);
+    assert_eq!(sum1.events[1], ("sum_wait_norm1", 0, ds.base));
 
     // Cross-lane AR after a split window waits on join.
     let s = |b| bf(b, n);

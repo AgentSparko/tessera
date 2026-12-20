@@ -718,7 +718,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         profiled: bool,
     ) -> Result<D::Graph, Capture> {
         if cross && let Some(grid) = sums.as_deref_mut() {
-            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone());
+            let need = super::fuse_ar::rs_scratch_bytes(&self.base.plan, steps.clone(), grid);
             if need > 0 {
                 grid.prep_rs_scratch(need).map_err(Capture::Err)?;
             }

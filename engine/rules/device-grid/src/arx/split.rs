@@ -9,7 +9,7 @@ use tessera_engine_comm::ArxLink;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_mem::DType;
-use tessera_run::{AddNorm, SplitSum};
+use tessera_run::{AddNorm, SplitSum, Sum};
 
 const TWO_NORM_MAX_WIDTH: usize = 8192;
 const ONE_PIECE_SLICE: usize = 256 << 10;
@@ -55,6 +55,7 @@ pub(crate) fn norm_flags(a: &AddNorm) -> u32 {
         | (u32::from(a.save_bf16) << 3)
         | (1 << 4)
         | (u32::from(a.ar_round_bf16) << 5)
+        | (u32::from(a.plus_one) << 6)
 }
 
 /// True when `rows x width` fits two-shot add-norm.
@@ -87,8 +88,10 @@ pub(crate) fn can_rs_norm(rows: usize, width: usize, wire: DType, ranks: usize) 
     };
     if rows == 0
         || width == 0
+        || ranks == 0
         || width > TWO_NORM_MAX_WIDTH
         || !width.is_multiple_of(16)
+        || !matches!(wire, DType::F32 | DType::Bf16 | DType::Fp8)
         || total > send_fit(wire, ranks)
     {
         return false;
@@ -344,17 +347,18 @@ where
         Ok(())
     }
 
-    pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
-        let ranks = self.mem.ranks as usize;
-        let Some(len) = a.rows.checked_mul(a.width) else {
-            return Ok(false);
-        };
-        let fits = !self.broken
+    pub(super) fn supports_rs_norm(&self, rows: usize, width: usize, wire: DType) -> bool {
+        !self.broken
             && self.mem.mesh
-            && (a.from & 15) == 0
-            && u32::try_from(len).is_ok()
-            && can_rs_norm(a.rows, a.width, a.wire, ranks);
-        if !fits {
+            && self.carries(wire)
+            && rows
+                .checked_mul(width)
+                .is_some_and(|len| u32::try_from(len).is_ok())
+            && can_rs_norm(rows, width, wire, self.mem.ranks as usize)
+    }
+
+    pub(super) fn launch_rs_add_norm(&mut self, a: AddNorm) -> Result<bool, Error> {
+        if (a.from & 15) != 0 || !self.supports_rs_norm(a.rows, a.width, a.wire) {
             return Ok(false);
         }
         let kernel = &self.norm.rs[usize::from(a.io_bf16)][slot(a.wire)];
@@ -369,7 +373,7 @@ where
             .u32(a.eps.to_bits())
             .u32(norm_flags(&a));
         self.finish_args_with(&mut args, self.mem.lanes);
-        let elems = (len * ranks) as u32;
+        let elems = (a.rows * a.width * self.mem.ranks as usize) as u32;
         let grid = self.grid(elems.div_ceil(pipe_step(a.wire)), self.max_grid_cap);
         self.ctx.programmatic(self.pdl);
         self.ctx

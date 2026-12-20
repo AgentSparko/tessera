@@ -97,9 +97,11 @@ static inline float4 norm_col(
 // Writes one normed vec4 column, plus `save` when set.
 static inline void norm_store(
     ulong weight, ulong out, ulong save, uint row_base4, uint j, float inv, float4 v,
-    bool w_al, bool w_bf16, bool out_al, bool save_al, bool io_bf16) {
+    bool w_al, bool w_bf16, bool out_al, bool save_al, bool io_bf16, bool plus_one) {
     float4 wv = load_io4(weight, j, w_al, w_bf16);
-    store_io4(out, row_base4 + j, (v * inv) * wv, out_al, io_bf16);
+    float4 r = v * inv;
+    float4 y = plus_one ? (r + r * wv) : (r * wv);
+    store_io4(out, row_base4 + j, y, out_al, io_bf16);
     if (save != 0ull) store_io4(save, row_base4 + j, v, save_al, io_bf16);
 }
 
@@ -115,13 +117,14 @@ static inline void norm_store(
 static inline void sum_norm_body(
     __global const ulong* areas, ulong seq, uint me, uint nr,
     ulong src, ulong resid, ulong weight, ulong out, ulong save,
-    uint rows, uint width, uint eps_bits, uint w_bf16,
+    uint rows, uint width, uint eps_bits, uint norm_flags,
     bool io_bf16, const uint wire, __local float* red) {
     uint nt = lane_nt();
     uint tid = lane_tid();
     bool src_al = io_aligned(src, io_bf16);
     bool res_al = resid != 0ull && io_aligned(resid, io_bf16);
-    bool w_b = w_bf16 != 0u;
+    bool w_b = (norm_flags & 1u) != 0u;
+    bool plus_one = (norm_flags & 2u) != 0u;
     bool w_al = io_aligned(weight, w_b);
     bool out_al = io_aligned(out, io_bf16);
     bool save_al = save != 0ull && io_aligned(save, io_bf16);
@@ -145,11 +148,14 @@ static inline void sum_norm_body(
             float sq = norm_sq4(c0) + norm_sq4(c1) + norm_sq4(c2);
             inv = rsqrt(norm_wg_sum(sq, red, nt) / (float)width + eps);
             if ((j0 << 2u) < width)
-                norm_store(weight, out, save, rb, j0, inv, c0, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j0, inv, c0, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
             if ((j1 << 2u) < width)
-                norm_store(weight, out, save, rb, j1, inv, c1, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j1, inv, c1, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
             if ((j2 << 2u) < width)
-                norm_store(weight, out, save, rb, j2, inv, c2, w_al, w_b, out_al, save_al, io_bf16);
+                norm_store(weight, out, save, rb, j2, inv, c2, w_al, w_b, out_al, save_al, io_bf16,
+                           plus_one);
         } else {
             float sq = 0.0f;
             for (uint j = tid; j < w4; j += nt)
@@ -160,7 +166,7 @@ static inline void sum_norm_body(
                 norm_store(weight, out, save, rb, j, inv,
                            norm_col(areas, seq, me, nr, src, resid, rb, j, src_al, res_al, io_bf16,
                                     wire),
-                           w_al, w_b, out_al, save_al, io_bf16);
+                           w_al, w_b, out_al, save_al, io_bf16, plus_one);
         }
     }
 }

@@ -546,8 +546,12 @@ TESSERA_FN float dot4_sq(float4 v) {
     return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
 }
 
-TESSERA_FN float4 norm4(float4 s, float4 w, float inv) {
-    return make_float4(s.x * inv * w.x, s.y * inv * w.y, s.z * inv * w.z, s.w * inv * w.w);
+TESSERA_FN float4 norm4(float4 s, float4 w, float inv, bool plus_one) {
+    float rx = s.x * inv, ry = s.y * inv, rz = s.z * inv, rv = s.w * inv;
+    return make_float4(fmaf(rx, w.x, plus_one ? rx : -0.0f),
+                       fmaf(ry, w.y, plus_one ? ry : -0.0f),
+                       fmaf(rz, w.z, plus_one ? rz : -0.0f),
+                       fmaf(rv, w.w, plus_one ? rv : -0.0f));
 }
 
 // Unpacks 16 elements from one gathered rank buffer.
@@ -606,11 +610,12 @@ TESSERA_FN void add_resid_16(const u8* mine, const u8* recv, u64 par, const u8* 
 
 // Norms 16 floats with `weight` and writes to `out`.
 TESSERA_FN void write_norm_16(const float4 s[4], const u8* weight, bool w_bf16, bool w_al,
-                              float inv, u8* out, bool o_bf16, bool o_al, u32 col) {
-    float4 o0 = norm4(s[0], load_w4(weight, col, w_bf16, w_al), inv);
-    float4 o1 = norm4(s[1], load_w4(weight, col + 4u, w_bf16, w_al), inv);
-    float4 o2 = norm4(s[2], load_w4(weight, col + 8u, w_bf16, w_al), inv);
-    float4 o3 = norm4(s[3], load_w4(weight, col + 12u, w_bf16, w_al), inv);
+                              float inv, bool plus_one, u8* out, bool o_bf16, bool o_al,
+                              u32 col) {
+    float4 o0 = norm4(s[0], load_w4(weight, col, w_bf16, w_al), inv, plus_one);
+    float4 o1 = norm4(s[1], load_w4(weight, col + 4u, w_bf16, w_al), inv, plus_one);
+    float4 o2 = norm4(s[2], load_w4(weight, col + 8u, w_bf16, w_al), inv, plus_one);
+    float4 o3 = norm4(s[3], load_w4(weight, col + 12u, w_bf16, w_al), inv, plus_one);
     store_any16(out, col >> 4, o_bf16, o_al, o0, o1, o2, o3);
 }
 

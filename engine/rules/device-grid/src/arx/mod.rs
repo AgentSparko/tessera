@@ -929,6 +929,10 @@ where
         arx_err(self.launch_rs_add_norm(args))
     }
 
+    fn supports_rs_add_norm(&self, rows: usize, width: usize, wire: DType) -> bool {
+        self.supports_rs_norm(rows, width, wire)
+    }
+
     fn prep_rs_scratch(&mut self, bytes: usize) -> Result<(), tessera_run::Error> {
         arx_err(self.prep_rs_scratch_inner(bytes))
     }

@@ -230,6 +230,9 @@ fn rank_drop_shared_reclaim() {
         fn rs_scratch(&self, _: usize) -> Option<u64> {
             Some(0x1000)
         }
+        fn supports_rs_add_norm(&self, rows: usize, width: usize, wire: DType) -> bool {
+            rows == 16 && width == 6144 && wire == DType::Bf16
+        }
         fn reclaim_scratch(&mut self) -> Result<(), RunError> {
             self.0.set(self.0.get() + 1);
             Ok(())
@@ -242,6 +245,8 @@ fn rank_drop_shared_reclaim() {
         (many[0].rs_scratch(64), many[64].rs_scratch(64)),
         (Some(0x1000), Some(0x1000))
     );
+    assert!(many[0].supports_rs_add_norm(16, 6144, DType::Bf16));
+    assert!(!many[0].supports_rs_add_norm(2048, 6144, DType::Bf16));
     many[0].reclaim_scratch().unwrap();
     assert_eq!(reclaims.get(), 0);
     many[64].reclaim_scratch().unwrap();
