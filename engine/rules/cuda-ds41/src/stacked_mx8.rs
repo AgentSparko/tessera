@@ -10,14 +10,24 @@ use tessera_lower::{
 
 const KERNEL: &str = include_str!("stacked_mx8.cu");
 const TC16_CUH: &str = include_str!("stacked_mx8_tc16.cuh");
-const SMX8_LOCAL: &[(&str, &str)] = &[("stacked_mx8_tc16.cuh", TC16_CUH)];
+const TC128_CUH: &str = include_str!("stacked_mx8_tc128.cuh");
+const SMX8_LOCAL: &[(&str, &str)] = &[
+    ("stacked_mx8_tc16.cuh", TC16_CUH),
+    ("stacked_mx8_tc128.cuh", TC128_CUH),
+];
 const WARPS: usize = 8;
 const THREADS: usize = 256;
 const TC32_THREADS: usize = 128;
 const TC16_SMEM: usize = 17_920;
+const TC16_PLANAR_SMEM: usize = 17_408;
+const SK16_PLANAR_SMEM: usize = 17_424;
+const SK16_ONE_CHUNK_PLANAR_SMEM: usize = 8_720;
 const TC32_SMEM: usize = 14_080;
+const TC32_PLANAR_SMEM: usize = 12_672;
 const TC_SMEM: usize = 20_992;
+const TC_PLANAR_SMEM: usize = 17_408;
 const TC128_SMEM: usize = 38_016;
+const TC128_PLANAR_SMEM: usize = 34_944;
 
 tessera_device::device_module!(
     smx8_source,
@@ -56,7 +66,7 @@ tessera_lower::knob_table! {
     load = smx8_load,
     load_key = load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
-        (self.x_stride, self.o_stride, self.tc_tile, self.ks, self.min_blocks, self.x_bf16, self.y_bf16, self.early),
+        (self.x_stride, self.o_stride, self.tc_tile, self.ks, self.min_blocks, self.x_bf16, self.y_bf16, self.early, self.planar),
     )),
     pdl,
     unproven,
@@ -78,12 +88,13 @@ struct StackedMx8 {
     x_bf16: bool,
     y_bf16: bool,
     early: bool,
+    planar: bool,
 }
 
 fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => form_bf16(form) == Some(k.x_bf16),
-        1 => form.name() == "mxfp8",
+        1 => form.name() == if k.planar { "mxfp8p" } else { "mxfp8" },
         _ => false,
     }
 }
@@ -92,20 +103,52 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
     match k.tc_tile {
         128 => Needs {
             mxfp8_tile: true,
-            ..needs(Backend::Cuda, TC128_SMEM, THREADS)
+            ..needs(
+                Backend::Cuda,
+                if k.planar {
+                    TC128_PLANAR_SMEM
+                } else {
+                    TC128_SMEM
+                },
+                THREADS,
+            )
         },
         64 => Needs {
             mxfp8_tile: true,
-            ..needs(Backend::Cuda, TC_SMEM, THREADS)
+            ..needs(
+                Backend::Cuda,
+                if k.planar { TC_PLANAR_SMEM } else { TC_SMEM },
+                THREADS,
+            )
         },
         32 => Needs {
             mxfp8_tile: true,
-            ..needs(Backend::Cuda, TC32_SMEM, TC32_THREADS)
+            ..needs(
+                Backend::Cuda,
+                if k.planar {
+                    TC32_PLANAR_SMEM
+                } else {
+                    TC32_SMEM
+                },
+                TC32_THREADS,
+            )
         },
         16 => {
             let ks = usize::from(k.ks);
             let smem = if ks > 1 {
-                if ks == k.k / 512 { 8_976 } else { 17_936 }
+                if ks == k.k / 512 {
+                    if k.planar {
+                        SK16_ONE_CHUNK_PLANAR_SMEM
+                    } else {
+                        8_976
+                    }
+                } else if k.planar {
+                    SK16_PLANAR_SMEM
+                } else {
+                    17_936
+                }
+            } else if k.planar {
+                TC16_PLANAR_SMEM
             } else {
                 TC16_SMEM
             };
@@ -114,39 +157,59 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
                 ..needs(Backend::Cuda, smem, TC32_THREADS)
             }
         }
-        _ => needs(Backend::Cuda, WARPS * 544, THREADS),
+        _ => needs(
+            Backend::Cuda,
+            if k.planar { 0 } else { WARPS * 544 },
+            THREADS,
+        ),
+    }
+}
+
+fn smx8_entry(tile: u8, ks: u8, rows: usize, planar: bool) -> (&'static str, &'static str) {
+    macro_rules! e {
+        ($s:literal) => {
+            if planar {
+                concat!("ds41_stacked_mx8p_", $s)
+            } else {
+                concat!("ds41_stacked_mx8_", $s)
+            }
+        };
+    }
+    match tile {
+        128 => (e!("tc128"), "DS41_SMX8_TC128_BLK"),
+        64 => (e!("tc64"), "DS41_SMX8_TC_BLK"),
+        32 => (e!("tc32"), "DS41_SMX8_TC32_BLK"),
+        16 => (
+            match (ks > 1, rows <= 8) {
+                (false, true) => e!("tc8"),
+                (false, false) => e!("tc16"),
+                (true, true) => e!("sk8"),
+                (true, false) => e!("sk16"),
+            },
+            "DS41_SMX8_TC16_BLK",
+        ),
+        _ => (
+            match rows {
+                1 => e!("r1"),
+                2 => e!("r2"),
+                3..=4 => e!("r4"),
+                _ => e!("r8"),
+            },
+            "DS41_SMX8_BLK",
+        ),
     }
 }
 
 fn smx8_source_for(k: &StackedMx8) -> Source {
-    let (entry, blk) = match k.tc_tile {
-        128 => ("ds41_stacked_mx8_tc128", "DS41_SMX8_TC128_BLK"),
-        64 => ("ds41_stacked_mx8_tc64", "DS41_SMX8_TC_BLK"),
-        32 => ("ds41_stacked_mx8_tc32", "DS41_SMX8_TC32_BLK"),
-        16 => (
-            match (k.ks > 1, k.rows <= 8) {
-                (false, true) => "ds41_stacked_mx8_tc8",
-                (false, false) => "ds41_stacked_mx8_tc16",
-                (true, true) => "ds41_stacked_mx8_sk8",
-                (true, false) => "ds41_stacked_mx8_sk16",
-            },
-            "DS41_SMX8_TC16_BLK",
-        ),
-        _ => {
-            let e = match k.rows {
-                1 => "ds41_stacked_mx8_r1",
-                2 => "ds41_stacked_mx8_r2",
-                3..=4 => "ds41_stacked_mx8_r4",
-                _ => "ds41_stacked_mx8_r8",
-            };
-            (e, "DS41_SMX8_BLK")
-        }
-    };
+    let (entry, blk) = smx8_entry(k.tc_tile, k.ks, k.rows, k.planar);
     let mut base: Vec<(&str, usize)> = k
         .min_blocks
         .map(|v| (blk, v as usize))
         .into_iter()
         .collect();
+    if k.planar {
+        base.push(("DS41_SMX8_PLANAR", 1));
+    }
     if k.early {
         base.push(("DS41_SMX8_EARLY", 1));
     }
@@ -325,13 +388,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ) else {
         return None;
     };
+    let leaf_form = tree.node(leaf).form.name();
     if !tree.leaf(leaf)
-        || tree.node(leaf).form.name() != "mxfp8"
+        || !matches!(leaf_form, "mxfp8" | "mxfp8p")
         || stored_w != width
         || !width.is_multiple_of(32)
     {
         return None;
     }
+    let planar = leaf_form == "mxfp8p";
     let target = plan_target(tree, rows);
     let tune = Smx8Tune::at(&tree.knobs, target);
     if tune.enabled() == 0 {
@@ -343,7 +408,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         [rows * n, n]
     };
-    let rb = (width / 32) * 33;
     let use_tc = tune.tc() != 0
         && rows >= tune.tc_min_rows()
         && n.is_multiple_of(16)
@@ -392,15 +456,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && u32::try_from((n / 16).saturating_mul(want_ks)).is_ok()
         && u32::try_from(batches.saturating_mul(n / 16)).is_ok();
     let ks = if ks_ok { want_ks as u8 } else { 1 };
+    let (block, first, step) = if planar {
+        (block_rows, first_row, width)
+    } else {
+        let rb = (width / 32) * 33;
+        (block_rows * rb, first_row * rb, rb)
+    };
     let kern = StackedMx8 {
         len,
         batches,
         rows,
         n,
         k,
-        block: block_rows * rb,
-        first: first_row * rb,
-        step: rb,
+        block,
+        first,
+        step,
         x_stride,
         o_stride,
         tc_tile,
@@ -409,6 +479,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         x_bf16,
         y_bf16,
         early: tree.weighed(leaf),
+        planar,
     };
     let mut draft = Draft::new(kern, [x, leaf], len);
     if ks > 1 {

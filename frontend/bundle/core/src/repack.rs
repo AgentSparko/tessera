@@ -662,7 +662,12 @@ fn repack_graph(
         .and_then(|_| Repack::mxfp8());
     let want_p8 = dense.is_some_and(|w| w.form.name() == "mxfp8p");
     let matmuls = dense.map(|_| graph.matmul_weights());
-    let direct = want_p8.then(|| graph.direct_matmul_weights());
+    let direct = want_p8.then(|| {
+        (
+            graph.direct_matmul_weights(),
+            graph.stacked_matmul_weights(),
+        )
+    });
     let mut quant = weights
         .stream_ref()
         .map(Stream::decoded_float)
@@ -692,7 +697,7 @@ fn repack_graph(
             || (only_quant && !quant.get(idx).copied().unwrap_or(false))
         {
             [None, None]
-        } else if direct.as_ref().is_some_and(|d| !d[idx]) {
+        } else if direct.as_ref().is_some_and(|(d, s)| !d[idx] && !s[idx]) {
             [fallback, None]
         } else {
             [dense, fallback]

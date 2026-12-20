@@ -365,7 +365,7 @@ fn repacks_moe_modes() {
         forms(&dual, [&gate, &down, &o]),
         ["mxfp4p", "mxfp4p", "mxfp8p"]
     );
-    // Dual repack keeps native bf16 and stacked wo_a intact.
+    // Dual repack keeps native bf16 and upgrades stacked wo_a.
     let mut dcfg = tessera_engine::ds41::Config::ds41_small();
     dcfg.stack = Stack::sized([64, 512, 2, 8, 64, 512], 1, 16);
     (dcfg.shared_ffn, dcfg.q_latent, dcfg.o_groups, dcfg.o_rank) = (512, 256, 2, 128);
@@ -389,7 +389,7 @@ fn repacks_moe_modes() {
     .unwrap();
     assert_eq!(
         forms(&dout, [&w_bf16, &w_wo_a, &w_wo_b]),
-        ["bf16", "mxfp8", "mxfp8p"]
+        ["bf16", "mxfp8p", "mxfp8p"]
     );
 }
 

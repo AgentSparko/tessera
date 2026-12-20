@@ -13,9 +13,47 @@ using namespace tessera;
 #ifndef DS41_SMX8_ONE_CHUNK
 #define DS41_SMX8_ONE_CHUNK 0
 #endif
+#define DS41_SMX8_CAT2(a, b) a##b
+#define DS41_SMX8_CAT(a, b) DS41_SMX8_CAT2(a, b)
+#if defined(DS41_SMX8_PLANAR)
+#define DS41_SMX8_NAME(s) DS41_SMX8_CAT(ds41_stacked_mx8p_, s)
+#else
+#define DS41_SMX8_NAME(s) DS41_SMX8_CAT(ds41_stacked_mx8_, s)
+#endif
+constexpr u32 DS41_SMX8_WARPS = 8u;
+constexpr u32 DS41_SMX8_THREADS = 256u;
 constexpr u32 DS41_SMX8_TC32_THREADS = 128u;
+#ifndef DS41_SMX8_TC128_BLK
+#define DS41_SMX8_TC128_BLK 2
+#endif
+
+static __device__ __forceinline__ uint4 smx8_ld_v4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 d[4];
+    mma::ld_nc_v4<true>(static_cast<const u8*>(p), d);
+    return make_uint4(d[0], d[1], d[2], d[3]);
+#else
+    return __ldg(reinterpret_cast<const uint4*>(p));
+#endif
+}
+
+static __device__ __forceinline__ uint4 smx8_ld_cs4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 d0, d1, d2, d3;
+    asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
+        : "l"(p));
+    return make_uint4(d0, d1, d2, d3);
+#else
+    return smx8_ld_v4(p);
+#endif
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+
+static __device__ __forceinline__ u32 smx8_swiz16(u32 r, u32 c16) {
+    return (c16 ^ ((r >> 1u) & 3u)) << 2u;
+}
 
 static __device__ __forceinline__ u32 smx8_f4_e4m3(float4 v, float inv) {
     return u32(mma::f2_e4m3x2(v.x * inv, v.y * inv))
@@ -55,12 +93,20 @@ static __device__ __forceinline__ void smx8_fa512(
 
 template <u32 NT, u32 BLK>
 static __device__ __forceinline__ void smx8_tc16_blk(
-    const u32* sw0, const u32* sw1, u32 warp, const mma::x_t* const x_row[NT], u32 rows,
+    const u32* sw0, const u32* sw1, u32 sa_in, u32 warp, const mma::x_t* const x_row[NT], u32 rows,
     u32 ch_blk, u32 g, u32 t, float acc[NT][4]) {
+    u32 fa[4];
+#if defined(DS41_SMX8_PLANAR)
+    u32 w0 = (((warp << 2u) + BLK) << 3u) + t;
+    fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u];
+    u32 sa = sa_in;
+#else
+    (void)sa_in;
     constexpr u32 OFF = BLK * 33u, SH = ((OFF + 1u) & 3u) << 3u, W_ADD = (OFF + 1u) >> 2u;
-    u32 bo = warp * 132u + OFF, fa[4];
+    u32 bo = warp * 132u + OFF;
     u32 sa = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[bo]);
     smx8_fa512<SH>(sw0, sw1, warp * 33u + W_ADD + t, fa);
+#endif
     u32 k_blk = (ch_blk + (warp << 2u) + BLK) << 5u;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) {
@@ -78,10 +124,29 @@ static __device__ __forceinline__ void smx8_tc16_blk(
         u32 sb = (uam == 0u) ? 127u
             : ((uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv));
         u32 fb[2] = {smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv)};
+#if defined(DS41_SMX8_PLANAR)
+        mma::mma_mx8(acc[ti], fa, fb, sa, sb, u16(BLK));
+#else
         mma::mma_mx8(acc[ti], fa, fb, sa, sb);
+#endif
     }
 }
 
+#if defined(DS41_SMX8_PLANAR)
+static __device__ __forceinline__ void smx8_tc16_load_p(
+    const u8* wp, const u8* wsp, u32 step, u32 s_step, u64 l16, u32 lane, u64 pol, uint4 cur[5]) {
+#pragma unroll
+    for (u32 r = 0u; r < 4u; r++) cur[r] = smx8_ld_ev4(wp + u64(r) * step + l16, pol);
+    if (lane < 4u) cur[4] = smx8_ld_ev4(wsp + u64(lane) * s_step, pol);
+}
+
+static __device__ __forceinline__ void smx8_tc16_store_p(
+    u32 (&sw)[16][132], u32 (&sws)[16][4], u32 r_base, u32 lane, const uint4 cur[5]) {
+#pragma unroll
+    for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sw[r_base + r][lane << 2u]) = cur[r];
+    if (lane < 4u) *reinterpret_cast<uint4*>(&sws[r_base + lane][0]) = cur[4];
+}
+#else
 static __device__ __forceinline__ void smx8_tc16_load(
     const u8* wp, u32 step, u64 l16, u32 lane, u64 pol, uint4 cur[5]) {
 #pragma unroll
@@ -95,6 +160,7 @@ static __device__ __forceinline__ void smx8_tc16_store(
     for (u32 r = 0u; r < 4u; r++) *reinterpret_cast<uint4*>(&sw[r_base + r][lane << 2u]) = cur[r];
     if (lane < 4u) *reinterpret_cast<uint4*>(&sw[r_base + lane][128u]) = cur[4];
 }
+#endif
 
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void smx8_tc16_run(
@@ -104,7 +170,11 @@ static __device__ __forceinline__ void smx8_tc16_run(
     constexpr u32 M_PAD = NT * 8u;
     constexpr bool ONE_CH = SPLIT && (DS41_SMX8_ONE_CHUNK != 0);
     union alignas(16) sm_t {
+#if defined(DS41_SMX8_PLANAR)
+        struct { u32 sw[ONE_CH ? 1 : 2][16][132]; u32 sws[ONE_CH ? 1 : 2][16][4]; } p;
+#else
         u32 sw[ONE_CH ? 1 : 2][16][140];
+#endif
         float red[4][M_PAD][17];
     };
     __shared__ sm_t sm;
@@ -116,7 +186,14 @@ static __device__ __forceinline__ void smx8_tc16_run(
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 g = lane >> 2u, t = lane & 3u, r_base = warp << 2u;
     const mma::x_t* xb = x + u64(batch) * x_bs;
+#if defined(DS41_SMX8_PLANAR)
+    u64 row0 = u64(batch) * block + first + u64(n0 + r_base);
+    u32 s_step = step >> 5u;
+    const u8* w_base = w + 128ull + row0 * step;
+    const u8* ws_base = w + 128ull + __ldg(reinterpret_cast<const unsigned long long*>(w)) + row0 * s_step;
+#else
     const u8* w_base = w + u64(batch) * block + first + u64(n0 + r_base) * step;
+#endif
     mma::y_t* ob = out + u64(batch) * o_bs;
     const mma::x_t* x_row[NT];
 #pragma unroll
@@ -129,43 +206,73 @@ static __device__ __forceinline__ void smx8_tc16_run(
     if constexpr (ONE_CH) {
         (void)k;
         if (!DS41_SMX8_EARLY) TESSERA_PDL();
+#if defined(DS41_SMX8_PLANAR)
+        smx8_tc16_load_p(w_base + (u64(p) << 9u), ws_base + (u64(p) << 4u), step, s_step, l16, lane, pol, cur);
+        if (DS41_SMX8_EARLY) TESSERA_PDL();
+        smx8_tc16_store_p(sm.p.sw[0], sm.p.sws[0], r_base, lane, cur);
+        prim::block_sync();
+        const u32 *sw0 = sm.p.sw[0][g], *sw1 = sm.p.sw[0][g + 8u];
+        u32 sa = sm.p.sws[0][(t & 1u) ? (g + 8u) : g][warp];
+#else
         smx8_tc16_load(w_base + u64(p) * 528ull, step, l16, lane, pol, cur);
         if (DS41_SMX8_EARLY) TESSERA_PDL();
         smx8_tc16_store(sm.sw[0], r_base, lane, cur);
         prim::block_sync();
         const u32 *sw0 = sm.sw[0][g], *sw1 = sm.sw[0][g + 8u];
+        u32 sa = 0u;
+#endif
         u32 ch_blk = p << 4u;
-        smx8_tc16_blk<NT, 0u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
-        smx8_tc16_blk<NT, 1u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
-        smx8_tc16_blk<NT, 2u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
-        smx8_tc16_blk<NT, 3u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
+        smx8_tc16_blk<NT, 0u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
+        smx8_tc16_blk<NT, 1u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
+        smx8_tc16_blk<NT, 2u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
+        smx8_tc16_blk<NT, 3u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
     } else {
         u32 nchunks = k >> 9u;
         u32 ch0 = SPLIT ? u32((u64(p) * u64(nchunks)) / u64(ks)) : 0u;
         u32 ch1 = SPLIT ? u32((u64(p + 1u) * u64(nchunks)) / u64(ks)) : nchunks;
         if (!DS41_SMX8_EARLY) TESSERA_PDL();
-        if (ch0 < ch1) smx8_tc16_load(w_base + u64(ch0) * 528ull, step, l16, lane, pol, cur);
+        if (ch0 < ch1) {
+#if defined(DS41_SMX8_PLANAR)
+            smx8_tc16_load_p(w_base + (u64(ch0) << 9u), ws_base + (u64(ch0) << 4u), step, s_step, l16, lane, pol, cur);
+#else
+            smx8_tc16_load(w_base + u64(ch0) * 528ull, step, l16, lane, pol, cur);
+#endif
+        }
         if (DS41_SMX8_EARLY) TESSERA_PDL();
 #pragma unroll 1
         for (u32 ch = ch0; ch < ch1; ch++) {
             u32 buf = (ch - ch0) & 1u;
+#if defined(DS41_SMX8_PLANAR)
+            smx8_tc16_store_p(sm.p.sw[buf], sm.p.sws[buf], r_base, lane, cur);
+            prim::block_sync();
+            const u32 *sw0 = sm.p.sw[buf][g], *sw1 = sm.p.sw[buf][g + 8u];
+            u32 sa = sm.p.sws[buf][(t & 1u) ? (g + 8u) : g][warp];
+            const u8* wn = w_base + (u64(ch + 1u) << 9u);
+            const u8* wsn = ws_base + (u64(ch + 1u) << 4u);
+#else
             smx8_tc16_store(sm.sw[buf], r_base, lane, cur);
             prim::block_sync();
             const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
+            u32 sa = 0u;
+            const u8* wn = w_base + u64(ch + 1u) * 528ull;
+#endif
             u32 ch_blk = ch << 4u;
             bool has_n = (ch + 1u < ch1);
-            const u8* wn = w_base + u64(ch + 1u) * 528ull;
             if (has_n) cur[0] = smx8_ld_ev4(wn + l16, pol);
-            smx8_tc16_blk<NT, 0u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
+            smx8_tc16_blk<NT, 0u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
             if (has_n) cur[1] = smx8_ld_ev4(wn + step + l16, pol);
-            smx8_tc16_blk<NT, 1u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
+            smx8_tc16_blk<NT, 1u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
             if (has_n) cur[2] = smx8_ld_ev4(wn + 2ull * step + l16, pol);
-            smx8_tc16_blk<NT, 2u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
+            smx8_tc16_blk<NT, 2u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
             if (has_n) {
                 cur[3] = smx8_ld_ev4(wn + 3ull * step + l16, pol);
+#if defined(DS41_SMX8_PLANAR)
+                if (lane < 4u) cur[4] = smx8_ld_ev4(wsn + u64(lane) * s_step, pol);
+#else
                 if (lane < 4u) cur[4] = smx8_ld_ev4(wn + u64(lane) * step + 512ull, pol);
+#endif
             }
-            smx8_tc16_blk<NT, 3u>(sw0, sw1, warp, x_row, rows, ch_blk, g, t, acc);
+            smx8_tc16_blk<NT, 3u>(sw0, sw1, sa, warp, x_row, rows, ch_blk, g, t, acc);
         }
     }
     prim::block_sync();
@@ -237,10 +344,10 @@ static __device__ __forceinline__ void smx8_tc16_run(
                                 o_bs, o_rs, ks, part, cnt);                                        \
     }
 
-DS41_SMX8_TC16_DEF(ds41_stacked_mx8_tc8, 1u)
-DS41_SMX8_TC16_DEF(ds41_stacked_mx8_tc16, 2u)
-DS41_SMX8_SK_DEF(ds41_stacked_mx8_sk8, 1u)
-DS41_SMX8_SK_DEF(ds41_stacked_mx8_sk16, 2u)
+DS41_SMX8_TC16_DEF(DS41_SMX8_NAME(tc8), 1u)
+DS41_SMX8_TC16_DEF(DS41_SMX8_NAME(tc16), 2u)
+DS41_SMX8_SK_DEF(DS41_SMX8_NAME(sk8), 1u)
+DS41_SMX8_SK_DEF(DS41_SMX8_NAME(sk16), 2u)
 #undef DS41_SMX8_TC16_DEF
 #undef DS41_SMX8_SK_DEF
 
