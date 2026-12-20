@@ -298,6 +298,7 @@ pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recip
             host_memory_bytes: machine.bytes,
             room_bytes: machine.bytes,
             host_room_bytes: machine.bytes,
+            reserve_bytes: None,
             tesserax: machine.version.map(String::from),
         };
         let ask = crate::v2::Ask::default();

@@ -197,13 +197,12 @@ pub(crate) fn v2_machine(
         Some(s) => s.shares_host_memory,
         None => specs.integrated,
     };
-    let device_arch = match switched {
-        true => String::new(),
-        false => kindling_arch(&backend, &specs.arch).to_string(),
-    };
-    let device = match switched {
-        true => String::new(),
-        false => specs.name.clone(),
+    let (device_arch, device) = match switched {
+        true => (String::new(), String::new()),
+        false => (
+            kindling_arch(&backend, &specs.arch).into(),
+            specs.name.clone(),
+        ),
     };
     let nodes = nodes
         .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
@@ -224,6 +223,7 @@ pub(crate) fn v2_machine(
         host_memory_bytes: specs.host[0],
         room_bytes: room,
         host_room_bytes: specs.host[1],
+        reserve_bytes: None,
         tesserax: release().map(String::from),
     };
     cap_room(&mut m, memory);
@@ -237,13 +237,13 @@ pub(crate) fn synthetic(
     shares: Option<bool>,
     bytes: u64,
 ) -> Result<v2::Machine, tessera_recipe::Error> {
-    let spec = v2::Synthetic {
+    v2::synthetic_machine(&v2::Synthetic {
         backend: backend.into(),
         device_arch: arch.into(),
         memory_gib: bytes as f64 / (1u64 << 30) as f64,
         shares_host_memory: shares,
-    };
-    v2::synthetic_machine(&spec)
+        ..Default::default()
+    })
 }
 
 /// Architecture matched against `kindlingai/recipes` entries.

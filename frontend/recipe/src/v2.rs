@@ -23,6 +23,8 @@ pub struct Machine {
     pub host_memory_bytes: u64,
     pub room_bytes: u64,
     pub host_room_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_bytes: Option<u64>,
     pub tesserax: Option<String>,
 }
 
@@ -40,19 +42,33 @@ pub struct Synthetic {
     pub backend: String,
     pub device_arch: String,
     pub memory_gib: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_host_memory: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tesserax: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_bytes: Option<u64>,
 }
 
 /// Optional user overrides fed to the v2 resolver.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ask {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_below_floor: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, String>,
 }
@@ -63,6 +79,8 @@ impl Ask {
         self.variant.is_none()
             && self.slots.is_none()
             && self.kv_dtype.is_none()
+            && self.min_context.is_none()
+            && self.allow_below_floor.is_none()
             && self.components.is_empty()
     }
 }
@@ -276,8 +294,16 @@ pub fn require_recipe(out: &Output, model: &str, ask: &Ask) -> Result<Recipe, Er
 fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
     let class = raw["machine"]["class"].as_str().unwrap_or("unknown");
     let notes = raw["notes"].as_array();
+    let matches_ask = |note: &Value| {
+        ask.variant
+            .as_deref()
+            .is_none_or(|wanted| note["variant"].as_str().is_none_or(|v| v == wanted))
+    };
     if let Some(notes) = notes {
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             match note["kind"].as_str() {
                 Some("asked_variant_unavailable") => {
                     let v = note["variant"]
@@ -291,6 +317,13 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
                 Some("unknown_kv_dtype_in_ask") => {
                     let kv = note["kv_dtype"].as_str().unwrap_or("?");
                     return Error::Kindling(format!("{model}: unknown kv_dtype `{kv}`"));
+                }
+                Some("asked_kv_below_min_kv") => {
+                    let kv = note["kv_dtype"].as_str().unwrap_or("?");
+                    let min = note["min_kv"].as_str().unwrap_or("?");
+                    return Error::Kindling(format!(
+                        "{model}: kv_dtype `{kv}` is below min_kv `{min}`"
+                    ));
                 }
                 Some("invalid_slots_in_ask") => {
                     let s = &note["slots"];
@@ -308,6 +341,9 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             }
         }
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             if note["kind"].as_str() == Some("upgrade_tesserax") {
                 let gate = note["min_tesserax"].as_str().unwrap_or("newer");
                 let have = note["have"].as_str().unwrap_or("unknown");
@@ -317,6 +353,9 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             }
         }
         for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
             if note["kind"].as_str() == Some("missing_multinode_size") {
                 let nodes = note["nodes"].as_u64().unwrap_or(0);
                 return Error::Kindling(format!(
@@ -366,6 +405,20 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
     }
     if let Some(weights) = map.get("weights").and_then(Value::as_object) {
         if weights.get("path").is_some_and(|v| !v.is_null()) {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
+        if let Some(hf) = weights.get("hf")
+            && !hf.is_null()
+            && !hf.as_str().is_some_and(crate::live::pin)
+        {
+            return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+        }
+        if let Some(file) = weights.get("file")
+            && !file.is_null()
+            && !file
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && crate::safe_path(s))
+        {
             return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
         }
         if let Some(magnet) = weights.get("magnet")
@@ -421,6 +474,13 @@ fn check_patch(map: &Map<String, Value>, source: &str) -> Result<(), Error> {
             };
             if !crate::safe_serve_entry(k, &tv) {
                 return Err(Error::Source(source.into(), UNSAFE_OVERLAY));
+            }
+        }
+    }
+    if let Some(comps) = map.get("components").and_then(Value::as_object) {
+        for rungs in comps.values().filter_map(Value::as_object) {
+            for rung in rungs.values().filter_map(Value::as_object) {
+                check_patch(rung, source)?;
             }
         }
     }

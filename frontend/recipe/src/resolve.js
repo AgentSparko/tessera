@@ -1,7 +1,5 @@
 // Recipe v2 resolver (schema 2.0.0).
-//
-// Dependency-free ES module executed in-process by tessera-script (QuickJS)
-// and importable by any JavaScript runtime.
+// Dependency-free ES module for QuickJS and JS runtimes.
 
 export const SCHEMA_VERSION = "2.0.0";
 const SCHEMA_MAJOR = 2;
@@ -14,8 +12,13 @@ export const DEFAULT_TARGET_CONTEXT = 262144;
 export const DEFAULT_MAX_SLOTS = 16;
 export const SLIDER_SLOTS = [1, 2, 4, 8, 16];
 
-const GIB = 1024 * 1024 * 1024;
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
 const PATCH_KEYS = ["weights", "lower", "draft", "serve", "config"];
+const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
+const SCHEMA_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
 
 function isObj(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -31,10 +34,7 @@ function deepClone(v) {
   return v;
 }
 
-/**
- * Merges `patch` into `base`: objects merge key-by-key, arrays and scalars replace,
- * and `null` removes a key.
- */
+// Merges patch into base: objects recurse, null removes keys.
 export function mergePatch(base, patch) {
   if (!isObj(patch)) return deepClone(patch);
   const out = isObj(base) ? deepClone(base) : {};
@@ -51,7 +51,7 @@ export function mergePatch(base, patch) {
   return out;
 }
 
-/** Case-insensitive wildcard matcher supporting `*` (mirrors profile.rs::glob_match). */
+// Case-insensitive wildcard matcher supporting `*`.
 export function globMatch(pattern, text) {
   const p = String(pattern ?? "").toLowerCase();
   const t = String(text ?? "").toLowerCase();
@@ -78,44 +78,75 @@ export function globMatch(pattern, text) {
 }
 
 function parseSemver(v) {
-  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(v ?? "").trim());
+  const m = SEMVER_RE.exec(String(v ?? "").trim());
   if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
+  return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] ? m[4].split(".") : []];
 }
 
 export function compareSemver(a, b) {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
   if (!pa || !pb) return null;
-  return pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
+  const core = pa[0] - pb[0] || pa[1] - pb[1] || pa[2] - pb[2];
+  if (core !== 0) return core;
+  const [preA, preB] = [pa[3], pb[3]];
+  if (preA.length === 0 && preB.length === 0) return 0;
+  if (preA.length === 0) return 1;
+  if (preB.length === 0) return -1;
+  const n = Math.min(preA.length, preB.length);
+  for (let i = 0; i < n; i++) {
+    if (preA[i] === preB[i]) continue;
+    const na = /^\d+$/.test(preA[i]);
+    const nb = /^\d+$/.test(preB[i]);
+    if (na && nb) return preA[i].length - preB[i].length || (preA[i] < preB[i] ? -1 : 1);
+    if (na !== nb) return na ? -1 : 1;
+    return preA[i] < preB[i] ? -1 : 1;
+  }
+  return preA.length - preB.length;
 }
 
-/** Checks whether `version` satisfies a `>=X.Y.Z` gate. Null/absent version skips the gate. */
+// Checks whether version satisfies a `>=X.Y.Z` gate.
 export function satisfiesGate(version, gate) {
   if (!gate || version == null || version === "") return true;
-  const m = /^>=(\d+\.\d+\.\d+)$/.exec(String(gate).trim());
-  if (!m) return false;
-  const c = compareSemver(version, m[1]);
+  const g = String(gate).trim();
+  if (!g.startsWith(">=") || /^\s/.test(g.slice(2))) return false;
+  const c = compareSemver(version, g.slice(2));
   return c !== null && c >= 0;
 }
 
 function assertSchemaVersion(doc, label) {
   if (!isObj(doc)) throw new Error(`${label}: expected an object`);
-  const parsed = parseSemver(doc.schema);
-  if (!parsed) {
-    throw new Error(`${label}: invalid schema version ${JSON.stringify(doc.schema)}`);
-  }
-  if (parsed[0] !== SCHEMA_MAJOR || parsed[1] > SCHEMA_MINOR) {
+  const m = typeof doc.schema === "string" ? SCHEMA_RE.exec(doc.schema) : null;
+  if (!m) throw new Error(`${label}: invalid schema version ${JSON.stringify(doc.schema)}`);
+  if (Number(m[1]) !== SCHEMA_MAJOR || Number(m[2]) > SCHEMA_MINOR) {
     throw new Error(
       `${label}: schema ${doc.schema} requires a newer resolver (supports ${SCHEMA_MAJOR}.${SCHEMA_MINOR}.x)`,
     );
   }
 }
 
-// Device architectures with no separate device memory.
-const UNIFIED_ARCHES = ["sm_121", "gfx1151"];
+function defaultReserveBytes(roomBytes) {
+  if (!(roomBytes > 0) || !Number.isFinite(roomBytes)) return 0;
+  return Math.min(
+    2 * GIB,
+    Math.max(Math.min(512 * MIB, Math.floor(roomBytes * 0.05)), Math.floor(roomBytes * 0.03)),
+  );
+}
 
-/** Builds a machine from a backend and a memory size in GiB. */
+function defaultHostRoom(hostMem) {
+  if (!(hostMem > 0) || !Number.isFinite(hostMem)) return hostMem;
+  return Math.max(0, hostMem - Math.min(2 * GIB, Math.floor(hostMem * 0.05)));
+}
+
+function parseReserve(raw, roomBytes) {
+  if (raw === undefined || raw === null) return defaultReserveBytes(roomBytes);
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) {
+    throw new Error(`machine: invalid reserve_bytes ${JSON.stringify(raw)}`);
+  }
+  return Math.floor(raw);
+}
+
+// Builds a synthetic machine from backend and memory in GiB.
 export function syntheticMachine(spec) {
   if (!isObj(spec) || typeof spec.backend !== "string" || !spec.backend) {
     throw new Error("machine: backend is required");
@@ -124,29 +155,64 @@ export function syntheticMachine(spec) {
   if (typeof gib !== "number" || !Number.isFinite(gib) || gib < 0) {
     throw new Error(`machine: invalid memory_gib ${JSON.stringify(gib)}`);
   }
+  if (
+    spec.host_memory_gib !== undefined &&
+    spec.host_memory_gib !== null &&
+    (typeof spec.host_memory_gib !== "number" ||
+      !Number.isFinite(spec.host_memory_gib) ||
+      spec.host_memory_gib < 0)
+  ) {
+    throw new Error(`machine: invalid host_memory_gib ${JSON.stringify(spec.host_memory_gib)}`);
+  }
   const backend = spec.backend;
   const shares =
     typeof spec.shares_host_memory === "boolean"
       ? spec.shares_host_memory
       : backend === "metal" || backend === "host" || UNIFIED_ARCHES.includes(spec.device_arch);
   const bytes = Math.round(gib * GIB);
-  const room = shares && backend === "metal" ? Math.floor(bytes / 4) * 3 : bytes;
-  return {
+  let room = bytes;
+  if (shares && backend === "metal") {
+    room = Math.max(
+      0,
+      bytes -
+        Math.min(
+          20 * GIB,
+          Math.max(Math.round(bytes * 0.28), Math.min(Math.round(4.5 * GIB), Math.round(bytes * 0.35))),
+        ),
+    );
+  } else if (shares) {
+    room = Math.max(
+      0,
+      bytes - Math.min(8 * GIB, Math.max(Math.min(2 * GIB, Math.round(bytes * 0.1)), Math.round(bytes * 0.05))),
+    );
+  }
+  const hostBytes = shares
+    ? bytes
+    : Math.round((spec.host_memory_gib ?? Math.max(64, gib * 2)) * GIB);
+  const hostRoom = shares ? room : defaultHostRoom(hostBytes);
+  const nodes = Number.isInteger(spec.nodes) && spec.nodes >= 1 ? spec.nodes : 1;
+  const fabric = typeof spec.fabric === "string" && spec.fabric ? spec.fabric : null;
+  const tesserax = typeof spec.tesserax === "string" && spec.tesserax ? spec.tesserax : null;
+  const out = {
     backend,
     device_arch: spec.device_arch ?? "",
     device: "",
-    nodes: 1,
-    fabric: null,
+    nodes,
+    fabric,
     shares_host_memory: shares,
     device_memory_bytes: bytes,
-    host_memory_bytes: bytes,
+    host_memory_bytes: hostBytes,
     room_bytes: room,
-    host_room_bytes: bytes,
-    tesserax: null,
+    host_room_bytes: hostRoom,
+    tesserax,
   };
+  if (spec.reserve_bytes !== undefined && spec.reserve_bytes !== null) {
+    out.reserve_bytes = parseReserve(spec.reserve_bytes, room);
+  }
+  return out;
 }
 
-/** Computes nearest `ram_step` (GiB) and canonical `class` string for a machine. */
+// Computes nearest ram_step and canonical class for a machine.
 export function classifyMachine(machine) {
   if (!isObj(machine) || typeof machine.backend !== "string" || !machine.backend) {
     throw new Error("machine: backend is required");
@@ -158,8 +224,7 @@ export function classifyMachine(machine) {
   const sharesHost = machine.shares_host_memory === true || backend === "host";
   const deviceMem = Number(machine.device_memory_bytes ?? 0);
   const hostMem = Number(machine.host_memory_bytes ?? 0);
-  const installedBytes = sharesHost ? (hostMem || deviceMem) : (deviceMem || hostMem);
-  const installedGib = installedBytes / GIB;
+  const installedGib = (sharesHost ? hostMem || deviceMem : deviceMem || hostMem) / GIB;
 
   let ramStep = RAM_STEPS[0];
   let bestDiff = Math.abs(installedGib - ramStep);
@@ -171,13 +236,16 @@ export function classifyMachine(machine) {
     }
   }
 
-  const roomBytes = Number(
-    machine.room_bytes ?? (sharesHost ? (deviceMem || hostMem) : deviceMem),
-  );
-  const hostRoomBytes = Number(machine.host_room_bytes ?? hostMem);
-  const archPart = deviceArch || "unknown";
+  const roomBytes = Number(machine.room_bytes ?? (sharesHost ? deviceMem || hostMem : deviceMem));
+  const hostRoomBytes =
+    machine.host_room_bytes !== undefined && machine.host_room_bytes !== null
+      ? Number(machine.host_room_bytes)
+      : !sharesHost && hostMem > 0
+        ? defaultHostRoom(hostMem)
+        : hostMem;
+  const reserveBytes = parseReserve(machine.reserve_bytes, roomBytes);
   const cls =
-    `${backend}.${archPart}.${ramStep}g.${nodes}x` +
+    `${backend}.${deviceArch || "unknown"}.${ramStep}g.${nodes}x` +
     (nodes > 1 && fabric ? `.${fabric}` : "");
 
   return {
@@ -191,6 +259,7 @@ export function classifyMachine(machine) {
     host_memory_bytes: hostMem,
     room_bytes: roomBytes,
     host_room_bytes: hostRoomBytes,
+    reserve_bytes: reserveBytes,
     tesserax: machine.tesserax ?? null,
     ram_step: ramStep,
     class: cls,
@@ -199,17 +268,15 @@ export function classifyMachine(machine) {
 
 function matchesNames(spec, value) {
   if (spec === undefined) return true;
-  if (Array.isArray(spec)) return spec.includes(value);
-  return spec === value;
+  return Array.isArray(spec) ? spec.includes(value) : spec === value;
 }
 
 function matchesScope(scope, variantName, nodes, fabric) {
   if (!isObj(scope)) return false;
   if (scope.variant !== undefined && !matchesNames(scope.variant, variantName)) return false;
   if (scope.nodes !== undefined && !matchesNames(scope.nodes, nodes)) return false;
-  if (scope.fabric !== undefined) {
-    if (fabric === null) return false;
-    if (!matchesNames(scope.fabric, fabric)) return false;
+  if (scope.fabric !== undefined && (fabric === null || !matchesNames(scope.fabric, fabric))) {
+    return false;
   }
   return true;
 }
@@ -217,23 +284,21 @@ function matchesScope(scope, variantName, nodes, fabric) {
 function applyRecipePatch(recipe, patch) {
   let changed = false;
   for (const k of PATCH_KEYS) {
-    if (patch[k] !== undefined) {
-      changed = true;
-      if (patch[k] === null) {
-        delete recipe[k];
-      } else {
-        recipe[k] = mergePatch(recipe[k], patch[k]);
-        if (k === "weights" && isObj(recipe.weights?.extra) && Object.keys(recipe.weights.extra).length === 0) {
-          delete recipe.weights.extra;
-        }
-        if (k === "weights" && isObj(recipe.weights?.extra_magnets) && Object.keys(recipe.weights.extra_magnets).length === 0) {
-          delete recipe.weights.extra_magnets;
-        }
-        if (isObj(recipe[k]) && Object.keys(recipe[k]).length === 0) {
-          delete recipe[k];
+    if (patch[k] === undefined) continue;
+    changed = true;
+    if (patch[k] === null) {
+      delete recipe[k];
+      continue;
+    }
+    recipe[k] = mergePatch(recipe[k], patch[k]);
+    if (k === "weights") {
+      for (const ek of ["extra", "extra_magnets"]) {
+        if (isObj(recipe.weights?.[ek]) && Object.keys(recipe.weights[ek]).length === 0) {
+          delete recipe.weights[ek];
         }
       }
     }
+    if (isObj(recipe[k]) && Object.keys(recipe[k]).length === 0) delete recipe[k];
   }
   return changed;
 }
@@ -258,6 +323,21 @@ function applySizePatch(size, patch) {
   return out;
 }
 
+function applyComponentOverrides(components, compMap) {
+  for (const compName of Object.keys(compMap)) {
+    const comp = components.find((c) => c.name === compName);
+    const rungMap = compMap[compName];
+    if (!comp || !isObj(rungMap)) continue;
+    for (const rungName of Object.keys(rungMap)) {
+      const rung = comp.ladder.find((r) => r.name === rungName);
+      const patch = rungMap[rungName];
+      if (!rung || !isObj(patch)) continue;
+      if (isObj(patch.size)) rung.size = applySizePatch(rung.size ?? {}, patch.size);
+      applyRecipePatch(rung, patch);
+    }
+  }
+}
+
 function roundDownPage(rows) {
   if (rows <= 0 || !Number.isFinite(rows)) return 0;
   return Math.floor(Math.floor(rows) / KV_PAGE_ROWS) * KV_PAGE_ROWS;
@@ -270,6 +350,37 @@ function poolFor(budgetBytes, kv, dtype) {
   return roundDownPage(budgetBytes / bpt);
 }
 
+function allocatedPool(pool, slots, nativeMax) {
+  return roundDownPage(Math.min(pool, slots * nativeMax));
+}
+
+function contextFor(pool, slots, nativeMax) {
+  const cap = allocatedPool(pool, slots, nativeMax);
+  return cap > 0 ? Math.min(nativeMax, Math.floor(cap / slots)) : 0;
+}
+
+function bestContext(pool, slotList, nativeMax) {
+  let best = 0;
+  for (const s of slotList) {
+    const c = contextFor(pool, s, nativeMax);
+    if (c > best) best = c;
+  }
+  return best;
+}
+
+function makePoint(slots, pool, dtype, nativeMax, lossy) {
+  const kv_cache_tokens = allocatedPool(pool, slots, nativeMax);
+  const context = kv_cache_tokens > 0 ? Math.min(nativeMax, Math.floor(kv_cache_tokens / slots)) : 0;
+  return {
+    slots,
+    context,
+    kv_dtype: dtype,
+    kv_cache_tokens,
+    lossy,
+    opt_in: lossy,
+  };
+}
+
 function globSpecificity(pattern) {
   let literal = 0;
   for (let i = 0; i < pattern.length; i++) {
@@ -278,7 +389,7 @@ function globSpecificity(pattern) {
   return literal;
 }
 
-/** Step 1: walk each overlay document from backend down matching device_arch nodes. */
+// Step 1: walk each overlay document matching device_arch.
 function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
   const paths = [];
   for (let i = 0; i < overlayDocs.length; i++) {
@@ -290,12 +401,7 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
       throw new Error(`${docLabel}: expected kind "overlays", got ${JSON.stringify(doc.kind)}`);
     }
     if (doc.model_id && modelId && doc.model_id !== modelId) {
-      notes.push({
-        kind: "overlay_model_mismatch",
-        doc: docLabel,
-        expected: modelId,
-        got: doc.model_id,
-      });
+      notes.push({ kind: "overlay_model_mismatch", doc: docLabel, expected: modelId, got: doc.model_id });
       continue;
     }
     const root = doc.overlays?.[m.backend];
@@ -306,6 +412,10 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
     let currentPath = m.backend;
 
     while (current) {
+      if (current.status === "retired") {
+        notes.push({ kind: "overlay_skipped_retired", doc: docLabel, path: currentPath });
+        break;
+      }
       if (!satisfiesGate(m.tesserax, current.min_tesserax)) {
         notes.push({
           kind: "overlay_skipped_tesserax",
@@ -315,7 +425,6 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
         });
         break;
       }
-      // Warn about unknown variant names in scoped patches (Section 4.2).
       if (Array.isArray(current.scoped)) {
         for (let si = 0; si < current.scoped.length; si++) {
           const vSpec = current.scoped[si]?.for?.variant;
@@ -340,12 +449,7 @@ function collectOverlayPaths(overlayDocs, modelId, knownVariants, m, notes) {
       const matched = Object.keys(children).filter((k) => globMatch(k, m.device_arch));
       if (matched.length === 0) break;
       if (matched.length > 1) {
-        notes.push({
-          kind: "overlapping_overlays",
-          doc: docLabel,
-          path: currentPath,
-          keys: matched,
-        });
+        notes.push({ kind: "overlapping_overlays", doc: docLabel, path: currentPath, keys: matched });
         matched.sort((a, b) => globSpecificity(b) - globSpecificity(a) || a.localeCompare(b));
       }
       const nextKey = matched[0];
@@ -369,35 +473,21 @@ function sliderSlotList(maxSlots) {
 function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   const modelMeta = modelDoc.model;
   const vName = variant.name;
+  if (variant.status === "retired") return null;
 
-  if (variant.status === "retired") {
-    return null;
-  }
-
-  // Hardware capability requirements on weights (Section 4.4).
   if (isObj(variant.requires)) {
-    if (variant.requires.backend && variant.requires.backend !== m.backend) {
-      return null;
-    }
-    if (variant.requires.arch && !globMatch(variant.requires.arch, m.device_arch)) {
-      return null;
-    }
+    if (variant.requires.backend && variant.requires.backend !== m.backend) return null;
+    if (variant.requires.arch && !globMatch(variant.requires.arch, m.device_arch)) return null;
   }
 
-  // min_tesserax gates on base and variant.
   for (const gate of [modelDoc.base?.min_tesserax, variant.min_tesserax]) {
     if (gate && !satisfiesGate(m.tesserax, gate)) {
-      notes.push({
-        kind: "upgrade_tesserax",
-        variant: vName,
-        min_tesserax: gate,
-        have: m.tesserax,
-      });
+      notes.push({ kind: "upgrade_tesserax", variant: vName, min_tesserax: gate, have: m.tesserax });
       return null;
     }
   }
 
-  // Step 2: compute effective size, kv, and overlay patches for this variant.
+  // Step 2: compute effective size, kv, components, and overlay patches.
   let size = { device_bytes: 0, host_bytes: 0, disk_bytes: 0 };
   if (isObj(variant.size)) size = applySizePatch(size, variant.size);
 
@@ -408,6 +498,10 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
         bytes_per_token: deepClone(modelDoc.kv.bytes_per_token ?? {}),
       }
     : null;
+
+  const applicableComponents = (modelDoc.components ?? [])
+    .filter((c) => !c.for || matchesNames(c.for.variant, vName))
+    .map((c) => ({ ...c, ladder: (c.ladder ?? []).map((r) => deepClone(r)) }));
 
   let hasMultiNodeSize = false;
   const matchedOverlayEntries = [];
@@ -424,6 +518,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
           const sp = node.scoped[si];
           if (!matchesScope(sp.for, vName, m.nodes, m.fabric)) continue;
           if (isObj(sp.kv)) kv = applyKvPatch(kv, sp.kv);
+          if (isObj(sp.components)) applyComponentOverrides(applicableComponents, sp.components);
           if (isObj(sp.size)) {
             size = applySizePatch(size, sp.size);
             if (m.nodes > 1 && sp.for.nodes !== undefined && sp.size.device_bytes > 0) {
@@ -431,41 +526,23 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
             }
           }
           if (PATCH_KEYS.some((k) => sp[k] !== undefined)) {
-            matchedOverlayEntries.push({
-              doc: docPath.doc,
-              path: `${path}/scoped[${si}]`,
-              source: src,
-              patch: sp,
-            });
+            matchedOverlayEntries.push({ doc: docPath.doc, path: `${path}/scoped[${si}]`, source: src, patch: sp });
           }
         }
       }
     }
   }
 
-  // Multi-node rule (Section 4.6): never extrapolate from 1x.
   if (m.nodes > 1 && !hasMultiNodeSize) {
-    notes.push({
-      kind: "missing_multinode_size",
-      variant: vName,
-      nodes: m.nodes,
-    });
+    notes.push({ kind: "missing_multinode_size", variant: vName, nodes: m.nodes });
     return null;
   }
-
   if (!(size.device_bytes > 0)) {
-    notes.push({
-      kind: "missing_size",
-      variant: vName,
-    });
+    notes.push({ kind: "missing_size", variant: vName });
     return null;
   }
 
-  const applicableComponents = (modelDoc.components ?? []).filter(
-    (c) => !c.for || matchesNames(c.for.variant, vName),
-  );
-
-  // Memory math helper for a selection of component rungs (Map<compName, rung | null>).
+  const usableRoom = Math.max(0, m.room_bytes - m.reserve_bytes);
   const totalsFor = (selection) => {
     let dev = size.device_bytes;
     let host = size.host_bytes ?? 0;
@@ -478,21 +555,23 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
       disk += rung.size.disk_bytes ?? 0;
     }
     const fixedOnDevice = m.shares_host_memory ? dev + host : dev;
-    const budget = m.room_bytes - fixedOnDevice;
-    const hostOk = m.shares_host_memory ? true : host <= m.host_room_bytes;
-    return { dev, host, disk, fixedOnDevice, budget, hostOk };
+    return {
+      dev,
+      host,
+      disk,
+      fixedOnDevice,
+      budget: usableRoom - fixedOnDevice,
+      hostOk: m.shares_host_memory ? true : host <= m.host_room_bytes,
+    };
   };
 
-  // Validate ask.components keys.
   const askComps = isObj(ask.components) ? ask.components : {};
   const compNames = new Set(applicableComponents.map((c) => c.name));
   for (const ck of Object.keys(askComps)) {
-    if (!compNames.has(ck)) {
-      notes.push({ kind: "unknown_component_in_ask", variant: vName, component: ck });
-    }
+    if (!compNames.has(ck)) notes.push({ kind: "unknown_component_in_ask", variant: vName, component: ck });
   }
 
-  // Non-KV models (embedding, image, detect, speech — Section 4.4).
+  // Non-KV models (embedding, image, detect, speech).
   if (!kv) {
     const selection = new Map();
     for (const comp of applicableComponents) {
@@ -501,7 +580,6 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     const smallest = totalsFor(selection);
     if (!smallest.hostOk || smallest.budget < 0) return null;
 
-    // Promote components in list order while fitting room_bytes and host memory.
     for (const comp of applicableComponents) {
       const asked = askComps[comp.name];
       if (asked !== undefined) {
@@ -529,15 +607,13 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
     const finalMem = totalsFor(selection);
     const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries);
-    const chosenComponents = summarizeComponents(applicableComponents, selection);
-
     return {
       variant: vName,
       label: variant.label ?? vName,
       default: variant.default === true,
       role: null,
       below_target: false,
-      components: chosenComponents,
+      components: summarizeComponents(applicableComponents, selection),
       envelope: [],
       kv_dtype: null,
       slots: recipe.serve?.slots ?? null,
@@ -552,9 +628,18 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     };
   }
 
-  // KV-bearing models: Steps 3–7 and 9.
-  const nativeMax = modelMeta.native_max_model_len;
-  const floor = Math.min(modelMeta.min_context ?? DEFAULT_MIN_CONTEXT, nativeMax);
+  // KV-bearing models: Steps 3-7 and 9.
+  const nativeMax = modelMeta?.native_max_model_len;
+  if (typeof nativeMax !== "number" || !Number.isFinite(nativeMax) || !(nativeMax > 0)) {
+    notes.push({ kind: "invalid_native_max_model_len", variant: vName });
+    return null;
+  }
+  const floor =
+    ask.allow_below_floor === true
+      ? Math.min(KV_PAGE_ROWS, nativeMax)
+      : Number.isInteger(ask.min_context) && ask.min_context > 0
+        ? Math.min(ask.min_context, nativeMax)
+        : Math.min(modelMeta.min_context ?? DEFAULT_MIN_CONTEXT, nativeMax);
   const target = Math.min(modelMeta.target_context ?? DEFAULT_TARGET_CONTEXT, nativeMax);
   const maxSlots = modelMeta.max_slots ?? DEFAULT_MAX_SLOTS;
 
@@ -563,39 +648,74 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   let allowedLadder = ladder;
   if (variant.min_kv) {
     const idx = ladder.indexOf(variant.min_kv);
-    if (idx >= 0) allowedLadder = ladder.slice(0, idx + 1);
+    if (idx < 0) {
+      notes.push({ kind: "min_kv_not_in_ladder", variant: vName, min_kv: variant.min_kv });
+      return null;
+    }
+    allowedLadder = ladder.slice(0, idx + 1);
   }
   if (allowedLadder.length === 0) return null;
   const lowestAllowedKv = allowedLadder[allowedLadder.length - 1];
 
-  // Step 3: smallest build (last rung of each required component, optional components out).
+  const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
+  const askedKv = ask.kv_dtype !== undefined && ask.kv_dtype !== null ? String(ask.kv_dtype) : null;
+  let invalidAsk = false;
+  if (askedKv !== null) {
+    const inAllowed = allowedLadder.includes(askedKv) || optIn.includes(askedKv);
+    if (!inAllowed) {
+      notes.push(
+        ladder.includes(askedKv)
+          ? { kind: "asked_kv_below_min_kv", variant: vName, kv_dtype: askedKv, min_kv: variant.min_kv }
+          : { kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv },
+      );
+      invalidAsk = true;
+    } else if (!(kv.bytes_per_token?.[askedKv] > 0)) {
+      notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
+      invalidAsk = true;
+    }
+  }
+  if (askedSlots !== null && (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots)) {
+    notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
+    invalidAsk = true;
+  }
+  if (invalidAsk) return null;
+
+  // Step 3: smallest build (required last rungs, optional out).
+  const slotCandidates = sliderSlotList(maxSlots);
+  const checkSlots =
+    askedSlots !== null && !slotCandidates.includes(askedSlots)
+      ? [askedSlots, ...slotCandidates]
+      : slotCandidates;
   const selection = new Map();
   for (const comp of applicableComponents) {
     selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
   }
   const smallest = totalsFor(selection);
-  const smallestPool = poolFor(smallest.budget, kv, lowestAllowedKv);
-  if (!smallest.hostOk || smallestPool < floor) {
-    return null;
-  }
+  const baseCtx = bestContext(poolFor(smallest.budget, kv, lowestAllowedKv), checkSlots, nativeMax);
+  const askedCtx = askedKv ? bestContext(poolFor(smallest.budget, kv, askedKv), checkSlots, nativeMax) : 0;
+  const smallestCtx = Math.max(baseCtx, askedCtx);
+  if (!smallest.hostOk || !(smallestCtx > 0) || smallestCtx < floor) return null;
 
-  // Step 4: bar.
-  const bar = smallestPool >= target ? target : floor;
-  const belowTarget = smallestPool < target;
+  // Step 4: bar and promotion targets.
+  const bar = smallestCtx >= target ? Math.max(target, floor) : floor;
+  const promoKv = askedKv ?? lowestAllowedKv;
+  const promoCtxFor = (budget) => {
+    const p = poolFor(budget, kv, promoKv);
+    return askedSlots !== null
+      ? contextFor(p, askedSlots, nativeMax)
+      : bestContext(p, slotCandidates, nativeMax);
+  };
+  const smallestPromoCtx = promoCtxFor(smallest.budget);
+  const promoBar = smallestPromoCtx >= bar ? bar : floor;
 
-  // Step 5: components.
-  // First lock explicit ask.components (allowed as long as pool stays >= floor).
+  // Step 5: lock explicit ask.components, then promote remaining.
   const locked = new Set();
   for (const comp of applicableComponents) {
     const asked = askComps[comp.name];
     if (asked === undefined) continue;
     if (asked === "none" || asked === null) {
       if (comp.required) {
-        notes.push({
-          kind: "required_component_cannot_be_none",
-          variant: vName,
-          component: comp.name,
-        });
+        notes.push({ kind: "required_component_cannot_be_none", variant: vName, component: comp.name });
       } else {
         selection.set(comp.name, null);
         locked.add(comp.name);
@@ -604,31 +724,20 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     }
     const rung = comp.ladder.find((r) => r.name === asked);
     if (!rung) {
-      notes.push({
-        kind: "unknown_component_rung_in_ask",
-        variant: vName,
-        component: comp.name,
-        rung: asked,
-      });
+      notes.push({ kind: "unknown_component_rung_in_ask", variant: vName, component: comp.name, rung: asked });
       continue;
     }
     const prev = selection.get(comp.name);
     selection.set(comp.name, rung);
     const t = totalsFor(selection);
-    if (t.hostOk && poolFor(t.budget, kv, lowestAllowedKv) >= floor) {
+    if (t.hostOk && promoCtxFor(t.budget) >= floor) {
       locked.add(comp.name);
     } else {
       selection.set(comp.name, prev);
-      notes.push({
-        kind: "asked_component_does_not_fit",
-        variant: vName,
-        component: comp.name,
-        rung: asked,
-      });
+      notes.push({ kind: "asked_component_does_not_fit", variant: vName, component: comp.name, rung: asked });
     }
   }
 
-  // Then promote remaining components in list order while keeping pool >= bar.
   for (const comp of applicableComponents) {
     if (locked.has(comp.name)) continue;
     const current = selection.get(comp.name);
@@ -637,7 +746,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
       if (rung === current) break;
       selection.set(comp.name, rung);
       const t = totalsFor(selection);
-      if (t.hostOk && poolFor(t.budget, kv, lowestAllowedKv) >= bar) {
+      if (t.hostOk && promoCtxFor(t.budget) >= promoBar) {
         chosen = rung;
         break;
       }
@@ -647,80 +756,43 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   const finalMem = totalsFor(selection);
 
-  // Step 6: envelope (the slider).
-  const slotCandidates = sliderSlotList(maxSlots);
+  // Step 6: safe slider envelope.
   const envelope = [];
-
   for (const slots of slotCandidates) {
     let pickedDtype = lowestAllowedKv;
     for (const dtype of allowedLadder) {
-      const p = poolFor(finalMem.budget, kv, dtype);
-      if (Math.min(nativeMax, Math.floor(p / slots)) >= bar) {
+      if (contextFor(poolFor(finalMem.budget, kv, dtype), slots, nativeMax) >= bar) {
         pickedDtype = dtype;
         break;
       }
     }
-    const p = poolFor(finalMem.budget, kv, pickedDtype);
-    const context = Math.min(nativeMax, Math.floor(p / slots));
-    if (context < floor) continue;
-    const cappedPool = roundDownPage(Math.min(p, slots * nativeMax));
-    envelope.push({
-      slots,
-      context,
-      kv_dtype: pickedDtype,
-      kv_cache_tokens: cappedPool,
-      lossy: false,
-      opt_in: false,
-    });
+    const pt = makePoint(slots, poolFor(finalMem.budget, kv, pickedDtype), pickedDtype, nativeMax, false);
+    if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
   }
 
-  // Step 7: opt-in points past the end of the slider, marked as lossy.
+  // Step 7: opt-in lossy points past safe envelope.
   for (const dtype of optIn) {
     const p = poolFor(finalMem.budget, kv, dtype);
-    if (p < floor) continue;
+    if (p <= 0) continue;
     for (const slots of slotCandidates) {
-      const context = Math.min(nativeMax, Math.floor(p / slots));
-      if (context < floor) continue;
-      const cappedPool = roundDownPage(Math.min(p, slots * nativeMax));
-      envelope.push({
-        slots,
-        context,
-        kv_dtype: dtype,
-        kv_cache_tokens: cappedPool,
-        lossy: true,
-        opt_in: true,
-      });
+      const pt = makePoint(slots, p, dtype, nativeMax, true);
+      if (pt.kv_cache_tokens > 0 && pt.context >= floor) envelope.push(pt);
     }
   }
 
-  if (envelope.length === 0) return null;
+  if (envelope.length === 0 && askedKv === null && askedSlots === null) return null;
 
-  // Choose the active slider point for Step 9.
   const activePoint = pickActivePoint({
-    envelope,
-    ask,
-    allowedLadder,
-    lowestAllowedKv,
-    ladder,
-    optIn,
-    kv,
-    budget: finalMem.budget,
-    bar,
-    floor,
-    nativeMax,
-    maxSlots,
-    vName,
-    notes,
+    envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
+    optIn, kv, budget: finalMem.budget, bar, floor, nativeMax, maxSlots, vName, notes,
   });
   if (!activePoint) return null;
 
-  const kvDtype = activePoint.kv_dtype;
-  const slots = activePoint.slots;
-  const kvCacheTokens = activePoint.kv_cache_tokens;
+  const { kv_dtype: kvDtype, slots, kv_cache_tokens: kvCacheTokens } = activePoint;
   const maxModelLen = Math.min(nativeMax, kvCacheTokens);
-  const kvBytes = Math.ceil(kvCacheTokens * kv.bytes_per_token[kvDtype]);
-  const needBytes = finalMem.fixedOnDevice + kvBytes;
-  const headroomBytes = m.room_bytes - needBytes;
+  if (!(maxModelLen > 0) || maxModelLen < floor) return null;
+  const belowTarget = activePoint.context < target;
+  const needBytes = finalMem.fixedOnDevice + Math.ceil(kvCacheTokens * kv.bytes_per_token[kvDtype]);
 
   // Step 9: emit flat recipe and provenance.
   const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries);
@@ -747,112 +819,62 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     need_bytes: needBytes,
     host_bytes: finalMem.host,
     disk_bytes: finalMem.disk,
-    headroom_bytes: headroomBytes,
+    headroom_bytes: m.room_bytes - needBytes,
     recipe,
     layers,
   };
 }
 
-function pickActivePoint({
-  envelope,
-  ask,
-  allowedLadder,
-  lowestAllowedKv,
-  ladder,
-  optIn,
-  kv,
-  budget,
-  bar,
-  floor,
-  nativeMax,
-  maxSlots,
-  vName,
-  notes,
-}) {
+function pickActivePoint(ctx) {
+  const {
+    envelope, askedSlots, askedKv, allowedLadder, lowestAllowedKv,
+    optIn, kv, budget, bar, floor, nativeMax, maxSlots, vName, notes,
+  } = ctx;
   const safePoints = envelope.filter((pt) => !pt.opt_in);
-  const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
-  const askedKv = ask.kv_dtype !== undefined && ask.kv_dtype !== null ? String(ask.kv_dtype) : null;
 
   if (askedKv !== null) {
-    const validKv = ladder.includes(askedKv) || optIn.includes(askedKv);
-    if (!validKv || !(kv.bytes_per_token?.[askedKv] > 0)) {
-      notes.push({ kind: "unknown_kv_dtype_in_ask", variant: vName, kv_dtype: askedKv });
-      return null;
-    }
     const p = poolFor(budget, kv, askedKv);
+    const lossy = optIn.includes(askedKv);
     if (askedSlots !== null) {
-      if (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots) {
-        notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
+      const pt = makePoint(askedSlots, p, askedKv, nativeMax, lossy);
+      if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
+        notes.push({ kind: "asked_point_below_floor", variant: vName, slots: askedSlots, kv_dtype: askedKv, context: pt.context, floor });
         return null;
       }
-      const context = Math.min(nativeMax, Math.floor(p / askedSlots));
-      if (context < floor) {
-        notes.push({ kind: "asked_point_below_floor", variant: vName, slots: askedSlots, kv_dtype: askedKv, context, floor });
-        return null;
-      }
-      return {
-        slots: askedSlots,
-        context,
-        kv_dtype: askedKv,
-        kv_cache_tokens: roundDownPage(Math.min(p, askedSlots * nativeMax)),
-        lossy: optIn.includes(askedKv),
-        opt_in: optIn.includes(askedKv),
-      };
+      return pt;
     }
-    // No askedSlots: pick highest slider slot for askedKv that reaches bar, else highest >= floor.
     const candidates = sliderSlotList(maxSlots)
-      .map((s) => ({
-        slots: s,
-        context: Math.min(nativeMax, Math.floor(p / s)),
-        kv_dtype: askedKv,
-        kv_cache_tokens: roundDownPage(Math.min(p, s * nativeMax)),
-        lossy: optIn.includes(askedKv),
-        opt_in: optIn.includes(askedKv),
-      }))
-      .filter((pt) => pt.context >= floor);
+      .map((s) => makePoint(s, p, askedKv, nativeMax, lossy))
+      .filter((pt) => pt.kv_cache_tokens > 0 && pt.context >= floor);
     if (candidates.length === 0) {
       notes.push({ kind: "asked_kv_below_floor", variant: vName, kv_dtype: askedKv });
       return null;
     }
     const atBar = candidates.filter((pt) => pt.context >= bar);
-    return (atBar.length > 0 ? atBar : candidates)[(atBar.length > 0 ? atBar : candidates).length - 1];
+    const pool = atBar.length > 0 ? atBar : candidates;
+    return pool[pool.length - 1];
   }
 
   if (askedSlots !== null) {
-    if (!Number.isInteger(askedSlots) || askedSlots < 1 || askedSlots > maxSlots) {
-      notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots });
-      return null;
-    }
     const existing = safePoints.find((pt) => pt.slots === askedSlots);
     if (existing) return existing;
     let pickedDtype = lowestAllowedKv;
     for (const dtype of allowedLadder) {
-      const p = poolFor(budget, kv, dtype);
-      if (Math.min(nativeMax, Math.floor(p / askedSlots)) >= bar) {
+      if (contextFor(poolFor(budget, kv, dtype), askedSlots, nativeMax) >= bar) {
         pickedDtype = dtype;
         break;
       }
     }
-    const p = poolFor(budget, kv, pickedDtype);
-    const context = Math.min(nativeMax, Math.floor(p / askedSlots));
-    if (context < floor) {
-      notes.push({ kind: "asked_slots_below_floor", variant: vName, slots: askedSlots, context, floor });
+    const pt = makePoint(askedSlots, poolFor(budget, kv, pickedDtype), pickedDtype, nativeMax, false);
+    if (!(pt.kv_cache_tokens > 0) || pt.context < floor) {
+      notes.push({ kind: "asked_slots_below_floor", variant: vName, slots: askedSlots, context: pt.context, floor });
       return null;
     }
-    return {
-      slots: askedSlots,
-      context,
-      kv_dtype: pickedDtype,
-      kv_cache_tokens: roundDownPage(Math.min(p, askedSlots * nativeMax)),
-      lossy: false,
-      opt_in: false,
-    };
+    return pt;
   }
 
-  // Default: highest safe slots that still gives every session at least `bar`, else highest safe point.
   const atBar = safePoints.filter((pt) => pt.context >= bar);
-  if (atBar.length > 0) return atBar[atBar.length - 1];
-  return safePoints[safePoints.length - 1] ?? null;
+  return atBar.length > 0 ? atBar[atBar.length - 1] : (safePoints[safePoints.length - 1] ?? null);
 }
 
 function buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries) {
@@ -867,13 +889,8 @@ function buildFlatRecipe(modelDoc, variant, applicableComponents, selection, mat
   }
   for (const comp of applicableComponents) {
     const rung = selection.get(comp.name);
-    if (!rung) continue;
-    if (applyRecipePatch(recipe, rung)) {
-      layers.push({
-        doc: "model",
-        path: `components/${comp.name}/${rung.name}`,
-        source: "model",
-      });
+    if (rung && applyRecipePatch(recipe, rung)) {
+      layers.push({ doc: "model", path: `components/${comp.name}/${rung.name}`, source: "model" });
     }
   }
   for (const entry of matchedOverlayEntries) {
@@ -888,9 +905,7 @@ function summarizeComponents(applicableComponents, selection) {
   const out = {};
   for (const comp of applicableComponents) {
     const rung = selection.get(comp.name);
-    out[comp.name] = rung
-      ? { rung: rung.name, ...(rung.note ? { note: rung.note } : {}) }
-      : { rung: null };
+    out[comp.name] = rung ? { rung: rung.name, ...(rung.note ? { note: rung.note } : {}) } : { rung: null };
   }
   return out;
 }
@@ -902,17 +917,11 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
   }
   const m = classifyMachine(machine);
   const ask = isObj(askInput) ? askInput : {};
-  const overlayDocs = Array.isArray(overlaysInput)
-    ? overlaysInput
-    : overlaysInput
-      ? [overlaysInput]
-      : [];
-
+  const overlayDocs = Array.isArray(overlaysInput) ? overlaysInput : overlaysInput ? [overlaysInput] : [];
   const notes = [];
   const knownVariants = new Set((modelDoc.variants ?? []).map((v) => v.name));
   const overlayPaths = collectOverlayPaths(overlayDocs, modelDoc.model?.id, knownVariants, m, notes);
 
-  // Resolve every variant in quality order (array order).
   const fitting = [];
   for (const variant of modelDoc.variants ?? []) {
     const res = resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes);
@@ -920,41 +929,33 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
   }
 
   if (fitting.length === 0) {
-    return {
-      machine: m,
-      options: [],
-      chosen: null,
-      notes,
-    };
+    return { machine: m, options: [], all_options: [], chosen: null, notes };
   }
 
-  // Step 8: two options (`quality` and `fast`), no middle option.
-  const defaultVar = fitting.find((v) => v.default);
-  const R = defaultVar ?? fitting[0];
+  // Step 8: two curated options plus full all_options list.
+  const R = fitting.find((v) => v.default) ?? fitting[0];
   const rIdx = fitting.indexOf(R);
+  const options =
+    rIdx > 0
+      ? [
+          { ...fitting[0], role: "quality" },
+          { ...R, role: "fast" },
+        ]
+      : fitting.length > 1
+        ? [
+            { ...R, role: "quality" },
+            { ...fitting[1], role: "fast" },
+          ]
+        : [{ ...R, role: null }];
 
-  let options;
-  if (rIdx > 0) {
-    options = [
-      { ...fitting[0], role: "quality" },
-      { ...R, role: "fast" },
-    ];
-  } else if (fitting.length > 1) {
-    options = [
-      { ...R, role: "quality" },
-      { ...fitting[1], role: "fast" },
-    ];
-  } else {
-    options = [{ ...R, role: null }];
-  }
+  const roleByVariant = new Map(options.map((o) => [o.variant, o.role]));
+  const allOptions = fitting.map((v) => ({ ...v, role: roleByVariant.get(v.variant) ?? null }));
 
-  // Chosen option: asked variant if given, else R.
   let chosen;
   if (ask.variant !== undefined && ask.variant !== null) {
-    const asked = fitting.find((v) => v.variant === ask.variant);
+    const asked = allOptions.find((v) => v.variant === ask.variant);
     if (asked) {
-      const inOptions = options.find((o) => o.variant === asked.variant);
-      chosen = inOptions ?? asked;
+      chosen = asked;
     } else {
       notes.push({ kind: "asked_variant_unavailable", variant: ask.variant });
       chosen = null;
@@ -963,19 +964,10 @@ function resolveImpl(modelDoc, overlaysInput, machine, askInput) {
     chosen = options.find((o) => o.variant === R.variant) ?? R;
   }
 
-  return {
-    machine: m,
-    options,
-    chosen,
-    notes,
-  };
+  return { machine: m, options, all_options: allOptions, chosen, notes };
 }
 
-/**
- * Resolves a model definition + ordered overlay documents for a machine and optional ask.
- * Supports both `resolve(model, overlays, machine, ask)` and single-object
- * `resolve({ model, overlays, machine, ask })` (used by Tessera's QuickJS script runner).
- */
+// Resolves a model and overlays for a machine and ask.
 export function resolve(modelOrInput, overlays, machine, ask) {
   if (
     arguments.length === 1 &&
