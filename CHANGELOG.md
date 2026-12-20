@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.8.14](https://github.com/kindlingai/tessera/compare/v0.8.13...v0.8.14) (2026-12-20)
+
+
+### Features
+
+* **dflash:** support mixed sliding/full layers, no_rope_layers, and params.json targets ([#3923](https://github.com/kindlingai/tessera/issues/3923)) ([22ad440](https://github.com/kindlingai/tessera/commit/22ad440c8675c02f4328571caa76ff49560df83a))
+* **metal:** add zero-spill tree-verify delta, conv, and indexer kernels ([#3929](https://github.com/kindlingai/tessera/issues/3929)) ([b9c4cb4](https://github.com/kindlingai/tessera/commit/b9c4cb4f1d61827650e14390f1b0c0dadb08325d))
+* **mistral5:** add multi-Householder GDP tree-verify and compact_kv ([#3926](https://github.com/kindlingai/tessera/issues/3926)) ([e1fd8a6](https://github.com/kindlingai/tessera/commit/e1fd8a6e121b91822ee375216fe1289e3a5a969e))
+* **recall:** add Unicode/CJK/camelCase tokenization, incremental MMR, and multi-tag tools ([#3930](https://github.com/kindlingai/tessera/issues/3930)) ([ff445b3](https://github.com/kindlingai/tessera/commit/ff445b3c14408d2992c073bf20e76aa6b0bd5a45))
+* **tree-attn:** add native Metal GQA tree attention and KV compaction kernels ([#3928](https://github.com/kindlingai/tessera/issues/3928)) ([b4e34c6](https://github.com/kindlingai/tessera/commit/b4e34c6a0e8429162fef5f81056def01b49cf749))
+
+
+### Bug Fixes
+
+* **device:** unshadow mma::store_y in trellis namespace ([#3927](https://github.com/kindlingai/tessera/issues/3927)) ([90c0652](https://github.com/kindlingai/tessera/commit/90c0652fd42b43fd553dce05c38d3a09fe55a31c))
+
+
+### Performance
+
+* **cuda-delta:** remove 32-row cap on cuda_delta_dec_fast and tune sm_121 ([#3941](https://github.com/kindlingai/tessera/issues/3941)) ([9705126](https://github.com/kindlingai/tessera/commit/970512655e050551fc70a17d4a6b77151c87f839))
+* **cuda-dflash:** allow subnormal res_norm/res_proj weights in kar_w_ok ([#3938](https://github.com/kindlingai/tessera/issues/3938)) ([33405f7](https://github.com/kindlingai/tessera/commit/33405f74aa078b2d89c201ae33dcd09814b9955a))
+* **cuda-dflash:** match Min(1.0) pad, idx_ext, and sole-user StepPeaks in markov rules ([#3932](https://github.com/kindlingai/tessera/issues/3932)) ([aa1e0dd](https://github.com/kindlingai/tessera/commit/aa1e0ddc1c7e7d868001c3e3e78d8244acb97e00))
+* **cuda-head:** add sm_120 max_splits and M=9..16 target_groups for cuda_trellis_multi ([#3935](https://github.com/kindlingai/tessera/issues/3935)) ([3b5f5ff](https://github.com/kindlingai/tessera/commit/3b5f5ffb291942f857de240441de37ed70e33727))
+* **cuda-int8:** stream weights with ld.global.cs on sm_121 small-M ([#3934](https://github.com/kindlingai/tessera/issues/3934)) ([c79cba5](https://github.com/kindlingai/tessera/commit/c79cba528b20156dfc9482219d0272535ac207f9))
+* **cuda-kernels:** add warp-bitonic top-16 and tree merge to route_block_topk ([#3936](https://github.com/kindlingai/tessera/issues/3936)) ([4cf24f8](https://github.com/kindlingai/tessera/commit/4cf24f83e7d60508ecef7bc47b190e3ed16937f5))
+* **cuda-linear,cuda-int8,lower:** share local MXFP8 flat_prep before GatherRows ([#3937](https://github.com/kindlingai/tessera/issues/3937)) ([03b6ade](https://github.com/kindlingai/tessera/commit/03b6ade9ac6c9eb3a9b4bc8f2c37eabb887a6600))
+* **cuda-trellis-moe:** apply split-K CTA cap on single-stream multi-row sm_121 decode ([#3931](https://github.com/kindlingai/tessera/issues/3931)) ([d5ac9c4](https://github.com/kindlingai/tessera/commit/d5ac9c48b4b69a60875a1b7d817689f2227cd5d4))
+* **cuda-trellis:** split q7x tile decode across POPC and SWAR pipes on sm_120+ ([#3939](https://github.com/kindlingai/tessera/issues/3939)) ([530dd51](https://github.com/kindlingai/tessera/commit/530dd5125932909bd04eba81d452a22bca6769a7))
+* **device-linear:** coalesce int4_r64 loads, skip inactive warps, and tune L2 evict ([#3933](https://github.com/kindlingai/tessera/issues/3933)) ([2b998af](https://github.com/kindlingai/tessera/commit/2b998af87531a161029270aea89c31be81c3bff0))
+* **hooks:** keep the top k while scanning a sampled row ([#3912](https://github.com/kindlingai/tessera/issues/3912)) ([efb4d2e](https://github.com/kindlingai/tessera/commit/efb4d2e19603ad27e8a7f874a708810276fd01f2))
+
 ## [0.8.13](https://github.com/kindlingai/tessera/compare/v0.8.12...v0.8.13) (2026-12-19)
 
 
