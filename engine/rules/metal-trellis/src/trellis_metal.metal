@@ -239,6 +239,14 @@ static inline void tm_decode_words(
         wb = tm_decode_quad<BOOK>(
             extract_bits(w1, 12u, 16u), extract_bits(w1, 8u, 16u),
             extract_bits(w1, 4u, 16u), w1 & 0xFFFFu, lut);
+    } else if constexpr (K2 == 12u) {
+        // Odd lanes stay in (w0, w1), even lanes need w2.
+        uint hi = (sh == 6u) ? ((w0 << 6u) | (w1 >> 26u)) : ((w0 << 22u) | (w1 >> 10u));
+        uint lo = (sh == 6u) ? (w1 << 6u) : ((w1 << 22u) | (w2 >> 10u));
+        wa = tm_decode_quad<BOOK>(tm_extract<16u, 0u>(hi, lo), tm_extract<16u, 6u>(hi, lo),
+            tm_extract<16u, 12u>(hi, lo), tm_extract<16u, 18u>(hi, lo), lut);
+        wb = tm_decode_quad<BOOK>(tm_extract<16u, 24u>(hi, lo), tm_extract<16u, 30u>(hi, lo),
+            tm_extract<16u, 36u>(hi, lo), tm_extract<16u, 42u>(hi, lo), lut);
     } else {
         constexpr uint K = K2 >> 1u;
         uint hi = (K2 != 12u && sh == 0u) ? w0 : ((w0 << sh) | (w1 >> rsh));
@@ -306,7 +314,8 @@ static inline void tm_decode_tile_direct(
     } else {
         device const uint *t32 = (device const uint *)tp;
         uint sh = (K2 == 8u) ? 20u : wm.sh;
-        uint w2 = (K2 > 8u) ? t32[wm.i2] : 0u;
+        uint w2 = 0u;
+        if constexpr (K2 > 8u) w2 = (K2 == 12u && sh == 6u) ? 0u : t32[wm.i2];
         tm_decode_words<K2, BOOK>(t32[wm.i0], t32[wm.i1], sh, 32u - sh, 26u - sh, wa, wb, lut, w2);
     }
 }
@@ -421,15 +430,15 @@ static inline void tm_dec1_run(
         for (uint b = 0u; b < nb; b++) {
             half2 h0 = half2(0.0h), h1 = half2(0.0h);
             device const uint *tiles = (device const uint *)gb;
-            uint ra[8], rb[8], rc[8];
+            uint ra[8], rb[8], rc[K2 > 8u ? 8u : 1u];
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
-                tm_fetch_tile<K2>(tiles, (u * 8u + simd) * tw, lane, wm, ra[u], rb[u], rc[u]);
+                tm_fetch_tile<K2>(tiles, (u * 8u + simd) * tw, lane, wm, ra[u], rb[u], rc[K2 > 8u ? u : 0u]);
             }
             #pragma unroll
             for (uint u = 0u; u < 8u; u++) {
                 half4 wa, wb;
-                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[u], wm, sh, rsh, rsh3, wa, wb, lut);
+                tm_decode_fetched<K2, BOOK>(ra[u], rb[u], rc[K2 > 8u ? u : 0u], wm, sh, rsh, rsh3, wa, wb, lut);
                 half4 xv = *(threadgroup const half4 *)(&xs[b][u * 16u + (rr << 2u)]);
                 h0 = fma(xv.xy, wa.xy, fma(xv.zw, wa.zw, h0));
                 h1 = fma(xv.xy, wb.xy, fma(xv.zw, wb.zw, h1));

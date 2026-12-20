@@ -31,7 +31,37 @@ const TX_ENTRIES: [[&str; 5]; 3] = [
     book_row!("picktx"),
 ];
 
-fn tx_entry(bm: usize, book: u32) -> &'static str {
+macro_rules! fixed_tx_row {
+    ($book:literal, $k:literal) => {
+        [
+            concat!("tm_picktx16_", $book, "_", $k, "_t"),
+            concat!("tm_picktx32_", $book, "_", $k, "_t"),
+            concat!("tm_picktx_", $book, "_", $k, "_t"),
+        ]
+    };
+}
+
+fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
+    const SET: &[(u32, u32, [&str; 3])] = &[
+        (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
+        (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
+        (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
+    ];
+    let tier = match bm {
+        16 => 0,
+        32 => 1,
+        64 => 2,
+        _ => return None,
+    };
+    SET.iter()
+        .find(|&&(b, k, _)| b == book && k == bits)
+        .map(|s| s.2[tier])
+}
+
+fn tx_entry(bm: usize, book: u32, bits: u32) -> &'static str {
+    if let Some(entry) = tx_fixed_entry(bm, book, bits) {
+        return entry;
+    }
     let tier = match bm {
         16 => 0,
         32 => 1,
@@ -76,7 +106,29 @@ pub(crate) fn a8_text() -> &'static str {
     TEXT.get_or_init(|| [SOURCE, tessera_metal_trellis_a8::A8_METAL].join("\n"))
 }
 
-pub(crate) fn dense_source(book: u32, bm: usize, a8: u32) -> Source {
+macro_rules! fixed_dense_row {
+    ($book:literal, $k:literal) => {
+        [
+            concat!("tm_densetx16_", $book, "_", $k),
+            concat!("tm_densetx32_", $book, "_", $k),
+            concat!("tm_densetx_", $book, "_", $k),
+        ]
+    };
+}
+
+fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
+    const SET: &[(u32, u32, [&str; 3])] = &[
+        (5, 12, fixed_dense_row!("mul1f16", "k6")),
+        (3, 4, fixed_dense_row!("pmul1xf16", "k2")),
+        (3, 6, fixed_dense_row!("pmul1xf16", "k3")),
+        (3, 8, fixed_dense_row!("pmul1xf16", "k4")),
+    ];
+    SET.iter()
+        .find(|&&(b, k, _)| b == book && k == bits)
+        .map(|s| s.2[row])
+}
+
+pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
     const SET: [[&str; 6]; 3] = [
         names!(["tm_densetx16_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
         names!(["tm_densetx32_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
@@ -90,6 +142,9 @@ pub(crate) fn dense_source(book: u32, bm: usize, a8: u32) -> Source {
         32 => 1,
         _ => 2,
     };
+    if let Some(entry) = dense_fixed_entry(book, bits, row) {
+        return source(entry);
+    }
     let Some(&entry) = SET[row].get(book as usize) else {
         panic!("no dense tensor-op entry for trellis book {book}");
     };
@@ -230,7 +285,7 @@ pub(crate) fn pick_turn_draft(site: Coded, reads: &[Read], bm: usize) -> Draft {
     emits = tessera_linear::f32_only,
     needs = tx_needs(self.bm),
     order = Order::PerConfig,
-    source = source(tx_entry(self.bm, self.book)),
+    source = source(tx_entry(self.bm, self.book, self.bits)),
     launches = tx_launches,
     load = tx_load,
 )]

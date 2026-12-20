@@ -8,7 +8,7 @@ using namespace mpp::tensor_ops;
 constant constexpr uint TM_TX_ROWS = 64u;
 constant constexpr uint TM_TX_KC = 64u;
 constant constexpr uint TM_TX_WS = TM_TX_KC + 8u;
-constant constexpr uint TM_TX_OUT_ROWS = 16u;
+constant constexpr uint TM_TX_OUT_ROWS = 32u;
 
 using TmTxDev = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
 using TmTxGroup = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
@@ -29,16 +29,17 @@ static inline void tm_tx_decode(
     TmWordMap wm, uint sh, uint rsh, uint rsh3) {
     constexpr uint tw = 4u * K2;
     constexpr uint steps = TM_TX_KC / 16u;
-    uint ra[steps], rb[steps], rc[steps];
+    uint ra[steps], rb[steps];
+    uint rc[K2 > 8u ? steps : 1u];
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
         uint at = ((c * steps + s) * 8u + cg) * tw;
-        tm_fetch_tile<K2>(tiles, at, lane, wm, ra[s], rb[s], rc[s]);
+        tm_fetch_tile<K2>(tiles, at, lane, wm, ra[s], rb[s], rc[K2 > 8u ? s : 0u]);
     }
     #pragma unroll
     for (uint s = 0u; s < steps; s++) {
         vec<E, 4> wa, wb;
-        tm_decode_fetched<K2, BOOK>(ra[s], rb[s], rc[s], wm, sh, rsh, rsh3, wa, wb);
+        tm_decode_fetched<K2, BOOK>(ra[s], rb[s], rc[K2 > 8u ? s : 0u], wm, sh, rsh, rsh3, wa, wb);
         tm_tx_put(ws + s * 16u + wrt0, wa, wb);
     }
 }
@@ -143,6 +144,26 @@ static inline void tm_tx_body(
 
 TM_EACH_BOOK(TM_PICKTX_SET)
 
+#define TM_PICKTX_FIXED(NAME, K2, BOOK, BM)                                                      \
+    kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
+        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
+        threadgroup union {                                                                      \
+            half ws[128u * TM_TX_WS];                                                            \
+            float os[TM_TX_OUT_ROWS * 128u];                                                     \
+        } scratch;                                                                               \
+        TM_PICK_TILE_START(BM)                                                                   \
+        TM_PICKTX_CALL(K2, BOOK, BM);                                                            \
+    }
+
+#define TM_PICKTX_FIXED_SET(TAG, KN, K2, BOOK)                                                   \
+    TM_PICKTX_FIXED(tm_picktx16_##TAG##_##KN##_t, K2, BOOK, 16u)                                 \
+    TM_PICKTX_FIXED(tm_picktx32_##TAG##_##KN##_t, K2, BOOK, 32u)                                 \
+    TM_PICKTX_FIXED(tm_picktx_##TAG##_##KN##_t, K2, BOOK, 64u)
+
+TM_PICKTX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
+TM_PICKTX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
+
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \
         (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh, nullptr,  \
@@ -165,3 +186,22 @@ TM_EACH_BOOK(TM_PICKTX_SET)
 
 TM_EACH_BOOK(TM_DENSETX_SET)
 TM_DENSETX_SET(mul1f16, TM_BOOK_MUL1_F16)
+
+#define TM_DENSETX_FIXED(NAME, K2, BOOK, BM)                                                     \
+    kernel void NAME(TM_ARGS) {                                                                  \
+        (void)suh; (void)ks; (void)book; (void)bias; (void)bits;                                 \
+        uint ob = tg.x, r0 = tg.y * uint(BM);                                                    \
+        if (ob >= (n >> 7u) || r0 >= m) return;                                                  \
+        threadgroup union { half ws[128u * TM_TX_WS]; float os[TM_TX_OUT_ROWS * 128u]; } scratch;\
+        TM_DENSETX_CALL(K2, BOOK, BM);                                                           \
+    }
+
+#define TM_DENSETX_FIXED_SET(TAG, KN, K2, BOOK)                                                  \
+    TM_DENSETX_FIXED(tm_densetx16_##TAG##_##KN, K2, BOOK, 16u)                                   \
+    TM_DENSETX_FIXED(tm_densetx32_##TAG##_##KN, K2, BOOK, 32u)                                   \
+    TM_DENSETX_FIXED(tm_densetx_##TAG##_##KN, K2, BOOK, 64u)
+
+TM_DENSETX_FIXED_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
+TM_DENSETX_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)
+TM_DENSETX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)

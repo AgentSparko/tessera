@@ -474,7 +474,19 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         ),
         None => (entry("pickmix"), entry("pick_sk"), entry("pickgrp")),
     };
-    let (tx16, tx32, tx64) = (entry("picktx16"), entry("picktx32"), entry("picktx"));
+    let fixed_tx = match (book, form.split('_').nth(1)) {
+        ("pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        _ => None,
+    };
+    let tx_entry = |kind: &str| match fixed_tx {
+        Some(k) => format!("tm_{kind}_{book}_{k}_t"),
+        None => entry(kind),
+    };
+    let (tx16, tx32, tx64) = (
+        tx_entry("picktx16"),
+        tx_entry("picktx32"),
+        tx_entry("picktx"),
+    );
     let [pf16, pf32, pf64] = ["pf16", "pf32", "pf64"].map(|t| entry(&format!("pickmix_{t}")));
     let mut case = |io, count, rows, repeat, post, want: &[&str], tensor| {
         let c = (form, (io, count, rows, repeat, post), want, tensor);

@@ -216,7 +216,7 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     needs = metal_needs(self),
     order = Order::PerConfig,
     source = if self.tx > 0 {
-        dense_source(self.book, self.tx, self.a8)
+        dense_source(self.book, self.bits, self.tx, self.a8)
     } else {
         fixed(entry(self))
     },
