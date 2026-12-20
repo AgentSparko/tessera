@@ -633,8 +633,10 @@ DA_ENTRY(tessera_ds41_da_dec512, da_dec512, 1)
 DA_ENTRY(tessera_ds41_da_tc512, da_tc512, 2)
 DA_ENTRY(tessera_ds41_da_mx8n, da_tc512_mx8<4u>, 2)
 DA_ENTRY(tessera_ds41_da_mx8f, da_tc512_mx8<2u>, 2)
-DA_ENTRY_64(tessera_ds41_da_mx8n64, da_tc512_mx8_64, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
-DA_ENTRY_64(tessera_ds41_da_mx8n64_w16, da_tc512_mx8_64_w16, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64, da_tc512_mx8_64<false>, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_mx8, da_tc512_mx8_64<true>, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_w16, da_tc512_mx8_64_w16<false>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_w16_mx8, da_tc512_mx8_64_w16<true>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
 DA_ENTRY(tessera_ds41_da_gen, da_gen, 1)
 
 constexpr u32 DA_MERGE_THREADS = 128u;

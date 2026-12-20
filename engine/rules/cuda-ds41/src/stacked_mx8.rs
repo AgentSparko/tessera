@@ -4,8 +4,8 @@ use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Term, Tree,
-    load_key, plan_target,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
+    Tree, load_key, plan_target,
 };
 
 const KERNEL: &str = include_str!("stacked_mx8.cu");
@@ -47,6 +47,7 @@ tessera_lower::knob_table! {
     tc32_min_blocks, knob 1..=16, unset;
     tc_min_blocks, knob 1..=16, unset;
     tc128_min_blocks, knob 1..=16, unset;
+    x_mx8 = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -66,7 +67,7 @@ tessera_lower::knob_table! {
     load = smx8_load,
     load_key = load_key((
         (self.len, self.batches, self.rows, self.n, self.k, self.block, self.first, self.step),
-        (self.x_stride, self.o_stride, self.tc_tile, self.ks, self.min_blocks, self.x_bf16, self.y_bf16, self.early, self.planar),
+        (self.x_stride, self.o_stride, self.tc_tile, self.ks, self.min_blocks, self.x_bf16, self.y_bf16, self.early, self.planar, self.x_mx8),
     )),
     pdl,
     unproven,
@@ -89,11 +90,18 @@ struct StackedMx8 {
     y_bf16: bool,
     early: bool,
     planar: bool,
+    x_mx8: bool,
 }
 
 fn smx8_accepts(k: &StackedMx8, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form_bf16(form) == Some(k.x_bf16),
+        0 => {
+            if k.x_mx8 {
+                form.name() == "f32"
+            } else {
+                form_bf16(form) == Some(k.x_bf16)
+            }
+        }
         1 => form.name() == if k.planar { "mxfp8p" } else { "mxfp8" },
         _ => false,
     }
@@ -165,7 +173,13 @@ fn smx8_needs(k: &StackedMx8) -> Needs {
     }
 }
 
-fn smx8_entry(tile: u8, ks: u8, rows: usize, planar: bool) -> (&'static str, &'static str) {
+fn smx8_entry(
+    tile: u8,
+    ks: u8,
+    rows: usize,
+    planar: bool,
+    x_mx8: bool,
+) -> (&'static str, &'static str) {
     macro_rules! e {
         ($s:literal) => {
             if planar {
@@ -176,7 +190,10 @@ fn smx8_entry(tile: u8, ks: u8, rows: usize, planar: bool) -> (&'static str, &'s
         };
     }
     match tile {
-        128 => (e!("tc128"), "DS41_SMX8_TC128_BLK"),
+        128 => (
+            if x_mx8 { e!("tc128_xmx8") } else { e!("tc128") },
+            "DS41_SMX8_TC128_BLK",
+        ),
         64 => (e!("tc64"), "DS41_SMX8_TC_BLK"),
         32 => (e!("tc32"), "DS41_SMX8_TC32_BLK"),
         16 => (
@@ -201,7 +218,7 @@ fn smx8_entry(tile: u8, ks: u8, rows: usize, planar: bool) -> (&'static str, &'s
 }
 
 fn smx8_source_for(k: &StackedMx8) -> Source {
-    let (entry, blk) = smx8_entry(k.tc_tile, k.ks, k.rows, k.planar);
+    let (entry, blk) = smx8_entry(k.tc_tile, k.ks, k.rows, k.planar, k.x_mx8);
     let mut base: Vec<(&str, usize)> = k
         .min_blocks
         .map(|v| (blk, v as usize))
@@ -212,6 +229,9 @@ fn smx8_source_for(k: &StackedMx8) -> Source {
     }
     if k.early {
         base.push(("DS41_SMX8_EARLY", 1));
+    }
+    if k.x_mx8 {
+        base.push(("DS41_SMX8_X_MX8", 1));
     }
     if k.ks > 1 && usize::from(k.ks) == k.k / 512 {
         base.push(("DS41_SMX8_ONE_CHUNK", 1));
@@ -225,7 +245,11 @@ fn smx8_load(k: &StackedMx8, _: usize) -> Option<Load> {
     let rstep = if k.tc_tile > 0 { k.tc_tile as usize } else { 8 };
     let rtiles = k.rows.div_ceil(rstep);
     let w_bytes = k.batches * rtiles * k.n * (k.k / 32) * 33;
-    let x_bytes = elem(k.x_bf16) * k.batches * k.rows * k.k;
+    let x_bytes = if k.x_mx8 {
+        k.batches * k.rows * (k.k / 32) * 33
+    } else {
+        elem(k.x_bf16) * k.batches * k.rows * k.k
+    };
     let (groups, group, trips, trip, flight) = if k.tc_tile == 16 || k.tc_tile == 32 {
         let ops = Ops {
             fresh: 1.0,
@@ -336,16 +360,30 @@ fn is_swap_102(term: &Term) -> bool {
     }
 }
 
-fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
+fn is_unshared(tree: &Tree, t: T) -> bool {
+    !tree.outputs.iter().any(|&(o, _)| o == t) && tree.readers_of(t).len() == 1
+}
+
+fn strip_unshared_reshapes(tree: &Tree, mut t: T) -> Option<T> {
+    while let Term::Op(Op::View(View::Reshape(_))) = tree.node(t).term {
+        if !is_unshared(tree, t) {
+            return None;
+        }
+        t = tree.node(t).args[0];
+    }
+    Some(t)
+}
+
+fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2], bool) {
     let want = tree.node(x).form.name();
     if !is_swap_102(&tree.node(x).term)
         || tree.root(x)
         || tree.node(tree.node(x).args[0]).form.name() != want
     {
-        return (x, [rows * k, k]);
+        return (x, [rows * k, k], false);
     }
     let inner = tree.node(x).args[0];
-    (inner, [k, batches * k])
+    (inner, [k, batches * k], is_unshared(tree, x))
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -402,7 +440,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if tune.enabled() == 0 {
         return None;
     }
-    let (x, x_stride) = peel_input(tree, x, batches, rows, k);
+    let (x, x_stride, x_peeled) = peel_input(tree, x, batches, rows, k);
     let o_stride = if out_swap {
         [n, batches * n]
     } else {
@@ -442,6 +480,47 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     .map(|v| v as u32);
     let len = batches * rows * n;
+    let (block, first, step) = if planar {
+        (block_rows, first_row, width)
+    } else {
+        let rb = (width / 32) * 33;
+        (block_rows * rb, first_row * rb, rb)
+    };
+    let mut kern = StackedMx8 {
+        len,
+        batches,
+        rows,
+        n,
+        k,
+        block,
+        first,
+        step,
+        x_stride,
+        o_stride,
+        tc_tile,
+        ks: 1,
+        min_blocks,
+        x_bf16,
+        y_bf16,
+        early: tree.weighed(leaf),
+        planar,
+        x_mx8: false,
+    };
+    if tc_tile == 128
+        && tune.x_mx8() != 0
+        && x_peeled
+        && x_stride == [k, batches * k]
+        && let Some(src) = strip_unshared_reshapes(tree, x)
+        && let Some(total_k) = batches.checked_mul(k)
+        && let Some(da) = crate::attend::da_mx8_draft(tree, src, rows, total_k)
+    {
+        kern.x_bf16 = false;
+        kern.x_mx8 = true;
+        return Some(vec![
+            da,
+            Draft::new(kern, [Read::Draft(0), Read::Node(leaf)], len),
+        ]);
+    }
     let nchunks = k / 512;
     let want_ks = if tc_tile == 16 && nchunks > 1 {
         tune.tc16_splits().unwrap_or(1).clamp(1, nchunks.min(8))
@@ -456,31 +535,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && u32::try_from((n / 16).saturating_mul(want_ks)).is_ok()
         && u32::try_from(batches.saturating_mul(n / 16)).is_ok();
     let ks = if ks_ok { want_ks as u8 } else { 1 };
-    let (block, first, step) = if planar {
-        (block_rows, first_row, width)
-    } else {
-        let rb = (width / 32) * 33;
-        (block_rows * rb, first_row * rb, rb)
-    };
-    let kern = StackedMx8 {
-        len,
-        batches,
-        rows,
-        n,
-        k,
-        block,
-        first,
-        step,
-        x_stride,
-        o_stride,
-        tc_tile,
-        ks,
-        min_blocks,
-        x_bf16,
-        y_bf16,
-        early: tree.weighed(leaf),
-        planar,
-    };
+    kern.ks = ks;
     let mut draft = Draft::new(kern, [x, leaf], len);
     if ks > 1 {
         draft = draft

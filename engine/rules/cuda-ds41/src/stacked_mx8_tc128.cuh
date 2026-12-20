@@ -104,6 +104,33 @@ static __device__ __forceinline__ void smx8_quant_x128(
     }
 #endif
 }
+#if defined(DS41_SMX8_X_MX8)
+template <bool LOAD_SXS>
+static __device__ __forceinline__ void smx8_cp_x128(
+    u32 (*sx_st)[16], u32* sxs_st, const u8* xb, const u8* xsb, u32 x_row_b,
+    u32 r0, u32 rows, u32 tid, u32 s) {
+    u32 rl = tid >> 2u, sub4 = tid & 3u, sw = smx8_swiz16(rl, sub4);
+    u64 col = (u64(s) << 6u) + (u64(sub4) << 4u);
+    bool ok0 = (r0 + rl) < rows, ok1 = (r0 + rl + 64u) < rows;
+    u32 a0 = static_cast<u32>(__cvta_generic_to_shared(&sx_st[rl][sw]));
+    u32 a1 = static_cast<u32>(__cvta_generic_to_shared(&sx_st[rl + 64u][sw]));
+    const u8* p0 = ok0 ? (xb + u64(rl) * x_row_b + col) : xb;
+    const u8* p1 = ok1 ? (xb + u64(rl + 64u) * x_row_b + col) : xb;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a0), "l"(p0), "r"(ok0 ? 16u : 0u));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(a1), "l"(p1), "r"(ok1 ? 16u : 0u));
+    if constexpr (LOAD_SXS) {
+        if (tid < 128u) {
+            bool oks = (r0 + tid) < rows;
+            u32 as = static_cast<u32>(__cvta_generic_to_shared(&sxs_st[tid]));
+            const u8* ps = oks ? (xsb + u64(tid) * x_row_b + (u64(s) << 1u)) : xsb;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                         :: "r"(as), "l"(ps), "r"(oks ? 4u : 0u));
+        }
+    }
+}
+#endif
 #if defined(DS41_SMX8_PLANAR)
 struct Smx8XHalf { uint4 h0, h1; bool ok; };
 template <u32 HALF>
@@ -291,7 +318,7 @@ static __device__ __forceinline__ void smx8_run_k32(
         }
     }
 }
-template <u32 PAR>
+template <u32 PAR, u16 BB0 = 0u>
 static __device__ __forceinline__ void smx8_mma_k64(
     const u32 (*sw_st)[20], const u32 (*sx_st)[16], const u32* sxs_st,
     u32 s, u32 w_rem, u32 step, float acc[2][8][4]) {
@@ -303,12 +330,15 @@ static __device__ __forceinline__ void smx8_mma_k64(
     constexpr u32 SH0 = (PAR == 0u) ? 8u : 24u;
     constexpr u32 SH1 = (PAR == 0u) ? 16u : 0u;
     constexpr u32 W1_ADD = (PAR == 0u) ? 8u : 9u;
-    smx8_run_k32<SH0, 0u, 0u>(sw_st, sx_st, sxs_st, w0, rem, n_base, m_base, g, t, lb_row, lb_half, acc);
-    smx8_run_k32<SH1, 2u, 1u>(sw_st, sx_st, sxs_st, w0 + W1_ADD, rem + 33u, n_base, m_base, g, t, lb_row, lb_half, acc);
+    smx8_run_k32<SH0, 0u, BB0>(sw_st, sx_st, sxs_st, w0, rem, n_base, m_base, g, t, lb_row, lb_half, acc);
+    smx8_run_k32<SH1, 2u, BB0 + 1u>(sw_st, sx_st, sxs_st, w0 + W1_ADD, rem + 33u, n_base, m_base, g, t, lb_row, lb_half, acc);
 }
 #endif
 struct Smx128Epi {
     const mma::x_t* xb;
+#if defined(DS41_SMX8_X_MX8)
+    const u8* xsb;
+#endif
     const u8* wb;
 #if defined(DS41_SMX8_PLANAR)
     const u8* wsb;
