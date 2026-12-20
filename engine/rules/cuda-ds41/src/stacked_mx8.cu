@@ -599,7 +599,7 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     TESSERA_PDL();
     union alignas(16) sm_mx128_t {
 #if defined(DS41_SMX8_PLANAR)
-        struct { u32 sx[2][128][16]; u32 sw[2][128][16]; u32 sxs[2][128]; u32 sws[2][128]; } k;
+        struct { u32 sx[2][128][16]; u32 sw[2][128][16]; u32 sxs[2][128]; u32 sws[2][512]; } k;
 #else
         struct { u32 sx[2][128][16]; u32 sw[2][128][20]; u32 sxs[2][128]; } k;
 #endif
@@ -633,50 +633,46 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     const volatile Smx128Epi* ep = &epi;
     float acc[2][8][4] = {};
 #if defined(DS41_SMX8_PLANAR)
-    u32 sws_reg = 0u;
-    smx8_cp_w128p<true>(sm.k.sw[0], ep->wb, ep->wsb, ep->step, tid, 0u, sws_reg);
+    smx8_cp_w128p<true>(sm.k.sw[0], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, 0u);
     smx8_quant_x128(sm.k.sx[0], sm.k.sxs[0], ep->xb, ep->r0, ep->rows, ep->x_rs, 0u);
-    if (tid < 128u) sm.k.sws[0][tid] = sws_reg;
-    smx8_cp_w128p<false>(sm.k.sw[1], ep->wb, ep->wsb, ep->step, tid, 1u, sws_reg);
+    smx8_cp_w128p<false>(sm.k.sw[1], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, 1u);
     matmul::cp_wait1(); prim::block_sync();
 #pragma unroll 1
     for (u32 s = 0u; s < ep->s_end; s += 2u) {
-        u32 pbuf = (s >> 1u) & 1u;
+        const u32* sws_p = smx8_sws_at(sm.k.sws, s >> 1u, ep->step);
         bool has_nxt = (s + 2u) < ep->s_end;
 #if defined(X_BF16)
         Smx8XHalf xh = smx8_ld_x128_half<0u>(ep->xb, ep->r0, ep->rows, ep->x_rs, s + 1u);
-        smx8_run_k32p<0u, 0u, 0u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sm.k.sws[pbuf], acc);
+        smx8_run_k32p<0u, 0u, 0u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sws_p, acc);
         smx8_st_x128_half<0u>(sm.k.sx[1], sm.k.sxs[1], xh);
         xh = smx8_ld_x128_half<1u>(ep->xb, ep->r0, ep->rows, ep->x_rs, s + 1u);
-        smx8_run_k32p<2u, 1u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sm.k.sws[pbuf], acc);
+        smx8_run_k32p<2u, 1u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sws_p, acc);
         smx8_st_x128_half<1u>(sm.k.sx[1], sm.k.sxs[1], xh);
 #else
         smx8_quant_x128(sm.k.sx[1], sm.k.sxs[1], ep->xb, ep->r0, ep->rows, ep->x_rs, s + 1u);
-        smx8_run_k32p<0u, 0u, 0u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sm.k.sws[pbuf], acc);
-        smx8_run_k32p<2u, 1u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sm.k.sws[pbuf], acc);
+        smx8_run_k32p<0u, 0u, 0u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sws_p, acc);
+        smx8_run_k32p<2u, 1u, 1u>(sm.k.sw[0], sm.k.sx[0], sm.k.sxs[0], sws_p, acc);
 #endif
         matmul::cp_wait0(); prim::block_sync();
         if (has_nxt) {
-            smx8_cp_w128p<true>(sm.k.sw[0], ep->wb, ep->wsb, ep->step, tid, s + 2u, sws_reg);
+            smx8_cp_w128p<true>(sm.k.sw[0], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, s + 2u);
 #if defined(X_BF16)
             xh = smx8_ld_x128_half<0u>(ep->xb, ep->r0, ep->rows, ep->x_rs, s + 2u);
-            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
-            if (tid < 128u) sm.k.sws[pbuf ^ 1u][tid] = sws_reg;
+            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
             smx8_st_x128_half<0u>(sm.k.sx[0], sm.k.sxs[0], xh);
             xh = smx8_ld_x128_half<1u>(ep->xb, ep->r0, ep->rows, ep->x_rs, s + 2u);
-            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
+            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
             smx8_st_x128_half<1u>(sm.k.sx[0], sm.k.sxs[0], xh);
 #else
-            if (tid < 128u) sm.k.sws[pbuf ^ 1u][tid] = sws_reg;
             smx8_quant_x128(sm.k.sx[0], sm.k.sxs[0], ep->xb, ep->r0, ep->rows, ep->x_rs, s + 2u);
-            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
-            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
+            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
+            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
 #endif
             matmul::cp_wait0(); prim::block_sync();
-            smx8_cp_w128p<false>(sm.k.sw[1], ep->wb, ep->wsb, ep->step, tid, s + 3u, sws_reg);
+            smx8_cp_w128p<false>(sm.k.sw[1], sm.k.sws, ep->wb, ep->wsb, ep->step, tid, s + 3u);
         } else {
-            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
-            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sm.k.sws[pbuf], acc);
+            smx8_run_k32p<0u, 2u, 0u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
+            smx8_run_k32p<2u, 3u, 1u>(sm.k.sw[1], sm.k.sx[1], sm.k.sxs[1], sws_p, acc);
         }
     }
 #else

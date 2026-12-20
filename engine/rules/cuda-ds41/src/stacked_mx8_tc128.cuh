@@ -136,9 +136,13 @@ static __device__ __forceinline__ void smx8_st_x128_half(
     u32 e_hi = __shfl_down_sync(0xFFFFFFFFu, e, 2u);
     if (sub4 == 0u) sxs_st[rl] = (e & 0xFFu) | ((e_hi & 0xFFu) << 8u);
 }
+static __device__ __forceinline__ const u32* smx8_sws_at(const u32 (*sws)[512], u32 pair, u32 step) {
+    bool k512 = (step & 511u) == 0u;
+    return &sws[(pair >> (k512 ? 2u : 1u)) & 1u][pair & (k512 ? 3u : 1u)];
+}
 template <bool LOAD_SWS>
 static __device__ __forceinline__ void smx8_cp_w128p(
-    u32 (*sw_st)[16], const u8* wb, const u8* wsb, u32 step, u32 tid, u32 s, u32& sws_reg) {
+    u32 (*sw_st)[16], u32 (*sws_st)[512], const u8* wb, const u8* wsb, u32 step, u32 tid, u32 s) {
     u32 wr = tid >> 2u, wc = tid & 3u, sw = smx8_swiz16(wr, wc);
     u64 col = (u64(s) << 6u) + (u64(wc) << 4u);
     const u8* p0 = wb + u64(wr) * step + col;
@@ -146,13 +150,22 @@ static __device__ __forceinline__ void smx8_cp_w128p(
     u32 a1 = static_cast<u32>(__cvta_generic_to_shared(&sw_st[wr + 64u][sw]));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a0), "l"(p0));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(a1), "l"(p0 + (u64(step) << 6u)));
-    matmul::cp_commit();
     if constexpr (LOAD_SWS) {
-        if (tid < 128u) {
-            sws_reg = __ldg(reinterpret_cast<const u32*>(
-                wsb + u64(tid) * u64(step >> 5u) + ((s >> 1u) << 2u)));
+        u32 pair = s >> 1u;
+        bool k512 = (step & 511u) == 0u;
+        u32 gm = k512 ? 3u : 1u;
+        if ((pair & gm) == 0u && tid < 128u) {
+            u32 sb = (pair >> (k512 ? 2u : 1u)) & 1u;
+            const u8* wp = wsb + u64(tid) * u64(step >> 5u) + (u64(pair) << 2u);
+            if (k512) {
+                u32 da = static_cast<u32>(__cvta_generic_to_shared(&sws_st[sb][tid << 2u]));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(da), "l"(wp));
+            } else {
+                matmul::cp8(&sws_st[sb][tid << 2u], wp, true);
+            }
         }
     }
+    matmul::cp_commit();
 }
 template <u32 C_BASE, u16 BA, u16 BB>
 static __device__ __forceinline__ void smx8_run_k32p(
@@ -172,7 +185,7 @@ static __device__ __forceinline__ void smx8_run_k32p(
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                      : "=r"(fa[ni][0]), "=r"(fa[ni][1]), "=r"(fa[ni][2]), "=r"(fa[ni][3])
                      : "r"(addr));
-        sa[ni] = sws_st[sa_r0 + (ni << 4u)];
+        sa[ni] = sws_st[(sa_r0 + (ni << 4u)) << 2u];
     }
     u32 sx_base = static_cast<u32>(
         __cvta_generic_to_shared(&sx_st[m_base + lb_row][smx8_swiz16(lb_row, C_BASE | lb_half)]));

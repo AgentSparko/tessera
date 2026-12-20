@@ -27,7 +27,7 @@ const TC32_PLANAR_SMEM: usize = 12_672;
 const TC_SMEM: usize = 20_992;
 const TC_PLANAR_SMEM: usize = 17_408;
 const TC128_SMEM: usize = 38_016;
-const TC128_PLANAR_SMEM: usize = 34_944;
+const TC128_PLANAR_SMEM: usize = 38_016;
 
 tessera_device::device_module!(
     smx8_source,
