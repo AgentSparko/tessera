@@ -19,16 +19,19 @@ const ONE_THREADS: usize = 128;
 const ONE_SMEM: usize = 512;
 const REC_SMEM: usize = 256;
 const V1_THREADS: usize = 256;
+const V1_WIDE_THREADS: usize = 128;
 /// Must match `MDH_V1_STEPS` in `hh_metal.metal`.
-const V1_STEPS: usize = 24;
-/// `MdhV1Smem` bytes for `V1_STEPS` staged steps.
-const V1_SMEM: usize = (34 + V1_STEPS * 137) * 4;
+const V1_STEPS: usize = 18;
+/// `MdhV1Smem` bytes for `V1_STEPS` staged steps (`< 16 KB`).
+const V1_SMEM: usize = 14_336;
 
 tessera_lower::knob_table! {
     kernel "delta_hh_metal";
     rec_v1 = 1, knob 0..=1;
     dec_sgs = 4, knob 1..=8;
     one_row = 1, knob 0..=1;
+    v1_wide_max = 0, knob 0..=65536;
+    v1_wide_max = 63, chip "applegpu_g17d";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,7 @@ enum HhMode {
     One128,
     One64,
     RecV1,
+    RecV1Wide,
     Rec128,
     Rec64,
 }
@@ -46,6 +50,7 @@ impl HhMode {
             Self::One128 => "mdh_one_128",
             Self::One64 => "mdh_one_64",
             Self::RecV1 => "mdh_rec_v1_128",
+            Self::RecV1Wide => "mdh_rec_w16_128",
             Self::Rec128 => "mdh_rec_128",
             Self::Rec64 => "mdh_rec_64",
         }
@@ -55,13 +60,14 @@ impl HhMode {
         match self {
             Self::One128 | Self::One64 => ONE_THREADS,
             Self::RecV1 => V1_THREADS,
+            Self::RecV1Wide => V1_WIDE_THREADS,
             Self::Rec128 | Self::Rec64 => dec_sgs * 32,
         }
     }
 
     fn v_tile(self, dec_sgs: usize) -> usize {
         match self {
-            Self::One128 | Self::One64 => 16,
+            Self::One128 | Self::One64 | Self::RecV1Wide => 16,
             Self::RecV1 => 8,
             Self::Rec128 | Self::Rec64 => dec_sgs * 4,
         }
@@ -70,7 +76,7 @@ impl HhMode {
     fn smem(self) -> usize {
         match self {
             Self::One128 | Self::One64 => ONE_SMEM,
-            Self::RecV1 => V1_SMEM,
+            Self::RecV1 | Self::RecV1Wide => V1_SMEM,
             Self::Rec128 | Self::Rec64 => REC_SMEM,
         }
     }
@@ -179,7 +185,11 @@ fn hh_launches(k: &MetalDeltaHh, step: &Step) -> Vec<Launch> {
 fn pick_mode(site: &sites::Delta, tune: Tune) -> HhMode {
     let one = tune.one_row() == 1 && site.rows.most() == 1;
     if !one && site.key_width == 128 && site.householder <= V1_STEPS && tune.rec_v1() != 0 {
-        return HhMode::RecV1;
+        return if site.rows.most() <= tune.v1_wide_max() {
+            HhMode::RecV1Wide
+        } else {
+            HhMode::RecV1
+        };
     }
     match (site.key_width, one) {
         (128, true) => HhMode::One128,

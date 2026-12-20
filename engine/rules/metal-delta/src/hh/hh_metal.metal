@@ -1,5 +1,6 @@
 constant uint MDH_REC_CHUNK = 16u;
-constant uint MDH_V1_STEPS = 24u;
+constant uint MDH_V1_STEPS = 18u;
+constant uint MDH_V1_TOKS = 6u;
 
 #define MDH_KERNEL_ARGS                                                           \
     device const uchar *q [[buffer(0)]], device const uchar *k [[buffer(1)]],     \
@@ -147,34 +148,55 @@ static inline void mdh_one_body(
     if (commit && active_j) slot_store_state<I_PER>(keep, st_base, i_base, width, j_col, S);
 }
 
+template <typename Vec, uint SGS>
 struct MdhV1Smem {
-    uint first_sg[8];
-    uint r[8];
-    uint pos[8];
-    float fade[8];
+    uint first_sg[SGS];
+    uint r[MDH_V1_TOKS];
+    uint pos[MDH_V1_TOKS];
+    float fade[MDH_V1_TOKS];
     float beta[MDH_V1_STEPS];
-    float v[MDH_V1_STEPS][8];
-    float k[MDH_V1_STEPS][128];
+    uchar st_tk[MDH_V1_STEPS];
+    uchar st_m[MDH_V1_STEPS];
+    Vec v[MDH_V1_STEPS][SGS];
+    alignas(16) float k[MDH_V1_STEPS][128];
+    alignas(16) float q[MDH_V1_TOKS][128];
     uint cnt;
     uint next;
 };
 
+using MdhV1SmemF1 = MdhV1Smem<float, 8u>;
+using MdhV1SmemF4 = MdhV1Smem<float4, 4u>;
+static_assert(__builtin_offsetof(MdhV1SmemF1, k) % 16u == 0u, "MdhV1SmemF1::k 16B align");
+static_assert(__builtin_offsetof(MdhV1SmemF1, q) % 16u == 0u, "MdhV1SmemF1::q 16B align");
+static_assert(__builtin_offsetof(MdhV1SmemF4, k) % 16u == 0u, "MdhV1SmemF4::k 16B align");
+static_assert(__builtin_offsetof(MdhV1SmemF4, q) % 16u == 0u, "MdhV1SmemF4::q 16B align");
+static_assert(
+    sizeof(MdhV1SmemF1) <= 14336u && sizeof(MdhV1SmemF4) <= 14336u,
+    "MdhV1Smem must fit within V1_SMEM");
+
+template <typename Vec>
 static inline void mdh_v1_hh_step(
-    thread float S[4], float4 k4, float v_in, float beta) {
-    float p = fma(S[0], k4.x, fma(S[1], k4.y, fma(S[2], k4.z, S[3] * k4.w)));
-    float chg = (v_in - simd_sum(p)) * beta;
-    S[0] = fma(k4.x, chg, S[0]);
-    S[1] = fma(k4.y, chg, S[1]);
-    S[2] = fma(k4.z, chg, S[2]);
-    S[3] = fma(k4.w, chg, S[3]);
+    thread Vec S[4], float4 k4, Vec v_in, float beta) {
+    Vec p = fma(S[0], Vec(k4.x), fma(S[1], Vec(k4.y),
+            fma(S[2], Vec(k4.z), S[3] * Vec(k4.w))));
+    Vec chg = (v_in - simd_sum(p)) * beta;
+    S[0] = fma(Vec(k4.x), chg, S[0]);
+    S[1] = fma(Vec(k4.y), chg, S[1]);
+    S[2] = fma(Vec(k4.z), chg, S[2]);
+    S[3] = fma(Vec(k4.w), chg, S[3]);
 }
 
-kernel void mdh_rec_v1_128(
-    MDH_KERNEL_ARGS,
-    uint tg_x [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup MdhV1Smem sm;
-    uint j_tiles = (width + 7u) >> 3u;
+template <typename Vec, uint VCOLS, uint SGS>
+static inline void mdh_v1_body(
+    device const uchar *q, device const uchar *k, device const uchar *v,
+    device const uchar *decay, device const uchar *rate,
+    device const uint *slots, device const uint *positions,
+    device const float *state, device uchar *out, device float *keep,
+    float scale, uint seqs, uint heads, uint kv_heads, uint width, uint rows,
+    uint store, uint tg_x, uint tid, threadgroup MdhV1Smem<Vec, SGS> &sm) {
+    constexpr uint NTH = SGS * 32u;
+    constexpr uint COL_STEP = VCOLS / SGS;
+    uint j_tiles = (width + VCOLS - 1u) / VCOLS;
     uint j_tile = tg_x % j_tiles;
     uint sh = tg_x / j_tiles;
     uint commit = store & 1u, io = (store >> 1u) & 63u;
@@ -184,34 +206,29 @@ kernel void mdh_rec_v1_128(
     if (s >= seqs || rows == 0u) return;
 
     uint sg = tid >> 5u, lane = tid & 31u;
-    uint cursor = slot_first_row(slots, s, rows, tid, 256u, sg, lane, 8u, sm.first_sg);
+    uint cursor = slot_first_row(slots, s, rows, tid, NTH, sg, lane, SGS, sm.first_sg);
     if (cursor >= rows) return;
 
     uint qb = io & 1u, kb = (io >> 1u) & 1u, vb = (io >> 2u) & 1u;
     uint db = (io >> 3u) & 1u, bb = (io >> 4u) & 1u, ob = (io >> 5u) & 1u;
     uint kh = h / (heads / kv_heads);
-    uint j_base = j_tile * 8u, j_col = j_base + sg;
+    uint j_base = j_tile * VCOLS, j_col = j_base + sg * COL_STEP;
     bool active_j = (j_col < width);
     uint i_base = lane * 4u;
     ulong st_base = ulong(s * heads + h) * 128ull * ulong(width);
-    uint max_toks = min(8u, MDH_V1_STEPS / hh);
+    uint max_toks = min(MDH_V1_TOKS, MDH_V1_STEPS / hh);
 
-    // Precompute step-to-token maps once outside the chunk loop.
-    uint b_tk = tid / hh, b_m = tid % hh;
-    uint v_st = tid >> 3u, v_vc = tid & 7u, v_tk = v_st / hh, v_m = v_st % hh;
-    uint v_col = j_base + v_vc;
-    uint k_c4 = (tid & 31u) << 2u;
-    uint k_st[3], k_tk[3], k_m[3];
-    #pragma unroll
-    for (uint it = 0u; it < 3u; it++) {
-        uint st = (tid + (it << 8u)) >> 5u;
-        k_st[it] = st;
-        k_tk[it] = st / hh;
-        k_m[it] = st % hh;
+    if (tid < MDH_V1_STEPS) {
+        sm.st_tk[tid] = uchar(tid / hh);
+        sm.st_m[tid] = uchar(tid % hh);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float S[4];
-    float last_v = 0.0f;
+    uint v_st = tid / SGS, v_vc = tid % SGS, v_col = j_base + v_vc * COL_STEP;
+    uint k_c4 = (tid & 31u) << 2u;
+
+    Vec S[4];
+    Vec last_v = Vec(0.0f);
     bool loaded = false, has_prev = false;
     uint prev = 0u;
 
@@ -245,24 +262,39 @@ kernel void mdh_rec_v1_128(
         }
         if (tid < L) {
             sm.beta[tid] = slot_load1(
-                rate, (ulong(sm.r[b_tk]) * ulong(heads) + ulong(h)) * ulong(hh) + ulong(b_m), bb);
+                rate,
+                (ulong(sm.r[sm.st_tk[tid]]) * ulong(heads) + ulong(h)) * ulong(hh)
+                    + ulong(sm.st_m[tid]),
+                bb);
         }
-        if (tid < (L << 3u)) {
-            sm.v[v_st][v_vc] = (v_col < width)
-                ? slot_load1(
-                    v,
-                    ((ulong(sm.r[v_tk]) * ulong(heads) + ulong(h)) * ulong(hh) + ulong(v_m))
-                        * ulong(width) + ulong(v_col),
-                    vb)
-                : 0.0f;
+        if (tid < L * SGS) {
+            ulong v_off = ((ulong(sm.r[sm.st_tk[v_st]]) * ulong(heads) + ulong(h)) * ulong(hh)
+                + ulong(sm.st_m[v_st])) * ulong(width) + ulong(v_col);
+            if constexpr (COL_STEP == 4u) {
+                sm.v[v_st][v_vc] = (v_col < width) ? slot_load4(v, v_off, vb) : float4(0.0f);
+            } else {
+                sm.v[v_st][v_vc] = (v_col < width) ? slot_load1(v, v_off, vb) : 0.0f;
+            }
         }
+        constexpr uint K_ITERS = (MDH_V1_STEPS * 32u + NTH - 1u) / NTH;
         #pragma unroll
-        for (uint it = 0u; it < 3u; it++) {
-            uint st = k_st[it];
+        for (uint it = 0u; it < K_ITERS; it++) {
+            uint st = (tid + it * NTH) >> 5u;
             if (st < L) {
-                ulong k_off = ((ulong(sm.r[k_tk[it]]) * ulong(kv_heads) + ulong(kh)) * ulong(hh)
-                    + ulong(k_m[it])) * 128ull + ulong(k_c4);
+                ulong k_off = ((ulong(sm.r[sm.st_tk[st]]) * ulong(kv_heads) + ulong(kh)) * ulong(hh)
+                    + ulong(sm.st_m[st])) * 128ull + ulong(k_c4);
                 *(threadgroup float4 *)(&sm.k[st][k_c4]) = slot_load4(k, k_off, kb);
+            }
+        }
+        if (!skip_out) {
+            constexpr uint Q_ITERS = (MDH_V1_TOKS * 32u + NTH - 1u) / NTH;
+            #pragma unroll
+            for (uint it = 0u; it < Q_ITERS; it++) {
+                uint qt = (tid + it * NTH) >> 5u;
+                if (qt < cnt) {
+                    ulong q_off = (ulong(sm.r[qt]) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(k_c4);
+                    *(threadgroup float4 *)(&sm.q[qt][k_c4]) = slot_load4(q, q_off, qb);
+                }
             }
         }
         if (!loaded) {
@@ -283,13 +315,10 @@ kernel void mdh_rec_v1_128(
                     float fade = sm.fade[c];
                     S[0] *= fade; S[1] *= fade; S[2] *= fade; S[3] *= fade;
                     uint st0 = c * hh;
-                    ulong q_off = (ulong(r) * ulong(kv_heads) + ulong(kh)) * 128ull + ulong(i_base);
-                    float4 q4 = float4(0.0f);
                     if (hh == 3u) {
                         float4 k0 = *(threadgroup const float4 *)(&sm.k[st0][i_base]);
                         float4 k1 = *(threadgroup const float4 *)(&sm.k[st0 + 1u][i_base]);
                         float4 k2 = *(threadgroup const float4 *)(&sm.k[st0 + 2u][i_base]);
-                        if (!skip_out) q4 = slot_load4(q, q_off, qb);
                         mdh_v1_hh_step(S, k0, sm.v[st0][sg], sm.beta[st0]);
                         mdh_v1_hh_step(S, k1, sm.v[st0 + 1u][sg], sm.beta[st0 + 1u]);
                         mdh_v1_hh_step(S, k2, sm.v[st0 + 2u][sg], sm.beta[st0 + 2u]);
@@ -298,19 +327,20 @@ kernel void mdh_rec_v1_128(
                             float4 k4 = *(threadgroup const float4 *)(&sm.k[st0 + step][i_base]);
                             mdh_v1_hh_step(S, k4, sm.v[st0 + step][sg], sm.beta[st0 + step]);
                         }
-                        if (!skip_out) q4 = slot_load4(q, q_off, qb);
                     }
                     if (!skip_out) {
-                        float o = fma(S[0], q4.x, fma(S[1], q4.y, fma(S[2], q4.z, S[3] * q4.w)));
+                        float4 q4 = *(threadgroup const float4 *)(&sm.q[c][i_base]);
+                        Vec o = fma(S[0], Vec(q4.x), fma(S[1], Vec(q4.y),
+                                fma(S[2], Vec(q4.z), S[3] * Vec(q4.w))));
                         last_v = simd_sum(o) * scale;
                     }
                     prev = pos;
                     has_prev = true;
                 }
                 if (!skip_out && lane == 0u) {
-                    slot_store1(
-                        out, (ulong(r) * ulong(heads) + ulong(h)) * ulong(width) + ulong(j_col),
-                        last_v, ob);
+                    ulong o_off = (ulong(r) * ulong(heads) + ulong(h)) * ulong(width) + ulong(j_col);
+                    if constexpr (COL_STEP == 4u) slot_store4(out, o_off, last_v, ob);
+                    else slot_store1(out, o_off, last_v, ob);
                 }
             }
         }
@@ -320,6 +350,26 @@ kernel void mdh_rec_v1_128(
     if (commit && loaded && active_j) {
         slot_store_state<4u>(keep, st_base, i_base, width, j_col, S);
     }
+}
+
+kernel void mdh_rec_v1_128(
+    MDH_KERNEL_ARGS,
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup MdhV1Smem<float, 8u> sm;
+    mdh_v1_body<float, 8u, 8u>(
+        q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, seqs, heads, kv_heads, width, rows, store, tg_x, tid, sm);
+}
+
+kernel void mdh_rec_w16_128(
+    MDH_KERNEL_ARGS,
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup MdhV1Smem<float4, 4u> sm;
+    mdh_v1_body<float4, 16u, 4u>(
+        q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, seqs, heads, kv_heads, width, rows, store, tg_x, tid, sm);
 }
 
 struct MdhRecSmem {
