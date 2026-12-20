@@ -541,7 +541,10 @@ fn r2_source_symbols() {
         Backend::Cuda,
         "moe_relu2_pf.kernel",
         include_str!("../src/relu2/prefill.cu"),
-        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)],
+        &[
+            ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
+            tessera_cuda_relu2::RELU2_COMMON,
+        ],
     );
     for needle in [
         "r2_pf_prep",

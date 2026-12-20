@@ -51,7 +51,7 @@ tessera_device::device_module!(
     pub(crate) moe_relu2_pf_source_with = Cuda(
         "moe_relu2_pf.kernel",
         MOE_RELU2_PF,
-        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
+        crate::PREFILL_UTIL
     )
 );
 

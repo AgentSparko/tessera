@@ -3,8 +3,8 @@
 mod common;
 
 use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, rel_l2, shard4};
-use tessera_cuda_relu2 as _;
-use tessera_device::{Backend, flatten_for};
+use tessera_cuda_relu2::RELU2_COMMON;
+use tessera_device::{Backend, flatten_local};
 use tessera_graph::DimName::Rows;
 use tessera_graph::{Graph, MoeShard, Op, Stage};
 use tessera_interp::{Tensor, run};
@@ -236,7 +236,7 @@ fn dec_k2_plain_handoff() {
 #[test]
 fn dec_flatten_symbols() {
     let src = include_str!("../src/trellis_relu2/decode.cu");
-    let dec = flatten_for(Backend::Cuda, "moe_relu2.kernel", src);
+    let dec = flatten_local(Backend::Cuda, "moe_relu2.kernel", src, &[RELU2_COMMON]);
     let fs = [
         "k2_mul1", "k3_mul1", "k4_mul1", "k3_pmcgx", "k4_pmcgx", "gen", "k2_gen",
     ];

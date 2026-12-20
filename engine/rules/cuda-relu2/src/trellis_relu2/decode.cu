@@ -1,3 +1,4 @@
+#include "relu2/common.cuh"
 #include <tessera/1/core>
 #include <tessera/1/trellis>
 #if defined(TESSERA_CUDA)
@@ -48,9 +49,7 @@ namespace {
 constexpr bool R2_EVICT = R2_DEC_EVICT != 0;
 enum : u32 {
     R2_GROUPED = 1u << 0u, R2_X_BF16 = 1u << 1u, R2_HAS_SIGNS_IN = 1u << 2u,
-    R2_SIGNS_IN_BF16 = 1u << 3u, R2_X_ROUND_BF16 = 1u << 4u, R2_UP_Y_BF16 = 1u << 5u,
-    R2_RELU_BF16 = 1u << 6u, R2_INNER_BF16 = 1u << 7u, R2_BM4 = 1u << 8u,
-    R2_CAP_SCALE_BF16 = 1u << 9u, R2_CAP_TANH_BF16 = 1u << 10u,
+    R2_SIGNS_IN_BF16 = 1u << 3u, R2_X_ROUND_BF16 = 1u << 4u, R2_BM4 = 1u << 8u,
     R2_HAS_SIGNS_OUT = 1u << 1u, R2_SIGNS_OUT_BF16 = 1u << 2u, R2_OUT_BF16 = 1u << 3u,
 };
 }  // namespace
@@ -61,28 +60,6 @@ static __device__ __forceinline__ void r2_load4(const void* p, u64 off, bool bf1
 static __device__ __forceinline__ void r2_store4(void* p, u64 off, bool bf16, float4 v) {
     if (bf16) trellis::store_e4(reinterpret_cast<u16*>(p) + off, v);
     else trellis::store_e4(reinterpret_cast<float*>(p) + off, v);
-}
-static __device__ __forceinline__ float r2_act(float v, u32 flags) {
-    if ((flags & R2_UP_Y_BF16) != 0u) v = prim::round_bf16(v);
-#if defined(R2_CLAMP_BITS)
-    v = prim::softcap_bits(
-        v, u32(R2_CLAMP_BITS), (flags & R2_CAP_SCALE_BF16) != 0u, (flags & R2_CAP_TANH_BF16) != 0u);
-#endif
-    float r = (v > 0.0f) ? v : 0.0f;
-    if ((flags & R2_RELU_BF16) != 0u) r = prim::round_bf16(r);
-    float sq = r * r;
-    if ((flags & R2_INNER_BF16) != 0u) sq = prim::round_bf16(sq);
-    return sq;
-}
-static __device__ __forceinline__ const u8* r2_mat(const u8* w, u32 n, u32 k, u32 k2, u32 e, u32& ek) {
-    if (k2 == 0u) {
-        const u8* row = w + trellis::MIX_TABLE + u64(e) * trellis::MIX_ROW;
-        ek = (*reinterpret_cast<const u32*>(row + 8u)) << 1u;
-        return w + *reinterpret_cast<const u64*>(row);
-    }
-    ek = k2;
-    if (trellis::word(w, 8u) & trellis::PAGED) return w + *reinterpret_cast<const u64*>(w + trellis::TABLE + u64(e) * 8u);
-    return w + trellis::HEAD + u64(e) * u64(k >> 4u) * u64(n >> 4u) * u64(16u * k2);
 }
 
 template <u32 K2, u32 BOOK>

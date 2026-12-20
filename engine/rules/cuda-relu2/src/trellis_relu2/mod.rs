@@ -38,7 +38,7 @@ const R2_OUT_BF16: u32 = 1 << 3;
 
 tessera_device::device_module!(
     pub(crate) moe_relu2_source,
-    pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2)
+    pub(crate) moe_relu2_source_with = Cuda("moe_relu2.kernel", MOE_RELU2, &[crate::RELU2_COMMON])
 );
 
 tessera_lower::knob_table! {
