@@ -57,7 +57,7 @@ fn v2_render() {
         std::fs::write(dir.join(file), vecs[key]["demo-llm"].to_string()).unwrap();
     }
     let d = dir.display();
-    let args = format!("--recipe {d} --variant k4 --component speculate=none");
+    let args = format!("--recipe {d} --variant k4 --component spec=none");
     let (origin, _) = split(&argv(&args)).unwrap();
     let Some(OpenedRecipe::V2(state)) = open_any(origin.as_ref().unwrap()).unwrap() else {
         panic!("expected v2");

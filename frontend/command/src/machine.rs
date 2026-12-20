@@ -135,6 +135,15 @@ pub(crate) fn v2_machine(
             specs.name.clone(),
         ),
     };
+    if let (Some(p), Some(b)) = (nodes, bundle)
+        && let Some(s) = b.spec_count
+        && u64::from(p) != s
+    {
+        return Err(tessera_recipe::Error::Kindling(format!(
+            "{}: selector :{s}x conflicts with {p} ranks from --peers/--ranks",
+            b.source
+        )));
+    }
     let nodes = nodes
         .or_else(|| bundle.and_then(|b| b.spec_count).map(|n| n as u32))
         .unwrap_or(1)

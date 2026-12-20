@@ -318,7 +318,7 @@ function applySizePatch(size, patch) {
   return out;
 }
 
-function applyComponentOverrides(components, compMap) {
+function applyComponentOverrides(components, compMap, origin, overrideLog) {
   for (const compName of Object.keys(compMap)) {
     safeKey(compName);
     const comp = components.find((c) => c.name === compName);
@@ -330,7 +330,9 @@ function applyComponentOverrides(components, compMap) {
       const patch = rungMap[rungName];
       if (!rung || !isObj(patch)) continue;
       if (hasOwn(patch, "size") && isObj(patch.size)) rung.size = applySizePatch(rung.size ?? {}, patch.size);
-      applyRecipePatch(rung, patch);
+      if (applyRecipePatch(rung, patch) && origin && overrideLog) {
+        (overrideLog.get(rung) ?? overrideLog.set(rung, []).get(rung)).push(origin);
+      }
     }
   }
 }
@@ -495,6 +497,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   let hasMultiNodeSize = false;
   const matchedOverlayEntries = [];
+  const compOverrideLog = new Map();
 
   for (const docPath of overlayPaths) {
     for (const { path, node } of docPath.nodes) {
@@ -508,7 +511,9 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
           const sp = node.scoped[si];
           if (!matchesScope(sp.for, vName, m.nodes, m.fabric)) continue;
           if (hasOwn(sp, "kv") && isObj(sp.kv)) kv = applyKvPatch(kv, sp.kv);
-          if (hasOwn(sp, "components") && isObj(sp.components)) applyComponentOverrides(applicableComponents, sp.components);
+          if (hasOwn(sp, "components") && isObj(sp.components)) {
+            applyComponentOverrides(applicableComponents, sp.components, { doc: docPath.doc, path: `${path}/scoped[${si}]`, source: src }, compOverrideLog);
+          }
           if (hasOwn(sp, "size") && isObj(sp.size)) {
             size = applySizePatch(size, sp.size);
             if (m.nodes > 1 && sp.for.nodes !== undefined && sp.size.device_bytes > 0) {
@@ -563,6 +568,12 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   // Non-KV models (embedding, image, detect, speech).
   if (!kv) {
+    const maxSlots = modelMeta?.max_slots;
+    const askedSlots = ask.slots !== undefined && ask.slots !== null ? Number(ask.slots) : null;
+    if (askedSlots !== null && (!Number.isInteger(askedSlots) || askedSlots < 1 || (maxSlots && askedSlots > maxSlots))) {
+      notes.push({ kind: "invalid_slots_in_ask", variant: vName, slots: askedSlots, max_slots: maxSlots ?? null });
+      return null;
+    }
     const selection = new Map();
     for (const comp of applicableComponents) {
       selection.set(comp.name, comp.required ? comp.ladder[comp.ladder.length - 1] : null);
@@ -574,15 +585,21 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
       const asked = hasOwn(askComps, comp.name) ? askComps[comp.name] : undefined;
       if (asked !== undefined) {
         if (asked === "none" || asked === null) {
-          if (!comp.required) selection.set(comp.name, null);
+          if (comp.required) notes.push({ kind: "required_component_cannot_be_none", variant: vName, component: comp.name });
+          else selection.set(comp.name, null);
           continue;
         }
         const rung = comp.ladder.find((r) => r.name === asked);
-        if (rung) {
+        if (!rung) {
+          notes.push({ kind: "unknown_component_rung_in_ask", variant: vName, component: comp.name, rung: asked });
+        } else {
           const prev = selection.get(comp.name);
           selection.set(comp.name, rung);
           const t = totalsFor(selection);
-          if (!t.hostOk || t.budget < 0) selection.set(comp.name, prev);
+          if (!t.hostOk || t.budget < 0) {
+            selection.set(comp.name, prev);
+            notes.push({ kind: "asked_component_does_not_fit", variant: vName, component: comp.name, rung: asked });
+          }
           continue;
         }
       }
@@ -596,7 +613,8 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
     }
 
     const finalMem = totalsFor(selection);
-    const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries);
+    const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog);
+    if (askedSlots !== null) recipe.serve = { ...(recipe.serve ?? {}), slots: askedSlots };
     return {
       variant: vName,
       label: variant.label ?? vName,
@@ -785,7 +803,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
   const needBytes = finalMem.fixedOnDevice + Math.ceil(kvCacheTokens * kv.bytes_per_token[kvDtype]);
 
   // Step 9: emit flat recipe and provenance.
-  const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries);
+  const { recipe, layers } = buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog);
   recipe.serve = {
     ...(recipe.serve ?? {}),
     kv_dtype: kvDtype,
@@ -867,26 +885,22 @@ function pickActivePoint(ctx) {
   return atBar.length > 0 ? atBar[atBar.length - 1] : (safePoints[safePoints.length - 1] ?? null);
 }
 
-function buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries) {
+function buildFlatRecipe(modelDoc, variant, applicableComponents, selection, matchedOverlayEntries, compOverrideLog) {
   const recipe = { name: modelDoc.model.id };
   const layers = [];
-
-  if (isObj(modelDoc.base) && applyRecipePatch(recipe, modelDoc.base)) {
-    layers.push({ doc: "model", path: "base", source: "model" });
-  }
-  if (applyRecipePatch(recipe, variant)) {
-    layers.push({ doc: "model", path: `variants/${variant.name}`, source: "model" });
-  }
+  const seen = new Set();
+  const push = (e) => { const k = `${e.doc}\0${e.path}`; if (!seen.has(k)) { seen.add(k); layers.push(e); } };
+  if (isObj(modelDoc.base) && applyRecipePatch(recipe, modelDoc.base)) push({ doc: "model", path: "base", source: "model" });
+  if (applyRecipePatch(recipe, variant)) push({ doc: "model", path: `variants/${variant.name}`, source: "model" });
   for (const comp of applicableComponents) {
     const rung = selection.get(comp.name);
     if (rung && applyRecipePatch(recipe, rung)) {
-      layers.push({ doc: "model", path: `components/${comp.name}/${rung.name}`, source: "model" });
+      push({ doc: "model", path: `components/${comp.name}/${rung.name}`, source: "model" });
+      for (const ov of compOverrideLog?.get(rung) ?? []) push(ov);
     }
   }
   for (const entry of matchedOverlayEntries) {
-    if (applyRecipePatch(recipe, entry.patch)) {
-      layers.push({ doc: entry.doc, path: entry.path, source: entry.source });
-    }
+    if (applyRecipePatch(recipe, entry.patch)) push({ doc: entry.doc, path: entry.path, source: entry.source });
   }
   return { recipe, layers };
 }

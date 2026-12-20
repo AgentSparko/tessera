@@ -1,7 +1,7 @@
 use crate::machine::{free_bytes, peers_count, v2_ask, v2_machine};
 use crate::source::{
-    OpenedRecipe::V2, Origin, P2pFlags, Source, kindling_arch, kindling_bytes, open_side,
-    router_origin, split, split_flags,
+    OpenedRecipe::V2, Origin, P2pFlags, Source, kindling_arch, open_side, router_origin, split,
+    split_flags,
 };
 use tessera_engine::{Memory::*, progress::Progress};
 
@@ -14,18 +14,21 @@ fn ws(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
 
-fn origin(value: &str) -> Option<Origin> {
-    split(&ws(&format!("--model {value}"))).ok()?.0
+fn origin(v: &str) -> Option<Origin> {
+    split(&ws(&format!("--model {v}"))).ok()?.0
 }
 
 #[test]
 fn parses_hub_models() {
     let hub = |v| match origin(v) {
-        Some(Origin::Hub(spec)) => Some(spec),
+        Some(Origin::Hub(s)) => Some(s),
         _ => None,
     };
-    assert_eq!(hub("hf:Qwen/Qwen3-0.6B").unwrap(), "Qwen/Qwen3-0.6B");
-    assert_eq!(hub("hf:a/b@main").unwrap(), "a/b@main");
+    assert_eq!(
+        hub("hf:Qwen/Qwen3-0.6B").as_deref(),
+        Some("Qwen/Qwen3-0.6B")
+    );
+    assert_eq!(hub("hf:a/b@main").as_deref(), Some("a/b@main"));
     assert!(matches!(origin("models/qwen"), Some(Origin::Model(_))));
     for bad in ["hf:", "hf:a", "hf:a/", "hf:a/b/c", "hf:a/b@"] {
         assert!(origin(bad).is_none(), "{bad}");
@@ -39,7 +42,6 @@ fn parses_hub_models() {
     assert!(e2.contains("max buffer"));
 }
 
-/// Recipe module rules, default recipe, and paired `--model` override.
 #[test]
 fn pairs_model_override() {
     let p = Progress::default;
@@ -50,27 +52,32 @@ fn pairs_model_override() {
     let names: Vec<&str> = l.rules.iter().map(|r| r.name).collect();
     assert!(names == ["glm53_moe"] && l.favor.as_deref() == Some("glm53_moe"));
     assert!(opts.module.is_some());
-    let src_d = Source::open_or_kind(None, None, p()).unwrap();
-    let def = src_d.recipe.unwrap();
+    let def = Source::open_or_kind(None, None, p())
+        .unwrap()
+        .recipe
+        .unwrap();
     assert!(def.weights.hf.is_some() && def.flags().iter().any(|(f, _)| f == "--manifest"));
-    for cmd in
-        "--recipe gemma-4-e4b --model local/weights|--model local/weights --recipe gemma-4-e4b"
-            .split('|')
-    {
+    let lw = std::path::Path::new("local/weights");
+    let cmds = [
+        "--recipe gemma-4-e4b --model local/weights",
+        "--model local/weights --recipe gemma-4-e4b",
+    ];
+    for cmd in cmds {
         let (orig, rest) = split(&ws(cmd)).unwrap();
         assert!(rest.is_empty() && matches!(orig, Some(Origin::Paired(_, _))));
         let mut s = Source::open(orig, p()).unwrap();
         s.cache = None;
         let o = s.options(&[]).unwrap();
-        assert_eq!(o.model, std::path::Path::new("local/weights"));
-        assert!(o.name.as_deref() == Some("gemma-4-e4b") && o.kv_dtype.is_none());
+        assert!(o.model == lw && o.name.as_deref() == Some("gemma-4-e4b") && o.kv_dtype.is_none());
     }
-    let (orig, _) = split(&ws(&format!("--recipe {GLM53} --model local/weights"))).unwrap();
+    let orig = split(&ws(&format!("--recipe {GLM53} --model local/weights")))
+        .unwrap()
+        .0;
     let mut s = Source::open(orig, p()).unwrap();
     s.cache = Some(tessera_testkit::scratch("recipes"));
     let o = s.options(&[]).unwrap();
-    assert_eq!(o.model, std::path::Path::new("local/weights"));
-    assert!(o.lower.unwrap().favor.as_deref() == Some("glm53_moe") && o.module.is_some());
+    assert!(o.model == lw && o.module.is_some());
+    assert_eq!(o.lower.unwrap().favor.as_deref(), Some("glm53_moe"));
     assert!(split(&ws("--recipe gemma-4-e4b --recipe qwen3-0.6b")).is_err());
     assert!(split(&ws("--model a --model b")).is_err());
 }
@@ -88,8 +95,8 @@ fn parses_router_origin() {
     assert!(matches!(ro("kindling:m:metal"), Ok(Origin::Kindling(ref s)) if s == "m:metal"));
     assert!(matches!(ro("hf:Qwen/Qwen3-0.6B"), Ok(Origin::Hub(ref s)) if s == "Qwen/Qwen3-0.6B"));
     assert!(ro("hf:bad").is_err() && matches!(ro(GLM53), Ok(Origin::Recipe(_))));
-    let git_url = "git+https://x/r#0123456789abcdef0123456789abcdef01234567";
-    assert!(matches!(ro(git_url), Ok(Origin::Recipe(_))));
+    let g = "git+https://x/r#0123456789abcdef0123456789abcdef01234567";
+    assert!(matches!(ro(g), Ok(Origin::Recipe(_))));
     assert!(matches!(ro("models/qwen"), Ok(Origin::Model(_))));
     assert_eq!(peers_count(&ws("--peers a:1,b:2")), Some(2));
     assert_eq!(peers_count(&ws("--ranks 4")), Some(4));
@@ -98,8 +105,6 @@ fn parses_router_origin() {
     assert_eq!(kindling_arch("cuda", "sm_75"), "sm_75");
     let mut sp = crate::size::Specs::default();
     (sp.free, sp.host) = (Some(20 << 30), [128 << 30, 100 << 30]);
-    assert_eq!(kindling_bytes("m:host", &sp), 100 << 30);
-    assert_eq!(kindling_bytes("m:cuda", &sp), 20 << 30);
     (sp.backend, sp.memory) = ("cuda".into(), 24 << 30);
     let m = |mem| v2_machine(&sp, None, None, None, mem).unwrap();
     let got = [Bytes(14 << 30), Bytes(32 << 30), Device, Off]
@@ -110,41 +115,38 @@ fn parses_router_origin() {
 #[test]
 fn v2_flags_override() {
     let sp = |s: &str| split(&ws(s));
-    let (o, r) = sp("--recipe kindling:qwen4 --recipe-overlay a.json --variant k4 --component ple=nf4_row --slots 4 serve --max-model-len 131072").unwrap();
+    let cmd = "--recipe kindling:qwen4 --recipe-overlay a.json --variant k4 --component ple=nf4_row --slots 4 --kv-dtype fp8 serve --max-model-len 131072";
+    let (o, r) = sp(cmd).unwrap();
     assert!(
         matches!(o, Some(Origin::Selected(_, _))) && r == ["serve", "--max-model-len", "131072"]
     );
-    assert!(sp("--variant k4 serve").is_err() && sp("--recipe m --component bad serve").is_err());
+    for bad in "--variant k4 serve|--recipe m --component bad serve|--kv-dtype fp8 serve".split('|')
+    {
+        assert!(sp(bad).is_err(), "{bad}");
+    }
+    let v1p = sp("--recipe gemma-4-e4b --slots 4 serve").unwrap().0;
+    assert!(open_side(v1p.as_ref(), None).is_err());
     let mk = |n| {
         let d = tessera_testkit::scratch(n);
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     };
-    let (tiny, cache, nv2, two) = (
-        mk("src-v2-tiny"),
-        mk("src-v2-git"),
-        mk("src-nv2"),
-        mk("src-v2-two"),
-    );
+    let (tiny, cache, nv2, two) = (mk("v2-t"), mk("v2-g"), mk("v2-n"), mk("v2-2"));
     let doc = serde_json::json!({"schema": "2.0.0", "kind": "model", "model": {"id": "tiny", "native_max_model_len": 1048576, "min_context": 131072, "target_context": 262144, "max_slots": 16}, "kv": {"ladder": ["fp8"], "bytes_per_token": {"fp8": 1}}, "variants": [{"name": "k4", "default": true, "min_kv": "fp8", "weights": {"hf": "a/b@0123456789abcdef0123456789abcdef01234567"}, "size": {"device_bytes": 1000000}}]});
     std::fs::write(tiny.join("model.json"), doc.to_string()).unwrap();
     std::fs::write(nv2.join("model.json"), r#"{"weights":true}"#).unwrap();
     let (td, nd) = (tiny.display().to_string(), nv2.display().to_string());
     let orig = sp(&format!("--recipe {td} --model local/w")).unwrap().0;
     let src = Source::open(orig, Progress::default()).unwrap();
-    let opts = src
-        .options(&ws("--max-model-len 131072 --kv-cache-tokens 262144"))
-        .unwrap();
+    let f2 = ws("--max-model-len 131072 --kv-cache-tokens 262144");
+    let opts = src.options(&f2).unwrap();
     assert!(opts.max_model_len == 131072 && opts.kv_cache_tokens == Some(262144));
     assert!(matches!(router_origin(&td), Ok(Origin::Recipe(_))));
     assert!(matches!(router_origin(&nd), Ok(Origin::Model(_))));
     let a = v2_ask(&Default::default(), &ws("--max-model-len 8192")).unwrap();
-    let ac = v2_ask(
-        &Default::default(),
-        &ws("--kv-cache-tokens 16384 --slots 2 --kv-dtype fp8"),
-    )
-    .unwrap();
+    let fl = ws("--kv-cache-tokens 16384 --slots 2 --kv-dtype fp8");
+    let ac = v2_ask(&Default::default(), &fl).unwrap();
     assert!(a.allow_below_floor.is_none() && a.min_context == Some(8192));
     assert_eq!(
         (ac.min_context, ac.slots, ac.kv_dtype.as_deref()),
@@ -153,7 +155,6 @@ fn v2_flags_override() {
     for bad in ["--max-model-len 0", "--kv-cache-tokens 0", "--slots 0"] {
         assert!(v2_ask(&Default::default(), &ws(bad)).is_err(), "{bad}");
     }
-    // Variant selection picks 16384-token variant over 4096-token variant for 8192.
     let specs = crate::size::specs(&tessera_frontend_settings::read());
     let room = crate::size::room(&specs);
     let res = (2u64 << 30).min(((room / 20).min(512 << 20)).max(room * 3 / 100));
@@ -171,18 +172,12 @@ fn v2_flags_override() {
     assert!(err.contains("does not fit"), "{err}");
     let fl8 = ws("--max-model-len 8192 --slots 1 --kv-dtype fp8");
     let hm = |r| hub.hub_manifest(Some(&r), &fl8);
-    assert_eq!(
-        hm(hub.resolve_v2(&fl8).unwrap().unwrap()).as_deref(),
-        Some("small-m")
-    );
-    assert!(
-        hub.resolve_v2(&ws("--max-model-len 8192 --slots 4 --kv-dtype fp8"))
-            .is_err()
-    );
-    // Shrunk machine memory invalidates cached v2 recipe.
+    let r1 = hub.resolve_v2(&fl8).unwrap().unwrap();
+    assert_eq!(hm(r1).as_deref(), Some("small-m"));
+    let f4 = ws("--max-model-len 8192 --slots 4 --kv-dtype fp8");
+    assert!(hub.resolve_v2(&f4).is_err());
     let mut mb = v2_machine(&specs, None, None, None, Device).unwrap();
-    mb.room_bytes = bsz + 16384 * bpt + res;
-    mb.device_memory_bytes = mb.room_bytes;
+    (mb.room_bytes, mb.device_memory_bytes) = (bsz + 16384 * bpt + res, bsz + 16384 * bpt + res);
     let rb = hub.resolve_v2_on(&fl8, mb.clone()).unwrap().unwrap();
     mb.room_bytes = ssz + 8192 * bpt + res;
     let rs = hub.resolve_v2_on(&fl8, mb).unwrap().unwrap();
@@ -198,25 +193,26 @@ fn v2_flags_override() {
     assert_eq!(free_bytes(&ms), Some(12 << 30));
     let git = |a: &str| {
         let mut c = std::process::Command::new("git");
-        let o = c
-            .arg("-C")
-            .arg(&tiny)
-            .args(a.split_whitespace())
-            .output()
-            .unwrap();
+        let o = c.arg("-C").arg(&tiny).args(ws(a)).output().unwrap();
         assert!(o.status.success(), "{a}");
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
-    for c in
-        "init -q|config user.email t@t|config user.name t|add model.json|commit -q -m i".split('|')
-    {
+    let cmds = "init -q|config user.email t@t|config user.name t|add model.json|commit -q -m i";
+    for c in cmds.split('|') {
         git(c);
     }
     let url = format!("git+file://{}#{}", tiny.display(), git("rev-parse HEAD"));
     let got = open_side(Some(&Origin::Recipe(url)), Some(&cache)).unwrap();
     assert!(matches!(got, Some(V2(s)) if s.bundle.remote));
-    let s2 = Source::open(Some(Origin::Recipe(td)), Progress::default()).unwrap();
+    let mut s2 = Source::open(Some(Origin::Recipe(td)), Progress::default()).unwrap();
     assert!(s2.early_preflight(&[]).unwrap());
+    // Reject :Nx rank conflicts and missing peers on serve.
+    s2.v2.as_mut().unwrap().bundle.spec_count = Some(2);
+    let b2 = &s2.v2.as_ref().unwrap().bundle;
+    let ce = v2_machine(&specs, Some(4), None, Some(b2), Device).unwrap_err();
+    assert!(ce.to_string().contains("conflicts with 4 ranks"), "{ce}");
+    let pe = s2.serve_probe(&[]).err().unwrap();
+    assert!(pe.to_string().contains("requires --peers"), "{pe}");
 }
 
 #[test]

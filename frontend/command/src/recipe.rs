@@ -123,10 +123,9 @@ pub(crate) fn machine_from(
             .unwrap_or(&specs.backend)
             .to_string();
         let arch = args.arch.clone().unwrap_or_default();
-        let unified = args.integrated.unwrap_or(
-            matches!(backend.as_str(), "metal" | "host")
-                || matches!(arch.as_str(), "sm_121" | "gfx1151"),
-        );
+        let unified = args
+            .integrated
+            .unwrap_or_else(|| v2::shares_host_memory(&backend, &arch));
         let memory_gib = args.vram_gib.unwrap_or_else(|| {
             if unified {
                 args.host_gib.unwrap_or(64.0)

@@ -10,6 +10,15 @@ use std::path::{Path, PathBuf};
 use tessera_script::{Limits, Script};
 
 const UNSAFE_OVERLAY: &str = "remote overlay sets disallowed local path, extra, or serve option";
+const PATCH_KEYS: &[&str] = &["weights", "lower", "draft", "serve", "config"];
+
+/// Device architectures whose GPU shares host memory (mirrors `resolve.js`).
+const UNIFIED_ARCHES: &[&str] = &["sm_121", "gfx1151"];
+
+/// Whether `backend` and `arch` share host memory by default.
+pub fn shares_host_memory(backend: &str, arch: &str) -> bool {
+    matches!(backend, "metal" | "host") || UNIFIED_ARCHES.contains(&arch)
+}
 
 thread_local! {
     static VM: RefCell<Option<Script>> = const { RefCell::new(None) };
@@ -298,9 +307,11 @@ pub fn resolve(
     }
     let mut overlays = Vec::with_capacity(bundle.overlays.len() + extra.len());
     let mut has_local = !bundle.remote;
+    let mut has_remote = bundle.remote;
     for ov in bundle.overlays.iter().chain(extra.iter()) {
         if ov.remote {
             check_overlay(&ov.doc, &bundle.source)?;
+            has_remote = true;
         } else {
             has_local = true;
         }
@@ -318,8 +329,8 @@ pub fn resolve(
             let r = recipe_from_json(val, &bundle.dir, bundle.remote)?;
             if !has_local {
                 crate::kindling::check_standalone(&r, &bundle.source)?;
-            } else if bundle.remote {
-                check_remote_resolved(bundle, extra, machine, ask, &raw)?;
+            } else if has_remote {
+                check_remote_resolved(bundle, extra, &raw)?;
             }
             Some(r)
         }
@@ -328,81 +339,146 @@ pub fn resolve(
     Ok(Output { raw, recipe })
 }
 
-fn check_remote_resolved(
-    bundle: &Bundle,
-    extra: &[OverlayDoc],
-    machine: &Machine,
-    ask: &Ask,
-    raw: &Value,
-) -> Result<(), Error> {
-    let remote_overlays: Vec<Value> = bundle
+fn merge_value(dst: &mut Value, patch: &Value) {
+    let (Some(dm), Some(pm)) = (dst.as_object_mut(), patch.as_object()) else {
+        *dst = patch.clone();
+        return;
+    };
+    for (k, v) in pm {
+        if v.is_null() {
+            dm.remove(k);
+        } else if v.is_object()
+            && let Some(cur) = dm.get_mut(k)
+            && cur.is_object()
+        {
+            merge_value(cur, v);
+        } else {
+            dm.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn apply_remote_patch(recipe: &mut Map<String, Value>, patch: &Value) {
+    for &key in PATCH_KEYS {
+        let Some(val) = patch.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if let Some(cur) = recipe.get_mut(key) {
+            merge_value(cur, val);
+        } else {
+            recipe.insert(key.into(), val.clone());
+        }
+    }
+}
+
+fn find_model_layer<'a>(model: &'a Value, path: &str) -> Option<&'a Value> {
+    if path == "base" {
+        return model.get("base");
+    }
+    if let Some(name) = path.strip_prefix("variants/") {
+        return model
+            .get("variants")?
+            .as_array()?
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(name));
+    }
+    let (comp, rung) = path.strip_prefix("components/")?.split_once('/')?;
+    model
+        .get("components")?
+        .as_array()?
+        .iter()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(comp))?
+        .get("ladder")?
+        .as_array()?
+        .iter()
+        .find(|r| r.get("name").and_then(Value::as_str) == Some(rung))
+}
+
+fn find_overlay_layer<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('/');
+    let mut cur = doc.get("overlays")?.get(parts.next()?)?;
+    for seg in parts {
+        if let Some(idx) = seg
+            .strip_prefix("scoped[")
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            cur = cur.get("scoped")?.as_array()?.get(idx)?;
+        } else {
+            cur = cur.get("overlays")?.get(seg)?;
+        }
+    }
+    Some(cur)
+}
+
+fn check_remote_resolved(bundle: &Bundle, extra: &[OverlayDoc], raw: &Value) -> Result<(), Error> {
+    let chosen = &raw["chosen"];
+    let Some(layers) = chosen.get("layers").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let remote_ovs: Vec<(String, &Value)> = bundle
         .overlays
         .iter()
         .chain(extra.iter())
-        .filter(|ov| ov.remote)
-        .map(|ov| ov.doc.clone())
+        .enumerate()
+        .filter(|(_, ov)| ov.remote)
+        .map(|(i, ov)| {
+            let label = ov
+                .doc
+                .get("_label")
+                .or_else(|| ov.doc.get("source"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    if i == 0 {
+                        "overlays".into()
+                    } else {
+                        format!("overlays[{i}]")
+                    }
+                });
+            (label, &ov.doc)
+        })
         .collect();
-    let chosen = &raw["chosen"];
-    let mut remote_ask = ask.clone();
-    if let Some(v) = chosen["variant"].as_str() {
-        remote_ask.variant = Some(v.to_string());
-    }
-    if let Some(comps) = chosen["components"].as_object() {
-        for (k, v) in comps {
-            let rung = v["rung"].as_str().unwrap_or("none");
-            remote_ask.components.insert(k.clone(), rung.to_string());
+    let mut merged = Map::new();
+    let id = bundle.model_id().unwrap_or(&bundle.source);
+    merged.insert("name".into(), Value::String(id.into()));
+    merged.insert("weights".into(), json!({}));
+    let mut any = false;
+    for layer in layers {
+        let (Some(doc), Some(path)) = (layer["doc"].as_str(), layer["path"].as_str()) else {
+            continue;
+        };
+        if doc == "model" {
+            if bundle.remote
+                && let Some(patch) = find_model_layer(&bundle.model, path)
+            {
+                apply_remote_patch(&mut merged, patch);
+                any = true;
+            }
+            continue;
         }
-    }
-    let run = |model: &Value, m: &Machine, a: &Ask| -> Result<Option<Value>, Error> {
-        let inp = json!({
-            "model": model,
-            "overlays": &remote_overlays,
-            "machine": m,
-            "ask": a,
-        });
-        let out: Value = call_js("resolve", &inp)?;
-        Ok(out.get("chosen").and_then(|c| c.get("recipe")).cloned())
-    };
-    let mut remote_val = run(&bundle.model, machine, &remote_ask)?;
-    if remote_val.as_ref().is_none_or(|v| !v.is_object()) {
-        let mut big = machine.clone();
-        let huge = 1u64 << 50;
-        big.device_memory_bytes = huge;
-        big.host_memory_bytes = huge;
-        big.room_bytes = huge;
-        big.host_room_bytes = huge;
-        big.reserve_bytes = Some(0);
-        let mut relaxed = remote_ask.clone();
-        relaxed.slots = None;
-        relaxed.kv_dtype = None;
-        relaxed.min_context = None;
-        relaxed.allow_below_floor = Some(true);
-        let mut model = bundle.model.clone();
-        if let Some(var) = relaxed.variant.as_deref()
-            && let Some(vars) = model.get_mut("variants").and_then(Value::as_array_mut)
-        {
-            for item in vars {
-                if item.get("name").and_then(Value::as_str) == Some(var)
-                    && item
-                        .get("size")
-                        .and_then(|s| s.get("device_bytes"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        == 0
+        for (label, ov_doc) in &remote_ovs {
+            if label == doc
+                && let Some(patch) = find_overlay_layer(ov_doc, path)
+            {
+                apply_remote_patch(&mut merged, patch);
+                if let Some(comps) = patch.get("components").and_then(Value::as_object)
+                    && let Some(sel) = chosen.get("components").and_then(Value::as_object)
                 {
-                    item["size"] = json!({"device_bytes": 1});
+                    for (cname, cval) in sel {
+                        if let Some(rung) = cval.get("rung").and_then(Value::as_str)
+                            && let Some(rp) = comps.get(cname).and_then(|m| m.get(rung))
+                        {
+                            apply_remote_patch(&mut merged, rp);
+                        }
+                    }
                 }
+                any = true;
             }
         }
-        remote_val = run(&model, &big, &relaxed)?;
     }
-    if let Some(mut val) = remote_val.filter(Value::is_object) {
-        if val.get("weights").is_none()
-            && let Some(map) = val.as_object_mut()
-        {
-            map.insert("weights".into(), json!({}));
-        }
-        let r = recipe_from_json(&val, &bundle.dir, true)?;
+    if any {
+        let r = recipe_from_json(&Value::Object(merged), &bundle.dir, true)?;
         crate::kindling::check_standalone(&r, &bundle.source)?;
     }
     Ok(())
@@ -433,9 +509,49 @@ fn recipe_from_json(value: &Value, dir: &Path, remote: bool) -> Result<Recipe, E
 /// Unwraps the chosen [`Recipe`] or returns an actionable error.
 pub fn require_recipe(out: &Output, model: &str, ask: &Ask) -> Result<Recipe, Error> {
     if let Some(recipe) = &out.recipe {
+        if !ask.components.is_empty()
+            && let Some(err) = component_ask_error(&out.raw, model)
+        {
+            return Err(err);
+        }
         return Ok(recipe.clone());
     }
     Err(no_fit_error(&out.raw, model, ask))
+}
+
+fn component_ask_error(raw: &Value, model: &str) -> Option<Error> {
+    let chosen_var = raw["chosen"]["variant"].as_str()?;
+    let class = raw["machine"]["class"].as_str().unwrap_or("unknown");
+    for note in raw["notes"].as_array()? {
+        if note["variant"].as_str() != Some(chosen_var) {
+            continue;
+        }
+        let c = note["component"].as_str().unwrap_or("?");
+        match note["kind"].as_str() {
+            Some("unknown_component_in_ask") => {
+                return Some(Error::Kindling(format!("{model}: unknown component `{c}`")));
+            }
+            Some("unknown_component_rung_in_ask") => {
+                let r = note["rung"].as_str().unwrap_or("?");
+                return Some(Error::Kindling(format!(
+                    "{model}: component `{c}` has no rung `{r}`"
+                )));
+            }
+            Some("required_component_cannot_be_none") => {
+                return Some(Error::Kindling(format!(
+                    "{model}: component `{c}` is required and cannot be `none`"
+                )));
+            }
+            Some("asked_component_does_not_fit") => {
+                let r = note["rung"].as_str().unwrap_or("?");
+                return Some(Error::Kindling(format!(
+                    "{model}: component `{c}={r}` does not fit on {class}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
@@ -447,6 +563,41 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
             .is_none_or(|wanted| note["variant"].as_str().is_none_or(|v| v == wanted))
     };
     if let Some(notes) = notes {
+        for note in notes {
+            if !matches_ask(note) {
+                continue;
+            }
+            if note["kind"].as_str() == Some("upgrade_tesserax") {
+                let gate = note["min_tesserax"].as_str().unwrap_or("newer");
+                let have = note["have"]
+                    .as_str()
+                    .or_else(|| raw["machine"]["tesserax"].as_str())
+                    .unwrap_or("unknown");
+                return Error::Kindling(format!(
+                    "{model} needs tesserax {gate} and this is tesserax {have}: upgrade tesserax"
+                ));
+            }
+        }
+        let variant_hit_overlay_gap = ask.variant.is_none()
+            || notes.iter().any(|n| {
+                matches_ask(n)
+                    && matches!(
+                        n["kind"].as_str(),
+                        Some("missing_multinode_size" | "missing_size")
+                    )
+            });
+        if variant_hit_overlay_gap
+            && let Some(note) = notes
+                .iter()
+                .find(|n| n["kind"].as_str() == Some("overlay_skipped_tesserax"))
+        {
+            let gate = note["min_tesserax"].as_str().unwrap_or("newer");
+            let have = raw["machine"]["tesserax"].as_str().unwrap_or("unknown");
+            let path = note["path"].as_str().unwrap_or("overlay");
+            return Error::Kindling(format!(
+                "{model} needs tesserax {gate} for {path} on {class} and this is tesserax {have}: upgrade tesserax"
+            ));
+        }
         for note in notes {
             if !matches_ask(note) {
                 continue;
@@ -485,18 +636,6 @@ fn no_fit_error(raw: &Value, model: &str, ask: &Ask) -> Error {
                     ));
                 }
                 _ => {}
-            }
-        }
-        for note in notes {
-            if !matches_ask(note) {
-                continue;
-            }
-            if note["kind"].as_str() == Some("upgrade_tesserax") {
-                let gate = note["min_tesserax"].as_str().unwrap_or("newer");
-                let have = note["have"].as_str().unwrap_or("unknown");
-                return Error::Kindling(format!(
-                    "{model} needs tesserax {gate} and this is tesserax {have}: upgrade tesserax"
-                ));
             }
         }
         for note in notes {

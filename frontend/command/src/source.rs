@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tessera_engine::progress::Progress;
 use tessera_engine::wasm::{Module, Trace};
-use tessera_recipe::kindling::Machine;
 use tessera_recipe::v2::{self, Ask, Bundle, OverlayDoc};
 use tessera_recipe::{Catalog, Files, Miss, Pick, Recipe};
 use tessera_serve::start::Options;
@@ -86,7 +85,6 @@ pub(crate) const TASK_DEFAULTS: &[(&str, &str)] = &[
     ("chat", "kindling:gemma-4-e4b"),
     ("embed", "kindling:embeddinggemma-2"),
     ("image", "kindling:qwen-image-2.1"),
-    ("tag", "kindling:spacy"),
     ("transcribe", "kindling:qwen3-asr-1.7b"),
 ];
 
@@ -179,32 +177,6 @@ pub(crate) fn kindling_arch<'a>(backend: &str, arch: &'a str) -> &'a str {
     } else {
         arch
     }
-}
-
-/// Memory bytes for picking a `kindling:` recipe.
-pub(crate) fn kindling_bytes(spec: &str, specs: &crate::size::Specs) -> u64 {
-    let host = tessera_recipe::kindling::Spec::parse(spec)
-        .ok()
-        .and_then(|s| s.backend)
-        .is_some_and(|b| b == "host");
-    match host {
-        true => specs.host[1],
-        false => crate::size::room(specs),
-    }
-}
-
-/// The kindlingai/recipes v1 recipe `spec` names for this machine.
-fn kindling_v1(spec: &str, cache: Option<&Path>) -> Result<Recipe, Stop> {
-    let specs = crate::size::specs(&tessera_frontend_settings::read());
-    let machine = Machine {
-        backend: &specs.backend,
-        arch: kindling_arch(&specs.backend, &specs.arch),
-        version: release(),
-        bytes: kindling_bytes(spec, &specs),
-        host_bytes: Some(specs.host[0]),
-        host_free_bytes: Some(specs.host[1]),
-    };
-    Ok(tessera_recipe::kindling::open_v1(spec, &machine, cache)?)
 }
 
 /// Bytes in decimal GB.
@@ -330,12 +302,12 @@ pub(crate) fn split_flags(
             p2p.p2p_seed = true;
             continue;
         }
-        let pre_slots = arg == "--slots" && rest.is_empty();
+        let pre_ask = matches!(arg.as_str(), "--slots" | "--kv-dtype") && rest.is_empty();
         let top = matches!(
             arg.as_str(),
             "--recipe" | "--model" | "--profile" | "--recipe-overlay" | "--variant" | "--component"
         );
-        if !top && !pre_slots {
+        if !top && !pre_ask {
             rest.push(arg.clone());
             continue;
         }
@@ -376,6 +348,11 @@ pub(crate) fn split_flags(
                     return Err(Stop::Usage);
                 }
             }
+            "--kv-dtype" => {
+                if value.is_empty() || select.ask.kv_dtype.replace(value).is_some() {
+                    return Err(Stop::Usage);
+                }
+            }
             _ => {
                 let found = match hub_spec(&value) {
                     Some(spec) => Origin::Hub(spec?),
@@ -392,7 +369,8 @@ pub(crate) fn split_flags(
         (Some(r), true) => Some(r),
         (None, false) => {
             return Err(Stop::Failed(
-                "--recipe-overlay, --variant, --component, and --slots require --recipe".into(),
+                "--recipe-overlay, --variant, --component, --slots, and --kv-dtype require --recipe"
+                    .into(),
             ));
         }
         (None, true) => None,
@@ -499,6 +477,11 @@ fn reject_v2_flags(select: &V2Select, label: &str) -> Result<(), Stop> {
             "{label} is a v1 recipe and does not support --recipe-overlay, --variant, or --component"
         )));
     }
+    if select.ask.slots.is_some() || select.ask.kv_dtype.is_some() {
+        return Err(Stop::Failed(format!(
+            "{label} is a v1 recipe: pass --slots and --kv-dtype after the verb"
+        )));
+    }
     Ok(())
 }
 
@@ -534,14 +517,8 @@ pub(crate) fn open_side(
     let (inner, profile, select) = unwrap_origin(side);
     match inner {
         Origin::Kindling(spec) => {
-            if let Some(bundle) = tessera_recipe::kindling::load_v2(spec, cache)? {
-                return Ok(Some(finish_v2(bundle, profile, select, cache)?));
-            }
-            reject_v2_flags(&select, &format!("kindling:{spec}"))?;
-            Ok(Some(OpenedRecipe::V1 {
-                recipe: Box::new(kindling_v1(spec, cache)?),
-                profile: profile.map(String::from),
-            }))
+            let bundle = tessera_recipe::kindling::load_v2(spec, cache)?;
+            Ok(Some(finish_v2(bundle, profile, select, cache)?))
         }
         Origin::Recipe(src) => {
             if let Some(bundle) = v2::open_source(src, cache)? {
@@ -576,7 +553,7 @@ pub struct Source {
     origin: Origin,
     pub recipe: Option<Recipe>,
     pub profile: Option<String>,
-    v2: Option<V2State>,
+    pub(crate) v2: Option<V2State>,
     v2_cache: Mutex<Option<(v2::Machine, Ask, Recipe)>>,
     pub cache: Option<PathBuf>,
     pub token: Option<String>,
@@ -737,6 +714,15 @@ impl Source {
             .position(|f| f == "--also")
             .unwrap_or(flags.len());
         let head = &flags[..end];
+        if let Some(state) = &self.v2
+            && let Some(n) = state.bundle.spec_count.filter(|&n| n > 1)
+            && peers_count(head).is_none()
+        {
+            return Err(Stop::Failed(format!(
+                "{}: :{n}x multi-node recipe requires --peers, --ranks, or --mentat",
+                state.bundle.source
+            )));
+        }
         let mut options = Options::default();
         options.progress = self.progress.clone();
         let v2_recipe = self.resolve_v2(head)?;

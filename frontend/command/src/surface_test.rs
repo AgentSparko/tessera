@@ -42,11 +42,10 @@ fn compact_surface() {
             .any(|f| f["flag"] == "--headroom-mib" && f["takes"] == true)
     );
     for e in crate::task::entries() {
-        assert!(
-            e.group != crate::task::TASK || crate::source::task_default(e.name).is_some(),
-            "task `{}` missing default model",
-            e.name
-        );
+        let ok = e.group != crate::task::TASK
+            || e.name == "tag"
+            || crate::source::task_default(e.name).is_some();
+        assert!(ok, "task `{}` missing default model", e.name);
     }
     let (top, env) = (s["flags"].as_array().unwrap(), s["env"].as_array().unwrap());
     for fl in ["--no-p2p", "--p2p-seed"] {

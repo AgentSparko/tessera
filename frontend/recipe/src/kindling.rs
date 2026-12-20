@@ -1,8 +1,7 @@
 //! Recipes from the kindlingai/recipes repository.
 
-use crate::catalog::{Needs, fetch, fetch_optional};
+use crate::catalog::fetch_optional;
 use crate::{Error, Recipe};
-use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,36 +41,6 @@ pub struct Machine<'a> {
     pub host_free_bytes: Option<u64>,
 }
 
-/// The repository's `index.json`.
-#[derive(Debug, Deserialize)]
-pub struct Index {
-    recipes: Vec<Entry>,
-}
-
-/// One recipe folder.
-#[derive(Debug, Deserialize)]
-pub struct Entry {
-    pub path: String,
-    model: String,
-    count: u64,
-    status: String,
-    kindling: Kindling,
-}
-
-#[derive(Debug, Deserialize)]
-struct Kindling {
-    tessera: Option<Tessera>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Tessera {
-    backend: String,
-    arch: Option<String>,
-    auto_select: Option<bool>,
-    #[serde(flatten)]
-    needs: Needs,
-}
-
 impl Spec {
     /// Reads `text`, the value after `kindling:`.
     pub fn parse(text: &str) -> Result<Spec, Error> {
@@ -105,99 +74,6 @@ impl Spec {
     }
 }
 
-impl Index {
-    /// Reads index `text`.
-    pub fn parse(text: &str) -> Result<Index, Error> {
-        serde_json::from_str(text).map_err(|e| Error::Kindling(e.to_string()))
-    }
-
-    /// The largest recipe for `spec` that fits `machine`.
-    pub fn pick(&self, spec: &Spec, machine: &Machine) -> Result<&Entry, Error> {
-        let (model, count) = (&spec.model, spec.count.unwrap_or(1));
-        let backend = spec.backend.as_deref().unwrap_or(machine.backend);
-        let mut models = BTreeSet::new();
-        let mut choices = BTreeSet::new();
-        let mut matched = Vec::new();
-        for entry in &self.recipes {
-            let Some(tessera) = &entry.kindling.tessera else {
-                continue;
-            };
-            models.insert(entry.model.as_str());
-            let arch = if tessera.backend == "host"
-                && (machine.backend != "host" || machine.arch == "cpu" || machine.arch.is_empty())
-            {
-                std::env::consts::ARCH
-            } else {
-                machine.arch
-            };
-            if !entry.model.eq_ignore_ascii_case(model)
-                || entry.status == "retired"
-                || tessera.auto_select == Some(false)
-                || tessera
-                    .arch
-                    .as_deref()
-                    .is_some_and(|want| !crate::profile::glob_match(want, arch))
-            {
-                continue;
-            }
-            choices.insert(match entry.count {
-                1 => format!("kindling:{}:{}", entry.model, tessera.backend),
-                n => format!("kindling:{}:{}:{n}x", entry.model, tessera.backend),
-            });
-            if tessera.backend == backend && entry.count == count {
-                matched.push((entry, &tessera.needs));
-            }
-        }
-        let fail = |text: String| Err(Error::Kindling(text));
-        if choices.is_empty() {
-            let models = Vec::from_iter(models).join(", ");
-            return fail(format!(
-                "no tessera recipe for {model}: models are {models}"
-            ));
-        }
-        if matched.is_empty() {
-            let choices = Vec::from_iter(choices).join(", ");
-            return fail(format!(
-                "no {model} recipe for {backend} at {count}x: try {choices}"
-            ));
-        }
-        let mut least: Option<u64> = None;
-        let mut best: Option<(&Entry, &Needs)> = None;
-        let mut tie = None;
-        for (entry, needs) in matched {
-            if needs.bytes > machine.bytes {
-                least = Some(least.map_or(needs.bytes, |l| l.min(needs.bytes)));
-                continue;
-            }
-            match best {
-                Some((_, top)) if needs.bytes < top.bytes => {}
-                Some((_, top)) if needs.bytes == top.bytes => tie = Some(entry),
-                _ => (best, tie) = (Some((entry, needs)), None),
-            }
-        }
-        match (best, tie, least) {
-            (Some((a, _)), Some(b), _) => fail(format!(
-                "{} and {} need the same memory: pass one folder to --recipe",
-                a.path, b.path
-            )),
-            // An old build asks to upgrade, never falls back.
-            (Some((entry, needs)), None, _) => match machine.version {
-                Some(version) if !needs.runs_on(version) => fail(format!(
-                    "{} needs tesserax {} and this is tesserax {version}: upgrade tesserax",
-                    entry.path, needs.tesserax
-                )),
-                _ => Ok(entry),
-            },
-            (None, _, Some(need)) => fail(format!(
-                "{model} needs {:.1} GB and this machine has {:.1} GB",
-                need as f64 / 1e9,
-                machine.bytes as f64 / 1e9
-            )),
-            (None, _, None) => unreachable!("a matched recipe either fits or is too large"),
-        }
-    }
-}
-
 /// Rejects local-file hooks and unsafe serve keys in `recipe`.
 pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Error> {
     let has_local = recipe.names.is_some()
@@ -216,6 +92,20 @@ pub(crate) fn check_standalone(recipe: &Recipe, source: &str) -> Result<(), Erro
     crate::check_remote(recipe, source)
 }
 
+fn parse_v2_map(
+    text: &str,
+    source: &str,
+    file: &str,
+    field: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
+    let doc: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| Error::V2(format!("{source}: {file}: {e}")))?;
+    doc.get(field)
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .ok_or_else(|| Error::V2(format!("{source}: {file}: {field} is not object")))
+}
+
 fn parse_v2_entry(
     text: &str,
     source: &str,
@@ -223,12 +113,7 @@ fn parse_v2_entry(
     field: &str,
     model: &str,
 ) -> Result<Option<serde_json::Value>, Error> {
-    let doc: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| Error::V2(format!("{source}: {file}: {e}")))?;
-    let map = doc
-        .get(field)
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| Error::V2(format!("{source}: {file}: {field} is not object")))?;
+    let map = parse_v2_map(text, source, file, field)?;
     let Some(entry) = map.get(model) else {
         return Ok(None);
     };
@@ -238,27 +123,58 @@ fn parse_v2_entry(
     Ok(Some(entry.clone()))
 }
 
-/// Loads a v2 model bundle from `index.v2.json` when present.
-pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bundle>, Error> {
+enum ModelLookup {
+    Found(serde_json::Value),
+    Missing(Vec<String>),
+}
+
+/// Loads a v2 model bundle from `index.v2.json`.
+pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<crate::v2::Bundle, Error> {
     let spec = Spec::parse(text)?;
     let cache = cache.ok_or(Error::NoCache)?;
     let source = format!("kindling:{text}");
-    let Some(Some(model)) = fetch_cached(
+    let Some(lookup) = fetch_cached(
         &spec.reference,
         "index.v2.json",
         cache,
         CACHE_TTL,
         fetch_optional,
         |t| {
-            let entry = parse_v2_entry(t, &source, "index.v2.json", "models", &spec.model)?;
-            if let Some(m) = &entry {
-                crate::v2::check_model(m, &source)?;
+            let map = parse_v2_map(t, &source, "index.v2.json", "models")?;
+            if let Some(entry) = map.get(&spec.model) {
+                if !entry.is_object() {
+                    return Err(Error::V2(format!(
+                        "{source}: index.v2.json: entry is not object"
+                    )));
+                }
+                crate::v2::check_model(entry, &source)?;
+                return Ok(ModelLookup::Found(entry.clone()));
             }
-            Ok(entry)
+            let models: BTreeSet<String> = map
+                .iter()
+                .filter(|(_, v)| {
+                    v.get("available").and_then(serde_json::Value::as_bool) != Some(false)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            Ok(ModelLookup::Missing(models.into_iter().collect()))
         },
     )?
     else {
-        return Ok(None);
+        return Err(Error::Http(
+            format!("{RAW}/{}/index.v2.json", spec.reference),
+            "404".into(),
+        ));
+    };
+    let model = match lookup {
+        ModelLookup::Found(m) => m,
+        ModelLookup::Missing(models) => {
+            return Err(Error::Kindling(format!(
+                "no recipe for {}: models are {}",
+                spec.model,
+                models.join(", ")
+            )));
+        }
     };
     let mut overlays = Vec::new();
     if let Some(Some(mut ov)) = fetch_cached(
@@ -291,7 +207,7 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bun
             remote: true,
         });
     }
-    Ok(Some(crate::v2::Bundle {
+    Ok(crate::v2::Bundle {
         model,
         overlays,
         dir: kept(&spec.reference, &spec.model, cache),
@@ -299,24 +215,7 @@ pub fn load_v2(text: &str, cache: Option<&Path>) -> Result<Option<crate::v2::Bun
         source,
         spec_backend: spec.backend,
         spec_count: spec.count,
-    }))
-}
-
-/// The v1 recipe `text` names for `machine`, kept in `cache`.
-pub fn open_v1(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
-    let spec = Spec::parse(text)?;
-    let cache = cache.ok_or(Error::NoCache)?;
-    let index = file(&spec.reference, "index.json", cache, Index::parse)?;
-    let entry = index.pick(&spec, machine)?;
-    if !crate::safe_path(&entry.path) {
-        return Err(Error::Kindling(format!("{}: unsafe path", entry.path)));
-    }
-    let name = format!("{}/recipe.toml", entry.path);
-    let path = kept(&spec.reference, &name, cache);
-    let mut recipe = file(&spec.reference, &name, cache, |t| Recipe::parse(t, &path))?;
-    recipe.remote = true;
-    check_standalone(&recipe, &format!("kindling:{text}"))?;
-    Ok(recipe)
+    })
 }
 
 /// Builds a v2 machine from `machine` and optional bundle selectors.
@@ -332,8 +231,7 @@ pub(crate) fn v2_machine(machine: &Machine, bundle: &crate::v2::Bundle) -> crate
         .to_string();
     let device_arch = if switched { "" } else { machine.arch };
     let nodes = bundle.spec_count.unwrap_or(1) as u32;
-    let shares =
-        matches!(backend.as_str(), "metal" | "host") || matches!(device_arch, "sm_121" | "gfx1151");
+    let shares = crate::v2::shares_host_memory(&backend, device_arch);
     let (host_memory_bytes, host_room_bytes) = if shares {
         (
             machine.host_bytes.unwrap_or(machine.bytes),
@@ -366,14 +264,12 @@ pub(crate) fn v2_machine(machine: &Machine, bundle: &crate::v2::Bundle) -> crate
 
 /// The recipe `text` names for `machine`, kept in `cache`.
 pub fn open(text: &str, machine: &Machine, cache: Option<&Path>) -> Result<Recipe, Error> {
-    if let Some(bundle) = load_v2(text, cache)? {
-        let v2_machine = v2_machine(machine, &bundle);
-        let ask = crate::v2::Ask::default();
-        let out = crate::v2::resolve(&bundle, &[], &v2_machine, &ask)?;
-        let id = bundle.model_id().unwrap_or(text);
-        return crate::v2::require_recipe(&out, id, &ask);
-    }
-    open_v1(text, machine, cache)
+    let bundle = load_v2(text, cache)?;
+    let v2_machine = v2_machine(machine, &bundle);
+    let ask = crate::v2::Ask::default();
+    let out = crate::v2::resolve(&bundle, &[], &v2_machine, &ask)?;
+    let id = bundle.model_id().unwrap_or(text);
+    crate::v2::require_recipe(&out, id, &ask)
 }
 
 /// Where file `path` at `reference` is kept.
@@ -446,7 +342,7 @@ fn write_cache(kept: &Path, text: &str) {
     }
 }
 
-/// Reads `path` from cache or `get`, validating before caching.
+/// Reads `path` from cache or `get`, falling back offline.
 pub(crate) fn fetch_cached<T>(
     reference: &str,
     path: &str,
@@ -459,29 +355,16 @@ pub(crate) fn fetch_cached<T>(
     if let Some(text) = fresh_cached(&kept, reference, ttl) {
         return parse(&text).map(Some);
     }
-    match get(&format!("{RAW}/{reference}/{path}"))? {
-        Some(text) => {
+    match get(&format!("{RAW}/{reference}/{path}")) {
+        Ok(Some(text)) => {
             let parsed = parse(&text)?;
             write_cache(&kept, &text);
             Ok(Some(parsed))
         }
-        None => Ok(None),
-    }
-}
-
-/// Reads and parses `path` at `reference`, caching valid responses.
-fn file<T>(
-    reference: &str,
-    path: &str,
-    cache: &Path,
-    parse: impl FnOnce(&str) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let url_get = |url: &str| fetch(url).map(Some);
-    match fetch_cached(reference, path, cache, CACHE_TTL, url_get, parse)? {
-        Some(parsed) => Ok(parsed),
-        None => Err(Error::Http(
-            format!("{RAW}/{reference}/{path}"),
-            "404".into(),
-        )),
+        Ok(None) => Ok(None),
+        Err(err) => match std::fs::read_to_string(&kept) {
+            Ok(text) => parse(&text).map(Some),
+            Err(_) => Err(err),
+        },
     }
 }
