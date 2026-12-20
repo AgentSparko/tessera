@@ -1,7 +1,7 @@
 use super::draft::{
     auto_batch_adaptive as ab, auto_dflash_adaptive as ad, auto_sparse_adaptive as asp,
 };
-use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering};
+use super::generate::{Opened, check_lowering, draft_recipe, kv_ready, lowering, warm_bucket};
 use super::tune::reopen;
 use super::{Pick, pick};
 use crate::ranks::Ranks;
@@ -11,9 +11,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tessera_engine::form::{BF16_FORM, F32_FORM};
 use tessera_engine::progress::{Event, Open, Progress, Report, State};
-use tessera_engine::testing::{float_weights, host_settings};
+use tessera_engine::testing::{float_weights, host_settings, set_budget};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
-use tessera_engine::{Norm, Settings, Site, mla};
+use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 
@@ -329,4 +329,47 @@ fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {
         kv_stores,
         ..Options::default()
     }
+}
+#[test]
+fn warm_oom_policy() {
+    let mut mc = mla::Config::glm53_small();
+    (mc.stack.max_seqs, mc.stack.max_context) = (1, 4096);
+    let (g, r) = (mla::stepper::<mla::RotatedMoe>(&mc), Recipe::default());
+    let open = |m| {
+        let mut s = host_settings();
+        s.memory = m;
+        Engine::open(g.clone(), 4096, &r, &s).unwrap()
+    };
+    assert!(warm_bucket((false, false, true), ("decode", 1, 1), Err(Error::Stateful)).is_ok());
+    let off = warm_bucket((true, false, false), ("decode", 8, 1), Err(Error::Stateful));
+    assert!(off.unwrap_err().contains("offline"));
+    let (mut p, mut dp) = (open(Memory::Off), open(Memory::Off));
+    p.warm_minimal(1, false).unwrap();
+    let min_d1 = p.bytes();
+    p.warm_minimal(2, true).unwrap();
+    let min_p2 = p.bytes();
+    p.warm_minimal(16, true).unwrap();
+    dp.warm_at(1, false, 1).unwrap();
+    assert!(min_d1 < min_p2 && min_p2 < p.bytes() && min_d1 < dp.bytes());
+    let mut o = ranked(Ranks::default(), Vec::new());
+    o.max_batch_rows = Some(1);
+    set_budget(&mut p, 1);
+    let e = check_lowering(&o, &mut p, None).unwrap_err();
+    assert!(e.contains("startup") && e.contains("phase=decode, rows=1"));
+    check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap();
+    o.max_batch_rows = Some(128);
+    let e = check_lowering(&o, &mut open(Memory::Bytes(min_d1)), None).unwrap_err();
+    assert!(e.contains("startup") && e.contains("phase=prefill, rows=2"));
+    check_lowering(&o, &mut open(Memory::Bytes(min_p2)), None).unwrap();
+    let ([lead, other], g1) = (pair(), g.clone());
+    let run = move |ranks, g| {
+        let (s, mut o) = (host_settings(), ranked(ranks, Vec::new()));
+        let mut rf = Recipe::default();
+        (rf.favor, o.max_batch_rows, o.require_fast_path) = (Some("nope".into()), Some(1), true);
+        let l = o.ranks.rejoin(&s, &rf).unwrap();
+        check_lowering(&o, &mut o.ranks.open(l, g, 4096, (&rf, &s)).unwrap(), None)
+    };
+    let t = std::thread::spawn(move || run(other, g1));
+    let (r0, r1) = (run(lead, g).unwrap_err(), t.join().unwrap().unwrap_err());
+    assert!(r0.contains("rank 0:") && r1.contains("rank 0:"));
 }

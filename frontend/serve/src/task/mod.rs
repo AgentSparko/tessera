@@ -561,7 +561,43 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows, warm_rows};
+pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+
+/// Distinct decode row buckets to warm at boot.
+#[cfg(test)]
+pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
+    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
+}
+
+pub(super) fn warm_rows_with(
+    slots: usize,
+    extra: Option<usize>,
+    f: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    let mut rows = vec![1];
+    let mut push = |b| {
+        if !rows.contains(&b) {
+            rows.push(b);
+        }
+    };
+    let mut n = 2usize;
+    while n < slots {
+        push(f(n));
+        n = n.saturating_mul(2);
+    }
+    if slots > 1 {
+        push(f(slots));
+    }
+    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
+        let mut r = 2usize;
+        while r <= cap {
+            let b = f(r);
+            push(b);
+            r = b.saturating_add(1);
+        }
+    }
+    rows
+}
 
 /// Lowering choices and diagnostics for forward-only tasks.
 pub(super) fn forward_lower(load: &Load) -> tessera_images::flow::Lower {

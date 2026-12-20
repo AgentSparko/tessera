@@ -286,3 +286,8 @@ pub fn small_band() -> crate::BoundedKvConfig {
         ..crate::BoundedKvConfig::default()
     }
 }
+
+/// Lowers `engine`'s memory budget after open for OOM tests.
+pub fn set_budget(engine: &mut Engine, bytes: u64) {
+    engine.runner.base_mut().budget = Some(bytes);
+}

@@ -444,6 +444,16 @@ pub enum Error {
     Live(&'static str),
 }
 
+impl Error {
+    /// Whether this error is a memory budget or OOM.
+    pub fn is_oom(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(r) if r.is_oom() || matches!(r, tessera_run::Error::Streaming { .. })
+        )
+    }
+}
+
 /// A token at a position, in a slot's sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {

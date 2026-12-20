@@ -3,7 +3,7 @@
 use crate::{Engine, Error, launch_of};
 use std::ops::Range;
 use std::sync::Arc;
-use tessera_engine_forward::probe::sample_segmented;
+use tessera_engine_forward::probe::{sample_at, sample_segmented};
 use tessera_engine_forward::recipe;
 use tessera_engine_hooks::EXACT_TAIL_SPLIT;
 use tessera_graph::DimName::{self, Context, Segments};
@@ -120,6 +120,32 @@ impl Engine {
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };
         self.warm_at(rows, prefill, at)
+    }
+
+    /// Validates one minimal plan at `rows`, without context expansion.
+    pub fn warm_minimal(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
+        let _trim = tessera_run::TrimGuard;
+        let context = if prefill { rows } else { 1 };
+        let res = (|| {
+            let b = self.row_bucket_ctx();
+            let (sample, picks) = sample_at(rows, prefill, self.slots, self.context, context);
+            let (sizes, [filled, _]) = launch_of(&sample, &picks, self.slots, self.context, b);
+            let entries = [WarmEntry {
+                sizes,
+                filled,
+                wants: self.wants_full(),
+                peek: false,
+            }];
+            let plan = self
+                .lower_warm_entries(&entries)
+                .into_iter()
+                .next()
+                .expect("one minimal warm entry")?;
+            self.runner.replan_shared(plan)?;
+            Ok(())
+        })();
+        crate::trim_heap();
+        res
     }
 
     /// Lowers and compiles plans for `rows` rows at `context`.
