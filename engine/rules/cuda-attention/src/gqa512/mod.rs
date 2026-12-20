@@ -15,10 +15,12 @@ const STRIDE: usize = WIDTH + 4;
 const DEC4_THREADS: usize = 128;
 const DEC8_THREADS: usize = 256;
 const VER_THREADS: usize = 128;
+const DEC16_THREADS: usize = 256;
 const MERGE_THREADS: usize = 256;
 const DEC4_SMEM: usize = 8_224;
 const DEC8_SMEM: usize = 16_928;
 const VER_SMEM: usize = 16_416;
+const DEC16_SMEM: usize = 16_384;
 
 const DEC_SOURCE: &str = include_str!("decode.cu");
 
@@ -37,6 +39,7 @@ tessera_lower::knob_table! {
     min_blocks, knob 1..=4, unset;
     merge_min_blocks, knob 1..=8, unset;
     fast_exp2 = 1, knob 0..=1;
+    dec16 = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +47,7 @@ enum Mode {
     Dec4,
     Dec8,
     Verify,
+    Dec16,
 }
 
 impl Mode {
@@ -52,6 +56,7 @@ impl Mode {
             Self::Dec4 => DEC4_THREADS,
             Self::Dec8 => DEC8_THREADS,
             Self::Verify => VER_THREADS,
+            Self::Dec16 => DEC16_THREADS,
         }
     }
 
@@ -60,6 +65,7 @@ impl Mode {
             Self::Dec4 => DEC4_SMEM,
             Self::Dec8 => DEC8_SMEM,
             Self::Verify => VER_SMEM,
+            Self::Dec16 => DEC16_SMEM,
         }
     }
 
@@ -68,13 +74,14 @@ impl Mode {
             Self::Dec4 => "G512_DEC4_MIN_BLOCKS",
             Self::Dec8 => "G512_DEC8_MIN_BLOCKS",
             Self::Verify => "G512_VER_MIN_BLOCKS",
+            Self::Dec16 => "G512_DEC16_MIN_BLOCKS",
         }
     }
 
     fn row_groups(self, rows: usize) -> usize {
         match self {
             Self::Verify => rows.div_ceil(4),
-            Self::Dec4 | Self::Dec8 => rows,
+            Self::Dec4 | Self::Dec8 | Self::Dec16 => rows,
         }
     }
 }
@@ -93,6 +100,10 @@ fn g512_entry(mode: Mode, kv: &str, x_bf16: bool, y_bf16: bool) -> Option<&'stat
         (Mode::Verify, "bf16") => "tessera_gqa512_verify_bf16",
         (Mode::Verify, "fp8") => "tessera_gqa512_verify_fp8",
         (Mode::Verify, "nvfp4_g16") => "tessera_gqa512_verify_nvfp4",
+        (Mode::Dec16, "f32") => "tessera_gqa512_dec16_f32",
+        (Mode::Dec16, "bf16") => "tessera_gqa512_dec16_bf16",
+        (Mode::Dec16, "fp8") => "tessera_gqa512_dec16_fp8",
+        (Mode::Dec16, "nvfp4_g16") => "tessera_gqa512_dec16_nvfp4",
         _ => return None,
     };
     let prefix = match (x_bf16, y_bf16) {
@@ -214,6 +225,7 @@ fn dec_load(k: &Gqa512Decode, _: usize) -> Option<Load> {
         Mode::Dec4 => 4,
         Mode::Dec8 => 8,
         Mode::Verify => 2,
+        Mode::Dec16 => 16,
     };
     let passes = gqa.div_ceil(gc);
     let groups = rblocks * k.kv_heads * k.splits;
@@ -440,7 +452,9 @@ fn g512_check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         .clamp(1, span.rows);
     let slot_rows = span.rows.div_ceil(segments);
     let gqa = span.heads / kv_heads;
-    let mode = if span.rows > 1 && slot_rows > 1 {
+    let mode = if gqa > 8 && tune.dec16() != 0 {
+        Mode::Dec16
+    } else if span.rows > 1 && slot_rows > 1 {
         Mode::Verify
     } else if gqa > 4 {
         Mode::Dec8
