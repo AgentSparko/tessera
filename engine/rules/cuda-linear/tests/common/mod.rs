@@ -158,3 +158,17 @@ pub fn assert_close(want: &[f32], got: &[f32], cos_min: f32, tol: f32, label: &s
         "{label}: cos={cos:.6} diff={diff:e}"
     );
 }
+
+/// Value of leading `#define <key> <val>` in `text`, rejecting duplicates.
+pub fn prefix_def(text: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines().take_while(|l| l.starts_with("#define ")) {
+        let p: Vec<_> = line.split_whitespace().collect();
+        assert!(p.len() >= 2, "bad define: {line}");
+        if p[1] == key {
+            assert!(found.is_none(), "dup define {key}: {line}");
+            found = Some(p.get(2).copied().unwrap_or("").to_string());
+        }
+    }
+    found
+}

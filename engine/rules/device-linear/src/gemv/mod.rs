@@ -202,7 +202,7 @@ fn spec(k: &FastGemv) -> Spec {
                 ("tessera_gemv_mxfp8", &MXFP8_ENTRIES)
             };
             let smem = if planar {
-                1024 * 4
+                0
             } else {
                 1024 * 4 + warps * 268 * 4
             };
@@ -212,7 +212,7 @@ fn spec(k: &FastGemv) -> Spec {
                 smem,
                 n.div_ceil(warps),
                 Ops {
-                    shared: 3.0,
+                    shared: if planar { 0.0 } else { 3.0 },
                     e4m3: 32.0,
                     ..trip(40, 48, 3, 48)
                 },

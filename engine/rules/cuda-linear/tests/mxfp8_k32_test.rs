@@ -121,16 +121,10 @@ fn check_k32(
     );
     let mut rng = Noise(seed);
     let lead = g.entries[0].inputs[0].ty.shape.0.len() - 1;
+    let shape = |w: usize| [vec![m], vec![2; lead - 1], vec![w]].concat();
     let ins: Vec<_> = widths
         .iter()
-        .map(|&w| {
-            rand_tensor(
-                &mut rng,
-                [vec![m], vec![2; lead - 1], vec![w]].concat(),
-                0.5,
-                act,
-            )
-        })
+        .map(|&w| rand_tensor(&mut rng, shape(w), 0.5, act))
         .collect();
     let w_t = rand_tensor(&mut rng, vec![rows, widths[0]], 0.25, mx8);
     let (tol, cos) = match (m >= 2 && compute == Compute::Bf16, act_bf16) {
@@ -139,25 +133,18 @@ fn check_k32(
         _ => (1e-4, 0.999999),
     };
     let label = format!("{rule} {form} m={m} rows={rows} {widths:?} {compute:?} bf16={act_bf16}");
-    let dev = with_knobs(
-        Device::guess(s)
-            .pinned(Pins::all(act).pin(w_key, mx8))
-            .with_compute(compute)
-            .favoring(rule),
-        "mxfp8_k32",
-        knobs,
-    );
+    let d0 = Device::guess(s)
+        .pinned(Pins::all(act).pin(w_key, mx8))
+        .with_compute(compute);
+    let dev = with_knobs(d0.favoring(rule), "mxfp8_k32", knobs);
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
-    assert_eq!(
-        plan.steps.len(),
-        1,
-        "expected single step for {label}, got {:?}\n{:#?}",
-        plan.steps
-            .iter()
-            .map(|s| (s.rule, s.kernel.name()))
-            .collect::<Vec<_>>(),
-        explain(g, 0, &[(Rows, m as u64)], &dev).unwrap()
-    );
+    let got: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|s| (s.rule, s.kernel.name()))
+        .collect();
+    let exp = explain(g, 0, &[(Rows, m as u64)], &dev).unwrap();
+    assert_eq!(plan.steps.len(), 1, "one step {label}: {got:?}\n{exp:#?}");
     assert_eq!(plan.steps[0].rule, rule, "wrong rule for {label}");
     if let Some(e) = entry {
         assert_eq!(step_entry(&plan.steps[0]), e, "entry for {label}");
@@ -182,9 +169,9 @@ fn mxfp8_k32_guards() {
         mm_graph(256, 320, None),
     );
     let has_early = |st: &tessera_lower::Step| {
-        assert!(st.kernel.pdl());
         let ls = st.kernel.launches(st);
-        matches!(ls[0].args.last(), Some(tessera_lower::Arg::Value(b)) if u32::from_ne_bytes(b[..4].try_into().unwrap()) & 64 != 0)
+        let fl = ls[0].args.last().and_then(|a| a.u32()).unwrap();
+        st.kernel.pdl() && fl & 64 != 0
     };
     let mk_dev = |p: &Platform, pins: &Pins, c| {
         Device::guess(&settings)
@@ -204,16 +191,10 @@ fn mxfp8_k32_guards() {
                             (&g_hc, "cuda_hc_up_mix_mxfp8"),
                             (&g_mm, "cuda_mm_mxfp8_k32"),
                         ] {
-                            let dev = if form == "mxint8"
-                                && plat.arch == "sm_70"
-                                && rule == "cuda_mm_mxfp8_k32"
-                                && m == 64
-                                && compute == Compute::Bf16
-                            {
-                                dev.clone().favoring(rule)
-                            } else {
-                                dev.clone()
-                            };
+                            let f = form == "mxint8" && plat.arch == "sm_70" && m == 64;
+                            let f = f && rule == "cuda_mm_mxfp8_k32" && compute == Compute::Bf16;
+                            let fav = |x: Device| if f { x.favoring(rule) } else { x };
+                            let dev = fav(dev.clone());
                             let p = lower(g, 0, &[(Rows, m)], &dev);
                             if *hit {
                                 let p = p.expect(rule);
@@ -236,11 +217,7 @@ fn mxfp8_k32_guards() {
     for arch in ["sm_75", "sm_70", "sm_80", "sm_121"] {
         let plat = cuda_platform(arch, arch);
         let bf16 = matches!(arch, "sm_80" | "sm_121");
-        let want = if bf16 {
-            "mk_hc4_bf16_tc"
-        } else {
-            "mk_hc4_m16_tc"
-        };
+        let want = ["mk_hc4_m16_tc", "mk_hc4_bf16_tc"][usize::from(bf16)];
         for form in ["mxfp8", "mxint8"] {
             let pins = Pins::all(F32_FORM).pin("up", named(form).unwrap());
             let dev = mk_dev(&plat, &pins, Compute::Bf16);
@@ -257,86 +234,36 @@ fn mxfp8_k32_guards() {
         mm_graph(6144, 320, None),
         hc_up_graph(2, 256, 320, false, None),
     );
+    let (k_a0, k_n64) = (&["a16_max_m=0"][..], &["hc4_n16_max_m=64"][..]);
+    let (k_n32, k_mm1) = (&["hc4_n16_max_m=32"][..], &["mm_m16_min_ctas=1"][..]);
+    let (k_mm32, k_mm0) = (&["mm_tc_min_ctas=32"][..], &["mm_128_min_ctas=0"][..]);
+    let cases = [
+        (&g_hc, 16, k_a0, "mk_hc4_m16_tc", 13_984, 14_720),
+        (&g_hc, 32, k_a0, "mk_hc4_m32_tc", 18_208, 17_024),
+        (&g_hc, 64, k_n64, "mk_hc4_m64_tc", 26_656, 21_632),
+        (&g_hc, 16, &[][..], "mk_hc4_bf16_tc", 38_208, 38_208),
+        (&g_hc2, 16, &[][..], "mk_hc_m16", 11_232, 6_048),
+        (&g_hc2, 17, &[][..], "mk_hc_tc", 44_928, 24_192),
+        (&g_mm, 16, k_mm1, "mk_mm_m16", 8_032, 6_048),
+        (&g_hc, 64, k_n32, "mk_hc4_tc", 37_632, 38_144),
+        (&g_hc, 65, &[][..], "mk_hc4_128_tc", 46_336, 47_360),
+        (&g_wide, 24, k_mm32, "mk_mm_tc", 37_632, 38_144),
+        (&g_wide, 65, k_mm0, "mk_mm128_tc", 46_336, 47_360),
+    ];
     for arch in ["sm_121", "sm_120"] {
         let plat = cuda_platform(arch, "GB10");
-        for (g, m, knobs, entry, fp8_smem, i8_smem) in [
-            (
-                &g_hc,
-                16,
-                &["a16_max_m=0"][..],
-                "mk_hc4_m16_tc",
-                13_984,
-                14_720,
-            ),
-            (
-                &g_hc,
-                32,
-                &["a16_max_m=0"][..],
-                "mk_hc4_m32_tc",
-                18_208,
-                17_024,
-            ),
-            (
-                &g_hc,
-                64,
-                &["hc4_n16_max_m=64"][..],
-                "mk_hc4_m64_tc",
-                26_656,
-                21_632,
-            ),
-            (&g_hc, 16, &[][..], "mk_hc4_bf16_tc", 38_208, 38_208),
-            (&g_hc2, 16, &[][..], "mk_hc_m16", 11_232, 6_048),
-            (&g_hc2, 17, &[][..], "mk_hc_tc", 44_928, 24_192),
-            (
-                &g_mm,
-                16,
-                &["mm_m16_min_ctas=1"][..],
-                "mk_mm_m16",
-                8_032,
-                6_048,
-            ),
-            (
-                &g_hc,
-                64,
-                &["hc4_n16_max_m=32"][..],
-                "mk_hc4_tc",
-                37_632,
-                38_144,
-            ),
-            (&g_hc, 65, &[][..], "mk_hc4_128_tc", 46_336, 47_360),
-            (
-                &g_wide,
-                24,
-                &["mm_tc_min_ctas=32"][..],
-                "mk_mm_tc",
-                37_632,
-                38_144,
-            ),
-            (
-                &g_wide,
-                65,
-                &["mm_128_min_ctas=0"][..],
-                "mk_mm128_tc",
-                46_336,
-                47_360,
-            ),
-        ] {
-            let mut plans = [None, None];
-            for (i, form) in ["mxfp8", "mxint8"].into_iter().enumerate() {
+        for &(g, m, knobs, entry, fp8_smem, i8_smem) in &cases {
+            let mk = |form: &str| {
                 let pins = Pins::all(F32_FORM)
                     .pin("up", named(form).unwrap())
                     .pin("w", named(form).unwrap());
                 let dev = with_knobs(mk_dev(&plat, &pins, Compute::Bf16), "mxfp8_k32", knobs);
-                plans[i] = Some(
-                    lower(g, 0, &[(Rows, m)], &dev)
-                        .expect(entry)
-                        .steps
-                        .remove(0),
-                );
-            }
-            let [Some(s_fp8), Some(s_i8)] = plans else {
-                unreachable!()
+                lower(g, 0, &[(Rows, m)], &dev)
+                    .expect(entry)
+                    .steps
+                    .remove(0)
             };
+            let (s_fp8, s_i8) = (mk("mxfp8"), mk("mxint8"));
             assert_eq!([step_entry(&s_fp8), step_entry(&s_i8)], [entry, entry]);
             assert!(step_text(&s_i8).contains("#define W_I8 1"));
             assert!(!step_text(&s_fp8).contains("#define W_I8"));
@@ -437,53 +364,30 @@ fn hc_up_mxfp8_parity() {
     let Some((s, bf16_tile)) = cuda_live() else {
         return;
     };
-    for &(m, hc, h, k, compute, bf16) in &[
-        (1, 2, 64, 32, Compute::Exact, false),
-        (1, 3, 64, 96, Compute::Exact, false),
-        (1, 4, 256, 256, Compute::Exact, false),
-        (1, 4, 256, 256, Compute::Bf16, true),
-        (1, 4, 2048, 256, Compute::Bf16, true),
-        (1, 4, 256, 320, Compute::Exact, false),
-        (1, 4, 256, 320, Compute::Bf16, true),
-        (3, 4, 256, 320, Compute::Bf16, true),
-        (2, 3, 64, 96, Compute::Exact, false),
-        (3, 4, 256, 256, Compute::Bf16, true),
-        (4, 4, 48, 96, Compute::Exact, false),
-        (4, 4, 2048, 256, Compute::Bf16, true),
-        (8, 4, 64, 160, Compute::Bf16, false),
-        (12, 4, 48, 320, Compute::Bf16, true),
-        (16, 4, 2048, 256, Compute::Bf16, true),
-        (17, 4, 48, 320, Compute::Bf16, true),
-        (32, 4, 64, 288, Compute::Bf16, false),
-        (64, 4, 64, 320, Compute::Bf16, true),
-        (64, 4, 2048, 256, Compute::Bf16, true),
-        (65, 4, 64, 320, Compute::Bf16, true),
-        (129, 4, 64, 320, Compute::Bf16, true),
-        (129, 4, 16, 384, Compute::Bf16, false),
-        (256, 4, 128, 320, Compute::Bf16, true),
-        (1, 4, 64, 512, Compute::Exact, false),
-        (65, 4, 128, 256, Compute::Bf16, true),
-        (33, 2, 64, 640, Compute::Bf16, true),
-        (19, 4, 32, 32, Compute::Exact, false),
-    ] {
+    let cases = [
+        1usize, 2, 64, 32, 0, 0, 1, 3, 64, 96, 0, 0, 1, 4, 256, 256, 0, 0, 1, 4, 256, 256, 1, 1, 1,
+        4, 2048, 256, 1, 1, 1, 4, 256, 320, 0, 0, 1, 4, 256, 320, 1, 1, 3, 4, 256, 320, 1, 1, 2, 3,
+        64, 96, 0, 0, 3, 4, 256, 256, 1, 1, 4, 4, 48, 96, 0, 0, 4, 4, 2048, 256, 1, 1, 8, 4, 64,
+        160, 1, 0, 12, 4, 48, 320, 1, 1, 16, 4, 2048, 256, 1, 1, 17, 4, 48, 320, 1, 1, 32, 4, 64,
+        288, 1, 0, 64, 4, 64, 320, 1, 1, 64, 4, 2048, 256, 1, 1, 65, 4, 64, 320, 1, 1, 129, 4, 64,
+        320, 1, 1, 129, 4, 16, 384, 1, 0, 256, 4, 128, 320, 1, 1, 1, 4, 64, 512, 0, 0, 65, 4, 128,
+        256, 1, 1, 33, 2, 64, 640, 1, 1, 19, 4, 32, 32, 0, 0,
+    ];
+    let rule = ("up", "cuda_hc_up_mix_mxfp8");
+    let tol = [0.05, 0.02];
+    for v in cases.chunks(6) {
+        let (m, hc, h, k) = (v[0], v[1] as u64, v[2] as u64, v[3] as u64);
         let (g, hn) = (hc_up_graph(hc, h, k, false, None), (hc * h) as usize);
-        let c = (compute, bf16, 100 + m as u64 + k);
-        let rule = ("up", "cuda_hc_up_mix_mxfp8");
-        check_k32(
-            &s,
-            &g,
-            rule,
-            (m, hn, &[k as usize, hn]),
-            c,
-            [0.05, 0.02],
-            ("mxfp8", &[], None),
+        let c = (
+            [Compute::Exact, Compute::Bf16][v[4]],
+            v[5] != 0,
+            100 + m as u64 + k,
         );
+        let w = [k as usize, hn];
+        check_k32(&s, &g, rule, (m, hn, &w), c, tol, ("mxfp8", &[], None));
     }
-    let a16_entry = if bf16_tile {
-        "mk_hc4_bf16_tc"
-    } else {
-        "mk_hc4_m16_tc"
-    };
+    let a16_entry = ["mk_hc4_m16_tc", "mk_hc4_bf16_tc"][usize::from(bf16_tile)];
+    let g4 = hc_up_graph(4, 64, 320, false, None);
     for (m, knobs, entry) in [
         (1, &[][..], "mk_hc_m1"),
         (4, &[][..], "mk_hc_m4"),
@@ -495,29 +399,25 @@ fn hc_up_mxfp8_parity() {
         (64, &["hc4_n16_max_m=32"][..], "mk_hc4_tc"),
         (65, &[][..], "mk_hc4_128_tc"),
     ] {
-        let g = hc_up_graph(4, 64, 320, false, None);
         let c = (Compute::Bf16, true, 300 + m as u64);
-        let rule = ("up", "cuda_hc_up_mix_mxfp8");
         check_k32(
             &s,
-            &g,
+            &g4,
             rule,
             (m, 256, &[320, 256]),
             c,
-            [0.05, 0.02],
+            tol,
             ("mxint8", knobs, Some(entry)),
         );
     }
     let paired = hc_up_graph(4, 64, 320, false, Some(2));
-    let c = (Compute::Bf16, true, 7);
-    let rule = ("up", "cuda_hc_up_mix_mxfp8");
     check_k32(
         &s,
         &paired,
         rule,
         (3, 256, &[320, 256]),
-        c,
-        [0.05, 0.02],
+        (Compute::Bf16, true, 7),
+        tol,
         ("mxfp8", &[], None),
     );
     check_hc4_tc_rounding(&s);
@@ -543,7 +443,10 @@ fn run_hc_case(
         .with_compute(Compute::Bf16);
     let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower hc");
     let st = &plan.steps[0];
-    assert_eq!(st.rule, "cuda_hc_up_mix_mxfp8");
+    assert_eq!(
+        st.rule, "cuda_hc_up_mix_mxfp8",
+        "h={h} k={k} m={m} bf16={bf16}"
+    );
     if !want.is_empty() {
         assert_eq!(step_entry(st), want, "m={m}");
         let fl = st.kernel.launches(st)[0]
@@ -576,11 +479,8 @@ fn check_hc_bf16_rows(s: &Settings) {
         wave(k, 1.13, 1.0),
         wave(4 * h, 0.71, 1.0),
     );
-    let m33 = if Device::guess(s).name.contains("GB10") {
-        "mk_hc4_tc"
-    } else {
-        "mk_hc4_m64_tc"
-    };
+    let gb10 = Device::guess(s).name.contains("GB10");
+    let m33 = ["mk_hc4_m64_tc", "mk_hc4_tc"][usize::from(gb10)];
     let run = |m, b, e| run_hc_case(s, (h, k, m, b), (&w, &down.repeat(m), &hn.repeat(m)), e);
     for bf16 in [true, false] {
         let one = run(1, bf16, "mk_hc_m1");
@@ -668,55 +568,41 @@ fn check_hc4_tc_rounding(s: &Settings) {
 
 #[test]
 fn mm_mxfp8_k32_parity() {
-    if let Some((settings, _)) = cuda_live() {
-        let cases = [
-            (1, 256, 320, Compute::Exact, false),
-            (1, 256, 320, Compute::Bf16, true),
-            (1, 64, 544, Compute::Exact, false),
-            (1, 64, 800, Compute::Bf16, true),
-            (3, 256, 320, Compute::Bf16, true),
-            (4, 48, 96, Compute::Exact, false),
-            (4, 64, 736, Compute::Bf16, true),
-            (4, 64, 800, Compute::Exact, false),
-            (8, 64, 160, Compute::Bf16, false),
-            (8, 64, 800, Compute::Bf16, true),
-            (12, 48, 320, Compute::Bf16, true),
-            (17, 48, 320, Compute::Bf16, true),
-            (64, 128, 320, Compute::Bf16, true),
-            (129, 128, 320, Compute::Bf16, true),
-            (129, 64, 640, Compute::Bf16, false),
-            (256, 256, 320, Compute::Bf16, true),
-            (19, 16, 32, Compute::Exact, false),
-        ];
-        for (m, n, k, comp, bf16) in cases {
-            let (g, d) = (mm_graph(n, k, None), (m, n as usize, &[k as usize][..]));
-            check_k32(
-                &settings,
-                &g,
-                ("w", "cuda_mm_mxfp8_k32"),
-                d,
-                (comp, bf16, 200 + m as u64 + k),
-                [0.25, 0.05],
-                ("mxfp8", &[], None),
-            );
-        }
-        for (m, knobs, entry) in [
-            (1, &[][..], "mk_mm_m1"),
-            (4, &[][..], "mk_mm_m4"),
-            (64, &[][..], "mk_mm_tc"),
-            (129, &["mm_128_min_ctas=0"][..], "mk_mm128_tc"),
-        ] {
-            let g = mm_graph(6144, 320, None);
-            check_k32(
-                &settings,
-                &g,
-                ("w", "cuda_mm_mxfp8_k32"),
-                (m, 6144, &[320]),
-                (Compute::Bf16, true, 400 + m as u64),
-                [0.25, 0.05],
-                ("mxint8", knobs, Some(entry)),
-            );
-        }
+    let Some((s, _)) = cuda_live() else { return };
+    let (rule, tol) = (("w", "cuda_mm_mxfp8_k32"), [0.25, 0.05]);
+    let cases = [
+        1usize, 256, 320, 0, 0, 1, 256, 320, 1, 1, 1, 64, 544, 0, 0, 1, 64, 800, 1, 1, 3, 256, 320,
+        1, 1, 4, 48, 96, 0, 0, 4, 64, 736, 1, 1, 4, 64, 800, 0, 0, 8, 64, 160, 1, 0, 8, 64, 800, 1,
+        1, 12, 48, 320, 1, 1, 17, 48, 320, 1, 1, 64, 128, 320, 1, 1, 129, 128, 320, 1, 1, 129, 64,
+        640, 1, 0, 256, 256, 320, 1, 1, 19, 16, 32, 0, 0,
+    ];
+    for v in cases.chunks(5) {
+        let (m, n, k) = (v[0], v[1], v[2]);
+        let (g, d) = (mm_graph(n as u64, k as u64, None), (m, n, &[k][..]));
+        let c = (
+            [Compute::Exact, Compute::Bf16][v[3]],
+            v[4] != 0,
+            200 + m as u64 + k as u64,
+        );
+        check_k32(&s, &g, rule, d, c, tol, ("mxfp8", &[], None));
+    }
+    let gw = mm_graph(6144, 320, None);
+    for (m, knobs, entry) in [
+        (1, &[][..], "mk_mm_m1"),
+        (4, &[][..], "mk_mm_m4"),
+        (64, &[][..], "mk_mm_tc"),
+        (129, &["mm_128_min_ctas=0"][..], "mk_mm128_tc"),
+    ] {
+        let c = (Compute::Bf16, true, 400 + m as u64);
+        check_k32(
+            &s,
+            &gw,
+            rule,
+            (m, 6144, &[320]),
+            c,
+            tol,
+            ("mxint8", knobs, Some(entry)),
+        );
     }
 }
 
@@ -732,11 +618,8 @@ fn mxfp8_k32_knobs_scope() {
         mm_graph(256, 320, None),
     );
     let step = |g, r, d: &Device| lower(g, 0, &[(Rows, r)], d).unwrap().steps.remove(0);
-    let tuned = with_knobs(
-        base.clone(),
-        "mxfp8_k32",
-        &["str_min=4", "m16_min=6", "tc_min=1", "n16_min=6"],
-    );
+    let kn = |b: &Device, kvs: &[&str]| with_knobs(b.clone(), "mxfp8_k32", kvs);
+    let tuned = kn(&base, &["str_min=4", "m16_min=6", "tc_min=1", "n16_min=6"]);
     for g in [&g_hc, &g_mm] {
         let (s0, s1) = (step(g, 1, &base), step(g, 1, &tuned));
         for (s, vals) in [(&s0, [8, 2, 2, 5]), (&s1, [4, 6, 1, 6])] {
@@ -754,21 +637,17 @@ fn mxfp8_k32_knobs_scope() {
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &base))),
         ["mk_hc4_bf16_tc", "mk_hc4_bf16_tc", "mk_hc4_tc"]
     );
-    let dev_no_a16 = with_knobs(base.clone(), "mxfp8_k32", &["a16_max_m=0"]);
+    let dev_no_a16 = kn(&base, &["a16_max_m=0"]);
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_a16))),
         ["mk_hc4_m16_tc", "mk_hc4_m32_tc", "mk_hc4_tc"]
     );
-    let dev_no_n16 = with_knobs(
-        base.clone(),
-        "mxfp8_k32",
-        &["a16_max_m=0", "hc4_n16_max_m=0"],
-    );
+    let dev_no_n16 = kn(&base, &["a16_max_m=0", "hc4_n16_max_m=0"]);
     assert_eq!(
         [16u64, 32, 64].map(|r| step_entry(&step(&g_hc, r, &dev_no_n16))),
         ["mk_hc4_tc", "mk_hc4_tc", "mk_hc4_tc"]
     );
-    let dev_n16_64 = with_knobs(base.clone(), "mxfp8_k32", &["hc4_n16_max_m=64"]);
+    let dev_n16_64 = kn(&base, &["hc4_n16_max_m=64"]);
     assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
     let g_mm_wide = mm_graph(6144, 320, None);
     assert_eq!(
@@ -776,9 +655,9 @@ fn mxfp8_k32_knobs_scope() {
         ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
     );
     assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
-    let base_mm128 = with_knobs(base.clone(), "mxfp8_k32", &["mm_128_min_ctas=0"]);
-    let dev_lo = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=33"]);
-    let dev_hi = with_knobs(base_mm128.clone(), "mxfp8_k32", &["m128_min_rows=128"]);
+    let base_mm128 = kn(&base, &["mm_128_min_ctas=0"]);
+    let dev_lo = kn(&base_mm128, &["m128_min_rows=33"]);
+    let dev_hi = kn(&base_mm128, &["m128_min_rows=128"]);
     for (g, e64, e65_hi, e128) in [
         (&g_hc, "mk_hc4_tc", "mk_hc4_tc", "mk_hc4_128_tc"),
         (&g_mm, "mk_mm_tc", "mk_mm_tc", "mk_mm128_tc"),
@@ -796,11 +675,8 @@ fn mxfp8_k32_knobs_scope() {
         hc_up_graph(4, 64, 320, false, Some(2)),
         mm_graph(256, 320, Some(2)),
     );
-    let dev_sc = with_knobs(
-        base_mm128,
-        "mxfp8_k32",
-        &["str_min=4,rows=1..16", "m128_min_rows=33,rows=1..20"],
-    );
+    let sc = ["str_min=4,rows=1..16", "m128_min_rows=33,rows=1..20"];
+    let dev_sc = kn(&base_mm128, &sc);
     for (g, e64, e128) in [
         (&d_hc, "mk_hc4_tc", "mk_hc4_128_tc"),
         (&d_mm, "mk_mm_tc", "mk_mm128_tc"),
