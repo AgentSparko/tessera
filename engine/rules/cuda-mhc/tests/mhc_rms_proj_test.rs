@@ -201,9 +201,9 @@ fn mhc_rms_proj_lowers() {
     let mut dp = dm.clone();
     dp.knobs.parse("mhc_post_rms_pre:enable=1").unwrap();
     assert!(!names(&mhc_graph(128, 64, Some(true), 5, None), &dp).contains(&KPRP));
-    let check_prp = |pl: &tessera_lower::Plan, gx, smem| {
+    let check_prp = |pl: &tessera_lower::Plan, gx, thr, smem| {
         let st = pl.steps.iter().find(|s| s.kernel.name() == KPRP).unwrap();
-        assert_eq!(st.kernel.launches(st)[0].shape, LShape::grid((gx, 1), 128));
+        assert_eq!(st.kernel.launches(st)[0].shape, LShape::grid((gx, 1), thr));
         assert_eq!(st.kernel.needs().group_bytes, smem);
     };
     for (r, h, sl, gx) in [
@@ -219,20 +219,30 @@ fn mhc_rms_proj_lowers() {
             ksp.contains(&KPRP) && !ksp.contains(&KPR) && !ksp.contains(&"cuda_mhc_pre_norm"),
             "r={r} h={h} sl={sl:?} ksp={ksp:?}"
         );
-        check_prp(&pl, gx, 31_744);
+        check_prp(&pl, gx, 128, 31_744);
     }
     let g4k = mhc_graph(4096, 5120, Some(true), 5, None);
-    for (cfg, gx, smem) in [
-        (&["max_ctas=48"][..], 48, 31_744),
-        (&["rows16=1"], 256, 22_016),
-        (&["rows16=1", "max_ctas=48"], 48, 22_016),
+    for (cfg, gx, thr, smem) in [
+        (&["max_ctas=48"][..], 48, 128, 31_744),
+        (&["rows16=1"], 256, 128, 22_016),
+        (&["rows16=1", "max_ctas=48"], 48, 128, 22_016),
+        (&["rows16=2"], 256, 256, 42_496),
+        (&["rows16=2", "max_ctas=48"], 48, 256, 42_496),
     ] {
         let mut d = dp.clone();
         for k in cfg {
             d.knobs.parse(&format!("{PRP}:{k}")).unwrap();
         }
-        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), gx, smem);
+        check_prp(&lower(&g4k, 0, &[], &d).unwrap(), gx, thr, smem);
     }
+    let mut dp2 = dp.clone();
+    dp2.knobs.parse("mhc_post_rms_pre:rows16=2").unwrap();
+    check_prp(
+        &lower(&mhc_graph(256, 64, Some(true), 5, None), 0, &[], &dp2).unwrap(),
+        16,
+        128,
+        22_016,
+    );
 }
 
 #[test]
@@ -303,6 +313,9 @@ fn mhc_rms_proj_parity() {
         (bf16, 17, 128, None, 0, 1),
         (f32f, 256, 512, None, 3, 1),
         (bf16, 128, 128, Some((32, 32)), 2, 1),
+        (bf16, 17, 128, None, 0, 2),
+        (f32f, 256, 512, None, 3, 2),
+        (bf16, 128, 256, Some((32, 32)), 2, 2),
     ] {
         let mut dp = Device::guess(&s).pinned(Pins::all(wf).activations(bf16));
         for (k, v) in [
