@@ -237,6 +237,58 @@ TESSERA_FN void dense_tile(
 }
 #endif
 
+// Commits only the final three history rows for slot `s`.
+template <bool IO_BF16>
+TESSERA_FN void commit_fused_impl(
+    const float* __restrict__ x, const u32* __restrict__ slots, const u32* __restrict__ positions,
+    const float* state, float* keep, u32 rows, u32 seqs, u32 width, u32 cta_x, u32 s) {
+    if (s >= seqs) return;
+    u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u;
+    bool on = c < width;
+    constexpr u64 K_ZERO = ~0ull, K_ST1 = ~1ull, K_ST2 = ~2ull;
+    u64 k0 = K_ZERO, k1 = K_ZERO, k2 = K_ZERO;
+    u32 prev = 0u;
+    bool seen = false;
+    for (u64 b = 0ull; b < rows; b += WARP_SZ) {
+        u64 idx = b + lane;
+        bool hit = (idx < rows) && (slots[idx] == s);
+#if defined(TESSERA_CUDA)
+        u32 pos_l = hit ? positions[idx] : 0u;
+        u32 mask = __ballot_sync(0xFFFFFFFFu, hit);
+#else
+        u32 mask = __builtin_amdgcn_ballot_w32(hit);
+#endif
+        while (mask != 0u) {
+#if defined(TESSERA_HIP)
+            u64 r = b + u64(__builtin_ctz(mask));
+            u32 pos = positions[r];
+#else
+            u32 off_l = u32(__ffs(mask) - 1);
+            u64 r = b + u64(off_l);
+            u32 pos = __shfl_sync(0xFFFFFFFFu, pos_l, int(off_l));
+#endif
+            mask &= mask - 1u;
+            if (seen && pos == prev) continue;
+            if (!seen && pos != 0u) { k1 = K_ST1; k2 = K_ST2; }
+            if (pos == 0u) { k0 = k1 = k2 = K_ZERO; }
+            k0 = k1; k1 = k2; k2 = r;
+            prev = pos; seen = true;
+        }
+    }
+    if (!seen || !on) return;
+    u64 base = (u64(s) * 3ull) * width + c;
+    auto load_k = [&](u64 k) -> float4 {
+        if (k == K_ZERO) return zero4();
+        if (k == K_ST1) return ld_f4(state + base + width);
+        if (k == K_ST2) return ld_f4(state + base + 2ull * width);
+        return ld_io4<IO_BF16>(x, k * width + c);
+    };
+    float4 h0 = load_k(k0), h1 = load_k(k1), h2 = load_k(k2);
+    st_f4(keep + base, h0);
+    st_f4(keep + base + width, h1);
+    st_f4(keep + base + 2ull * width, h2);
+}
+
 // Walks the rows of slot `s`. Repeats copy prior output.
 template <bool W_BF16, bool POST_RMS, bool COMMIT, bool IO_BF16, bool HAS_BIAS = false, bool PEEK = false>
 TESSERA_FN void rows_fused_impl(
@@ -339,9 +391,8 @@ extern "C" __global__ CF_BOUNDS void NAME(                                      
     TESSERA_PDL();                                                                                 \
     if constexpr (ROWS) {                                                                          \
         (void)hist;                                                                                \
-        rows_fused_impl<false, false, true, IO_BF16>(                                              \
-            x, nullptr, slots, positions, state, nullptr, keep, 0.0f, 1.0f, rows, seqs, width, 0u, \
-            blockIdx.x, blockIdx.y);                                                               \
+        commit_fused_impl<IO_BF16>(                                                                \
+            x, slots, positions, state, keep, rows, seqs, width, blockIdx.x, blockIdx.y);          \
     } else {                                                                                       \
         if (rows == 0u) return;                                                                    \
         u32 s = slots[0], c = (blockIdx.x * WARP_SZ + threadIdx.x) << 2u;                          \
@@ -438,9 +489,7 @@ TESSERA_FN void tri_commit_impl(
     else { x = x2; st = st2; wid = w_2; lb = b - b0 - b1; }
     if constexpr (ROWS) {
         (void)hist;
-        rows_fused_impl<false, false, true, IO_BF16>(
-            x, nullptr, slots, positions, st, nullptr, st, 0.0f, 1.0f, rows, seqs, wid, 0u,
-            lb, blockIdx.y);
+        commit_fused_impl<IO_BF16>(x, slots, positions, st, st, rows, seqs, wid, lb, blockIdx.y);
     } else {
         if (rows == 0u) return;
         u32 s = slots[0], c = (lb * WARP_SZ + threadIdx.x) << 2u;
