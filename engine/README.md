@@ -6,6 +6,7 @@ and tokens.
 <!-- crate table -->
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
+<tr><td><a href="automod">automod/</a></td><td>tessera-automod</td><td>Proc-macro that emits mod declarations for a directory</td></tr>
 <tr><td colspan="3"><a href="codecs"><b>codecs/</b></a></td></tr>
 <tr><td>&emsp;<a href="codecs/codec">codec/</a></td><td>tessera-codec</td><td>Vision and audio codec traits, their registries and shared code</td></tr>
 <tr><td>&emsp;<a href="codecs/ds41">ds41/</a></td><td>tessera-codec-ds41</td><td>The DeepSeek-V4.1 vision codec</td></tr>

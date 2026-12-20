@@ -260,7 +260,7 @@ timing_exempt = ["tools/calibrate/"]
 # Crate directories by layer, lowest first. A crate may depend on its own
 # layer or a lower one, dev-dependencies included.
 layers = [
-    ["engine/ir/", "engine/registry/"],
+    ["engine/automod/", "engine/ir/", "engine/registry/"],
     ["engine/gpu/", "engine/settings/"],
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
