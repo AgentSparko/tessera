@@ -188,15 +188,9 @@ pub enum Error {
         form: &'static str,
         why: &'static str,
     },
-    #[error(
-        "the plan needs {planned} bytes, over the {budget} available. \
-         TESSERA_MEMORY sets the budget in bytes, or `off`"
-    )]
+    #[error("{}", fmt_over_budget(*.planned, *.budget, false))]
     OverBudget { planned: u64, budget: u64 },
-    #[error(
-        "the plan needs {planned} bytes, over the {budget} available. \
-         --allow-weight-streaming pages expert weights from host memory"
-    )]
+    #[error("{}", fmt_over_budget(*.planned, *.budget, true))]
     Streaming { planned: u64, budget: u64 },
     #[error("a sizing runner runs nothing")]
     Sizing,
@@ -208,6 +202,37 @@ pub enum Error {
     InputCount,
     #[error("input {0} does not match the plan")]
     InputShape(usize),
+}
+
+fn fmt_mem(bytes: u64) -> String {
+    const GIB: f64 = (1u64 << 30) as f64;
+    const MIB: f64 = (1u64 << 20) as f64;
+    if bytes >= (1u64 << 30) {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes >= (1u64 << 20) {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_over_budget(planned: u64, budget: u64, streaming: bool) -> String {
+    let over = planned.saturating_sub(budget);
+    let (need, over_s, cap) = (fmt_mem(planned), fmt_mem(over), fmt_mem(budget));
+    if streaming {
+        format!(
+            "not enough GPU memory to keep all weights resident: this plan needs {need} \
+             ({over_s} over the {cap} available).\n\
+             Pass --allow-weight-streaming to page expert weights from host memory, \
+             or lower --max-model-len / --kv-cache-tokens."
+        )
+    } else {
+        format!(
+            "not enough GPU memory: this plan needs {need} ({over_s} over the {cap} available).\n\
+             Lower --max-model-len / --kv-cache-tokens, use --kv-dtype int4, \
+             or raise the cap with TESSERA_MEMORY=<size> (or `off`)."
+        )
+    }
 }
 
 impl Error {

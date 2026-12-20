@@ -637,3 +637,27 @@ pub(super) fn repack_target(
     tessera_bundle::prepare_bundle(bundle, cfg.overlays, wd, hd, &parts, r.moe())
         .map_err(|e| e.to_string())
 }
+
+/// Appends active serve memory limits to GPU budget errors.
+pub(crate) fn enrich_memory_error(options: &Options, err: String) -> String {
+    if !err.starts_with("not enough GPU memory") {
+        return err;
+    }
+    let kv_dtype = options.kv_dtype.as_deref().unwrap_or("default");
+    let kv_tokens = options.kv_cache_tokens.unwrap_or(options.max_model_len);
+    let mut out = format!(
+        "{err}\nactive limits: max_model_len={}, kv_cache_tokens={kv_tokens}, \
+         kv_dtype={kv_dtype}, slots={} (default budget is ~90% of free VRAM)",
+        options.max_model_len, options.slots
+    );
+    if let Some(kv) = options.kv_cache_tokens
+        && kv < options.max_model_len
+    {
+        out.push_str(&format!(
+            "\nnote: --kv-cache-tokens ({kv}) is below --max-model-len ({}), \
+             so KV cache stays at {}; lower both to reduce KV memory",
+            options.max_model_len, options.max_model_len
+        ));
+    }
+    out
+}

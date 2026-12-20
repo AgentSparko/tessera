@@ -979,5 +979,7 @@ fn load(mut options: Options, slot: Slot, turns: &Arc<Turns>) -> Result<(), Stri
         })?;
     }
     let picked = task::pick(&options).and_then(|e| task::hooks(&options, e).map(|_| e));
-    picked.and_then(|entry| (entry.open)(&load, settings))
+    picked
+        .and_then(|entry| (entry.open)(&load, settings))
+        .map_err(|err| task::enrich_memory_error(&options, err))
 }
