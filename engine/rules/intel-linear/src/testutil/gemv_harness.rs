@@ -194,6 +194,7 @@ static inline OV void vstore4(ushort4 v, size_t o, ushort *p) {
 
 pub(super) const HOST_RT: &str = r#"
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
