@@ -11,7 +11,6 @@ serde = { version = "1", features = ["derive"] }
 tessera-registry = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-platform = { workspace = true }
-tessera-codegen = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-steps = { workspace = true }
 

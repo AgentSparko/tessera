@@ -6,17 +6,17 @@ mod include_test;
 #[cfg(test)]
 mod path_test;
 pub use crate::table::{self, Entry, Target};
-pub use tessera_codegen::guards::bare_bounds;
 pub use tessera_steps::Source;
+pub use tessera_steps::guards::bare_bounds;
 
 use crate::Knobs;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
-use tessera_codegen::guards;
 #[doc(hidden)]
 pub use tessera_graph::same_text;
 use tessera_mem::Backend;
+use tessera_steps::guards;
 use tessera_steps::{Needs, define_prefix, prefixed};
 
 /// Lanes in one group of a kernel file's threads.

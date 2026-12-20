@@ -32,3 +32,4 @@ pub use plan::{
 };
 pub use schedule::OpMeta;
 pub use strip::{StripOp, StripVal, build_strip_plan};
+pub use tessera_codegen::{form, guards};

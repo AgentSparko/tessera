@@ -7,7 +7,7 @@ use tessera_graph::{Graph, PathSeg};
 use tessera_mem::Reads;
 use tessera_mem::Tensor;
 
-use tessera_codegen::form::{
+use tessera_steps::form::{
     BF16_FORM, F32_FORM, INT4_512_FORM, INT4_FORM, INT4_G32_FORM, Load, NVFP4_FORM, NVFP4_G16_FORM,
     named,
 };
