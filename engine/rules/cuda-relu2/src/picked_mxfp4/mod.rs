@@ -1,11 +1,10 @@
 //! CUDA warp-cooperative direct and expert-grouped MXFP4 picked matmul rules.
 
-use crate::gemv_mxfp8::match_clamped_relu2;
-use crate::picked_group::{GRP_BM, SORT_SMEM, SORT_THREADS, tile_layout};
-use crate::plain_bf16;
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
+use tessera_cuda_linear::{LINEAR_UTIL, match_clamped_relu2};
+use tessera_device::io::x_accepts;
+use tessera_device::{Backend, cuda_rule, form_bf16 as plain_bf16, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
@@ -27,10 +26,10 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 1024;
 
 tessera_device::device_module!(
     picked_mxfp4_source,
-    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::PICKED_UTIL)
+    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, &[LINEAR_UTIL[0], HEADER])
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_picked_mxfp4" as PickedMx4Tune;
     group_min_rows = 16, knob 1..=4096;
     narrow_max_n = 256, knob 0..=1024;

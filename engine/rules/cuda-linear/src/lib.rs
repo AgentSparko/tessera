@@ -10,9 +10,8 @@ mod mxfp8_k32;
 mod mxfp8_narrow;
 pub mod mxfp8_prefill;
 mod nvfp4;
-pub mod picked_group;
-mod picked_mxfp4;
 
+pub use gemv_mxfp8::match_clamped_relu2;
 pub use tessera_device::form_bf16 as plain_bf16;
 use tessera_device::module_text as kernel_text;
 use tessera_graph::Op;
@@ -23,10 +22,7 @@ tessera_kernel_registry::kernel_header!("cuda-linear", "mxfp8_k32_tc.cuh");
 tessera_kernel_registry::kernel_header!("cuda-linear", "linear_util.cuh");
 
 /// Included texts for `device_module!` files that use the shared helpers.
-pub(crate) const LINEAR_UTIL: &[(&str, &str)] =
-    &[("linear_util.cuh", include_str!("linear_util.cuh"))];
-/// Included texts for the picked matmul files.
-pub(crate) const PICKED_UTIL: &[(&str, &str)] = &[LINEAR_UTIL[0], picked_group::HEADER];
+pub const LINEAR_UTIL: &[(&str, &str)] = &[("linear_util.cuh", include_str!("linear_util.cuh"))];
 /// Included texts for the prefill matmul files.
 pub(crate) const PREFILL_UTIL: &[(&str, &str)] = &[
     LINEAR_UTIL[0],

@@ -43,18 +43,14 @@ const PF_PARITY: &[(u64, u64, &str, &str, u8, u64)] = &[
     (256, 256, "trellis_k6_mul1_f16", "trellis_k6_mul1_f16", 2, 96),
 ];
 
-fn cuda_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
-    cuda_sized(arch, name, units, bw, Some(mx8))
-}
-
 fn gb10_plat() -> Platform {
-    cuda_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)
+    cuda_sized("sm_121", "NVIDIA GB10", 48, 273e9, Some(true))
 }
 fn sm120_plat() -> Platform {
-    cuda_plat("sm_120", "NVIDIA RTX 5090", 170, 1792e9, true)
+    cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true))
 }
 fn sm89_plat() -> Platform {
-    cuda_plat("sm_89", "NVIDIA sm_89", 128, 1008e9, false)
+    cuda_sized("sm_89", "NVIDIA sm_89", 128, 1008e9, Some(false))
 }
 
 fn r2_device(
@@ -567,7 +563,7 @@ fn r2_source_symbols() {
     let (g, mut rng) = (ergo_moe_graph(cfg), Noise(19));
     let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
     let ins = [
-        rand_f32(vec![2, 128], 0.5, &mut rng),
+        rng.scaled(&[2, 128], false, 0.5),
         Tensor::u32(vec![2, 2], vec![0, 2, 1, 3]),
         Tensor::f32(vec![2, 2], vec![0.6, 0.4, 0.3, 0.7]),
     ];
@@ -577,11 +573,6 @@ fn r2_source_symbols() {
 
 fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
     cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
-}
-
-fn rand_f32(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
 }
 
 fn rand_signs(len: usize, rng: &mut Noise) -> Tensor {
@@ -623,13 +614,13 @@ impl R2Weights {
             dn_form: named(dn_name).unwrap(),
             signs_in: cfg.signs_in.then(|| rand_signs(h, rng)),
             up_w: pack_trellis(e, h, f, up_name, rng),
-            up_su: rand_f32(vec![e, h], 0.5, rng),
-            up_sv: rand_f32(vec![e, f], 0.5, rng),
+            up_su: rng.scaled(&[e, h], false, 0.5),
+            up_sv: rng.scaled(&[e, f], false, 0.5),
             dn_w: pack_trellis(e, f, h, dn_name, rng),
-            dn_su: rand_f32(vec![e, f], 0.5, rng),
-            dn_sv: rand_f32(vec![e, h], 0.5, rng),
+            dn_su: rng.scaled(&[e, f], false, 0.5),
+            dn_sv: rng.scaled(&[e, h], false, 0.5),
             signs_out: cfg.signs_out.then(|| rand_signs(h, rng)),
-            expert_norm: cfg.with_tail.then(|| rand_f32(vec![e, h], 0.8, rng)),
+            expert_norm: cfg.with_tail.then(|| rng.scaled(&[e, h], false, 0.8)),
         }
     }
 
@@ -690,7 +681,7 @@ fn pf_inputs(cfg: R2Cfg, rows: usize, bf16: bool, rng: &mut Noise) -> [Vec<Tenso
     let ids = make_ids(rows, cfg.top_k as usize, cfg.experts as u32, rng);
     let (mut r_ins, mut g_ins) = (vec![xr, ids.clone()], vec![xg, ids]);
     if cfg.with_tail {
-        let gates = rand_f32(vec![rows, cfg.top_k as usize], 0.5, rng);
+        let gates = rng.scaled(&[rows, cfg.top_k as usize], false, 0.5);
         r_ins.push(gates.clone());
         g_ins.push(gates);
     }

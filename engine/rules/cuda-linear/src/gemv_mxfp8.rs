@@ -138,7 +138,7 @@ fn relu2_launches(k: &Mxfp8GemvRelu2, step: &Step) -> Vec<Launch> {
 }
 
 /// Matches `ReLU^2` or `ReLU(cap * tanh(x / cap))^2` over an unshared matmul.
-pub(crate) fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {
+pub fn match_clamped_relu2(tree: &Tree, at: T) -> Option<(T, bool, u32)> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Mul) || node.args.len() != 2 || node.args[0] != node.args[1]
     {

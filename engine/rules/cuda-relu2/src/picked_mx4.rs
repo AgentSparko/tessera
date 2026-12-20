@@ -2,6 +2,7 @@
 
 mod zskip;
 
+use crate::picked_group::{GRP_BM, SORT_SMEM, SORT_THREADS, tile_layout};
 use tessera_cuda_int8::{match_mix, match_mx4_pick_any, match_swiglu_pair};
 use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
@@ -26,12 +27,9 @@ const PMX4_LOCAL: &[(&str, &str)] = &[
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
 const GU_TC_THREADS: usize = 64;
-const SORT_THREADS: usize = 256;
-const SORT_SMEM: usize = 2064 * 4;
 const GU_SMEM: usize = WARPS * 272 * 4;
 const DMIX_COLS: usize = WARPS * 2;
 const DMIX_SMEM: usize = WARPS * 164 * 4;
-const GRP_BM: usize = 4;
 const TC_BM: usize = 16;
 const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
 const GU_TC_SMEM: usize = 2 * 16 * 68 * 4 * 2 + 2 * 16 * 64 * 2 + 16 * 12;
@@ -72,22 +70,6 @@ tessera_lower::knob_table! {
     zskip_max_layers = 0, knob 0..=256;
 }
 
-fn group_sizes(rows: usize, count: usize, bm: usize) -> Option<(usize, usize)> {
-    let buckets = count.checked_add(1)?;
-    let tiles = rows.min((rows / bm).checked_add(buckets)?);
-    let extra = if buckets <= 1024 {
-        0
-    } else {
-        buckets.checked_mul(2)?
-    };
-    let words = tiles
-        .checked_mul(3)?
-        .checked_add(rows)?
-        .checked_add(1)?
-        .checked_add(extra)?;
-    Some((tiles, words))
-}
-
 fn mx4_ops(float: f64) -> Ops {
     Ops {
         float,
@@ -124,7 +106,7 @@ impl PickGroupBackend for Pmx4GroupBackend {
     }
 
     fn load(rows: usize, count: usize, bm: usize) -> Option<Load> {
-        let (_, words) = group_sizes(rows, count, bm)?;
+        let (_, words) = tile_layout(rows, count, bm)?;
         Some(Load {
             threads: SORT_THREADS,
             group: SORT_THREADS,
@@ -583,7 +565,7 @@ fn propose_gu(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && k.is_multiple_of(512);
     let bm = if tc { TC_BM } else { GRP_BM };
     if gs.rows >= tune.group_min_rows()
-        && let Some((mt, mlen)) = group_sizes(gs.rows, count, bm)
+        && let Some((mt, mlen)) = tile_layout(gs.rows, count, bm)
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
@@ -685,7 +667,7 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && u32::try_from(site.rows).is_ok()
         && u32::try_from(n).is_ok()
         && u32::try_from(k).is_ok()
-        && let Some((mt, mlen)) = group_sizes(site.rows, count, bm)
+        && let Some((mt, mlen)) = tile_layout(site.rows, count, bm)
         && u16::try_from(mt).is_ok()
         && u32::try_from(mlen).is_ok()
     {
