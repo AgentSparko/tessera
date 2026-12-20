@@ -104,7 +104,7 @@ fn picked_mxfp4_lowers() {
         d
     };
     let mut dev = dev_sfx("");
-    assert!(dev.knobs.parse("cuda_picked_mxfp4:min_blocks=7").is_err());
+    assert!(dev.knobs.parse("cuda_picked_mxfp4:min_blocks=9").is_err());
     let small_spec = PickSpec::new(64, 8, 128, 4096).fl(1);
     let g_small = picked_graph(small_spec, None);
     let p = lower(&g_small, 0, &[(Rows, 2)], &dev).expect("lowers");
@@ -356,13 +356,19 @@ fn picked_mxfp4_k768_cancellation() {
     let mut w = vec![0u8; 4 * 34 * 408];
     for (i, row) in w.as_chunks_mut::<408>().0.iter_mut().enumerate() {
         if i % 34 < 32 {
-            row[0] = 127;
-            row[1..17].fill(0x22);
+            for blk in [0usize, 8, 16] {
+                row[blk * 17] = 127;
+                row[blk * 17 + 1..blk * 17 + 17].fill(0x22);
+            }
         } else {
             row[391] = 127;
             row[407] = 0x20;
         }
     }
+    let mut ids_sm = vec![0u32; 20];
+    ids_sm[14..17].fill(1);
+    ids_sm[17..19].fill(2);
+    ids_sm[19] = 3;
     for (rows, entry) in [(1, WIDE), (5, GRP4)] {
         let mut ids = vec![0; rows * 4];
         ids[rows * 4 - 1] = 1;
@@ -373,6 +379,23 @@ fn picked_mxfp4_k768_cancellation() {
             let step = plan.steps.last().unwrap();
             assert_eq!(step_entry(step), entry);
             assert!(step_text(step).contains("#define MX4_K768 1"));
+            if entry == GRP4 {
+                assert_eq!(
+                    step.kernel.needs().group_bytes,
+                    if bf16 { 9520 } else { 15664 }
+                );
+                let mut mb_dev = mxfp4_dev(&plat, bf16, Compute::Exact);
+                mb_dev
+                    .knobs
+                    .parse("cuda_picked_mxfp4:min_blocks=8")
+                    .unwrap();
+                let mb_p = lower(&picked_graph(spec, None), 0, &[(Rows, 5)], &mb_dev).unwrap();
+                let want_blk = if bf16 { 8 } else { 4 };
+                assert!(
+                    step_text(mb_p.steps.last().unwrap())
+                        .contains(&format!("#define MX4_GRP_BLK {want_blk}"))
+                );
+            }
             let Some(settings) = &gpu else { continue };
             let big = 2.0f32.powi(127);
             for (a, b) in [(big, big), (1.0, 2.0f32.powi(26))] {
@@ -387,6 +410,22 @@ fn picked_mxfp4_k768_cancellation() {
                 for row in got.as_chunks::<34>().0 {
                     assert_eq!(&row[..32], &[0.0; 32]);
                     assert_eq!(&row[32..], &[2.0; 2]);
+                }
+            }
+            if entry == GRP4 {
+                let s_sm = PickSpec::new(4, 4, 34, 768).fl(u8::from(bf16) | 8);
+                let mut x = vec![0.0; 20 * 768];
+                for (p, r) in x.as_chunks_mut::<768>().0.iter_mut().enumerate() {
+                    r[0] = 2.0f32.powi(26);
+                    r[259] = -2.0f32.powi(26);
+                    r[258] = (p + 1) as f32;
+                    r[512] = 1.0;
+                    r[767] = 2.0 + p as f32;
+                }
+                let got = run_cuda_picked(settings, s_sm, (5, None), &w, &x, &ids_sm, GRP4);
+                for (p, r) in got.as_chunks::<34>().0.iter().enumerate() {
+                    assert_eq!(&r[..32], &[(p + 2) as f32; 32], "pick {p}");
+                    assert_eq!(&r[32..], &[2.0 + p as f32; 2], "pick {p} tail");
                 }
             }
         }
@@ -413,6 +452,8 @@ fn picked_mxfp4_codes_scale() {
         (1, 4, 64, 4096, NAR8),
         (6, 4, 300, 576, GRP4),
         (6, 4, 300, 2048, GRP4),
+        (1, 4, 34, 768, WIDE),
+        (6, 4, 34, 768, GRP4),
     ];
     let blk = |eb: u8, nibs: u8| {
         let mut b = [nibs; 17];
@@ -436,16 +477,19 @@ fn picked_mxfp4_codes_scale() {
             w_raw[k as usize + 32] = w_tiny;
             let mut w_packed = mx4.pack(&w_raw);
             let row_b = (k as usize / 32) * 17;
-            // Raw E8M0 edge bytes: 0x00 and 0xFF.
+            // Raw E8M0 edge bytes: 0x00, 0xFF, and pre-scale overflow probe.
             w_packed[2 * row_b + 17..2 * row_b + 34].copy_from_slice(&b_zero);
             w_packed[3 * row_b + 34..3 * row_b + 51].copy_from_slice(&b_inf);
             w_packed[4 * row_b + 34..4 * row_b + 51].copy_from_slice(&b_nan);
+            w_packed[5 * row_b + 51] = 125;
+            w_packed[5 * row_b + 52] = 0x06;
             let mut x_raw = vec![0.0f32; tok_rows * k as usize];
             for r in 0..tok_rows {
                 let b = r * k as usize;
                 (0..16).for_each(|i| x_raw[b + i] = (i as f32) + 1.0);
                 x_raw[b + 32] = x_huge;
                 x_raw[b + 64..b + 96].fill(1.0);
+                x_raw[b + 96] = 2.0f32.powi(126);
             }
             let ids = vec![0u32; tok_rows * top_k as usize];
             let got = run_cuda_picked(
@@ -474,6 +518,11 @@ fn picked_mxfp4_codes_scale() {
                 assert_eq!(got[b + 2], 0.0, "{want_entry} k={k} bf16={bf16} raw0");
                 assert!(got[b + 3].is_infinite() && got[b + 3] > 0.0, "raw255 inf");
                 assert!(got[b + 4].is_nan(), "{want_entry} k={k} bf16={bf16} nan");
+                assert_eq!(
+                    got[b + 5],
+                    2.0f32.powi(126),
+                    "{want_entry} k={k} bf16={bf16} prescale"
+                );
             }
         }
     }
