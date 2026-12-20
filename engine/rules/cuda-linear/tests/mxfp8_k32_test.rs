@@ -99,10 +99,10 @@ fn mm_graph(n: u64, k: u64, batch: Option<u64>) -> Graph {
     m.finish([(Role::Logits, &x.matmul(&w))])
 }
 
-fn cuda_live() -> Option<Settings> {
+fn cuda_live() -> Option<(Settings, bool)> {
     cuda_runner()
         .filter(|(_, gpu)| gpu.fp16_tile().is_some())
-        .map(|(set, _)| set)
+        .map(|(set, gpu)| (set, gpu.bf16_tile().is_some()))
 }
 
 /// Checks `rule` against the interpreter on random inputs.
@@ -113,9 +113,10 @@ fn check_k32(
     (m, rows, widths): (usize, usize, &[usize]),
     (compute, act_bf16, seed): (Compute, bool, u64),
     [multi_tol, bf16_tol]: [f32; 2],
+    (form, knobs, entry): (&str, &[&str], Option<&str>),
 ) {
     let (mx8, act): (_, &'static dyn Stored) = (
-        named("mxfp8").unwrap(),
+        named(form).unwrap(),
         if act_bf16 { BF16_FORM } else { F32_FORM },
     );
     let mut rng = Noise(seed);
@@ -137,11 +138,15 @@ fn check_k32(
         (false, true) => (bf16_tol, 0.999),
         _ => (1e-4, 0.999999),
     };
-    let label = format!("{rule} m={m} rows={rows} {widths:?} {compute:?} bf16={act_bf16}");
-    let dev = Device::guess(s)
-        .pinned(Pins::all(act).pin(w_key, mx8))
-        .with_compute(compute)
-        .favoring(rule);
+    let label = format!("{rule} {form} m={m} rows={rows} {widths:?} {compute:?} bf16={act_bf16}");
+    let dev = with_knobs(
+        Device::guess(s)
+            .pinned(Pins::all(act).pin(w_key, mx8))
+            .with_compute(compute)
+            .favoring(rule),
+        "mxfp8_k32",
+        knobs,
+    );
     let plan = lower(g, 0, &[(Rows, m as u64)], &dev).expect("lower k32");
     assert_eq!(
         plan.steps.len(),
@@ -154,6 +159,9 @@ fn check_k32(
         explain(g, 0, &[(Rows, m as u64)], &dev).unwrap()
     );
     assert_eq!(plan.steps[0].rule, rule, "wrong rule for {label}");
+    if let Some(e) = entry {
+        assert_eq!(step_entry(&plan.steps[0]), e, "entry for {label}");
+    }
     let want = ref_out(g, std::slice::from_ref(&w_t), &ins);
     let got = gpu_out(plan, s, &[&w_t], &ins);
     assert_close(&want, &got, cos, tol, &label);
@@ -184,26 +192,162 @@ fn mxfp8_k32_guards() {
             .pinned(pins.clone())
             .with_compute(c)
     };
-    for act in [F32_FORM, BF16_FORM] {
-        let pins = Pins::all(act).pin("up", mx8).pin("w", mx8);
-        for compute in [Compute::Exact, Compute::Bf16] {
-            for (plat, hit) in &cases {
-                let dev = mk_dev(plat, &pins, compute);
-                for m in [1u64, 3, 64] {
-                    for (g, rule) in [
-                        (&g_hc, "cuda_hc_up_mix_mxfp8"),
-                        (&g_mm, "cuda_mm_mxfp8_k32"),
-                    ] {
-                        let p = lower(g, 0, &[(Rows, m)], &dev);
-                        if *hit {
-                            let p = p.expect(rule);
-                            assert_eq!((p.steps.len(), p.steps[0].rule), (1, rule));
-                            assert!(has_early(&p.steps[0]));
-                        } else if let Ok(p) = p {
-                            assert!(p.steps.iter().all(|s| s.rule != rule));
+    for form in ["mxfp8", "mxint8"] {
+        let wf = named(form).expect("mx8 form");
+        for act in [F32_FORM, BF16_FORM] {
+            let pins = Pins::all(act).pin("up", wf).pin("w", wf);
+            for compute in [Compute::Exact, Compute::Bf16] {
+                for (plat, hit) in &cases {
+                    let dev = mk_dev(plat, &pins, compute);
+                    for m in [1u64, 3, 64] {
+                        for (g, rule) in [
+                            (&g_hc, "cuda_hc_up_mix_mxfp8"),
+                            (&g_mm, "cuda_mm_mxfp8_k32"),
+                        ] {
+                            let dev = if form == "mxint8"
+                                && plat.arch == "sm_70"
+                                && rule == "cuda_mm_mxfp8_k32"
+                                && m == 64
+                                && compute == Compute::Bf16
+                            {
+                                dev.clone().favoring(rule)
+                            } else {
+                                dev.clone()
+                            };
+                            let p = lower(g, 0, &[(Rows, m)], &dev);
+                            if *hit {
+                                let p = p.expect(rule);
+                                let got = (p.steps.len(), p.steps[0].rule);
+                                assert_eq!(
+                                    (p.steps.len(), p.steps[0].rule),
+                                    (1, rule),
+                                    "{form} {act:?} {compute:?} m={m} {rule} got {got:?}"
+                                );
+                                assert!(has_early(&p.steps[0]));
+                            } else if let Ok(p) = p {
+                                assert!(p.steps.iter().all(|s| s.rule != rule));
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+    for arch in ["sm_75", "sm_70", "sm_80", "sm_121"] {
+        let plat = cuda_platform(arch, arch);
+        let bf16 = matches!(arch, "sm_80" | "sm_121");
+        let want = if bf16 {
+            "mk_hc4_bf16_tc"
+        } else {
+            "mk_hc4_m16_tc"
+        };
+        for form in ["mxfp8", "mxint8"] {
+            let pins = Pins::all(F32_FORM).pin("up", named(form).unwrap());
+            let dev = mk_dev(&plat, &pins, Compute::Bf16);
+            for m in [8u64, 16] {
+                let p = lower(&g_hc, 0, &[(Rows, m)], &dev).expect("lower hc4");
+                let st = &p.steps[0];
+                assert_eq!(st.rule, "cuda_hc_up_mix_mxfp8", "{arch} {form} m={m}");
+                assert_eq!(step_entry(st), want, "{arch} {form} m={m}");
+                assert_eq!(st.kernel.needs().bf16_tile, bf16, "{arch} {form} m={m}");
+            }
+        }
+    }
+    let (g_wide, g_hc2) = (
+        mm_graph(6144, 320, None),
+        hc_up_graph(2, 256, 320, false, None),
+    );
+    for arch in ["sm_121", "sm_120"] {
+        let plat = cuda_platform(arch, "GB10");
+        for (g, m, knobs, entry, fp8_smem, i8_smem) in [
+            (
+                &g_hc,
+                16,
+                &["a16_max_m=0"][..],
+                "mk_hc4_m16_tc",
+                13_984,
+                14_720,
+            ),
+            (
+                &g_hc,
+                32,
+                &["a16_max_m=0"][..],
+                "mk_hc4_m32_tc",
+                18_208,
+                17_024,
+            ),
+            (
+                &g_hc,
+                64,
+                &["hc4_n16_max_m=64"][..],
+                "mk_hc4_m64_tc",
+                26_656,
+                21_632,
+            ),
+            (&g_hc, 16, &[][..], "mk_hc4_bf16_tc", 38_208, 38_208),
+            (&g_hc2, 16, &[][..], "mk_hc_m16", 11_232, 6_048),
+            (&g_hc2, 17, &[][..], "mk_hc_tc", 44_928, 24_192),
+            (
+                &g_mm,
+                16,
+                &["mm_m16_min_ctas=1"][..],
+                "mk_mm_m16",
+                8_032,
+                6_048,
+            ),
+            (
+                &g_hc,
+                64,
+                &["hc4_n16_max_m=32"][..],
+                "mk_hc4_tc",
+                37_632,
+                38_144,
+            ),
+            (&g_hc, 65, &[][..], "mk_hc4_128_tc", 46_336, 47_360),
+            (
+                &g_wide,
+                24,
+                &["mm_tc_min_ctas=32"][..],
+                "mk_mm_tc",
+                37_632,
+                38_144,
+            ),
+            (
+                &g_wide,
+                65,
+                &["mm_128_min_ctas=0"][..],
+                "mk_mm128_tc",
+                46_336,
+                47_360,
+            ),
+        ] {
+            let mut plans = [None, None];
+            for (i, form) in ["mxfp8", "mxint8"].into_iter().enumerate() {
+                let pins = Pins::all(F32_FORM)
+                    .pin("up", named(form).unwrap())
+                    .pin("w", named(form).unwrap());
+                let dev = with_knobs(mk_dev(&plat, &pins, Compute::Bf16), "mxfp8_k32", knobs);
+                plans[i] = Some(
+                    lower(g, 0, &[(Rows, m)], &dev)
+                        .expect(entry)
+                        .steps
+                        .remove(0),
+                );
+            }
+            let [Some(s_fp8), Some(s_i8)] = plans else {
+                unreachable!()
+            };
+            assert_eq!([step_entry(&s_fp8), step_entry(&s_i8)], [entry, entry]);
+            assert!(step_text(&s_i8).contains("#define W_I8 1"));
+            assert!(!step_text(&s_fp8).contains("#define W_I8"));
+            assert_ne!(s_fp8.kernel.load_key(), s_i8.kernel.load_key());
+            assert_eq!(s_fp8.kernel.needs().group_bytes, fp8_smem);
+            assert_eq!(s_i8.kernel.needs().group_bytes, i8_smem);
+            assert_eq!(s_i8.kernel.load(0).unwrap().group_bytes, i8_smem as f64);
+            if entry != "mk_hc4_bf16_tc" {
+                assert!(s_fp8.kernel.load(0).unwrap().trip.fp8_flops > 0.0);
+                assert_eq!(s_i8.kernel.load(0).unwrap().trip.fp8_flops, 0.0);
+                assert!(s_i8.kernel.load(0).unwrap().trip.bf16_flops > 0.0);
             }
         }
     }
@@ -255,7 +399,7 @@ fn mxfp8_k32_guards() {
 
 #[test]
 fn mxfp8_k32_edges() {
-    let Some(ref s) = cuda_live() else { return };
+    let Some((s, _)) = cuda_live() else { return };
     let (mx8, g) = (named("mxfp8").expect("mxfp8 form"), mm_graph(32, 96, None));
     let pins = Pins::all(F32_FORM).pin("w", mx8);
     for (m, compute) in [
@@ -263,7 +407,7 @@ fn mxfp8_k32_edges() {
         (32, Compute::Bf16),
         (129, Compute::Bf16),
     ] {
-        let dev = Device::guess(s)
+        let dev = Device::guess(&s)
             .pinned(pins.clone())
             .with_compute(compute)
             .favoring("cuda_mm_mxfp8_k32");
@@ -271,7 +415,7 @@ fn mxfp8_k32_edges() {
         assert_eq!(plan.steps[0].rule, "cuda_mm_mxfp8_k32");
         let x_big = Tensor::f32(vec![m, 96], vec![131072.0f32; m * 96]);
         let w_unit = Tensor::f32(vec![32, 96], mx8.roundtrip(&vec![0.5f32; 32 * 96]));
-        let mut runner = open(plan, s).expect("open edge");
+        let mut runner = open(plan, &s).expect("open edge");
         runner.load(0, w_unit.view()).expect("load w");
         let out_big = runner.run(&[x_big.view()]).unwrap().remove(0);
         let vals = out_big.floats().unwrap();
@@ -290,7 +434,9 @@ fn mxfp8_k32_edges() {
 
 #[test]
 fn hc_up_mxfp8_parity() {
-    let Some(s) = cuda_live() else { return };
+    let Some((s, bf16_tile)) = cuda_live() else {
+        return;
+    };
     for &(m, hc, h, k, compute, bf16) in &[
         (1, 2, 64, 32, Compute::Exact, false),
         (1, 3, 64, 96, Compute::Exact, false),
@@ -323,14 +469,61 @@ fn hc_up_mxfp8_parity() {
         let (g, hn) = (hc_up_graph(hc, h, k, false, None), (hc * h) as usize);
         let c = (compute, bf16, 100 + m as u64 + k);
         let rule = ("up", "cuda_hc_up_mix_mxfp8");
-        check_k32(&s, &g, rule, (m, hn, &[k as usize, hn]), c, [0.05, 0.02]);
+        check_k32(
+            &s,
+            &g,
+            rule,
+            (m, hn, &[k as usize, hn]),
+            c,
+            [0.05, 0.02],
+            ("mxfp8", &[], None),
+        );
+    }
+    let a16_entry = if bf16_tile {
+        "mk_hc4_bf16_tc"
+    } else {
+        "mk_hc4_m16_tc"
+    };
+    for (m, knobs, entry) in [
+        (1, &[][..], "mk_hc_m1"),
+        (4, &[][..], "mk_hc_m4"),
+        (8, &[][..], a16_entry),
+        (16, &[][..], a16_entry),
+        (16, &["a16_max_m=0"][..], "mk_hc4_m16_tc"),
+        (32, &["a16_max_m=0"][..], "mk_hc4_m32_tc"),
+        (48, &["hc4_n16_max_m=64"][..], "mk_hc4_m64_tc"),
+        (64, &["hc4_n16_max_m=32"][..], "mk_hc4_tc"),
+        (65, &[][..], "mk_hc4_128_tc"),
+    ] {
+        let g = hc_up_graph(4, 64, 320, false, None);
+        let c = (Compute::Bf16, true, 300 + m as u64);
+        let rule = ("up", "cuda_hc_up_mix_mxfp8");
+        check_k32(
+            &s,
+            &g,
+            rule,
+            (m, 256, &[320, 256]),
+            c,
+            [0.05, 0.02],
+            ("mxint8", knobs, Some(entry)),
+        );
     }
     let paired = hc_up_graph(4, 64, 320, false, Some(2));
     let c = (Compute::Bf16, true, 7);
     let rule = ("up", "cuda_hc_up_mix_mxfp8");
-    check_k32(&s, &paired, rule, (3, 256, &[320, 256]), c, [0.05, 0.02]);
+    check_k32(
+        &s,
+        &paired,
+        rule,
+        (3, 256, &[320, 256]),
+        c,
+        [0.05, 0.02],
+        ("mxfp8", &[], None),
+    );
     check_hc4_tc_rounding(&s);
-    check_hc_bf16_rows(&s);
+    if bf16_tile {
+        check_hc_bf16_rows(&s);
+    }
 }
 
 fn run_hc_case(
@@ -475,7 +668,7 @@ fn check_hc4_tc_rounding(s: &Settings) {
 
 #[test]
 fn mm_mxfp8_k32_parity() {
-    if let Some(settings) = cuda_live() {
+    if let Some((settings, _)) = cuda_live() {
         let cases = [
             (1, 256, 320, Compute::Exact, false),
             (1, 256, 320, Compute::Bf16, true),
@@ -504,6 +697,24 @@ fn mm_mxfp8_k32_parity() {
                 d,
                 (comp, bf16, 200 + m as u64 + k),
                 [0.25, 0.05],
+                ("mxfp8", &[], None),
+            );
+        }
+        for (m, knobs, entry) in [
+            (1, &[][..], "mk_mm_m1"),
+            (4, &[][..], "mk_mm_m4"),
+            (64, &[][..], "mk_mm_tc"),
+            (129, &["mm_128_min_ctas=0"][..], "mk_mm128_tc"),
+        ] {
+            let g = mm_graph(6144, 320, None);
+            check_k32(
+                &settings,
+                &g,
+                ("w", "cuda_mm_mxfp8_k32"),
+                (m, 6144, &[320]),
+                (Compute::Bf16, true, 400 + m as u64),
+                [0.25, 0.05],
+                ("mxint8", knobs, Some(entry)),
             );
         }
     }
