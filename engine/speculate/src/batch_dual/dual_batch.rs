@@ -416,7 +416,7 @@ impl BatchMtp<'_> {
                         return Err(e);
                     }
                 };
-                let sampler = Sampler::of(&s.seq.request);
+                let sampler = Sampler::of(&s.seq.request).with_residual(self.core.residual_verify);
                 if let Some(job) = self.accept_dual_prefill(
                     s.seq,
                     s.pos0,
@@ -487,8 +487,8 @@ impl BatchMtp<'_> {
             ready.into_iter().enumerate(),
         );
         while let Some((i, seq)) = iter.next() {
-            let (pos0, mut sampler, top_n) =
-                (seq.pos, Sampler::of(&seq.request), seq.request.logprobs);
+            let sampler = Sampler::of(&seq.request).with_residual(self.core.residual_verify);
+            let (pos0, mut sampler, top_n) = (seq.pos, sampler, seq.request.logprobs);
             let anchor = sampler.draw_lp(&mut logits[i * vocab..(i + 1) * vocab], None, &[], top_n);
             if let Err(e) = agree_sums_u32s(self.core.target, &[anchor.0]) {
                 self.drop_prefill_slot(seq.slot);

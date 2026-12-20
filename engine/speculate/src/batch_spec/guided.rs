@@ -234,7 +234,8 @@ impl BatchMtp<'_> {
             .d
             .sampler
             .take()
-            .unwrap_or_else(|| Sampler::of(&seq.request));
+            .unwrap_or_else(|| Sampler::of(&seq.request))
+            .with_residual(self.core.residual_verify);
         let (pick_id, anchor_lp, taps) = pick_guided_anchor(
             self.core.target,
             rows,

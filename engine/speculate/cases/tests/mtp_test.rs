@@ -599,3 +599,15 @@ fn qwen35_mtp_marks_edges() {
     b.reuse();
     assert!(!b.mark_prefixes(1 << 20));
 }
+
+/// One-slot sampled MTP matches plain, by launch.
+#[test]
+fn solo_sampled_launches() {
+    tessera_speculate_cases::testing::solo_sampled_launches();
+}
+
+/// `spec:exact_sampled` off keeps the answers from before it.
+#[test]
+fn knob_off_answers() {
+    tessera_speculate_cases::testing::knob_off_answers();
+}

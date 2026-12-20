@@ -47,6 +47,7 @@ impl<'a> MtpSpeculate<'a> {
                 spec,
                 suffix: SuffixCfg::default(),
                 draft_off: false,
+                residual: true,
             },
             prefill_chunk: None,
         })
@@ -63,6 +64,7 @@ impl<'a> MtpSpeculate<'a> {
         self.policy.spec = self.policy.spec.tuned(&knob);
         self.policy.suffix = SuffixCfg::from_knob(&knob);
         self.policy.draft_off = knob("spec", "draft_mode").unwrap_or(0) == 1;
+        self.policy.residual = knob("spec", "exact_sampled").unwrap_or(0) == 0;
         self
     }
 }
@@ -87,7 +89,7 @@ fn run_mtp_req(
     drafter: &mut MtpDrafter,
     depth: usize,
     policy_spec: &mut SpecLen,
-    req: SpecReq,
+    mut req: SpecReq,
     policy: MtpPolicy,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> Result<SpecStats, Error> {
@@ -110,6 +112,7 @@ fn run_mtp_req(
         target_cold: target.runner().cold_events(),
         pool: None,
     };
+    req.residual = policy.residual;
     let stats = run_solo(target, &mut solo, req, emit)?;
     solo.timing.finish(policy_spec);
     Ok(stats)

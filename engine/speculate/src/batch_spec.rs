@@ -68,6 +68,8 @@ pub struct BatchCore<'a> {
     pub pool: [usize; 2],
     pub(crate) suffix: SuffixCfg,
     pub(crate) gumbel_coupled: bool,
+    /// Verify redraws from residual weights, not plain draws.
+    pub(crate) residual_verify: bool,
     pub(crate) draft_temp_cap_milli: usize,
     pub(crate) draft_off: bool,
     pub hash: u32,
@@ -112,6 +114,7 @@ impl<'a> BatchCore<'a> {
             pool: [200, 200],
             suffix: SuffixCfg::default(),
             gumbel_coupled: false,
+            residual_verify: true,
             draft_temp_cap_milli: 0,
             draft_off: false,
             hash: FNV_SEED,
@@ -759,7 +762,8 @@ impl BatchMtp<'_> {
         if seq.d.guided.is_some() {
             return self.finish_guided_prefill(seq, &rows, pos0, n);
         }
-        let (slot, mut sampler) = (seq.slot, Sampler::of(&seq.request));
+        let sampler = Sampler::of(&seq.request).with_residual(self.core.residual_verify);
+        let (slot, mut sampler) = (seq.slot, sampler);
         let picked = self
             .core
             .target

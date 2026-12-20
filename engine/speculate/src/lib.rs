@@ -12,7 +12,7 @@ mod speculate;
 pub use batch_dfly::BatchDfly;
 pub use batch_dual::BatchDFlash;
 pub use batch_spec::BatchMtp;
-pub use batch_spec::tuned::is_live_spec;
+pub use batch_spec::tuned::{is_live_spec, served_knob};
 pub use dfly_draft::{DflySpeculate, dfly_ring_slack};
 pub use dual::{DualSelector, DualSpeculate};
 pub use mtp_draft::MtpSpeculate;

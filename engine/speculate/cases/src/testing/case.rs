@@ -222,6 +222,66 @@ pub struct Ask {
     /// The prompt follows the last ask's prompt and greedy answer.
     #[serde(default)]
     pub extends: bool,
+    /// Seeded sampling, one request for each seed.
+    #[serde(default)]
+    pub sampling: Option<Sampled>,
+}
+
+/// Seeded sampling settings and the seeds to run.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sampled {
+    pub temperature: f32,
+    #[serde(default)]
+    pub top_k: usize,
+    #[serde(default = "whole")]
+    pub top_p: f32,
+    pub seeds: Vec<u64>,
+}
+
+fn whole() -> f32 {
+    1.0
+}
+
+impl Sampled {
+    /// The settings with the first seed.
+    pub fn of(&self) -> tessera_engine::Sampling {
+        tessera_engine::Sampling {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            seed: self.seeds.first().copied(),
+            ..tessera_engine::Sampling::default()
+        }
+    }
+}
+
+impl Case {
+    /// The case with one ask for each sampled seed.
+    pub fn expanded(&self) -> Case {
+        let one = |ask: &Ask| -> Vec<Ask> {
+            let Some(s) = &ask.sampling else {
+                return vec![ask.clone()];
+            };
+            let each = |&seed: &u64| Ask {
+                sampling: Some(Sampled {
+                    seeds: vec![seed],
+                    ..s.clone()
+                }),
+                ..ask.clone()
+            };
+            s.seeds.iter().map(each).collect()
+        };
+        Case {
+            asks: self.asks.iter().flat_map(one).collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether some ask samples.
+    pub fn sampled(&self) -> bool {
+        self.asks.iter().any(|a| a.sampling.is_some())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -301,4 +361,7 @@ pub struct Want {
     /// Drafter weights that each rank holds whole.
     #[serde(default)]
     pub whole: Vec<String>,
+    /// A control: some answer differs from plain decode.
+    #[serde(default)]
+    pub differs: bool,
 }

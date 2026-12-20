@@ -27,6 +27,9 @@ tessera_lower::knob_table! {
     suffix_bypass = SuffixCfg::DEFAULT_BYPASS, knob 0..=64;
     prefill_slices = DEFAULT_SLICES, knob 1..=64;
     gumbel_coupled = 0, knob 0..=1;
+    // 1 draws sampled verify rows and prompt picks as plain.
+    exact_sampled = 0, knob 0..=1;
+    exact_sampled = 1, chip "0xe223";
     // Gumbel draft temp cap in millitemps (0 = off).
     draft_temp_cap = 0, knob 0..=10_000;
     dflash_overlap = 1, knob 0..=1;
@@ -61,6 +64,21 @@ tessera_lower::knob_table! {
     dual_margin = 80, knob 0..=1000;
 }
 
+/// Served `kernel:name` at `target`, with chip entries for `spec`.
+pub fn served_knob(
+    knobs: &tessera_lower::Knobs,
+    kernel: &str,
+    name: &str,
+    target: &tessera_lower::module::Target,
+) -> Option<usize> {
+    let entries = if kernel == SpecKnobs::KERNEL {
+        SpecKnobs::ENTRIES
+    } else {
+        &[]
+    };
+    knobs.read_opt(kernel, name, Some(target), entries)
+}
+
 /// Reads `kernel:name` from the recipe of the target.
 pub(crate) type Knob<'k> = &'k dyn Fn(&str, &str) -> Option<usize>;
 
@@ -78,6 +96,7 @@ struct Tuned {
     headroom: usize,
     suffix: SuffixCfg,
     gumbel: bool,
+    residual: bool,
     draft_temp_cap_milli: usize,
     draft_off: bool,
 }
@@ -96,6 +115,7 @@ impl Tuned {
             headroom: knob("spec", "headroom_rows").unwrap_or(Headroom::DEFAULT_ROWS),
             suffix: SuffixCfg::from_knob(knob),
             gumbel: knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
+            residual: knob("spec", "exact_sampled").unwrap_or(0) == 0,
             draft_temp_cap_milli: knob("spec", "draft_temp_cap").unwrap_or(0),
             draft_off: knob("spec", "draft_mode").unwrap_or(0) == 1,
         }
@@ -132,6 +152,7 @@ impl BatchCore<'_> {
         self.set_headroom(t.headroom);
         self.suffix = t.suffix;
         self.gumbel_coupled = t.gumbel;
+        self.residual_verify = t.residual;
         self.draft_temp_cap_milli = t.draft_temp_cap_milli;
         self.draft_off = t.draft_off;
     }
@@ -188,6 +209,7 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         probe,
         suffix: core.suffix,
         gumbel: core.gumbel_coupled,
+        residual: core.residual_verify,
         draft_temp_cap_milli: core.draft_temp_cap_milli,
         draft_off: core.draft_off,
         headroom: core.headroom,
@@ -212,6 +234,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.pool = policy.pool;
     core.suffix = policy.suffix;
     core.gumbel_coupled = policy.gumbel;
+    core.residual_verify = policy.residual;
     core.draft_temp_cap_milli = policy.draft_temp_cap_milli;
     core.draft_off = policy.draft_off;
     if core.headroom != policy.headroom {

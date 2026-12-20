@@ -100,6 +100,15 @@ fn knob_fn(knobs: &[(String, String, usize)]) -> impl Fn(&str, &str) -> Option<u
     }
 }
 
+/// The case's `spec` knobs for an engine.
+pub(super) fn spec_knobs(side: &Side) -> tessera_lower::Knobs {
+    let mut set = tessera_lower::Knobs::default();
+    for (kernel, name, value) in side.knobs.iter().filter(|k| k.0 == "spec") {
+        set.parse(&format!("{kernel}:{name}={value}")).unwrap();
+    }
+    set
+}
+
 fn spec_len(len: Len, cost: CostModel) -> SpecLen {
     match len {
         Len::Fixed(n) => SpecLen::fixed(n),
@@ -325,6 +334,7 @@ pub fn fresh(r: &Request, ask: &Ask) -> Request {
         max_tokens: r.max_tokens,
         stop: r.stop.clone(),
         guide: ask.guide.and_then(|g| super::guide(g, &r.tokens)),
+        sampling: r.sampling,
         ..Request::default()
     }
 }

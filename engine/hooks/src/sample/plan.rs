@@ -1,8 +1,14 @@
-//! Guided verify plans and the sampler draws that walk them.
+//! Verify plans and the sampler draws that walk them.
 
-use super::Sampler;
+use super::{Sampler, Target, Weights, accept};
 use crate::guide::Rules;
-use crate::{Allowed, TokenLogprob};
+use crate::{Allowed, PhaseState, ThinkLimit, ThinkPhase, Thought, TokenLogprob};
+
+/// Think limit and phase as a verify walk moves on.
+type Ahead = (
+    Option<(ThinkLimit, Thought)>,
+    Option<(ThinkPhase, PhaseState)>,
+);
 
 /// Planned verify block with per-row forced flags and rules.
 #[derive(Clone, Debug)]
@@ -189,5 +195,89 @@ impl Sampler {
             return (i, id, lps);
         }
         unreachable!("verify loop returns at i == n")
+    }
+
+    /// Keeps the old residual verify instead of exact draws.
+    pub fn with_residual(mut self, on: bool) -> Self {
+        self.residual = on;
+        self
+    }
+
+    /// Verifies `drafts`, returning accepted count, bonus token, and optional logprobs.
+    pub fn verify_lps(
+        &mut self,
+        drafts: &[u32],
+        logits: &mut [f32],
+        vocab: usize,
+        rules: &[Rules],
+        fixed: usize,
+        top_n: Option<usize>,
+    ) -> (usize, u32, Vec<Option<TokenLogprob>>) {
+        let (acc, bonus) = self.verify(drafts, logits, vocab, rules, fixed);
+        let lps = top_n.map_or_else(Vec::new, |n| {
+            let mut toks: Vec<u32> = drafts[fixed..acc].to_vec();
+            toks.push(bonus);
+            TokenLogprob::score_rows(&toks, &logits[fixed * vocab..], vocab, n)
+        });
+        (acc, bonus, lps)
+    }
+
+    /// Row `i`'s weights, then `ahead` moves past its draft.
+    fn verify_row(
+        &self,
+        ahead: &mut Ahead,
+        (drafts, rules, fixed): (&[u32], &[Rules], usize),
+        i: usize,
+        row: &mut [f32],
+    ) -> Weights {
+        if i < fixed {
+            return Weights::one(drafts[i]);
+        }
+        let (al, ed) = rules
+            .get(i)
+            .map_or((None, &[][..]), |(a, e)| (Some(a), &e[..]));
+        let (limit, phase) = ahead;
+        let nar = limit.and_then(|(l, t)| l.narrow(t, al, None, &self.stop));
+        let temp = self.cfg.temp_for(phase.is_some_and(|(_, s)| s.inside));
+        let w = self.weights_with_temp(temp, row, nar.as_ref().or(al), ed);
+        if let Some(&d) = drafts.get(i) {
+            limit.iter_mut().for_each(|(l, t)| *t = l.after(*t, d));
+            phase.iter_mut().for_each(|(p, s)| *s = p.after(*s, d));
+        }
+        w
+    }
+
+    /// Verifies `drafts` against sampled target `logits`.
+    pub fn verify(
+        &mut self,
+        drafts: &[u32],
+        logits: &mut [f32],
+        vocab: usize,
+        rules: &[Rules],
+        fixed: usize,
+    ) -> (usize, u32) {
+        let (n, plan) = (drafts.len(), (drafts, rules, fixed));
+        let mut ahead: Ahead = (self.think, self.think_phase);
+        let rows = logits.chunks_mut(vocab).take(n + 1).enumerate();
+        if self.residual && self.gumbel.is_none() {
+            let rows = rows.map(|(i, row)| self.verify_row(&mut ahead, plan, i, row));
+            let rows: Vec<Weights> = rows.collect();
+            let units: Vec<f32> = (0..=n).map(|_| self.unit()).collect();
+            return accept(drafts, Target::Drawn(&rows, &units));
+        }
+        // Rows draw as plain picks. Drafts hold when equal.
+        for (i, row) in rows {
+            let id = match i < fixed {
+                true => drafts[i],
+                false => {
+                    let w = self.verify_row(&mut ahead, plan, i, row);
+                    self.draw_next(&w)
+                }
+            };
+            if i == n || id != drafts[i] {
+                return (i, id);
+            }
+        }
+        unreachable!("verify returns at row n")
     }
 }

@@ -48,6 +48,8 @@ cases!(
     keep_history: [mtp, dflash, mtp_apart, dual_solo, dual_batch],
     mtp_matches_greedy: [plain, plain_chunked, indexed, zeroed, zeroed_chunked],
     mtp_tp_pairs: [dense_tp, moe_tp, ling],
+    sampled_batch_matches_plain: [batch_card, batch_control, qwen4_moe, batch_unpacked],
+    sampled_matches_plain: [solo_card, solo_cool, solo_chunked, solo_control, cold, cold_control],
     solo_mtp_paged: [paged],
     stateful_batch_dflash: [three, three_paged16],
     stateful_qwen4: [dflash_reused, dflash_reused_full, dflash_guided, mtp_moe, mtp_moe_batch, mtp_dense, mtp_dense_batch],

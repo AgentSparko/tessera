@@ -1,5 +1,8 @@
 //! Sampling, thinking-limit, and think-phase checks.
 
+mod seeded;
+pub(super) mod shaped;
+
 use tessera_engine_hooks::gumbel::{GumbelKey, decode_lattice, decode_logits};
 use tessera_engine_hooks::sample::{Sampler, Sampling, Target, accept, top_above};
 use tessera_engine_hooks::{Allowed, Edit, Pick, Request, ThinkLimit, ThinkPhase, TokenSeq};
@@ -27,6 +30,7 @@ pub fn run_sampling_checks() {
     think_limit_holds();
     think_limit_bounds();
     think_phase_sampling();
+    seeded::run_seeded_checks();
 }
 
 fn seed_reproduces_stream() {

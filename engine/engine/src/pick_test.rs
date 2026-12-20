@@ -133,3 +133,37 @@ fn launch_short_ids() {
         assert!(f.join().unwrap() && matches!(r, Err(Error::Run(tessera_run::Error::RankOrder))));
     }
 }
+
+/// Sampled prefill anchors read the last row.
+#[test]
+fn sampled_anchor_last() {
+    use crate::testing::open_target;
+    use tessera_engine_hooks::Hooks;
+    use tessera_engine_hooks::sample::{Sampler, Sampling};
+    let mut c = Config::toy(2, 32);
+    c.stack.taps = vec![1];
+    let g = stepper::<Norm, Swiglu>(&c);
+    let w = weights(&g, &mut Noise(41));
+    let rows: Vec<_> = [3, 9, 4, 7, 1, 5]
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| row(0, t, i as u32))
+        .collect();
+    let last = [rows.len() as u32 - 1];
+    let mut same = 0;
+    for seed in 0..24 {
+        let cfg = Sampling {
+            temperature: 1.0,
+            top_k: 0,
+            seed: Some(seed),
+            ..Sampling::default()
+        };
+        let mut e = open_target(&g, &w, 32, &host_settings());
+        let (got, _) = Hooks::prefill_pick(&mut e, &rows, &mut Sampler::new(cfg)).unwrap();
+        let mut e = open_target(&g, &w, 32, &host_settings());
+        let (mut logits, _, _) = Hooks::logits_local(&mut e, &rows, &last, false, false).unwrap();
+        let (want, _) = Sampler::new(cfg).draw_lp(&mut logits, None, &[], None);
+        same += usize::from(got == want);
+    }
+    assert_eq!(same, 24);
+}

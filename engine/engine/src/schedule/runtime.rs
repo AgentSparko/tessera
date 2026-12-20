@@ -88,9 +88,14 @@ impl Engine {
         rows.min(self.context).max(1)
     }
 
-    /// The recipe's runtime `kernel:name` while `decoding` answers decode.
+    /// The runtime `kernel:name` while `decoding` answers decode.
     pub fn knob(&self, kernel: &str, name: &str, decoding: usize) -> Option<usize> {
-        self.device.knobs.at(kernel, name, &self.target(decoding))
+        tessera_speculate::served_knob(&self.device.knobs, kernel, name, &self.target(decoding))
+    }
+
+    /// Whether `spec:exact_sampled` is on: only kept picks draw.
+    pub(crate) fn exact_sampled(&self) -> bool {
+        self.knob("spec", "exact_sampled", 0).is_some_and(|v| v > 0)
     }
 
     /// A `batch` knob read by the count of decoding answers.
@@ -133,12 +138,15 @@ impl Engine {
         self.context.min(fast).min(b.cap)
     }
 
-    /// As `knob` with no answers decoding, apart from the engine.
+    /// As `knob` without decoding answers, checking `spec` chip entries.
     pub fn knob_reader(&self) -> impl Fn(&str, &str) -> Option<usize> + Send + use<> {
         let (knobs, chip) = (self.device.knobs.clone(), self.device.platform.arch.clone());
         move |kernel, name| {
-            let rows = 0;
-            knobs.at(kernel, name, &Target { rows, chip: &chip })
+            let target = Target {
+                rows: 0,
+                chip: &chip,
+            };
+            tessera_speculate::served_knob(&knobs, kernel, name, &target)
         }
     }
 }

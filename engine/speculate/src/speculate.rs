@@ -43,6 +43,7 @@ impl<'a> Speculate<'a> {
                 spec,
                 suffix: SuffixCfg::default(),
                 draft_off: false,
+                residual: true,
             },
             prefill_chunk: None,
             gumbel_coupled: false,
@@ -69,11 +70,12 @@ impl<'a> Speculate<'a> {
         self
     }
 
-    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off): LiveSpec) {
+    fn set_live(&mut self, (mut spec, suffix, gumbel, cap, off, residual): LiveSpec) {
         spec.sync_timing(self.policy.spec.timing());
         self.policy.spec = spec;
         self.policy.suffix = suffix;
         self.policy.draft_off = off;
+        self.policy.residual = residual;
         (self.gumbel_coupled, self.draft_temp_cap) = (gumbel, cap);
     }
 
@@ -96,7 +98,7 @@ impl<'a> Speculate<'a> {
     }
 }
 
-type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool);
+type LiveSpec = (SpecLen, SuffixCfg, bool, Option<f32>, bool, bool);
 
 fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> LiveSpec {
     (
@@ -105,6 +107,7 @@ fn read_live(boot: &SpecLen, knob: &impl Fn(&str, &str) -> Option<usize>) -> Liv
         knob("spec", "gumbel_coupled").unwrap_or(0) != 0,
         draft_temp_cap_of(knob("spec", "draft_temp_cap").unwrap_or(0)),
         knob("spec", "draft_mode").unwrap_or(0) == 1,
+        knob("spec", "exact_sampled").unwrap_or(0) == 0,
     )
 }
 

@@ -34,6 +34,7 @@ pub use helpers::{
     greedy_answers, open_dflash, open_drafter, open_mtp, open_mtp_on, open_mtp_pair,
     open_tp_dflash, open_tp_pair, ple_file, ranks, ssd_stores, tight_paged,
 };
+pub use sampling::shaped::{knob_off_answers, solo_sampled_launches};
 pub use spec_len::run_spec_len_checks;
 pub use suffix::run_suffix_checks;
 pub use tree::{
@@ -58,7 +59,7 @@ macro_rules! fwd_hooks_common {
         $crate::fwd_hooks_common!(@m $($rest)*);
     };
     (@m) => {};
-    () => {
+    (@base) => {
         $crate::fwd_hooks_common! { @m
             fn context(&self) -> usize;
             fn slots(&self) -> usize;
@@ -71,6 +72,9 @@ macro_rules! fwd_hooks_common {
             fn draft_taps(&self) -> Result<usize, tessera_engine_hooks::Error>;
             fn draft_vocab_cap(&self) -> Option<usize>;
             fn vocab_width(&self) -> Option<usize>;
+            fn fill_ple_tokens(&mut self, t: &[u32], f: usize) -> Result<Option<tessera_interp::Tensor>, tessera_engine_hooks::Error>;
+            fn pick_hidden_ext(&mut self, a: Option<u64>, h: Option<&[f32]>, r: usize, v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
+            fn pick_hidden_rows(&mut self, a: &[u64], v: Option<usize>, lp: bool) -> Result<(Vec<u32>, Option<Vec<f32>>), tessera_engine_hooks::Error>;
             fn moe_shape(&self) -> Option<(usize, usize)>;
             fn has_ple(&self) -> bool;
             fn has_tree_verify(&self) -> bool;
@@ -97,13 +101,18 @@ macro_rules! fwd_hooks_common {
             fn spill_kv(&mut self, k: Option<&tessera_engine_hooks::Kept>, s: u32, h: &[u32], l: bool);
             fn sync_min(&mut self, v: usize) -> Result<usize, tessera_engine_hooks::Error>;
             fn kv_prefix_local(&self, t: &[u32], sk: usize) -> Option<(usize, usize)>;
-            fn fill_local(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
-            fn step_taps_only(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<tessera_engine_hooks::TapsBuf, tessera_engine_hooks::Error>;
-            fn step_verify_rows(&mut self, r: &[tessera_engine_hooks::Row], p: &[tessera_engine_hooks::Pick]) -> Result<(tessera_engine_hooks::VerifyOut, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
             fn prefill_pick(&mut self, r: &[tessera_engine_hooks::Row], sm: &mut tessera_engine_hooks::sample::Sampler) -> Result<(u32, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
             fn agree_sums_range(&mut self, v: u64) -> Result<(u64, u64), tessera_engine_hooks::Error>;
             fn agree_sums_bytes(&mut self, b: &[u8]) -> Result<bool, tessera_engine_hooks::Error>;
             fn agree_sums_prep(&mut self, r: Result<(), tessera_run::Error>) -> Result<(), tessera_run::Error>;
+        }
+    };
+    () => {
+        $crate::fwd_hooks_common!(@base);
+        $crate::fwd_hooks_common! { @m
+            fn fill_local(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+            fn step_taps_only(&mut self, r: &[tessera_engine_hooks::Row]) -> Result<tessera_engine_hooks::TapsBuf, tessera_engine_hooks::Error>;
+            fn step_verify_rows(&mut self, r: &[tessera_engine_hooks::Row], p: &[tessera_engine_hooks::Pick]) -> Result<(tessera_engine_hooks::VerifyOut, tessera_engine_hooks::TapsBuf), tessera_engine_hooks::Error>;
         }
     };
 }
@@ -135,7 +144,7 @@ pub fn run_named(dir: &str, file: &str, name: &str) {
         .iter()
         .find(|c| c.name == name)
         .expect("a case of that name");
-    run_case(case);
+    run_case(&case.expanded());
 }
 
 /// Each case file in `dir` with its case names.
@@ -160,6 +169,7 @@ fn run_case(case: &Case) {
     };
     for s in &settings {
         let mut baseline = open_target(&built, &Recipe::default(), s);
+        baseline.set_knobs(&drive::spec_knobs(&case.side));
         let (asks, wants) = greedy(case, &built, &mut baseline);
         for &mode in &case.modes {
             for &depth in &case.depths {
@@ -249,6 +259,7 @@ fn greedy(case: &Case, built: &Built, baseline: &mut Engine) -> (Vec<Request>, V
             tokens: tokens.clone(),
             max_tokens: ask.max_tokens,
             guide: ask.guide.and_then(|g| guide(g, &tokens)),
+            sampling: ask.sampling.as_ref().map(|s| s.of()).unwrap_or_default(),
             ..Request::default()
         };
         let mut request = make();
@@ -305,8 +316,17 @@ fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>
     let at = |i: usize| format!("{} {mode:?} depth {depth} ask {i}", case.name);
     let mut kept = Vec::new();
     let mut sum = SpecStats::default();
+    let (mut same, mut seen) = (0usize, SpecStats::default());
     for (i, ((events, stats), want)) in got.iter().zip(wants).enumerate() {
         kept.push(kept_count(events));
+        let st = SpecStats::from_events(events);
+        (seen.steps, seen.drafted) = (seen.steps + st.steps, seen.drafted + st.drafted);
+        seen.accepted += st.accepted;
+        seen.emitted += collect_ids(events).len();
+        same += usize::from(plain(events) == plain(want));
+        if case.want.differs {
+            continue;
+        }
         if let Some(n) = case.asks[i].cancel_after {
             let ids = collect_ids(events);
             assert_eq!(ids[..n], collect_ids(want)[..n], "{}", at(i));
@@ -330,6 +350,16 @@ fn check(case: &Case, mode: Mode, depth: usize, got: &[Got], wants: &[Vec<Event>
         }
     }
     let label = format!("{} {mode:?} depth {depth}", case.name);
+    if case.sampled() {
+        let (n, s) = (got.len(), &seen);
+        eprintln!(
+            "{label}: {same}/{n} match plain, drafts held {}/{}, {} tokens in {} steps",
+            s.accepted, s.drafted, s.emitted, s.steps
+        );
+    }
+    if case.want.differs {
+        assert!(same < got.len(), "{label}: the control matched plain");
+    }
     if let Some(want) = case.want.kept {
         assert_eq!(kept.iter().any(|&k| k > 0), want, "{label}: kept rows");
     }

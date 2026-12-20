@@ -90,11 +90,19 @@ impl ActiveSeq {
                 (a, b, Vec::new())
             }
             VerifyRows::Drawn(drawn) => {
-                // The same uniforms the host verify draws.
-                let units: Vec<f32> = (0..=k).map(|_| self.sampler.unit()).collect();
                 let drawn: Option<Vec<_>> = drawn[..=k].iter().copied().collect();
                 let rows = drawn.expect("each verify row draws");
-                let (a, b) = accept(&self.drafts[..k], Target::Held(&rows, &units));
+                let (a, b) = if self.sampler.residual {
+                    // The same uniforms the host verify draws.
+                    let units: Vec<f32> = (0..=k).map(|_| self.sampler.unit()).collect();
+                    accept(&self.drafts[..k], Target::Held(&rows, &units))
+                } else {
+                    // Rows drew plain's picks. Each emitted token takes a uniform.
+                    let ids: Vec<u32> = rows.iter().map(|r| r.id).collect();
+                    let held = accept(&self.drafts[..k], Target::Ids(&ids));
+                    (0..=held.0).for_each(|_| _ = self.sampler.unit());
+                    held
+                };
                 (a, b, Vec::new())
             }
             VerifyRows::Logits(logits, vocab) => self.sampler.verify_lps(

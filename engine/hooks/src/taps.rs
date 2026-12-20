@@ -36,13 +36,16 @@ impl Pick {
         {
             return vec![Pick::Host; n];
         }
-        // Every row redraws with the last of the request's uniforms.
+        // Row r draws as plain would, with uniform r.
         let mut phase = sampler.think_phase;
         let mut picks = Vec::with_capacity(n);
         for r in 0..n {
             let inside = phase.is_some_and(|(_, s)| s.inside);
-            let sample = sampler.ahead_row_temp(drafts.len(), request.sampling.temp_for(inside));
-            let draft = drafts.get(r).copied().unwrap_or(NO_DRAFT);
+            let (ahead, draft) = match sampler.residual {
+                true => (drafts.len(), drafts.get(r).copied().unwrap_or(NO_DRAFT)),
+                false => (r, NO_DRAFT),
+            };
+            let sample = sampler.ahead_row_temp(ahead, request.sampling.temp_for(inside));
             picks.push(Pick::Draw(VerifyRow::new(sample, draft, (at + r) as u32)));
             if let (Some((p, state)), Some(&d)) = (&mut phase, drafts.get(r)) {
                 *state = p.after(*state, d);

@@ -89,6 +89,7 @@ macro_rules! spec_entry {
                     gumbel,
                     draft_temp_cap,
                     tree,
+                    residual: true,
                 };
                 $this.target.settle()?;
                 if !$crate::solo::start_req($this.target, &mut $req, emit, |w| $p.encode(w))? {
@@ -678,7 +679,7 @@ pub(crate) fn run_dflash_req(
     target: &mut dyn Hooks,
     drafter: &mut Drafter,
     policy: &mut SpecLen,
-    req: SpecReq,
+    mut req: SpecReq,
     (mut pol, overlap): (MtpPolicy, bool),
     mut kept: Option<&mut SoloKept>,
     emit: &mut dyn FnMut(Event) -> bool,
@@ -695,6 +696,7 @@ pub(crate) fn run_dflash_req(
     {
         let _ = emit(Event::Kept(k.skip));
     }
+    req.residual = pol.residual;
     let mut ctx = DFlashCtx::new(target, drafter, policy, &req, (pol, overlap, mapped), kept);
     let res = run_solo(target, &mut ctx, req, emit);
     if let Some(k) = ctx.kept.take() {

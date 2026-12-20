@@ -333,6 +333,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             Sampler::of(&seq.request)
                 .with_gumbel(self.core.gumbel_coupled)
                 .with_draft_temp_cap(self.core.draft_temp_cap())
+                .with_residual(self.core.residual_verify)
         })
     }
 

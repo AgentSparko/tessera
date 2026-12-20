@@ -852,8 +852,14 @@ impl<'a> Batch<'a> {
         ) {
             (true, false, None) if !need_lp && self.engine.can_sample_rows() => {
                 let mut params = Vec::with_capacity(owners.len());
-                for &(at, _) in owners {
-                    params.push(self.active[at].sampler.device_row());
+                let exact = self.engine.exact_sampled();
+                for &(at, keep) in owners {
+                    let sampler = &mut self.active[at].sampler;
+                    params.push(if keep || !exact {
+                        sampler.device_row()
+                    } else {
+                        sampler.ahead_row_temp(0, sampler.active_temp())
+                    });
                 }
                 Picked::Ids(self.engine.last_sampled(rows, &params)?)
             }
@@ -862,13 +868,17 @@ impl<'a> Batch<'a> {
                 let mut weights = Vec::with_capacity(ends.len());
                 let mut units = Vec::with_capacity(ends.len());
                 let mut lps = Vec::with_capacity(ends.len());
+                let exact = self.engine.exact_sampled();
                 for (k, &(at, keep)) in owners.iter().enumerate() {
                     let seq = &mut self.active[at];
                     let row = &mut logits[k * vocab..(k + 1) * vocab];
                     let edits: &[Edit] = if keep { &seq.edits } else { &[] };
                     let mask = allowed.as_ref().map(|a| &a[k]);
                     let w = seq.sampler.weights(row, mask, edits);
-                    let u = seq.sampler.unit();
+                    let u = match keep || !exact {
+                        true => seq.sampler.unit(),
+                        false => seq.sampler.unit_at(0),
+                    };
                     let lp = (seq.request.logprobs)
                         .filter(|_| keep)
                         .map(|top_n| TokenLogprob::drawn(&w, u, row, top_n));
@@ -926,9 +936,11 @@ impl<'a> Batch<'a> {
         let mut picked = match launched {
             StepOut::Filled(early) => {
                 self.launched(&owners, rows.len());
+                let exact = self.engine.exact_sampled();
                 for &(at, _) in &owners {
+                    // Exact sampling: only kept picks take a uniform.
                     let seq = &mut self.active[at];
-                    if sampling {
+                    if sampling && !exact {
                         seq.sampler.unit();
                     }
                     let n = rows.iter().filter(|r| r.slot == seq.slot).count();

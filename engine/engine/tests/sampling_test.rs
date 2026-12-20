@@ -1,7 +1,9 @@
 //! Sampling, guides and logit edits.
 
-use tessera_engine::testing::{gen_ids, host_settings, open_target, req, zero_last};
-use tessera_engine::{Allowed, Edit, Engine, Fault, Guide, Penalties, Request, Sampling, Steps};
+use tessera_engine::testing::{collect_ids, gen_ids, host_settings, open_target, req, zero_last};
+use tessera_engine::{
+    Allowed, Batch, Edit, Engine, Event, Fair, Fault, Guide, Penalties, Request, Sampling, Steps,
+};
 use tessera_engine_settings::Backend;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
@@ -168,6 +170,37 @@ fn seeded_paths_agree() {
                 assert_eq!(gen_ids(&mut engine, host), drawn, "{sampling:?}");
             }
         }
+    }
+}
+
+/// With `spec:exact_sampled`, prompt splits keep seeded answers.
+#[test]
+fn seeded_chunks_agree() {
+    let (mut engine, mut knobs) = (engine(), tessera_lower::Knobs::default());
+    knobs.parse("spec:exact_sampled=1").unwrap();
+    engine.set_knobs(&knobs);
+    for seed in 0..8 {
+        let sampling = Sampling {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            seed: Some(seed),
+            ..Sampling::default()
+        };
+        let long = || Request {
+            sampling,
+            ..req(&[3, 9, 4, 11, 2, 5, 1], 8)
+        };
+        let whole = gen_ids(&mut engine, long());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut batch = Batch::new(&mut engine, Box::new(Fair));
+        // Two-row steps feed the prompt in four launches.
+        batch.budget(2);
+        batch.submit(long(), Box::new(move |e| tx.send(e).is_ok()));
+        while batch.step().unwrap() {}
+        drop(batch);
+        let split: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(collect_ids(&split), whole, "seed {seed}");
     }
 }
 

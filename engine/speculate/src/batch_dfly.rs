@@ -294,8 +294,8 @@ impl<'a> RoundDraft<'a> for Dfly<'a> {
         Ok(Some((ids, taps, None)))
     }
 
-    fn sampler(_r: &BatchDfly<'a>, request: &Request) -> Sampler {
-        Sampler::of(request)
+    fn sampler(r: &BatchDfly<'a>, request: &Request) -> Sampler {
+        Sampler::of(request).with_residual(r.core.residual_verify)
     }
 
     fn feed(r: &mut BatchDfly<'a>, s: &Packed<i32>, taps: Option<&mut TapsBuf>) -> Res<()> {

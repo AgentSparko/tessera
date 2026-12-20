@@ -302,6 +302,8 @@ pub struct Policy {
     pub probe: usize,
     pub suffix: SuffixCfg,
     pub gumbel: bool,
+    /// Verify redraws from residual weights, not plain draws.
+    pub residual: bool,
     /// Optional proposal temperature cap in millitemps (`0` = disabled).
     pub draft_temp_cap_milli: usize,
     /// True when `spec:draft_mode = 1` bypasses model drafting.
@@ -326,7 +328,7 @@ impl Policy {
         self.suffix.encode_batch(
             w,
             head,
-            self.gumbel,
+            usize::from(self.gumbel) | (usize::from(self.residual) << 1),
             self.draft_temp_cap_milli,
             self.draft_off,
             self.prefill_rows,
@@ -343,11 +345,12 @@ impl Policy {
         let (
             [chunk, grow, keep, least, near, probe],
             suffix,
-            gumbel,
+            flags,
             draft_temp_cap_milli,
             draft_off,
             prefill_rows,
         ) = SuffixCfg::decode_batch(r)?;
+        let (gumbel, residual) = (flags & 1 != 0, flags & 2 != 0);
         let headroom = usize::try_from(r.u64()?).ok()?;
         let packed = r.u32()?;
         let blocks = (packed & 0xff) as usize;
@@ -364,6 +367,7 @@ impl Policy {
             probe,
             suffix,
             gumbel,
+            residual,
             draft_temp_cap_milli,
             draft_off,
             headroom,

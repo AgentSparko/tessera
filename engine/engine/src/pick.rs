@@ -332,9 +332,12 @@ impl Engine {
             return self.step_taps_last(rows);
         }
         let (param, vocab) = (sampler.device_row(), self.agreed_vocab()?);
+        self.check_rows(rows)?;
         let screen = param.temp.is_finite() && self.screened(1);
         let head = (Head::Full(None), false);
-        let (out, taps) = self.tapped(rows, &[0], head, &[Role::Logits], (true, screen), None)?;
+        // The prompt's last row picks, as with greedy.
+        let last = [rows.len() as u32 - 1];
+        let (out, taps) = self.tapped(rows, &last, head, &[Role::Logits], (true, screen), None)?;
         let anchor = (|| -> Result<u32, Error> {
             match self.runner.sample_rows(out[0], vocab, &[param])? {
                 Some(ids) => Ok(ids[0]),

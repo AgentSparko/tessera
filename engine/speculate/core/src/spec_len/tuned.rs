@@ -95,6 +95,7 @@ const LIVE_SPEC: &[&str] = &[
     "suffix_bypass",
     "prefill_slices",
     "gumbel_coupled",
+    "exact_sampled",
     "draft_temp_cap",
     "pack_prefill",
     "draft_mode",

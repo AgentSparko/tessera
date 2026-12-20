@@ -635,6 +635,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         Sampler::of(request)
             .with_gumbel(r.core.gumbel_coupled)
             .with_draft_temp_cap(r.core.draft_temp_cap())
+            .with_residual(r.core.residual_verify)
     }
     fn feed(r: &mut Round<'a, Self>, s: &Packed<DFlashPre>, taps: Option<&mut TapsBuf>) -> Res<()> {
         let (n, end, seq) = (s.seq.request.tokens.len(), s.pos0 + s.len, &s.seq);
@@ -834,7 +835,8 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         }
         let sampler = sampler
             .with_gumbel(r.core.gumbel_coupled)
-            .with_draft_temp_cap(r.core.draft_temp_cap());
+            .with_draft_temp_cap(r.core.draft_temp_cap())
+            .with_residual(r.core.residual_verify);
         let (block, ctx, chunk) = (r.draft.block, r.draft.draft_ctx, r.core.prefill_chunk);
         let window = r.draft.drafter.sliding_window();
         let d_base =

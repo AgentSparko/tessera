@@ -89,6 +89,7 @@ fn grow_and_request_codec() {
             bypass_min: 7,
         },
         gumbel: false,
+        residual: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
         headroom: 512,
@@ -103,6 +104,7 @@ fn grow_and_request_codec() {
     let base_len = rt(sent);
     let capped = Policy {
         gumbel: true,
+        residual: true,
         draft_temp_cap_milli: 500,
         ..sent
     };
@@ -140,6 +142,7 @@ fn round_wire_codec() {
         probe: 16,
         suffix: SuffixCfg::OFF,
         gumbel: false,
+        residual: false,
         draft_temp_cap_milli: 0,
         draft_off: false,
         headroom: 64,

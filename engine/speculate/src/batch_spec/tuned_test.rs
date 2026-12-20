@@ -76,3 +76,39 @@ fn knobs_set_policies() {
     assert_eq!((sdec.dwell, sdec.probe_every), (big + 1, big + 4));
     assert_eq!(sdec.mode_tokens(), mtoks);
 }
+
+/// Served `spec` knobs: recipe or env, then the chip table.
+#[test]
+fn served_spec_knobs() {
+    fn at(k: &tessera_lower::Knobs, chip: &str, kernel: &str, name: &str) -> Option<usize> {
+        let target = tessera_lower::module::Target { rows: 0, chip };
+        super::tuned::served_knob(k, kernel, name, &target)
+    }
+    let none = tessera_lower::Knobs::default();
+    assert_eq!(at(&none, "0xe223", "spec", "exact_sampled"), Some(1));
+    assert_eq!(at(&none, "0x1234", "spec", "exact_sampled"), None);
+    for (spec, want) in [("spec:exact_sampled=0", 0), ("spec:exact_sampled=1", 1)] {
+        let mut set = tessera_lower::Knobs::default();
+        set.parse(spec).unwrap();
+        assert_eq!(at(&set, "0xe223", "spec", "exact_sampled"), Some(want));
+        assert_eq!(at(&set, "0x1234", "spec", "exact_sampled"), Some(want));
+    }
+    let mut set = tessera_lower::Knobs::default();
+    set.parse("batch:rows=7").unwrap();
+    let t = tessera_lower::module::Target {
+        rows: 0,
+        chip: "0xe223",
+    };
+    assert_eq!(
+        at(&set, "0xe223", "batch", "rows"),
+        set.at("batch", "rows", &t)
+    );
+    assert_eq!(at(&none, "0xe223", "batch", "decode_steps"), None);
+    with_core(|core| {
+        assert!(core.residual_verify);
+        core.tune(&|k, n| at(&none, "0xe223", k, n));
+        assert!(!core.residual_verify);
+        core.tune(&|k, n| at(&none, "0x1234", k, n));
+        assert!(core.residual_verify);
+    });
+}

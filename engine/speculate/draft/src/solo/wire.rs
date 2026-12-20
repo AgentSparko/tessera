@@ -129,6 +129,7 @@ pub(super) fn decode_req<T>(
         draft_temp_cap,
         tree,
         guided,
+        residual: true,
     };
     r.is_empty().then_some((req, patches, policy))
 }

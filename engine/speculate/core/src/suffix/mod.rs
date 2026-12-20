@@ -100,7 +100,7 @@ impl SuffixCfg {
         self,
         w: &mut Writer,
         head: [usize; 6],
-        gumbel: bool,
+        verify_flags: usize,
         draft_temp_cap_milli: usize,
         draft_off: bool,
         prefill_rows: usize,
@@ -116,7 +116,7 @@ impl SuffixCfg {
             f,
             self.min_len,
             self.max_k,
-            usize::from(gumbel),
+            verify_flags,
             self.bypass_min,
             draft_temp_cap_milli,
             usize::from(draft_off),
@@ -131,7 +131,7 @@ impl SuffixCfg {
             11
         } else if self.bypass_min != def {
             10
-        } else if gumbel {
+        } else if verify_flags != 0 {
             9
         } else {
             8
@@ -140,33 +140,34 @@ impl SuffixCfg {
     }
 
     /// Decodes batch policy header, suffix thresholds, and runtime flags.
-    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, bool, usize, bool, usize)> {
+    pub fn decode_batch(r: &mut Reader) -> Option<([usize; 6], Self, usize, usize, bool, usize)> {
         let raw = r.u64s()?;
         let [a, b, c, d, e, f, min_len, max_k] = <[u64; 8]>::try_from(raw.get(..8)?)
             .ok()?
             .map(|v| v as usize);
         let def = Self::default_bypass(max_k);
-        let (gumbel, bypass_min, draft_temp_cap_milli, draft_off, prefill_rows) = match raw.len() {
-            8 => (false, def, 0, false, 0),
-            9 => (raw[8] != 0, def, 0, false, 0),
-            10 => (raw[8] != 0, raw[9] as usize, 0, false, 0),
-            11 => (raw[8] != 0, raw[9] as usize, raw[10] as usize, false, 0),
-            12 => (
-                raw[8] != 0,
-                raw[9] as usize,
-                raw[10] as usize,
-                raw[11] != 0,
-                0,
-            ),
-            13 => (
-                raw[8] != 0,
-                raw[9] as usize,
-                raw[10] as usize,
-                raw[11] != 0,
-                raw[12] as usize,
-            ),
-            _ => return None,
-        };
+        let (verify_flags, bypass_min, draft_temp_cap_milli, draft_off, prefill_rows) =
+            match raw.len() {
+                8 => (0, def, 0, false, 0),
+                9 => (raw[8] as usize, def, 0, false, 0),
+                10 => (raw[8] as usize, raw[9] as usize, 0, false, 0),
+                11 => (raw[8] as usize, raw[9] as usize, raw[10] as usize, false, 0),
+                12 => (
+                    raw[8] as usize,
+                    raw[9] as usize,
+                    raw[10] as usize,
+                    raw[11] != 0,
+                    0,
+                ),
+                13 => (
+                    raw[8] as usize,
+                    raw[9] as usize,
+                    raw[10] as usize,
+                    raw[11] != 0,
+                    raw[12] as usize,
+                ),
+                _ => return None,
+            };
         Some((
             [a, b, c, d, e, f],
             Self {
@@ -174,7 +175,7 @@ impl SuffixCfg {
                 max_k,
                 bypass_min,
             },
-            gumbel,
+            verify_flags,
             draft_temp_cap_milli,
             draft_off,
             prefill_rows,
@@ -203,6 +204,8 @@ pub struct MtpPolicy {
     pub spec: SpecLen,
     pub suffix: SuffixCfg,
     pub draft_off: bool,
+    /// Verify redraws from residual weights, not plain draws.
+    pub residual: bool,
 }
 
 impl MtpPolicy {
@@ -212,24 +215,30 @@ impl MtpPolicy {
             spec: self.spec.fresh(),
             suffix: self.suffix,
             draft_off: self.draft_off,
+            residual: self.residual,
         }
     }
 
-    /// Encodes `spec`, `suffix`, and optional `draft_off` for follower ranks.
+    /// Encodes `spec`, `suffix`, and optional flags for follower ranks.
     pub fn encode(&self, w: &mut Writer) {
         self.spec.encode(w);
         self.suffix.encode(w);
-        if self.draft_off {
-            w.u32(1);
+        let flags = u32::from(self.draft_off) | (u32::from(self.residual) << 1);
+        if flags != 0 {
+            w.u32(flags);
         }
     }
 
-    /// Decodes `spec`, optional `suffix`, and `draft_off` from rank 0.
+    /// Decodes `spec`, optional `suffix`, and flags from rank 0.
     pub fn decode(r: &mut Reader) -> Option<Self> {
+        let spec = SpecLen::decode(r)?;
+        let suffix = SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF);
+        let flags = r.u32().unwrap_or(0);
         Some(Self {
-            spec: SpecLen::decode(r)?,
-            suffix: SuffixCfg::decode(r).unwrap_or(SuffixCfg::OFF),
-            draft_off: r.u32().is_some_and(|v| v != 0),
+            spec,
+            suffix,
+            draft_off: flags & 1 != 0,
+            residual: flags & 2 != 0,
         })
     }
 }
