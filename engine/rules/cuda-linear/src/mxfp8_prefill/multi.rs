@@ -28,7 +28,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, if self.flat != 0 { SMEM_128_FLAT } else { smem_128(self.k) }, 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p", self.flat == 2], self.min_blocks, None),
+    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p", self.flat == 2, false], self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,

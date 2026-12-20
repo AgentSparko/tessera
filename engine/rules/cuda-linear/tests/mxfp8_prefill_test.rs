@@ -608,9 +608,122 @@ fn mxfp8_k32_prefill_lowering() {
     let barred = low(
         &mm_graph(7168, 576, false, DType::Bf16),
         128,
-        &bf.without(KPREP),
+        &bf.clone().without(KPREP),
     );
     assert_eq!(names(&barred), vec!["cuda_mm_mxfp8_k32"]);
     let h100 = low(&mm_graph(7168, 576, false, DType::Bf16), 256, &sm90_bf16());
     assert_eq!(names(&h100), vec!["cuda_mm_mxfp8_k32"]);
+    // K=576 uses K64 SMEM and M=40 planar uses split-K.
+    let p576 = low(&mm_graph(5120, 576, false, DType::Bf16), 256, &bf);
+    assert!(
+        pfx(&p576.steps[1]).contains("CMX_K64 1")
+            && p576.steps[1].kernel.needs().group_bytes == 37_936
+    );
+    let p608 = low(&mm_graph(5120, 608, false, DType::Bf16), 256, &bf);
+    assert!(
+        !pfx(&p608.steps[1]).contains("CMX_K64")
+            && p608.steps[1].kernel.needs().group_bytes == 46_128
+    );
+    let p256 = low(
+        &mm_graph(5120, 576, false, DType::Bf16),
+        2048,
+        &bf.clone().without("cuda_mm_mxfp8_128"),
+    );
+    assert!(
+        !pfx(&p256.steps[1]).contains("CMX_K64")
+            && p256.steps[1].kernel.needs().dynamic_shared == 94_240
+    );
+    let pp = pins_mx8(BF16_FORM, BF16_FORM).pin("w", named("mxfp8p").unwrap());
+    let p_dev = bf.pinned(pp).without("fast_mm_mxfp8_mx8");
+    let p40 = low(&mm_graph(5120, 8192, false, DType::Bf16), 40, &p_dev);
+    assert_eq!(p40.steps[1].kernel.source().entry(), "cuda_mxfp8p_128_sk");
+}
+
+fn swiglu_mm_graph(n: u64, k: u64, lim: Option<f32>, dt: DType) -> Graph {
+    use tessera_trace::Act;
+    let (m, rows): (_, DimExpr) = (Model::new(vec![Dim::bounded(Rows, 4096)]), Rows.into());
+    let w = Linear::of(m.weight(
+        &[PathSeg::Field("w".into())],
+        TensorType::new(vec![n.into(), k.into()], dt),
+    ));
+    let p = Port {
+        role: Role::Logits,
+        ty: TensorType::new(vec![rows, k.into()], dt),
+    };
+    let [gate, up] = m.entry(EntryKind::Forward, [p.clone(), p]);
+    let act = match lim {
+        Some(l) => gate.min(l).act(Act::Silu).mul(&up.min(l).max(-l)),
+        None => gate.act(Act::Silu).mul(&up),
+    };
+    m.finish([(Role::Logits, &act.matmul(&w))])
+}
+
+#[test]
+fn swiglu_prep_parity() {
+    let g_cl = swiglu_mm_graph(5120, 576, Some(10.0), DType::Bf16);
+    let g_un = swiglu_mm_graph(2048, 512, None, DType::Bf16);
+    let g_sm = swiglu_mm_graph(512, 512, None, DType::Bf16);
+    let dev = gb10_dev(BF16_FORM, BF16_FORM);
+    let ks = "cuda_mm_mxfp8_swiglu_prep";
+    for (g, tag) in [(&g_cl, "clamped"), (&g_un, "plain"), (&g_sm, "small_n")] {
+        assert_eq!(names(&low(g, 256, &dev)), vec![ks, K128], "{tag}");
+    }
+    let off = with_knobs(dev, "cuda_mm_mxfp8_prefill", &["swiglu_prep=0"]);
+    assert!(avoids(&low(&g_cl, 256, &off), ks) && avoids(&low(&g_sm, 256, &off), ks));
+
+    let Some(s) = cuda_settings().filter(|s| Device::guess(s).platform.mxfp8_tile().is_some())
+    else {
+        return;
+    };
+    let mx8 = named("mxfp8").expect("mxfp8 form");
+    for (bf16, m, n, k, lim) in [
+        (true, 256usize, 512usize, 576usize, Some(10.0f32)),
+        (false, 130, 272, 576, Some(10.0)),
+        (true, 256, 512, 512, None),
+        (false, 130, 272, 608, Some(7.0)),
+    ] {
+        let (act, dt) = if bf16 {
+            (BF16_FORM, DType::Bf16)
+        } else {
+            (F32_FORM, DType::F32)
+        };
+        let g = swiglu_mm_graph(n as u64, k as u64, lim, dt);
+        let ref_g = swiglu_mm_graph(n as u64, k as u64, lim, DType::F32);
+        let d = Device::guess(&s)
+            .pinned(pins_mx8(act, act))
+            .with_compute(Compute::Bf16)
+            .favoring(K128);
+        let p = low(&g, m as u64, &d);
+        assert_eq!(p.steps[0].kernel.name(), ks);
+        let mut rng = Noise(0x5B19_0001 ^ (m as u64) ^ ((k as u64) << 8));
+        let w_t = rand_tensor(&mut rng, vec![n, k], 0.015, mx8);
+        let mk = |r: &mut Noise| (0..m * k).map(|_| r.draw() * 12.0).collect::<Vec<f32>>();
+        let (g_raw, u_raw) = (mk(&mut rng), mk(&mut rng));
+        let want = ref_out(
+            &ref_g,
+            std::slice::from_ref(&w_t),
+            &[
+                Tensor::f32(vec![m, k], act.roundtrip(&g_raw)),
+                Tensor::f32(vec![m, k], act.roundtrip(&u_raw)),
+            ],
+        );
+        let ins = [
+            act_in(vec![m, k], &g_raw, bf16),
+            act_in(vec![m, k], &u_raw, bf16),
+        ];
+        let got = gpu_out(p, &s, &[&w_t], &ins);
+        let unf = gpu_out(
+            low(
+                &g,
+                m as u64,
+                &with_knobs(d, "cuda_mm_mxfp8_prefill", &["swiglu_prep=0"]),
+            ),
+            &s,
+            &[&w_t],
+            &ins,
+        );
+        let tag = format!("{m}x{n}x{k} bf={bf16}");
+        assert_close(&want, &got, 0.998, 2.0, &format!("swiglu {tag}"));
+        assert_close(&unf, &got, 0.999, 1.0, &format!("swiglu-vs-off {tag}"));
+    }
 }
