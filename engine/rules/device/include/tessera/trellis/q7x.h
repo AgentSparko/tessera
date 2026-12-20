@@ -128,6 +128,17 @@ TESSERA_FN u32 swar3_counts(u32 x) {
     return (s + (s >> 3u)) & 0x07070707u;
 }
 
+// POPC-based 6-bit popcounts into two f16x2 pairs.
+TESSERA_FN void decode_q7x_popc(u32 x, u32& h01, u32& h23) {
+    u32 w1 = __umulhi(x, PMUL1X_1), w2 = __umulhi(x, PMUL1X_2);
+    u32 c0 = __popc(w1 & 0x3Fu), c1 = __popc(w1 & 0x3F00u);
+    u32 c2 = __popc(w2 & 0x3Fu), c3 = __popc(w2 & 0x3F00u);
+    h01 = (c0 + (c1 << 16u)) | 0x64006400u;
+    h23 = (c2 + (c3 << 16u)) | 0x64006400u;
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h01) : "r"(h01), "r"(0x64036403u));
+    asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h23) : "r"(h23), "r"(0x64036403u));
+}
+
 // Decodes one shifted q7x state into two f16x2 pairs.
 TESSERA_FN void decode_q7x_f16(u32 x, u32& h01, u32& h23) {
     u32 c = swar3_counts(x);
@@ -142,7 +153,11 @@ template <u32 K4>
 TESSERA_FN void decode_tile_q7x(const u32* tw, const word_map& wm, u32 frag[4]) {
     u32 a = tw[wm.i0], b = tw[wm.i1];
     u32 hi = shf_l(b, a, wm.sh);
+#if defined(TESSERA_Q7X_POPC) ? TESSERA_Q7X_POPC : (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
+    decode_q7x_popc(hi & 0xFFFFF000u, frag[0], frag[2]);
+#else
     decode_q7x_f16(hi & 0xFFFFF000u, frag[0], frag[2]);
+#endif
     decode_q7x_f16((hi << K4) & 0xFFFFF000u, frag[1], frag[3]);
 }
 
@@ -321,11 +336,15 @@ static __device__ void by_q7x(u32 k4, A&&... a) {
 
 #if TESSERA_TRELLIS_NATIVE_MX8
 
-// Decodes one shifted q7x state into four E4M3 bytes.
-TESSERA_FN u32 decode_q7x_e4m3x4(u32 x) {
-    u32 c = swar3_counts(x);
+// Packs four 6-bit popcounts into four E4M3 bytes.
+TESSERA_FN u32 pack_q7x_e4m3(u32 c) {
     u32 t = c | (c >> 4u);
     return prmt(0x00B8C0C4u, 0x00444038u, prmt(t, 0u, 0x4420u));
+}
+
+// Decodes one shifted q7x state into four E4M3 bytes.
+TESSERA_FN u32 decode_q7x_e4m3x4(u32 x) {
+    return pack_q7x_e4m3(swar3_counts(x));
 }
 
 // Decodes one staged q7x tile into two E4M3x4 registers.
@@ -333,7 +352,15 @@ template <u32 K4>
 TESSERA_FN void decode_tile_q7x_e4m3(const u32* tw, const word_map& wm, u32& r_lo, u32& r_hi) {
     u32 a = tw[wm.i0], b = tw[wm.i1];
     u32 hi = shf_l(b, a, wm.sh);
+#if defined(TESSERA_Q7X_POPC) ? TESSERA_Q7X_POPC : (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
+    u32 x0 = hi & 0xFFFFF000u;
+    u32 w1 = __umulhi(x0, PMUL1X_1), w2 = __umulhi(x0, PMUL1X_2);
+    u32 c = __popc(w1 & 0x3Fu) | (__popc(w1 & 0x3F00u) << 8u) |
+            (__popc(w2 & 0x3Fu) << 16u) | (__popc(w2 & 0x3F00u) << 24u);
+    r_lo = pack_q7x_e4m3(c);
+#else
     r_lo = decode_q7x_e4m3x4(hi & 0xFFFFF000u);
+#endif
     r_hi = decode_q7x_e4m3x4((hi << K4) & 0xFFFFF000u);
 }
 
