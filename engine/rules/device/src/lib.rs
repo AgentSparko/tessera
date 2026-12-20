@@ -84,6 +84,7 @@ use tessera_lower::module::{MODULES, Module};
 pub use flatten::{Error, Problem};
 pub use flatten::{Flat, Options, flatten};
 pub use tessera_gpukit::backend::Backend;
+pub use tessera_gpukit::launch;
 pub use trellis_form::io;
 pub use trellis_form::{Dense, launch_args};
 

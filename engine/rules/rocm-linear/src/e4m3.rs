@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Mutex;
-use tessera_gpukit::Error;
-use tessera_gpukit::launch::{Handle, INTERPOSERS, Interposer, KernelArgs, LaunchSpec, Raw};
+use tessera_device::launch::{Error, Handle, INTERPOSERS, Interposer, KernelArgs, LaunchSpec, Raw};
 use tessera_registry::register;
 
 const TRELLIS_PAGED: u32 = 0x8000_0000;

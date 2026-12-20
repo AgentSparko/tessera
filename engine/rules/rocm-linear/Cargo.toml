@@ -14,7 +14,6 @@ rocm = ["tessera-device/rocm"]
 tessera-device = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device-linear = { workspace = true }
-tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-lower = { workspace = true }
@@ -24,6 +23,7 @@ tessera-registry = { workspace = true }
 [dev-dependencies]
 tessera-attention = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }
+tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-rocm-kernels = { workspace = true }
