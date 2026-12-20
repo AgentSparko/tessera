@@ -234,3 +234,15 @@ pub fn r2_device(
         .ranked((0..ranks as u32).collect())
         .as_rank(rank)
 }
+
+/// Euclidean norm of a vector.
+pub fn l2(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+/// Relative L2 distance between `a` and reference `b`.
+pub fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let d: Vec<f32> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    l2(&d) / l2(b)
+}

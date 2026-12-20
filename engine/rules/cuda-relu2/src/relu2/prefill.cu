@@ -209,12 +209,12 @@ template <u32 K2, u32 BOOK, u32 NT> static __device__ __forceinline__ void r2p_r
 }
 #endif
 template <u32 K2> static __device__ __forceinline__ void r2p_ld_w(
-    const u8* base, u32 tid, bool aligned, bool keep_l2, u32 pref[8]) {
+    const u8* base, u32 tid, bool aligned, bool keep_l2, u32* pref) {
     if (keep_l2) trellis::blk_load_k2<K2, false>(base, tid, aligned, pref);
     else trellis::blk_load_k2<K2, true>(base, tid, aligned, pref);
 }
 template <u32 K2> static __device__ __forceinline__ void r2p_pref_next(
-    const u8*& base, u64 stride, bool has_nxt, u32 tid, bool aln, bool keep_l2, u32 pref[8]) {
+    const u8*& base, u64 stride, bool has_nxt, u32 tid, bool aln, bool keep_l2, u32* pref) {
     if (has_nxt) { base += stride; r2p_ld_w<K2>(base, tid, aln, keep_l2, pref); }
 }
 template <u32 NT> static __device__ __forceinline__ void r2p_cp_btab_nc(
@@ -309,6 +309,7 @@ static __device__ void r2p_dispatch(u32 k2, u32 book, A&&... a) {
 #else
 #if !R2_PF_MX8
     if (book == trellis::BOOK_PMUL1X_F16) { r2p_dispatch_b<Run, trellis::BOOK_PMUL1X_F16>(k2, static_cast<A&&>(a)...); return; }
+    if (book == trellis::BOOK_MUL1_F16) { r2p_dispatch_b<Run, trellis::BOOK_MUL1_F16>(k2, static_cast<A&&>(a)...); return; }
 #endif
     if (book == trellis::BOOK_PMCGX) r2p_dispatch_b<Run, trellis::BOOK_PMCGX>(k2, static_cast<A&&>(a)...);
     else if (book == trellis::BOOK_PMUL1X) r2p_dispatch_b<Run, trellis::BOOK_PMUL1X>(k2, static_cast<A&&>(a)...);
@@ -511,7 +512,7 @@ template <u32 K2, u32 BOOK, u32 WW, u32 NT> static __device__ __forceinline__ vo
         if constexpr (WS == 2u) { if (u_aln) { r2p_cp_loop_1<K2, BOOK, WW, NT>(sm.k, xslot, STRIDE, u_base, u_stride, nblk, tid, j, lane, pt.active_ti, wm, acc); goto up_done; } }
 #endif
         {
-            u32 pref[8]; r2p_cp_btab<NT>(sm.k.btab[0], xslot, tid, pt.active_ti); r2p_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
+            u32 pref[trellis::blk_regs<K2>]; r2p_cp_btab<NT>(sm.k.btab[0], xslot, tid, pt.active_ti); r2p_ld_w<K2>(u_base, tid, u_aln, pt.keep_l2, pref);
             if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]);
             for (u32 blk = 0u, bs = 0u; blk < nblk; blk++) {
                 u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u);
@@ -820,7 +821,7 @@ template <u32 K2, u32 BOOK, bool DUAL, u32 WW, u32 NT> static __device__ __force
         } }
 #endif
         {
-            u32 pref[8]; r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
+            u32 pref[trellis::blk_regs<K2>]; r2p_cp_btab<NT>(sm.k.btab[0], dslot, tid, pt.active_ti); r2p_ld_w<K2>(base0, tid, aln, pt.keep_l2, pref);
             if constexpr (WS == 2u) trellis::blk_store_k2<K2>(pref, tid, sm.k.wtiles[0]); u32 bs = 0u;
             for (u32 c = 0u; c < chunks; c++) {
                 u32 bs_nxt = (BS == 3u) ? ((bs + 1u == 3u) ? 0u : (bs + 1u)) : (bs ^ 1u); bool has_nxt = (c + 1u < chunks);

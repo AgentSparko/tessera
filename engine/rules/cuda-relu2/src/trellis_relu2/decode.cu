@@ -101,7 +101,7 @@ static __device__ __forceinline__ trellis::word_map r2_dec_map(u32 lane) {
 
 template <u32 BOOK>
 static __device__ __forceinline__ void r2_scale_acc(float acc[1][4]) {
-    if constexpr (BOOK == trellis::BOOK_PMUL1X_F16) {
+    if constexpr (trellis::book_scale<BOOK>() != 1.0f) {
         constexpr float s = trellis::book_scale<BOOK>();
         acc[0][0] *= s; acc[0][1] *= s; acc[0][2] *= s; acc[0][3] *= s;
     }
@@ -138,7 +138,7 @@ constexpr bool R2_K2_BATCH = false;
 #define R2_RUN_ATTR __noinline__
 template <template <u32, u32> class Run, class... A>
 static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
-    if (book != trellis::BOOK_PMUL1X_F16 && !trellis::e4m3_pair(book)) {
+    if (book != trellis::BOOK_PMUL1X_F16 && book != trellis::BOOK_MUL1_F16 && !trellis::e4m3_pair(book)) {
         r2_dispatch<Run>(k2, book, static_cast<A&&>(a)...); return;
     }
     switch ((book << 4u) | k2) {
@@ -157,6 +157,9 @@ static __device__ void r2_k2_dispatch(u32 k2, u32 book, A&&... a) {
         case (trellis::BOOK_PMUL1X << 4u) | 6u: Run<6u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMUL1X << 4u) | 8u: Run<8u, trellis::BOOK_PMUL1X>::run(static_cast<A&&>(a)...); break;
         case (trellis::BOOK_PMCGX << 4u) | 8u: Run<8u, trellis::BOOK_PMCGX>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_MUL1_F16 << 4u) | 4u: Run<4u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_MUL1_F16 << 4u) | 6u: Run<6u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
+        case (trellis::BOOK_MUL1_F16 << 4u) | 8u: Run<8u, trellis::BOOK_MUL1_F16>::run(static_cast<A&&>(a)...); break;
         default: __trap();
     }
 }
@@ -467,7 +470,7 @@ static __device__ __forceinline__ void r2_up_body(
             } else {
                 const u8* gb = mat + local * TB + u64(k_start) * sG;
                 bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-                u32 nw[8], buf = 0u;
+                u32 nw[trellis::blk_regs<K2>], buf = 0u;
                 trellis::blk_load_k2<K2, R2_EVICT>(gb, tid, aligned, nw);
                 r2_up_rot1(x, signs_in, sur, hidden, flags, xr0, nr, rid_lane, k_start, j, lane,
                            sm.k.btab);
@@ -554,7 +557,7 @@ static __device__ __forceinline__ void r2_up_body(
             const u8 *gb0 = mat + local0 * TB, *gb1 = mat + local1 * TB;
             bool aln0 = (reinterpret_cast<u64>(gb0) & 15ull) == 0ull;
             bool aln1 = has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
-            u32 nw[8], bbuf = 0u;
+            u32 nw[trellis::blk_regs<K2>], bbuf = 0u;
             trellis::blk_load_k2<K2, R2_EVICT>(gb0, tid, aln0, nw);
             r2_up_rot1(x, signs_in, sur, hidden, flags, xr0, nr, rid_lane, 0u, j, lane, sm.k.btab);
             for (u32 k = 0u; k < blk_per; k++) {
@@ -840,7 +843,7 @@ static __device__ __forceinline__ void r2_dn_body(
                                            input_side, false, tid, j, lane, wm, sm, acc, unused);
         } else {
             bool aln0 = (reinterpret_cast<u64>(base0) & 15ull) == 0ull;
-            u32 n_v4 = bwords >> 2u, nw[8], buf = 0u;
+            u32 n_v4 = bwords >> 2u, nw[trellis::blk_regs<K2>], buf = 0u;
             uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
             trellis::blk_load_k2<K2, R2_EVICT>(base0, tid, aln0, nw);
             if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
@@ -874,7 +877,7 @@ static __device__ __forceinline__ void r2_dn_body(
             const u8* w1 = has1 ? r2_ob_ptr(mat, ob1, ffn, input_side, TB) : base0;
             bool aln0 = (reinterpret_cast<u64>(w0) & 15ull) == 0ull;
             bool aln1 = has1 && ((reinterpret_cast<u64>(w1) & 15ull) == 0ull);
-            u32 n_v4 = bwords >> 2u, nw[8], bbuf = 0u;
+            u32 n_v4 = bwords >> 2u, nw[trellis::blk_regs<K2>], bbuf = 0u;
             uint4 next_b4 = make_uint4(0u, 0u, 0u, 0u);
             trellis::blk_load_k2<K2, R2_EVICT>(w0, tid, aln0, nw);
             if (tid < n_v4) next_b4 = reinterpret_cast<const uint4*>(bbase)[tid];

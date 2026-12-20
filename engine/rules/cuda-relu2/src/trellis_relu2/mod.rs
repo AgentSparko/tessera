@@ -5,7 +5,7 @@ use tessera_cuda_rocm_trellis::{dtr_needs, prefill_min_rows};
 use tessera_cuda_trellis_moe::relu2_defers;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{global_experts, is_k2_form, max_tiles, meta_len};
-use tessera_device::{cuda_rule, f32_only};
+use tessera_device::{cuda_rule, f32_only, sm_arch};
 use tessera_graph::Order;
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -176,7 +176,7 @@ struct DecOpts {
 }
 
 fn push_tune_defs(defs: &mut Vec<(&'static str, usize)>, opts: DecOpts) {
-    let spec_k2 = is_k2_form(opts.k2, opts.book) && matches!(opts.k2, 3 | 4 | 5 | 6 | 8);
+    let spec_k2 = is_k2_form(opts.k2, opts.book) && matches!(opts.k2, 3 | 4 | 5 | 6 | 8 | 10 | 12);
     if spec_k2 {
         defs.extend([
             ("R2_ONLY_K2", opts.k2 as usize),
@@ -283,9 +283,12 @@ fn dec_entry(
     (names[idx], false, smem)
 }
 
-fn k2_gen_smem(k2: u32, dual: bool, up: bool) -> usize {
+fn k2_gen_smem(k2: u32, dual: bool) -> usize {
+    if matches!(k2, 8 | 10 | 12) {
+        return (1024 + 2 * 256 * k2 as usize) * 4;
+    }
     if !matches!(k2, 3..=6) {
-        return if up { DEC_UP_GEN_SMEM } else { DEC_DN_GEN_SMEM };
+        return 20_480;
     }
     let wt = 256 * k2 as usize;
     let (btab, wbufs) = if dual { (2048, 4) } else { (1024, 2) };
@@ -303,7 +306,7 @@ fn dec_up_entry(k: &Relu2DecUp) -> (&'static str, bool, usize) {
         DEC_UP_K2_SMEM
     };
     let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
-        k2_gen_smem(k.opts.k2, k.dual_up, true)
+        k2_gen_smem(k.opts.k2, k.dual_up)
     } else {
         DEC_UP_GEN_SMEM
     };
@@ -479,7 +482,7 @@ fn dec_dn_entry(k: &Relu2DecDown) -> (&'static str, bool, usize) {
         DEC_DN_K2_SMEM
     };
     let gen_smem = if is_k2_form(k.opts.k2, k.opts.book) {
-        k2_gen_smem(k.opts.k2, k.dual_ob, false)
+        k2_gen_smem(k.opts.k2, k.dual_ob)
     } else {
         DEC_DN_GEN_SMEM
     };
@@ -634,11 +637,20 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         _ => DEC_BM,
     };
     let evict = tune.evict();
-    let up_min_blocks = read_min_blocks(&tune, m.ubook, m.uk2);
-    let dn_min_blocks = if dec_blk_macro(m.dbook, m.dk2) == dec_blk_macro(m.ubook, m.uk2) {
-        up_min_blocks
+    let dual_ob = m.x_rows >= tune.dual_ob_min_rows();
+    let smem_budget = if sm_arch(&tree.chip).is_some_and(|v| v < 80) {
+        65_536
     } else {
-        read_min_blocks(&tune, m.dbook, m.dk2)
+        tree.group_bytes.max(98_304)
+    };
+    let blk_cap = |k2: u32, book: u32, dual: bool, v: Option<usize>| {
+        v.map(|b| {
+            if is_k2_form(k2, book) {
+                b.min((smem_budget / k2_gen_smem(k2, dual)).max(1))
+            } else {
+                b
+            }
+        })
     };
 
     let flag = |on: bool, bit: u32| if on { bit } else { 0 };
@@ -683,6 +695,13 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         Some(v) => v != 0 && grouped && chunks >= 2,
         None => grouped && chunks >= 2 && (chunks >= 16 || (chunks / 2) * active_slots >= 96),
     };
+    let raw_up_min_blocks = read_min_blocks(&tune, m.ubook, m.uk2);
+    let dn_min_blocks = blk_cap(
+        m.dk2,
+        m.dbook,
+        dual_ob,
+        read_min_blocks(&tune, m.dbook, m.dk2),
+    );
     let ways: Vec<(usize, bool)> = sk_ways
         .into_iter()
         .map(|sk| (sk, sk == 1 && dual_up))
@@ -690,6 +709,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let multi = ways.len() > 1;
     let mut drafts = Vec::with_capacity(3 * ways.len());
     for (way, (sk, dual_up)) in ways.into_iter().enumerate() {
+        let up_min_blocks = blk_cap(m.uk2, m.ubook, dual_up, raw_up_min_blocks);
         let mut local = 0usize;
         let ids_read = if grouped {
             let mut g = group_draft(
@@ -776,7 +796,7 @@ fn propose_relu2_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 sv_first: m.down.sv_first,
                 max_slots,
                 active_slots,
-                dual_ob: m.x_rows >= tune.dual_ob_min_rows(),
+                dual_ob,
                 flags: down_flags,
                 opts: DecOpts {
                     k2: m.dk2,

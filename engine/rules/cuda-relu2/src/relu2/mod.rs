@@ -92,9 +92,8 @@ fn pf_mx8_k2_smem(k2: u32, bm128: bool, is_up: bool, dual_ob: bool) -> usize {
     };
     let ep = match (bm128, is_up) {
         (true, true) => PF16_UP_SMEM[0],
-        (true, false) => PF16_DN_SMEM[0],
         (false, true) => PF_UP_SMEM[0],
-        (false, false) => PF_DN_SMEM[0],
+        _ => 0,
     };
     k_bytes.max(ep)
 }
@@ -618,7 +617,7 @@ fn pf_dn_entry(k: &Relu2PfDown) -> (&'static str, usize) {
             ["r2_pf_dn1_k2_f16", "r2_pf_dn1_k2_a8"],
             ["r2_pf_dn2_k2_f16", "r2_pf_dn2_k2_a8"],
         ];
-        let extra = usize::from(k.dbook == 0 || k.dk2 == 0) * 128;
+        let extra = usize::from(k.dbook == 0 || k.dk2 == 0) * PF_UP_GEN_EXTRA;
         let name = names[usize::from(k.dual_ob)][usize::from(k.a8)];
         return (name, pf_f16_smem(k.dbook, k.dk2, extra, k.a8));
     }

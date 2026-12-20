@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{R2Cfg, entry_of, ergo_moe_graph, r2_device, r2_knobs, shard4};
+use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, rel_l2, shard4};
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for};
 use tessera_graph::DimName::Rows;
@@ -400,9 +400,11 @@ fn run_dec_parity(form_name: &str, k2: usize, bf16_list: &[bool], cases: &[Parit
             let cos = cosine_f32(g_f, w_f);
             let err = max_abs_diff(g_f, w_f);
             let lim = if bf16 { 5e-2 } else { 5e-3 };
+            let (wl, rl) = (l2(w_f), rel_l2(g_f, w_f));
+            let rlim = if bf16 { 5e-2 } else { 1e-2 };
             assert!(
-                cos > 0.999 && err < lim,
-                "{form_name} bf16={bf16} r={rows} g={grouped} cos={cos} err={err}"
+                cos > 0.999 && err < lim && wl > 0.0 && rl < rlim,
+                "{form_name} bf16={bf16} r={rows} g={grouped} cos={cos} err={err} rel={rl}"
             );
         }
     }
@@ -470,6 +472,138 @@ fn dec_cuda_parity() {
             ),
         ],
     );
+    for (form, k2) in [
+        ("trellis_k2_mul1_f16", 4usize),
+        ("trellis_k3_mul1_f16", 6),
+        ("trellis_k4_mul1_f16", 8),
+        ("trellis_k5_mul1_f16", 10),
+        ("trellis_k6_mul1_f16", 12),
+    ] {
+        run_dec_parity(
+            form,
+            k2,
+            &[true],
+            &[
+                (16, true, &[]),
+                (
+                    16,
+                    true,
+                    &[
+                        ("picked_trellis_relu2_decode:dual_up", 1),
+                        ("picked_trellis_relu2_decode:dual_ob_min_rows", 1),
+                    ],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn dec_mul1_f16_metadata() {
+    let (g, plat) = (ergo_moe_graph(R2Cfg::small()), gb10());
+    let forms = [
+        ("trellis_k2_mul1_f16", 4u32, 12_288usize, 24_576usize),
+        ("trellis_k3_mul1_f16", 6, 16_384, 32_768),
+        ("trellis_k4_mul1_f16", 8, 20_480, 20_480),
+        ("trellis_k5_mul1_f16", 10, 24_576, 24_576),
+        ("trellis_k6_mul1_f16", 12, 28_672, 28_672),
+    ];
+    for (form, k2, single, dual) in forms {
+        let dev = r2_device(&plat, [form; 2], true, Compute::Bf16, 1, 0);
+        let p = lower(&g, 0, &[(Rows, 16)], &dev).unwrap();
+        assert_dec_picked(&p, Some(true), form);
+        assert_eq!(
+            [entry_of(&p, UP), entry_of(&p, DN)],
+            ["r2c_dec_up_k2_gen", "r2c_dec_dn1_k2_gen"],
+            "{form}"
+        );
+        for (name, kind, smem) in [(UP, 1u64, single), (DN, 2, single)] {
+            let s = find_step(&p, name);
+            let pre: Vec<String> = step_text(s)
+                .lines()
+                .take_while(|l| l.starts_with("#define "))
+                .map(str::to_string)
+                .collect();
+            for d in [
+                format!("#define R2_ONLY_K2 {k2}"),
+                "#define R2_ONLY_BOOK 5".into(),
+                "#define R2_ONLY_K2_GEN 1".into(),
+                format!("#define R2_ONLY_KIND {kind}"),
+            ] {
+                assert!(pre.contains(&d), "{form}/{name}/{d}: {pre:?}");
+            }
+            assert_eq!(s.kernel.needs().group_bytes, smem, "{form}/{name}");
+            assert_eq!(s.kernel.load(0).unwrap().group_bytes, smem as f64);
+        }
+        let mut d2 = dev.clone();
+        d2.knobs = r2_knobs(
+            R2_DEC,
+            &[
+                ("dual_up", 1),
+                ("dual_ob_min_rows", 1),
+                ("gen_min_blocks", 3),
+            ],
+        );
+        let p2 = lower(&g, 0, &[(Rows, 16)], &d2).unwrap();
+        assert_eq!(
+            [entry_of(&p2, UP), entry_of(&p2, DN)],
+            ["r2c_dec_up2_k2_gen", "r2c_dec_dn2_k2_gen"],
+            "{form}"
+        );
+        for (name, kind) in [(UP, 4u64), (DN, 3)] {
+            let s = find_step(&p2, name);
+            assert_eq!(s.kernel.needs().group_bytes, dual, "{form}/{name}/dual");
+            assert_eq!(s.kernel.load(0).unwrap().group_bytes, dual as f64);
+            let pre: Vec<String> = step_text(s)
+                .lines()
+                .take_while(|l| l.starts_with("#define "))
+                .map(str::to_string)
+                .collect();
+            assert!(pre.contains(&"#define R2_DEC_GEN_BLK 3".into()));
+            assert!(pre.contains(&format!("#define R2_ONLY_KIND {kind}")));
+        }
+        let sm75 = Platform::preset("cuda", "sm_75").unwrap();
+        let d75 = r2_device(&sm75, [form; 2], true, Compute::Bf16, 1, 0);
+        let mut ds = d75.clone();
+        ds.knobs = r2_knobs(R2_DEC, &[("gen_min_blocks", 3)]);
+        let ps = lower(&g, 0, &[(Rows, 16)], &ds).unwrap();
+        let mut dd = d75.clone();
+        dd.knobs = r2_knobs(
+            R2_DEC,
+            &[
+                ("dual_up", 1),
+                ("dual_ob_min_rows", 1),
+                ("gen_min_blocks", 3),
+            ],
+        );
+        let pd = lower(&g, 0, &[(Rows, 16)], &dd).unwrap();
+        let ws = if matches!(k2, 4 | 6 | 8) { 3 } else { 2 };
+        let wd = if k2 == 8 { 3 } else { 2 };
+        for (p, w) in [(&ps, ws), (&pd, wd)] {
+            let def = format!("#define R2_DEC_GEN_BLK {w}");
+            for name in [UP, DN] {
+                let pre: Vec<_> = step_text(find_step(p, name))
+                    .lines()
+                    .take_while(|l| l.starts_with("#define "))
+                    .collect();
+                assert!(pre.iter().any(|l| *l == def), "{form}/{name}/{w}: {pre:?}");
+            }
+        }
+        if matches!(k2, 4 | 6) {
+            let mut du = d75;
+            du.knobs = r2_knobs(
+                R2_DEC,
+                &[("dual_up", 1), ("up_split_k", 2), ("gen_min_blocks", 3)],
+            );
+            let pu = lower(&g, 0, &[(Rows, 16)], &du).unwrap();
+            assert_eq!(entry_of(&pu, UP), "r2c_dec_up_k2_gen", "{form}");
+            let pre: Vec<_> = step_text(find_step(&pu, UP))
+                .lines()
+                .take_while(|l| l.starts_with("#define "))
+                .collect();
+            assert!(pre.contains(&"#define R2_DEC_GEN_BLK 3"), "{form}: {pre:?}");
+        }
+    }
 }
 
 #[test]
