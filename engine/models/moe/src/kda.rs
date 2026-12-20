@@ -3,6 +3,8 @@
 use tessera_models_core::shared::{NormGate, cat, norm_gate};
 use tessera_trace::{Act, DimExpr, DimName, Kept, Linear, Model, Taps, Tensor, Vector};
 
+/// The `f_a` projection with both KDA gates.
+pub(crate) const KDA_AB: &str = "kda_ab";
 /// The `f_b` projection with the vector-decay gate.
 pub(crate) const KDA_DECAY: &str = "kda_decay";
 const L2_EPS: f32 = 1e-6;
@@ -74,6 +76,34 @@ pub(crate) fn decay(
         )
     });
     scaled
+}
+
+/// The decay and rate gates of one KDA layer.
+pub(crate) fn gates(
+    m: &Model,
+    x: &Tensor,
+    (f_a, f_b, dt_bias, a_log, b): (&Linear, &Linear, &Vector, &Vector, &Linear),
+    lead: &[DimExpr],
+    lower: f32,
+    [heads, dim]: HeadDims,
+) -> [Tensor; 2] {
+    let (f_b_at, dt_at, a_log_at) = (f_b.stored(), dt_bias.stored(), a_log.stored());
+    let ports = [
+        ("x", x),
+        ("f_a", f_a.stored()),
+        ("f_b", f_b_at),
+        ("dt_bias", dt_at),
+        ("a_log", a_log_at),
+        ("b", b.stored()),
+    ];
+    m.named(KDA_AB, &ports, ["decay", "rate"], || {
+        let low = x.matmul(f_a);
+        let parts = (f_b, dt_bias, [f_b_at, dt_at, a_log_at]);
+        let scaled = decay(m, &low, parts, lower, [heads, dim]);
+        let decay = scaled.reshape(cat(lead, [heads.into(), dim.into()]));
+        let rate = x.matmul(b).act(Act::Sigmoid);
+        ([decay, rate], vec![])
+    })
 }
 
 /// Delta rule, sigmoid-gated head norm, then output projection.
