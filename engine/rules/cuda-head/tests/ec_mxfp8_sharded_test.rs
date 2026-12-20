@@ -2,27 +2,26 @@
 
 use tessera_cuda_head as _;
 use tessera_gpukit::backend::{Backend, picked};
-use tessera_graph::{Dim, DimName::Rows};
+use tessera_graph::{DType, Dim, DimName::Rows};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, Weight, named};
 use tessera_lower::{Compute, Device, Pick, Pins, Platform, Settings, Share, lower};
-use tessera_mem::{
-    block::MXFP8,
-    ec_mxfp8::{EcMxfp8, pack_matrix, pack_mxfp8},
-    form::Form,
-};
+use tessera_mem::{block::MXFP8, ec_mxfp8::*, form::Form};
 use tessera_rules as _;
 use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, graphs::linear};
+use tessera_testkit::{Noise, graphs::linear, graphs::with_bf16_x};
+
+fn cuda_set() -> Option<Settings> {
+    tessera_gpukit::testing::require_gpu();
+    (picked() == Some(Backend::Cuda))
+        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
+        .flatten()
+}
 
 #[test]
 fn ec_sharded_raw() {
-    tessera_gpukit::testing::require_gpu();
-    let Some(s) = (picked() == Some(Backend::Cuda))
-        .then(|| runs().into_iter().find(|s| s.gpu() == Some(Backend::Cuda)))
-        .flatten()
-    else {
+    let Some(s) = cuda_set() else {
         return;
     };
     let (m, whole_n, k) = (1usize, 128usize, 512usize);
@@ -78,25 +77,42 @@ fn ec_sharded_raw() {
     }
 }
 
+fn ec_pins() -> Pins {
+    Pins::default()
+        .pin("w", named("ec_mxfp8").unwrap())
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM)
+}
+
 #[test]
 fn ec_prefill_sizing() {
     let (ec, mxfp8) = (named("ec_mxfp8").unwrap(), named("mxfp8").unwrap());
-    let plat = Platform::preset("cuda", "sm_121").unwrap();
-    let pins = Pins::default()
-        .pin("w", ec)
-        .activations(BF16_FORM)
-        .outputs(BF16_FORM);
     let bw = Device::default()
-        .on(plat)
-        .pinned(pins)
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .pinned(ec_pins())
         .with_compute(Compute::Bf16);
-    for (m, n, k) in [(64, 8192, 7168), (256, 8192, 7168), (512, 12288, 7168)] {
+    let bw120 = bw.clone().on(Platform::preset("cuda", "sm_120").unwrap());
+    let mut bw_no_tc = bw.clone();
+    bw_no_tc.knobs.parse("cuda_ec_mxfp8:tc=0").unwrap();
+    #[rustfmt::skip]
+    let checks = [(4u64, 32320u64, 5120u64, &bw, 'd'), (5, 32320, 5120, &bw, 't'),
+        (9, 8192, 5120, &bw, 't'), (64, 8192, 7168, &bw, 't'), (80, 8192, 7168, &bw, 'u'),
+        (128, 8192, 7168, &bw, 'u'), (64, 8192, 7168, &bw_no_tc, 'u'), (256, 12288, 7168, &bw, 'u'),
+        (8, 32320, 5120, &bw120, 'd'), (9, 32320, 5120, &bw120, 't'), (16, 512, 5120, &bw120, 'd'),
+        (31, 32320, 5120, &bw120, 't'), (32, 32320, 5120, &bw120, 'u'), (64, 8192, 5120, &bw120, 'u')];
+    for (m, n, k, d, kind) in checks {
         let g = linear(&[Dim::bounded(Rows, 2048)], k, n);
-        let plan = lower(&g, 0, &[(Rows, m)], &bw).unwrap();
-        let ns: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let ok = ns.contains(&"cuda_ec_mxfp8_unpack")
-            && ns.iter().any(|s| s.starts_with("cuda_mm_mxfp8_"));
-        assert!(ok);
+        let plan = lower(&g, 0, &[(Rows, m)], d).unwrap();
+        let has = |p: &str| plan.steps.iter().any(|s| s.kernel.name().starts_with(p));
+        let ok = match kind {
+            'd' => plan
+                .steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_ec_mxfp8"),
+            't' => has("cuda_ec_mxfp8_tc"),
+            _ => has("cuda_ec_mxfp8_unpack") && has("cuda_mm_mxfp8_"),
+        };
+        assert!(ok, "m={m} kind={kind}");
     }
     let g_lin = linear(&[Dim::bounded(Rows, 16)], 7168, 64);
     let cpu = Settings {
@@ -105,9 +121,8 @@ fn ec_prefill_sizing() {
     };
     let measure = |form| {
         let d = Device::guess(&cpu).pinned(Pins::default().pin("w", form));
-        let plan = lower(&g_lin, 0, &[(Rows, 1)], &d).unwrap();
         let guard = tessera_run::sizer::sizing();
-        let _r = open(plan, &cpu).unwrap();
+        let _r = open(lower(&g_lin, 0, &[(Rows, 1)], &d).unwrap(), &cpu).unwrap();
         guard.sized().weights
     };
     let (w_m8, w_ec) = (measure(mxfp8), measure(ec));
@@ -131,4 +146,53 @@ fn ec_prefill_sizing() {
     assert_eq!(r.held().generation(), gen1);
     assert_eq!(r.held().bytes(slot).unwrap().len(), packed_len);
     assert!((r.held().total() as usize) < mxfp8.bytes(64 * 7168) + 65_536);
+}
+
+#[test]
+fn ec_tc_parity() {
+    let Some(s) = cuda_set() else { return };
+    let mut dev = Device::guess(&s)
+        .pinned(ec_pins())
+        .with_compute(Compute::Bf16)
+        .favoring("cuda_ec_mxfp8_tc");
+    if dev.platform.mxfp8_tile().is_none() {
+        return;
+    }
+    dev.knobs.parse("cuda_ec_mxfp8:tc_max_rows=256").unwrap();
+    let mut noise = Noise(0xEC7C_0001);
+    #[rustfmt::skip]
+    let cases = [(9usize, 4099usize, 1024usize), (16, 2048, 1024), (24, 2055, 512),
+        (32, 2048, 512), (48, 2051, 512), (64, 2048, 512), (96, 2048, 512), (128, 2055, 512),
+        (192, 2051, 512)];
+    for (m, n, k) in cases {
+        let x: Vec<f32> = (0..m * k).map(|_| noise.draw() * 0.1).collect();
+        let w: Vec<f32> = (0..n * k).map(|_| noise.draw() * 0.1).collect();
+        let packed = pack_matrix(&w, n, k);
+        let w_ref = Tensor::f32(vec![n, k], EcMxfp8.unpack_all(&packed));
+        let x_bf = BF16_FORM.roundtrip(&x);
+        let g = linear(&[Dim::bounded(Rows, 512)], k as u64, n as u64);
+        let xt_ref = Tensor::f32(vec![m, k], x_bf.clone());
+        let want = tessera_interp::run(&g, &[w_ref], 0, &[xt_ref]).unwrap()[0]
+            .floats()
+            .unwrap()
+            .to_vec();
+        let plan = lower(&with_bf16_x(g), 0, &[(Rows, m as u64)], &dev).unwrap();
+        let ok = plan
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "cuda_ec_mxfp8_tc");
+        assert!(ok, "no tc {m}x{n}");
+        let mut r = open(plan, &s).unwrap();
+        r.load_packed(0, &packed).unwrap();
+        let xt = Tensor::from_bytes(vec![m, k], DType::Bf16, &BF16_FORM.pack(&x_bf));
+        let got = r.run(&[xt.view()]).unwrap()[0].view().to_f32().unwrap();
+        let (mut d, mut a2, mut b2) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in want.iter().zip(&got) {
+            assert!(a.is_finite() && b.is_finite(), "nan {m}x{n}x{k}");
+            d += f64::from(a) * f64::from(b);
+            a2 += f64::from(a * a);
+            b2 += f64::from(b * b);
+        }
+        assert!(d / (a2.sqrt() * b2.sqrt()).max(1e-12) >= 0.999, "cos {m}");
+    }
 }

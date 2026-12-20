@@ -17,11 +17,17 @@
 #ifndef EC_UNP_BLK
 #define EC_UNP_BLK 4
 #endif
+#ifndef EC_TC_BLK
+#define EC_TC_BLK 2
+#endif
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 namespace {
 constexpr u32 EC_WARPS = 4u;
 constexpr u32 EC_THREADS = EC_WARPS * 32u;
+constexpr u32 EC_TC_WARPS = 8u;
+constexpr u32 EC_TC_THREADS = EC_TC_WARPS * 32u;
+constexpr u32 EC_TC_W_STR = 12u;
 constexpr u32 EC_HEAD = 320u;
 constexpr u32 EC_FIXED_CH = 272u;
 constexpr u32 EC_RAW_MARK = 0xFFu;
@@ -326,6 +332,183 @@ TESSERA_FN void ec_unpack_run(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+static __device__ __forceinline__ void ec_tc_load_ab(
+    const u32* sm_w, const u8* sm_ws, const u32* xq, u32 bk, u32 blk, u32 g, u32 t, u32 tr0,
+    u32 tr1, u32 m, u32 k4, u32 fa[4], u32 fb[2], u32& sb) {
+    const u32* wb = sm_w + ((bk << 3u) + g) * EC_TC_W_STR;
+    fb[0] = wb[t];
+    fb[1] = wb[t + 4u];
+    sb = u32(sm_ws[(bk << 3u) + g]);
+    if (tr0 < m) {
+        u64 q0 = u64(tr0) * u64(k4) + u64((blk << 3u) + t);
+        fa[0] = __ldg(xq + q0);
+        fa[2] = __ldg(xq + q0 + 4u);
+    } else {
+        fa[0] = 0u;
+        fa[2] = 0u;
+    }
+    if (tr1 < m) {
+        u64 q1 = u64(tr1) * u64(k4) + u64((blk << 3u) + t);
+        fa[1] = __ldg(xq + q1);
+        fa[3] = __ldg(xq + q1 + 4u);
+    } else {
+        fa[1] = 0u;
+        fa[3] = 0u;
+    }
+}
+
+template <u32 WM, u32 WK>
+TESSERA_FN void ec_tc_run(
+    const u32* __restrict__ xpre, const u8* __restrict__ w, const mma::o_t* __restrict__ other,
+    mma::y_t* __restrict__ out, u32 m, u32 n, u32 k, u32 mode, u32 exp_stride) {
+    extern __shared__ __align__(16) u8 dyn_smem[];
+    u8* sm_lut = dyn_smem;
+    u32 tid = threadIdx.x;
+    ec_lut_load(w, sm_lut, tid);
+
+    u32 warp = tid >> 5u, lane = tid & 31u;
+    u32 g = lane >> 2u, t = lane & 3u;
+    u32 n0 = blockIdx.x << 3u;
+    constexpr u32 BM_CTA = WM * 16u;
+    u32 r0 = blockIdx.y * BM_CTA;
+    if (n0 >= n || r0 >= m) return;
+
+    u32 w_row = n0 + warp;
+    bool w_ok = (w_row < n);
+
+    u32 tile_k = *reinterpret_cast<const u32*>(w + 12u);
+    u64 fixed_off = *reinterpret_cast<const u64*>(w + 16u);
+    u64 exp_off = *reinterpret_cast<const u64*>(w + 24u);
+    EcRow rw;
+    rw.tile_offs = reinterpret_cast<const u32*>(w + EC_HEAD);
+    rw.exp_buf = w + exp_off;
+    rw.chunks = k >> 9u;
+    rw.tile_ch = tile_k >> 9u;
+    rw.n_tiles = (rw.chunks + rw.tile_ch - 1u) / rw.tile_ch;
+    rw.f_row = w + fixed_off + u64(w_ok ? w_row : 0u) * (u64(rw.chunks) * u64(EC_FIXED_CH));
+    rw.sm_f = reinterpret_cast<u32*>(dyn_smem + 256u) + warp * (EC_FIXED_CH >> 2u);
+    rw.my_exp = dyn_smem + 256u + EC_TC_WARPS * EC_FIXED_CH + warp * exp_stride;
+    u32* sm_w = reinterpret_cast<u32*>(
+        dyn_smem + 256u + EC_TC_WARPS * EC_FIXED_CH + EC_TC_WARPS * exp_stride);
+    u8* sm_ws = reinterpret_cast<u8*>(sm_w + 8u * 8u * EC_TC_W_STR);
+
+    u64 pol = ec_evict_pol();
+    const u8* sm_f8 = reinterpret_cast<const u8*>(rw.sm_f);
+    const u32* sm_exp_u32 = reinterpret_cast<const u32*>(rw.my_exp);
+    const u32* xq = xpre;
+    const u8* xs = reinterpret_cast<const u8*>(xpre) + u64(m) * u64(k);
+    const u32* xs_u32 = reinterpret_cast<const u32*>(xs);
+    u32 k4 = k >> 2u, k32 = k >> 5u, k128 = k >> 7u;
+
+    u32 wm = warp / WK, wk = warp - wm * WK;
+    constexpr u32 BK_W = 8u / WK;
+    u32 bk_beg = wk * BK_W;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    u32 tr0 = r0 + wm * 16u + g;
+    u32 tr1 = tr0 + 8u;
+    u32 sr_q = (t & 1u) ? tr1 : tr0;
+
+    for (u32 ti = 0u; ti < rw.n_tiles; ti++) {
+        u32 ch0 = ti * rw.tile_ch;
+        u32 ch_cnt = min(rw.tile_ch, rw.chunks - ch0);
+        uint4 fcur = make_uint4(0u, 0u, 0u, 0u);
+        EcTileState st{};
+        if (w_ok) {
+            if (lane < 17u) fcur = ec_fix_ld(rw, ch0, lane, pol);
+            st = ec_load_tile(
+                rw.exp_buf, rw.tile_offs, w_row * rw.n_tiles + ti, lane, exp_stride, rw.my_exp, pol);
+        }
+        for (u32 lc = 0u; lc < ch_cnt; lc++) {
+            u32 ch = ch0 + lc;
+            if (w_ok) ec_fix_stage(rw, fcur, ch, lc + 1u < ch_cnt, lane, pol);
+#pragma unroll
+            for (u32 step = 0u; step < 2u; step++) {
+                u32 bk_w = lane >> 2u, q_w = lane & 3u;
+                u32* dst_w = sm_w + ((bk_w << 3u) + warp) * EC_TC_W_STR + (q_w << 1u);
+                if (w_ok) {
+                    u32 nibs = rw.sm_f[4u + step * 32u + lane];
+                    u32 e[8];
+                    ec_dec8(sm_lut, sm_exp_u32, st, lc, step, lane, e);
+                    u32 p0 = ec_pack2(nibs, e[0], e[1]) | (ec_pack2(nibs >> 8u, e[2], e[3]) << 16u);
+                    u32 p1 = ec_pack2(nibs >> 16u, e[4], e[5]) | (ec_pack2(nibs >> 24u, e[6], e[7]) << 16u);
+                    *reinterpret_cast<uint2*>(dst_w) = make_uint2(p0, p1);
+                    if (q_w == 0u) sm_ws[(bk_w << 3u) + warp] = sm_f8[step * 8u + bk_w];
+                } else {
+                    *reinterpret_cast<uint2*>(dst_w) = make_uint2(0u, 0u);
+                    if (q_w == 0u) sm_ws[(bk_w << 3u) + warp] = 0x7Fu;
+                }
+                prim::block_sync();
+
+                u32 blk_step = (ch << 4u) + (step << 3u);
+                if constexpr (BK_W >= 4u) {
+#pragma unroll
+                    for (u32 sg = 0u; sg < (BK_W >> 2u); sg++) {
+                        u32 blk4 = (blk_step + bk_beg + (sg << 2u)) >> 2u;
+                        u32 sa4 = (sr_q < m) ? __ldg(xs_u32 + u64(sr_q) * u64(k128) + u64(blk4))
+                                             : 0x7F7F7F7Fu;
+#pragma unroll
+                        for (u32 sb_i = 0u; sb_i < 4u; sb_i++) {
+                            u32 bk = bk_beg + (sg << 2u) + sb_i;
+                            u32 fa[4], fb[2], sb;
+                            ec_tc_load_ab(sm_w, sm_ws, xq, bk, blk_step + bk, g, t, tr0, tr1, m, k4,
+                                          fa, fb, sb);
+                            mma::mma_mx8(acc, fa, fb, sa4, sb, u16(sb_i));
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (u32 b = 0u; b < BK_W; b++) {
+                        u32 bk = bk_beg + b;
+                        u32 blk = blk_step + bk;
+                        u32 fa[4], fb[2], sb;
+                        ec_tc_load_ab(sm_w, sm_ws, xq, bk, blk, g, t, tr0, tr1, m, k4, fa, fb, sb);
+                        u32 sa = (sr_q < m) ? u32(__ldg(xs + u64(sr_q) * u64(k32) + u64(blk))) : 0x7Fu;
+                        mma::mma_mx8(acc, fa, fb, sa, sb);
+                    }
+                }
+                prim::block_sync();
+            }
+        }
+    }
+
+    if constexpr (WK == 1u) {
+        u32 c0 = n0 + (t << 1u), c1 = c0 + 1u;
+        if (tr0 < m) {
+            if (c0 < n) mma::store_y(out, u64(tr0) * u64(n) + u64(c0), ec_epi(acc[0], mode, other, tr0, c0, n));
+            if (c1 < n) mma::store_y(out, u64(tr0) * u64(n) + u64(c1), ec_epi(acc[1], mode, other, tr0, c1, n));
+        }
+        if (tr1 < m) {
+            if (c0 < n) mma::store_y(out, u64(tr1) * u64(n) + u64(c0), ec_epi(acc[2], mode, other, tr1, c0, n));
+            if (c1 < n) mma::store_y(out, u64(tr1) * u64(n) + u64(c1), ec_epi(acc[3], mode, other, tr1, c1, n));
+        }
+    } else {
+        float* sm_red = reinterpret_cast<float*>(dyn_smem);
+        u32 base = (wm * WK + wk) * 128u;
+        u32 c0 = t << 1u;
+        sm_red[base + (g << 3u) + c0] = acc[0];
+        sm_red[base + (g << 3u) + c0 + 1u] = acc[1];
+        sm_red[base + ((g + 8u) << 3u) + c0] = acc[2];
+        sm_red[base + ((g + 8u) << 3u) + c0 + 1u] = acc[3];
+        prim::block_sync();
+        for (u32 idx = tid; idx < WM * 128u; idx += EC_TC_THREADS) {
+            u32 my_wm = idx >> 7u, rem = idx & 127u;
+            u32 r_in = rem >> 3u, c_in = rem & 7u;
+            u32 tr = r0 + (my_wm << 4u) + r_in, col = n0 + c_in;
+            if (tr < m && col < n) {
+                float sum = 0.0f;
+#pragma unroll
+                for (u32 k_i = 0u; k_i < WK; k_i++) {
+                    sum += sm_red[((my_wm * WK + k_i) << 7u) + rem];
+                }
+                mma::store_y(out, u64(tr) * u64(n) + u64(col), ec_epi(sum, mode, other, tr, col, n));
+            }
+        }
+    }
+}
+#endif
 }  // namespace
 
 #define EC_DEF(NAME, M, TILED, BLK) \
@@ -349,4 +532,24 @@ extern "C" __global__ __launch_bounds__(EC_THREADS, EC_UNP_BLK) void cuda_ec_mxf
     const u8* __restrict__ w, u8* __restrict__ dst, u32 n, u32 k, u32 exp_stride) {
     ec_unpack_run(w, dst, n, k, exp_stride);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define EC_TC_BODY(WM, WK) ec_tc_run<WM, WK>(xpre, w, other, out, m, n, k, mode, exp_stride)
+#else
+#define EC_TC_BODY(WM, WK) \
+    ((void)xpre, (void)w, (void)other, (void)out, (void)m, (void)n, (void)k, (void)mode, (void)exp_stride)
+#endif
+
+#define EC_TC_DEF(NAME, WM, WK) \
+    extern "C" __global__ __launch_bounds__(EC_TC_THREADS, EC_TC_BLK) void NAME( \
+        const u32* __restrict__ xpre, const u8* __restrict__ w, \
+        const mma::o_t* __restrict__ other, mma::y_t* __restrict__ out, \
+        u32 m, u32 n, u32 k, u32 mode, u32 exp_stride) { \
+        EC_TC_BODY(WM, WK); \
+    }
+
+EC_TC_DEF(cuda_ec_mxfp8_tc16, 1u, 8u)
+EC_TC_DEF(cuda_ec_mxfp8_tc32, 2u, 4u)
+EC_TC_DEF(cuda_ec_mxfp8_tc64, 4u, 2u)
+EC_TC_DEF(cuda_ec_mxfp8_tc128, 8u, 1u)
 #endif
