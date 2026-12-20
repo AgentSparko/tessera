@@ -346,6 +346,7 @@ impl<'a> Load<'a> {
             stream_asr: beside.asr,
             strict: self.options.strict,
             asks: self.asks.clone(),
+            knobs: self.options.knobs(),
             ..Model::new(self.info.clone(), tokens)
         };
         with(&mut model);

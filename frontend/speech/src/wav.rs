@@ -3,12 +3,17 @@
 pub(crate) const MAX_VOICE_SECS: f64 = 60.0;
 
 /// Decodes audio bytes into clamped mono f32 at `sample_rate` Hz.
-pub(crate) fn decode_wav_rate(bytes: &[u8], sample_rate: u32) -> Result<Vec<f32>, String> {
+pub(crate) fn decode_wav_rate(
+    bytes: &[u8],
+    sample_rate: u32,
+    knobs: &tessera_engine::Knobs,
+) -> Result<Vec<f32>, String> {
     let (pcm, _) = tessera_tasks::audio::decode_pcm_rate(
         bytes,
         Some("wav"),
         sample_rate,
         Some(MAX_VOICE_SECS),
+        knobs,
     )
     .map_err(|e| e.to_string())?;
     Ok(pcm)

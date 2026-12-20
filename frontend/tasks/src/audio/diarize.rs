@@ -7,6 +7,7 @@ use super::{
 use crate::api::{Diarization, DiarizeRequest, Model, WordTimestamp};
 use serde::Serialize;
 use std::time::Instant;
+use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
 use tessera_http::form::{multipart_parts, trim_field};
 
@@ -28,8 +29,8 @@ pub struct AudioForm {
 
 impl AudioForm {
     /// The file as 16 kHz mono PCM, and its duration.
-    pub(super) fn pcm(&self) -> Result<(Vec<f32>, f64), TranscribeError> {
-        let decoded = decode_pcm(&self.file, self.ext.as_deref());
+    pub(super) fn pcm(&self, knobs: &Knobs) -> Result<(Vec<f32>, f64), TranscribeError> {
+        let decoded = decode_pcm(&self.file, self.ext.as_deref(), knobs);
         decoded.map_err(|e| TranscribeError::bad(e.to_string(), "file"))
     }
 }
@@ -195,7 +196,7 @@ pub(crate) fn diarize_audio(
         .as_ref()
         .ok_or_else(|| TranscribeError::err(404, "the model does not diarize audio"))?;
     let started = Instant::now();
-    let (pcm_16k, duration) = form.pcm()?;
+    let (pcm_16k, duration) = form.pcm(&model.knobs)?;
     let req = DiarizeRequest {
         pcm_16k,
         duration,

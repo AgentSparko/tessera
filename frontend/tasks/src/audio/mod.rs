@@ -20,6 +20,7 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use tessera_engine::Knobs;
 use tessera_engine::metrics::enter_request;
 
 pub use diarize::{
@@ -156,14 +157,15 @@ fn decode_audio(
     })
 }
 
-fn resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
+/// Windowed-sinc resampling with `crossings` zero crossings a side.
+fn resample(samples: &[f32], src_sr: u32, dst_sr: u32, crossings: usize) -> Vec<f32> {
     if src_sr == dst_sr || samples.is_empty() {
         return samples.to_vec();
     }
     let ratio = dst_sr as f64 / src_sr as f64;
     let out_len = ((samples.len() as f64) * ratio).round().max(1.0) as usize;
     let cutoff = ratio.min(1.0);
-    let half_taps = (16.0 / cutoff).ceil() as isize;
+    let half_taps = (crossings as f64 / cutoff).ceil() as isize;
     let n = samples.len() as isize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
@@ -206,6 +208,7 @@ pub fn decode_pcm_rate(
     ext: Option<&str>,
     target_sr: u32,
     max_secs: Option<f64>,
+    knobs: &Knobs,
 ) -> Result<(Vec<f32>, f64), Error> {
     let clip = decode_audio(bytes, ext, max_secs)?;
     let duration = clip.samples.len() as f64 / clip.sample_rate as f64;
@@ -214,7 +217,8 @@ pub fn decode_pcm_rate(
     {
         return Err(format!("audio duration {duration:.2}s exceeds maximum of {limit:.0}s").into());
     }
-    let mut pcm = resample(&clip.samples, clip.sample_rate, target_sr);
+    let crossings = tessera_engine::audio_crossings(knobs);
+    let mut pcm = resample(&clip.samples, clip.sample_rate, target_sr, crossings);
     for s in &mut pcm {
         *s = if s.is_finite() {
             s.clamp(-1.0, 1.0)
@@ -227,18 +231,24 @@ pub fn decode_pcm_rate(
 }
 
 /// Decodes audio bytes to 16 kHz mono PCM and duration.
-pub(crate) fn decode_pcm(bytes: &[u8], ext: Option<&str>) -> Result<(Vec<f32>, f64), Error> {
+pub(crate) fn decode_pcm(
+    bytes: &[u8],
+    ext: Option<&str>,
+    knobs: &Knobs,
+) -> Result<(Vec<f32>, f64), Error> {
     let clip = decode_audio(bytes, ext, None)?;
-    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
+    let crossings = tessera_engine::audio_crossings(knobs);
+    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE, crossings);
     let duration = pcm.len() as f64 / SAMPLE_RATE as f64;
     Ok((pcm, duration))
 }
 
-fn split_chunks(samples: &[f32], max_samples: usize) -> Vec<&[f32]> {
+/// Cuts each chunk at its quietest point within `search` samples.
+fn split_chunks(samples: &[f32], max_samples: usize, search: usize) -> Vec<&[f32]> {
     if samples.len() <= max_samples || max_samples == 0 {
         return vec![samples];
     }
-    let search = (SAMPLE_RATE as usize * 5).min(max_samples / 3);
+    let search = search.min(max_samples / 3);
     let win = (SAMPLE_RATE as usize / 5).max(1);
     let mut chunks = Vec::new();
     let mut start = 0usize;
@@ -339,7 +349,7 @@ pub(crate) fn transcribe_audio(
             .is_none()
     {
         let started = Instant::now();
-        let (pcm, duration) = form.pcm()?;
+        let (pcm, duration) = form.pcm(&model.knobs)?;
         let cfg = crate::api::StreamAsrConfig {
             language: form.language.clone(),
             prompt: form.prompt.clone(),
@@ -372,7 +382,7 @@ pub(crate) fn transcribe_audio(
         None => None,
     };
     let started = Instant::now();
-    let (pcm, duration) = form.pcm()?;
+    let (pcm, duration) = form.pcm(&model.knobs)?;
     let prompt_str = codec.prompt(form.prompt.as_deref(), forced_lang);
     let prompt_ids = model
         .tokens
@@ -380,7 +390,11 @@ pub(crate) fn transcribe_audio(
         .map_err(|e| TranscribeError::err(500, format!("encode prompt: {e}")))?;
 
     let chunks = match profile.chunk_samples {
-        Some(max_samples) => split_chunks(&pcm, max_samples),
+        Some(max_samples) => {
+            let ms = tessera_engine::audio_search_ms(&model.knobs);
+            let search = (SAMPLE_RATE as usize).saturating_mul(ms) / 1000;
+            split_chunks(&pcm, max_samples, search)
+        }
         None => vec![pcm.as_slice()],
     };
     let mut parts = Vec::with_capacity(chunks.len());
