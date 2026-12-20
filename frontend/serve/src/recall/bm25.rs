@@ -13,8 +13,9 @@ const STOPWORDS: &[&str] = &[
     "who", "whom", "why", "will", "with", "would", "you", "your",
 ];
 
+#[inline]
 fn is_stop(tok: &str) -> bool {
-    STOPWORDS.binary_search(&tok).is_ok()
+    tok.len() <= 7 && STOPWORDS.binary_search(&tok).is_ok()
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -68,9 +69,56 @@ fn flush_cjk(run: &mut Vec<char>, dst: &mut Vec<String>) {
     run.clear();
 }
 
+fn emit_ascii_token(raw: &str, dst: &mut Vec<String>) {
+    let trimmed = raw.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.len() >= 2 {
+        let low = trimmed.to_ascii_lowercase();
+        if !is_stop(&low) {
+            dst.push(low);
+        }
+    }
+    if trimmed.contains(['_', '-']) {
+        for part in trimmed.split(['_', '-']) {
+            if part.len() >= 2 {
+                let low = part.to_ascii_lowercase();
+                if !is_stop(&low) {
+                    dst.push(low);
+                }
+            }
+            push_camel_parts(part, dst);
+        }
+    } else {
+        push_camel_parts(trimmed, dst);
+    }
+}
+
 /// Tokenizes text with Unicode normalization, identifier splitting, and CJK bigrams.
 pub(super) fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len()
+                && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            if i > start {
+                emit_ascii_token(&text[start..i], &mut out);
+            }
+        }
+        return out;
+    }
     let mut cur = String::new();
     let mut cjk = Vec::new();
     let flush = |buf: &mut String, dst: &mut Vec<String>| {
@@ -134,15 +182,64 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
+/// Splits an inline parenthesized enumeration when >= 3 appear.
+fn split_inline_enumerated(line: &str) -> Option<Vec<&str>> {
+    let bytes = line.as_bytes();
+    let mut offsets = Vec::new();
+    let mut expected = b'1';
+    let mut i = 0usize;
+    while i + 3 < bytes.len() && expected <= b'9' {
+        let boundary = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(bytes[i - 1], b':' | b';' | b',' | b'.');
+        if boundary
+            && bytes[i] == b'('
+            && bytes[i + 1] == expected
+            && bytes[i + 2] == b')'
+            && bytes[i + 3].is_ascii_whitespace()
+        {
+            offsets.push(i);
+            expected += 1;
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    if offsets.len() < 3 {
+        return None;
+    }
+    Some(
+        offsets
+            .iter()
+            .enumerate()
+            .map(|(k, &start)| {
+                let end = offsets.get(k + 1).copied().unwrap_or(line.len());
+                line[start..end].trim()
+            })
+            .collect(),
+    )
+}
+
 /// Splits a multi-question prompt into distinct sub-queries.
 pub(super) fn split_sub_queries(query: &str) -> Vec<&str> {
     let mut out = vec![query];
     let whole = query.trim();
     for seg in query.split(['?', '\n']) {
+        if let Some(clauses) = split_inline_enumerated(seg) {
+            for cl in clauses {
+                if cl.len() >= 8 && cl != whole && !out.contains(&cl) {
+                    out.push(cl);
+                    if out.len() >= 6 {
+                        return out;
+                    }
+                }
+            }
+            continue;
+        }
         let s = seg.trim();
         if s.len() >= 8 && s != whole && !out.contains(&s) {
             out.push(s);
-            if out.len() >= 5 {
+            if out.len() >= 6 {
                 break;
             }
         }
@@ -511,7 +608,8 @@ impl Bm25Index {
         let n = n_s as f32;
         let avg_dl = (len_s as f32 / n).max(1.0);
         let (k1, b) = (1.5f32, 0.50f32);
-        let mut acc: HashMap<usize, f32> = HashMap::new();
+        let mut scores = vec![0.0f32; self.doc_len.len()];
+        let mut touched: Vec<u32> = Vec::with_capacity(self.doc_len.len().min(256));
         for term in q_terms {
             let Some(list) = self.postings.get(term) else {
                 continue;
@@ -535,10 +633,16 @@ impl Bm25Index {
                 let dl = self.doc_len[d] as f32;
                 let num = tf * (k1 + 1.0);
                 let den = tf + k1 * (1.0 - b + b * (dl / avg_dl));
-                *acc.entry(d).or_insert(0.0) += weight * (num / den);
+                if scores[d] == 0.0 {
+                    touched.push(doc_u32);
+                }
+                scores[d] += weight * (num / den);
             }
         }
-        acc.into_iter().collect()
+        touched
+            .into_iter()
+            .map(|d| (d as usize, scores[d as usize]))
+            .collect()
     }
 }
 

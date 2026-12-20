@@ -188,4 +188,12 @@ fn recall_tiers_gpu_scorer() {
     ];
     rec2.augment_messages(&mut m3);
     assert!(excerpt_of(last_msg(&m3)).contains("\"inspectCluster\""));
+
+    // Inline parenthesized enumeration splitting.
+    let clauses = super::bm25::split_sub_queries(
+        "Check claims: (1) Alpha paper reports 25bps cut (2) Beta paper covers housing (3) Gamma paper tests spreads",
+    );
+    assert_eq!(clauses.len(), 4);
+    assert!(clauses[1].starts_with("(1) Alpha"));
+    assert!(clauses[3].starts_with("(3) Gamma"));
 }
