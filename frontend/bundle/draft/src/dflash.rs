@@ -261,6 +261,12 @@ impl Offer for Overlay<'_> {
             None => self.source(name).share_align(name),
         }
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.stacked.contains_key(name) || self.d2t(name).is_some() {
+            return None;
+        }
+        self.source(name).input_scale(name)
+    }
     fn raw_span(
         &self,
         name: &str,

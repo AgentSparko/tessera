@@ -703,7 +703,18 @@ pub(crate) fn attach_mixed(
 ) -> Pins {
     for (at, c) in claims.iter().enumerate() {
         let key = || PathSeg::dotted(&graph.weights[at].path);
-        if let Some(v) = offer.input_scale(&c.name) {
+        let scale = if c.parts.is_empty() {
+            offer.input_scale(&c.name)
+        } else {
+            let mut it = c.parts.iter().map(|p| offer.input_scale(p));
+            match it.next() {
+                Some(Some(v)) if it.all(|x| x.is_some_and(|y| y.to_bits() == v.to_bits())) => {
+                    Some(v)
+                }
+                _ => None,
+            }
+        };
+        if let Some(v) = scale {
             std::sync::Arc::make_mut(&mut pins.input_scales).insert(key(), v);
         }
         if let Some(widths) = offer.mixed_widths(&c.name) {

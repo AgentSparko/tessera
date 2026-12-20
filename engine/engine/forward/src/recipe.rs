@@ -77,6 +77,9 @@ pub fn draft_recipe(
         pins.override_floats(base.pins)
     } else {
         let mut out = base.pins;
+        if out.input_scales.is_empty() {
+            out.input_scales = pins.input_scales;
+        }
         if out.share_align.is_empty() {
             out.share_align = pins.share_align;
         }
@@ -121,6 +124,9 @@ pub fn lower_recipe(
             if pat.contains("overlay") {
                 recipe.pins = recipe.pins.pin(&pat, form);
             }
+        }
+        if recipe.pins.input_scales.is_empty() {
+            recipe.pins.input_scales = base.input_scales;
         }
         if recipe.pins.share_align.is_empty() {
             recipe.pins.share_align = base.share_align;

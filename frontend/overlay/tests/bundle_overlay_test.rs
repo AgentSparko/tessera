@@ -1,13 +1,15 @@
 use std::path::Path;
-use tessera_bundle::{Bundle, Weights, apply_overlays};
+use std::sync::Arc;
+use tessera_bundle::{Bundle, Weights, apply_overlays, prepare_bundle};
+use tessera_bundle_core::testing::St;
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::form::{F32_FORM, named};
 use tessera_engine::shared::Swiglu;
 use tessera_engine::{
-    Engine, Graph, Norm, PathSeg, Pick, Pins, Recipe, Row, Settings, Stack, Weight,
+    Engine, Graph, MoeShard, Norm, Parts, PathSeg, Pick, Pins, Recipe, Row, Settings, Stack, Weight,
 };
 use tessera_overlay::{OverlayFile, OverlaySpec};
-use tessera_testkit::{Noise, cosine_f32, weights};
+use tessera_testkit::{Noise, Scratch, cosine_f32, weights};
 use tessera_tokenize::hf::Hf;
 
 fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
@@ -24,25 +26,6 @@ fn toy(graph: Graph, held: Vec<Weight>, pins: Pins) -> Bundle {
         vision: None,
         audio: None,
     }
-}
-
-fn write_st(path: &Path, items: &[(&str, &[usize], &[f32])]) {
-    let (mut data, mut hdr) = (Vec::new(), serde_json::Map::new());
-    for (name, shape, vals) in items {
-        let start = data.len();
-        for &v in *vals {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        hdr.insert(
-            (*name).into(),
-            serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
-        );
-    }
-    let hb = serde_json::to_vec(&hdr).unwrap();
-    let mut raw = (hb.len() as u64).to_le_bytes().to_vec();
-    raw.extend_from_slice(&hb);
-    raw.extend_from_slice(&data);
-    std::fs::write(path, raw).unwrap();
 }
 
 #[test]
@@ -81,15 +64,12 @@ fn merges_and_rewrites() {
     );
     (q[0], q[d + 1], a[0], a[d + 1], b[0], b[3]) = (1.0, 1.0, 0.5, -0.25, 2.0, 1.5);
     let ov = tessera_testkit::scratch("bundle_overlay_mixed.safetensors");
-    write_st(
-        &ov,
-        &[
-            ("layers.0.attention.wo.weight.Q", &[d, 2], &q),
-            ("layers.0.attention.wo.weight.s", &[], &[4.0]),
-            ("layers.1.self_attn.o_proj.lora_A.weight", &[2, d], &a),
-            ("layers.1.self_attn.o_proj.lora_B.weight", &[d, 2], &b),
-        ],
-    );
+    let mut st = St::default();
+    st.f32("layers.0.attention.wo.weight.Q", &[d, 2], &q);
+    st.f32("layers.0.attention.wo.weight.s", &[], &[4.0]);
+    st.f32("layers.1.self_attn.o_proj.lora_A.weight", &[2, d], &a);
+    st.f32("layers.1.self_attn.o_proj.lora_B.weight", &[d, 2], &b)
+        .write(&ov);
     let specs = [OverlaySpec::new(&ov, 1.0)];
     assert_eq!(OverlayFile::open(&specs[0]).unwrap().entries().len(), 2);
     let mk = |w, p| toy(graph.clone(), w, p);
@@ -108,14 +88,13 @@ fn merges_and_rewrites() {
     let forced_merge = parse(&format!("path={},apply=merge", ov.display()));
     assert!(apply_overlays(mk(make_q(), q_pins.clone()), &[forced_merge]).is_err());
     let rep = tessera_testkit::scratch("bundle_overlay_rep.safetensors");
-    write_st(
-        &rep,
-        &[(
-            "layers.1.self_attn.o_proj.weight",
-            &[d, d],
-            &vec![0.1f32; d * d],
-        )],
-    );
+    let mut st = St::default();
+    st.f32(
+        "layers.1.self_attn.o_proj.weight",
+        &[d, d],
+        &vec![0.1f32; d * d],
+    )
+    .write(&rep);
     let cleared = apply_overlays(
         mk(make_q(), q_pins.clone()),
         &[specs[0].clone(), OverlaySpec::new(&rep, 1.0)],
@@ -155,6 +134,92 @@ fn merges_and_rewrites() {
     assert!(delta > 0.05, "overlay had no effect: max delta={delta}");
 }
 
+fn scaled(g: &Graph, nv: &[&str], sc: &[(&str, f32)]) -> Bundle {
+    let f = named("nvfp4").unwrap();
+    let mut p = nv.iter().fold(Pins::all(F32_FORM), |p, n| p.pin(n, f));
+    for &(k, v) in sc {
+        Arc::make_mut(&mut p.input_scales).insert(k.into(), v);
+    }
+    let w = g.weights.iter().zip(weights(g, &mut Noise(7)));
+    let w = w
+        .map(
+            |(gw, t)| match nv.contains(&PathSeg::dotted(&gw.path).as_str()) {
+                true => Weight::Packed(f, f.pack(t.floats().unwrap())),
+                false => Weight::Floats(t),
+            },
+        )
+        .collect();
+    toy(g.clone(), w, p)
+}
+
+fn spectral(d: &Path, file: &str, q: &str, side: &str, dim: usize) -> OverlaySpec {
+    let p = d.join(file);
+    let mut st = St::default();
+    st.f32(q, &[dim, 1], &vec![1.0; dim]);
+    st.f32(&q.replace(".Q", ".s"), &[], &[3.0]).write(&p);
+    let s = format!("path={},mode=spectral,side={side},apply=graph", p.display());
+    OverlaySpec::parse(&s).unwrap()
+}
+
+fn lora(d: &Path, stem: &str, k: usize, n: usize, mode: &str) -> OverlaySpec {
+    let p = d.join(format!("{stem}.safetensors"));
+    let mut st = St::default();
+    st.f32(&format!("{stem}.lora_A.weight"), &[2, k], &vec![0.1; 2 * k]);
+    st.f32(&format!("{stem}.lora_B.weight"), &[n, 2], &vec![0.1; 2 * n]);
+    st.write(&p);
+    let s = format!("path={},mode=lora,apply={mode}", p.display());
+    OverlaySpec::parse(&s).unwrap()
+}
+
+#[test]
+fn overlay_repack_scales() {
+    let mut c = Config::toy(1, 8);
+    c.stack = Stack::sized([64, 64, 1, 4, 32, 128], 1, 8);
+    (c.kv_heads, c.tied) = (4, false);
+    let g = stepper::<Norm, Swiglu>(&c);
+    let dot = |s: &str| {
+        let f = |w: &tessera_engine::graph::Weight| PathSeg::dotted(&w.path);
+        g.weights.iter().map(f).find(|p| p.ends_with(s)).unwrap()
+    };
+    let (o, gate) = (dot(".o"), dot(".gate"));
+    let (down, up) = (dot(".down"), dot(".up"));
+    let (pt, d) = (Parts::even(1), Scratch::new("bundle_scale_ov"));
+    let prep = |nv: &[&str], sc: &[(&str, f32)], ov: Vec<OverlaySpec>, hd: Option<&str>| {
+        let b = scaled(&g, nv, sc);
+        prepare_bundle(b, ov, None, hd, &pt, MoeShard::Ep).unwrap()
+    };
+    let got = |b: &Bundle, a: &str, k: &str| {
+        let s = &b.pins.as_ref().unwrap().input_scales;
+        [s.get(a).copied(), s.get(k).copied()]
+    };
+    let (stem, q) = (format!("{o}.weight"), format!("{o}.weight.Q"));
+    let (og, gg, dg, ug) = (o.as_str(), gate.as_str(), down.as_str(), up.as_str());
+    let right = spectral(&d, "right.safetensors", &q, "right", 128);
+    let left = spectral(&d, "left.safetensors", &q, "left", 64);
+    let b = prep(&[og, gg], &[(og, 0.5), (gg, 0.25)], vec![right], None);
+    assert_eq!(got(&b, og, gg), [None, Some(0.25)]);
+    let b = prep(&[og, gg], &[(og, 0.5), (gg, 0.25)], vec![left], None);
+    assert_eq!(got(&b, og, gg), [Some(0.5), Some(0.25)]);
+    let ls = lora(&d, &stem, 128, 64, "graph");
+    let b = prep(&[og, gg], &[(og, 0.5), (gg, 0.25)], vec![ls], None);
+    assert_eq!(got(&b, og, gg), [Some(0.5), Some(0.25)]);
+    let ms = lora(&d, &format!("{down}.weight"), 128, 64, "merge");
+    let b = prep(&[], &[(dg, 0.5), (ug, 0.25)], vec![ms], None);
+    assert_eq!(got(&b, dg, ug), [None, Some(0.25)]);
+    let rep = d.join("head.safetensors");
+    let mut st = St::default();
+    st.f32("head.weight", &[64, 64], &[0.1; 4096]).write(&rep);
+    let (rp, hs) = (OverlaySpec::new(&rep, 1.0), [("head", 0.5), (gg, 0.25)]);
+    let b = prep(&["head", gg], &hs, vec![rp.clone()], None);
+    assert_eq!(got(&b, "head", gg), [None, Some(0.25)]);
+    let b = prep(&[gg], &hs, vec![], Some("nvfp4"));
+    assert_eq!(got(&b, "head", gg), [None, Some(0.25)]);
+    let b = prep(&["head", gg], &hs, vec![rp], Some("nvfp4"));
+    let head = [PathSeg::Field("head".into())];
+    assert_eq!(b.pins.as_ref().unwrap().form(&head).name(), "nvfp4");
+    assert_eq!(got(&b, "head", gg), [None, Some(0.25)]);
+}
+
 #[test]
 fn host_embed_overlay() {
     use tessera_engine::{PleConfig, PleRowFormat, kimi_k31};
@@ -162,7 +227,9 @@ fn host_embed_overlay() {
     let g = kimi_k31::stepper_host_embed::<kimi_k31::Moe>(&c);
     let (v, h) = (c.stack.vocab as usize, c.stack.hidden as usize);
     let ov = tessera_testkit::scratch("bundle_host_embed_ov.safetensors");
-    write_st(&ov, &[("embed.weight", &[v, h], &vec![0.1f32; v * h])]);
+    let mut st = St::default();
+    st.f32("embed.weight", &[v, h], &vec![0.1f32; v * h])
+        .write(&ov);
     let ple = PleConfig::direct(ov.clone(), 0, PleRowFormat::F32, v, h, 4);
     for extra in ["", ",tensor=embed"] {
         let held = weights(&g, &mut Noise(7))

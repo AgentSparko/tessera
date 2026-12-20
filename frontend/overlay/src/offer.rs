@@ -100,6 +100,13 @@ impl Offer for OverlayOffer {
         self.base.slices()
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.terms.contains_key(name) {
+            return None;
+        }
+        self.base.input_scale(name)
+    }
+
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.base.mixed_widths(name)
     }

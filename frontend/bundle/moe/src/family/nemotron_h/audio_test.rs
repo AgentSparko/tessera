@@ -10,7 +10,6 @@ use tessera_engine::nemotron_transcribe::{
     AsrConfig, AudioConfig, CtcConfig, DiarConfig, ProjConfig, asr_program, ctc_program,
     diar_program, proj_program,
 };
-
 fn sl(name: String, shape: &[usize]) -> Slice {
     Slice {
         name,
@@ -18,11 +17,9 @@ fn sl(name: String, shape: &[usize]) -> Slice {
         stored: Stored::BF16,
     }
 }
-
 fn add_all(raw: &mut Vec<Slice>, p: &str, names: &str, sh: &[usize]) {
     raw.extend(names.split_whitespace().map(|s| sl(format!("{p}.{s}"), sh)));
 }
-
 #[test]
 fn audio_stages_resolve() {
     let acfg = AudioConfig {
@@ -101,4 +98,9 @@ fn audio_stages_resolve() {
     assert!(resolve(&diar_program::<Linear>(&acfg.diar), &raw, &[&dr]).is_ok());
     assert!(resolve(&proj_program::<Linear>(&acfg.proj), &raw, &[&pr]).is_ok());
     assert!(resolve(&ctc_program::<Linear>(&acfg.ctc), &ctc.slices(), &[&cr]).is_ok());
+    let b = "ctc_timestamp.decoder.upsample.bias";
+    let i = raw.iter().position(|s| s.name == b).unwrap();
+    let want = Some((i + 1) as f32 * 0.125);
+    let g = |n: &str| ctc.input_scale(n);
+    assert_eq!([g(&up), g(b), g("missing")], [None, want, None]);
 }

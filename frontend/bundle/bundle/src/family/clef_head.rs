@@ -125,7 +125,7 @@ pub struct Head {
 }
 
 /// Splits cross-attention `in_proj` tensors into Q and KV parts.
-struct SplitCross {
+pub(crate) struct SplitCross {
     inner: Box<dyn Offer>,
     slices: Vec<Slice>,
     /// Mapped `(src_name, row_off, row_len, total_rows, row_elems, stored)`.
@@ -133,7 +133,7 @@ struct SplitCross {
 }
 
 impl SplitCross {
-    fn wrap(inner: Box<dyn Offer>, width: usize) -> Box<dyn Offer> {
+    pub(crate) fn wrap(inner: Box<dyn Offer>, width: usize) -> Box<dyn Offer> {
         let total = width * 3;
         let (mut slices, mut map) = (Vec::new(), HashMap::new());
         for s in inner.slices() {
@@ -193,6 +193,10 @@ impl Offer for SplitCross {
             None => self.inner.share_align(name),
         }
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        let src = self.map.get(name).map_or(name, |m| &m.0);
+        self.inner.input_scale(src)
+    }
     fn floats(&self, name: &str) -> Read<Vec<f32>> {
         let Some((src, off, len, _, elems, _)) = self.map.get(name) else {
             return self.inner.floats(name);
@@ -226,7 +230,6 @@ impl Offer for SplitCross {
         self.inner.notes()
     }
 }
-
 /// The head in `dir`, bounded by `[rows, fields, options]`.
 pub fn open(dir: &Path, bounds: [u64; 3], overrides: &Overrides) -> Result<Head> {
     let config = overrides.read(CONFIG, Some(&dir.join(CONFIG)), |k| Config::read(k, bounds))?;

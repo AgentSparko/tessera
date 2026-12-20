@@ -418,3 +418,55 @@ fn append_matches_prefill() {
     let mut empty = open();
     assert!(empty.append_rows(0, &suffix, 17, &samp).is_err());
 }
+
+struct Scaled(Arc<dyn Offer>);
+
+impl Offer for Scaled {
+    fn slices(&self) -> Vec<Slice> {
+        self.0.slices()
+    }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match name {
+            "lm_head.weight" => Some(0.25),
+            "other.weight" => Some(0.5),
+            _ => None,
+        }
+    }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
+        self.0.floats(name)
+    }
+    fn packed(&self, name: &str) -> Result<Vec<u8>, CpError> {
+        self.0.packed(name)
+    }
+}
+
+#[test]
+fn wrappers_forward_scale() {
+    let mem = Mem(vec![
+        (
+            Slice {
+                name: "lm_head.weight".into(),
+                shape: vec![8, 2],
+                stored: Stored::F32,
+            },
+            vec![0.0; 16],
+        ),
+        (
+            Slice {
+                name: "other.weight".into(),
+                shape: vec![8, 2],
+                stored: Stored::F32,
+            },
+            vec![0.0; 16],
+        ),
+    ]);
+    let scaled: Arc<dyn Offer> = Arc::new(Scaled(Arc::new(mem)));
+    let arc = ArcOffer(Arc::clone(&scaled));
+    assert_eq!(arc.input_scale("lm_head.weight"), Some(0.25));
+    assert_eq!(arc.input_scale("other.weight"), Some(0.5));
+    assert_eq!(arc.input_scale("missing"), None);
+    let inner = Box::new(Scaled(Arc::clone(&scaled)));
+    let head = SlicedHeadOffer::wrap(inner, "lm_head.weight", &[1, 4, 5], 4).unwrap();
+    assert_eq!(head.input_scale("lm_head.weight"), None);
+    assert_eq!(head.input_scale("other.weight"), Some(0.5));
+}

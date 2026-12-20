@@ -15,5 +15,6 @@ tessera-frontend-settings = { workspace = true }
 
 [dev-dependencies]
 tessera-bundle = { workspace = true }
+tessera-bundle-core = { workspace = true, features = ["testing"] }
 tessera-testkit = { workspace = true }
 tessera-tokenize = { workspace = true }

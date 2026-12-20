@@ -600,6 +600,16 @@ fn repack_matching(
     let rebuilt = crate::names::pins(graph, &forms, layers);
     pins.weights = rebuilt.weights;
     pins.named = rebuilt.named;
+    if !pins.input_scales.is_empty() {
+        for (idx, upgrade) in upgrades.iter().enumerate() {
+            if upgrade.is_some() {
+                let path = PathSeg::dotted(&graph.weights[idx].path);
+                if pins.input_scales.contains_key(&path) {
+                    std::sync::Arc::make_mut(&mut pins.input_scales).remove(&path);
+                }
+            }
+        }
+    }
     let weights = match weights {
         crate::Weights::Streamed(inner) => crate::Weights::Streamed(Box::new(RepackStream {
             inner,

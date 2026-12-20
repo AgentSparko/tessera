@@ -15,6 +15,9 @@ impl Offer for ArcOffer {
     fn slices(&self) -> Vec<Slice> {
         self.0.slices()
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        self.0.input_scale(name)
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.0.mixed_widths(name)
     }
@@ -223,6 +226,12 @@ impl Offer for SlicedHeadOffer {
         let all = spec.read_packed(&*self.inner, name)?;
         let row_bytes = all.len() / spec.padded_rows;
         Ok(all[rows.0 * row_bytes..(rows.0 + rows.1) * row_bytes].to_vec())
+    }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.specs.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(name)
     }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)

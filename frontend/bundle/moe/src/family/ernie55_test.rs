@@ -1,7 +1,7 @@
 use super::ernie55::{ErnieOffer, mlp_shared_layers, parse_config, rules_with};
 use std::collections::{HashMap, HashSet};
 use tessera_bundle_core::arch::spot;
-use tessera_bundle_core::testing::{FloatOffer, slice};
+use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, slice};
 use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::PathSeg;
 use tessera_engine::ernie55::{Config, Mixing, Moe, RotatedMoe, stepper};
@@ -26,7 +26,6 @@ const SAMPLE_CFG: &str = r#"{
     128,128,128,128,128,128,-2, 128,128,128,128,128,128,-2, 128,128,128,128,128,128,-2, -2
   ]
 }"#;
-
 #[test]
 fn spot_and_parse() {
     assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ernie55");
@@ -48,7 +47,6 @@ fn spot_and_parse() {
         (Mixing::Hca, Mixing::Mla, Mixing::Mla)
     );
 }
-
 #[test]
 fn rules_cover_graphs() {
     let c = Config::ernie55_small();
@@ -69,7 +67,6 @@ fn rules_cover_graphs() {
     assert!(ex.iter().any(|(k, v)| k == "layers.1.moe.shared.gate"
         && v == "model.layers.1.mlp.shared_experts.gate_proj"));
 }
-
 #[test]
 fn transposes_mhc_projections() {
     let name = "model.mhc_contract.hc_head_fn";
@@ -111,4 +108,13 @@ fn transposes_mhc_projections() {
     );
     assert!(offer.packed_rows("__ernie55.hca_cos", (15, 2)).is_err());
     assert_eq!(mlp_shared_layers(&offer.slices()), HashSet::new());
+    let (c, oth) = ("__ernie55.hca_cos", "other.weight");
+    let sl = |n: &str| slice(n, [3, 2], Stored::F32);
+    let sc = [(name, 0.9), (c, 0.8), (oth, 0.5)];
+    let v = vec![sl(name), sl(oth)];
+    let e = ScaledOffer::named(v, &sc);
+    let o = ErnieOffer::with_rope(Box::new(e), &Config::ernie55_small());
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!([g(name), g(c), g("missing")], [None; 3]);
+    assert_eq!(g(oth), Some(0.5));
 }

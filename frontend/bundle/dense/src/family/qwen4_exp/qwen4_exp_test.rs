@@ -39,6 +39,13 @@ impl Offer for StubOffer {
         assert_eq!(name, FUSED);
         Ok(self.bytes.clone())
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match name {
+            FUSED => Some(0.25),
+            "other" => Some(0.5),
+            _ => None,
+        }
+    }
     fn share_align(&self, name: &str) -> Option<[usize; 2]> {
         (name == FUSED)
             .then_some([128, 128])
@@ -114,6 +121,10 @@ fn forwards_share_align() {
     assert_eq!(offer.share_align(K), Some([128, 128]));
     assert_eq!(offer.share_align(V), Some([128, 128]));
     assert_eq!(offer.share_align("other"), Some([64, 32]));
+    assert_eq!(offer.input_scale(Q), Some(0.25));
+    assert_eq!(offer.input_scale(K), Some(0.25));
+    assert_eq!(offer.input_scale(V), Some(0.25));
+    assert_eq!(offer.input_scale("other"), Some(0.5));
 }
 
 #[test]

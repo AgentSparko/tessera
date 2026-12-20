@@ -68,6 +68,12 @@ impl Offer for CpShapeOffer<'_> {
             None => self.inner.packed(name),
         }
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.overrides.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(name)
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }

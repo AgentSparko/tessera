@@ -196,6 +196,13 @@ impl Offer for CtcOffer<'_> {
         }
         self.inner.share_align(name)
     }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if name == CTC_UPSAMPLE && self.dims.is_some() {
+            return None;
+        }
+        self.inner.input_scale(name)
+    }
 }
 
 fn pull_stage(

@@ -18,7 +18,7 @@ use tessera_engine::{Model, Recipe, Settings, Tensor};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Adapts Silero VAD Conv1d kernels and LSTM names.
-struct SileroVadOffer<'a> {
+pub(crate) struct SileroVadOffer<'a> {
     inner: &'a dyn Offer,
     slices: Vec<Slice>,
     aliases: HashMap<String, String>,
@@ -30,7 +30,7 @@ fn is_enc_conv(name: &str) -> bool {
 }
 
 impl<'a> SileroVadOffer<'a> {
-    fn wrap(inner: &'a dyn Offer) -> Self {
+    pub(crate) fn wrap(inner: &'a dyn Offer) -> Self {
         let mut slices = inner.slices();
         let mut aliases = HashMap::new();
         let mut conv1d = HashMap::new();
@@ -127,6 +127,13 @@ impl Offer for SileroVadOffer<'_> {
             return None;
         }
         self.inner.share_align(self.real_name(name))
+    }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.conv1d.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(self.real_name(name))
     }
 }
 

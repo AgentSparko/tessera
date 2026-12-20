@@ -190,6 +190,13 @@ impl Offer for AsrStreamOffer<'_> {
         self.inner.filed(self.real_name(name))
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.dw_dims.contains_key(name) || self.lstm_biases.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(self.real_name(name))
+    }
+
     tessera_checkpoint::forward_offer!(
         self.inner, name => self.real_name(name);
         packed_rows, packed_share, packed_axis, packed_axes, mixed_widths, share_align,

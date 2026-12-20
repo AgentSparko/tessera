@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use tessera_bundle_core::Overrides;
 use tessera_bundle_core::names::resolve;
 use tessera_bundle_core::repack::{self, Repack};
-use tessera_bundle_core::testing::{FloatOffer, St, slice as slf};
+use tessera_bundle_core::testing::{FloatOffer, ScaledOffer as SO, St, slice as slf};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::dspark::{Config, stepper, stepper_host_embed};
 use tessera_engine::ds41::{
@@ -260,4 +260,17 @@ fn speculate_ds41_e2e() {
         .unwrap()
         .with_spec_len(sl.with_allow_zero());
     assert_eq!(run_batch(&mut batch, &[p0, p1], 8), vec![w0, w1]);
+}
+#[test]
+fn offer_forwards_scales() {
+    let s = "__ds41_dspark.plain_cos";
+    let e = "embed.weight";
+    let ds = [("x", 0.25), (s, 0.9)];
+    let d = SO::named(vec![slf("x", [4], Stored::BF16)], &ds);
+    let t = SO::named(vec![slf(e, [4, 4], Stored::BF16)], &[(e, 0.75)]);
+    let c = Config::small(&TargetCfg::ds41_small());
+    let o = DsparkOffer::new(Box::new(d), Some(Box::new(t)), &c);
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!([g("x"), g(e)], [Some(0.25), Some(0.75)]);
+    assert_eq!([g(s), g("missing")], [None, None]);
 }

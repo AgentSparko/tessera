@@ -501,6 +501,12 @@ impl Offer for SplitQkvOffer {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match self.parts.get(name) {
+            Some(p) => self.inner.input_scale(&p.src),
+            None => self.inner.input_scale(name),
+        }
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }

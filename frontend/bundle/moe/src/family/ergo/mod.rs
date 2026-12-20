@@ -565,6 +565,16 @@ impl Offer for ErgoOffer {
         self.inner.mixed_widths(name)
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.swaps.contains_key(name) {
+            return None;
+        }
+        match self.qkv.get(name) {
+            Some(p) => self.inner.input_scale(&p.src),
+            None => self.inner.input_scale(name),
+        }
+    }
+
     fn share_align(&self, name: &str) -> Option<[usize; 2]> {
         match self.qkv.get(name) {
             Some(p) => self.inner.share_align(&p.src),

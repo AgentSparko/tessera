@@ -168,6 +168,9 @@ macro_rules! forward_offer {
     (@one max_readers, $($t:tt)*) => {
         $crate::forward_offer!(@bare max_readers -> usize, $($t)*);
     };
+    (@one input_scale, $($t:tt)*) => {
+        $crate::forward_offer!(@fn input_scale() -> Option<f32>, $($t)*);
+    };
     (@one mixed_widths, $($t:tt)*) => {
         $crate::forward_offer!(@fn mixed_widths() -> Option<Vec<u32>>, $($t)*);
     };

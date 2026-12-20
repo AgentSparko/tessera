@@ -195,6 +195,12 @@ impl Offer for ErnieOffer {
         self.inner.is_decoded_float(name)
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        (!self.is_virtual(name))
+            .then(|| self.inner.input_scale(name))
+            .flatten()
+    }
+
     tessera_checkpoint::forward_offer!(
         self.inner, name => name;
         notes, origin, mixed_widths, share_align, i64s, max_readers,

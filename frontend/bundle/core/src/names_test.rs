@@ -1,10 +1,10 @@
-use crate::names::{resolve, rules};
-use crate::testing::{offered, tensor_name};
+use crate::names::{attach_mixed, resolve, rules};
+use crate::testing::{ScaledOffer, claims, offered, tensor_name};
 use tessera_checkpoint::Slice;
 use tessera_engine::decoder::{Config, stepper};
 use tessera_engine::keys::Unresolved;
 use tessera_engine::shared::Swiglu;
-use tessera_engine::{Graph, Norm};
+use tessera_engine::{Graph, Norm, PathSeg, Pins};
 
 /// The toy decoder, with its own head.
 fn graph() -> Graph {
@@ -124,4 +124,14 @@ fn combine_align_safe() {
     let c = crate::names::combine_align;
     assert_eq!(c([0, 128], [2, 4]), [0, 128]);
     assert_eq!(c([usize::MAX, 1], [2, 1]), [0, 1]);
+}
+#[test]
+fn attach_mixed_scales() {
+    let g = graph();
+    let o = ScaledOffer::named(vec![], &[("a", 0.5), ("b", 0.5), ("c", 0.25)]);
+    let c = claims("a", &[&[], &["a", "b"], &["a", "c"], &["a", "d"]]);
+    let p = attach_mixed(Pins::default(), &g, &o, &c);
+    let k = |i: usize| PathSeg::dotted(&g.weights[i].path);
+    let got: Vec<_> = (0..4).map(|i| p.input_scales.get(&k(i)).copied()).collect();
+    assert_eq!(got, [Some(0.5), Some(0.5), None, None]);
 }

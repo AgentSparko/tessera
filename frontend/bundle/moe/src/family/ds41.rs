@@ -180,6 +180,12 @@ impl Offer for Ds41Offer {
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        (!self.is_virtual(name))
+            .then(|| self.inner.input_scale(name))
+            .flatten()
+    }
 }
 
 /// Whether one segment identifies DS4.1-1214.

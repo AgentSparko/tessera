@@ -330,6 +330,13 @@ impl Offer for AlignOffer {
             },
         ]
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match name {
+            "talker.code_predictor.model.codec_embedding.0.weight" => Some(0.25),
+            "other.weight" => Some(0.5),
+            _ => None,
+        }
+    }
     fn share_align(&self, _name: &str) -> Option<[usize; 2]> {
         Some([64, 128])
     }
@@ -348,4 +355,7 @@ fn cp_align_overrides() {
     let shaped = "talker.code_predictor.model.codec_embedding.0.weight";
     assert_eq!(o.share_align(shaped), None);
     assert_eq!(o.share_align("other.weight"), Some([64, 128]));
+    assert_eq!(o.input_scale(shaped), None);
+    assert_eq!(o.input_scale("other.weight"), Some(0.5));
+    assert_eq!(o.input_scale("missing"), None);
 }

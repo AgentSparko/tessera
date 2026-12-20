@@ -410,6 +410,12 @@ impl Offer for DsparkOffer {
             .flatten()
     }
 
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        (!self.is_virt(name))
+            .then(|| self.backend(name).input_scale(name))
+            .flatten()
+    }
+
     fn filed(&self, name: &str) -> Option<Arc<dyn Filed>> {
         (!self.is_virt(name))
             .then(|| self.backend(name).filed(name))
