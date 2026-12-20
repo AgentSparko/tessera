@@ -145,9 +145,9 @@ TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
 #endif
 }
 #if defined(MXD_PLANAR)
-// Accumulates strided 512-elem chunks from code and scale planes.
+// Accumulates strided 512-elem chunks and optional 256-elem planar tail.
 template <u32 M, u32 STRIDE, bool PREFETCH>
-TESSERA_FN void mxd_row_accum(float acc[M], u32*, const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool) {
+TESSERA_FN void mxd_row_accum(float acc[M], u32*, const mma::x_t* __restrict__ x, const u8* __restrict__ w, u32 row, u32 k, u32 start_ch, u32 lane, bool do_t256) {
     u32 chunks = k >> 9;
     const u8* cp = w + 128u + u64(row) * u64(k) + u64(lane << 3);
     const u8* sp = w + 128u + __ldg(reinterpret_cast<const unsigned long long*>(w)) + u64(row) * u64(k >> 5) + u64(lane >> 2);
@@ -173,6 +173,16 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32*, const mma::x_t* __restrict__ x
         mxd_accum8<M, 1u>(acc, nullptr, nullptr, x, col, k, lane, c0, s0);
         mxd_accum8<M, 1u>(acc, nullptr, nullptr, x, col + 256u, k, lane, c1, s1);
     }
+#if !defined(MXD_NO_T256)
+    if (do_t256 && (k & 256u) != 0u) {
+        u64 col = u64(chunks) << 9;
+        uint2 tc = stream.load2(cp + col);
+        u32 ts = __ldg(sp + (chunks << 4));
+        mxd_accum8<M, 1u>(acc, nullptr, nullptr, x, col, k, lane, tc, ts);
+    }
+#else
+    (void)do_t256;
+#endif
 }
 #else
 // Accumulates strided 512-elem chunks and optional 256-elem tail.

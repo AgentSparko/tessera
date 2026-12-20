@@ -266,7 +266,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
     let tune = prefill_knobs(tree, first.m);
-    let planar = first.form.name() == "mxfp8p" && first.k.is_multiple_of(512);
+    let planar = first.form.name() == "mxfp8p" && first.k.is_multiple_of(256);
     if !(planar || first.form.name() == "mxfp8") || first.m < tune.min_rows_128 {
         return None;
     }

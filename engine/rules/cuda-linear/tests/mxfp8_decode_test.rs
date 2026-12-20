@@ -257,7 +257,7 @@ fn mxfp8_decode_cuda_parity() {
             let exp = ref_out(&g, std::slice::from_ref(&w_t), &ins);
             let got = cuda_run_case(&s, bf16, c, &w_t, &x_r, r_r.as_deref(), "mxfp8");
             // Planar layout produces identical bits.
-            if k.is_multiple_of(512) {
+            if k.is_multiple_of(256) {
                 let planar = cuda_run_case(&s, bf16, c, &w_t, &x_r, r_r.as_deref(), "mxfp8p");
                 let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
                 assert_eq!(bits(&planar), bits(&got), "{e} {add} {bf16} planar");

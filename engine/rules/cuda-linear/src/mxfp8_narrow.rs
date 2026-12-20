@@ -226,9 +226,7 @@ fn propose_narrow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let y_bf16 = plain_bf16(writable(tree.node(at).form))?;
     let (mat, mode, ep_a, ep_b) = gemv_epilogue(tree, at)?;
     let s = match_matmul_with(tree, mat, |f| mx8_weight(f) || f.name() == "mxfp8p", 256)?;
-    if s.form.name() == "mxfp8p"
-        && (!s.k.is_multiple_of(512) || crate::mxfp8_decode::has_blocking_knobs(tree, 1))
-    {
+    if s.form.name() == "mxfp8p" && crate::mxfp8_decode::has_blocking_knobs(tree, 1) {
         return None;
     }
     let tgt = Target {
@@ -408,9 +406,6 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         MultiTune::at(&tree.knobs, tgt),
         match_matmul_with(tree, at, |f| mx8_weight(f) || f.name() == "mxfp8p", 256)?,
     );
-    if head.form.name() == "mxfp8p" && !head.k.is_multiple_of(512) {
-        return None;
-    }
     let w = tune.warps();
     if head.m != 1 || head.n == 0 || !head.n.is_multiple_of(w) || feeds_epilogue(tree, at) {
         return None;

@@ -668,7 +668,7 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
         return None;
     }
     let b = check_mm_base_with(tree, mat, true, false)?.ok()?;
-    let planar = b.form.name() == "mxfp8p" && b.k.is_multiple_of(512);
+    let planar = b.form.name() == "mxfp8p" && b.k.is_multiple_of(256);
     if b.x_mx8 || !(planar || b.form.name() == "mxfp8") || b.n < if big { 256 } else { 16 } {
         return None;
     }
@@ -893,7 +893,9 @@ fn propose_128(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && !has_bias2(epi.mode)
         && !(EPI_GELU_TANH..=EPI_BIAS_ADD).contains(&code)
         && code != EPI_BIAS_SILU;
+    let odd_planar = s.b.form.name() == "mxfp8p" && !s.b.k.is_multiple_of(512);
     if !is_k32(s.b.k)
+        && !odd_planar
         && s.b.k >= 1024
         && s.b.n > 512
         && s.b.m < s.wide_min_rows

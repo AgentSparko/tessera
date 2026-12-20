@@ -419,7 +419,7 @@ fn has_mx8_reader(tree: &Tree, x: T, k: usize) -> bool {
             && n.args.first() == Some(&x)
             && n.args.get(1).is_some_and(|&w| {
                 let name = tree.node(w).form.name();
-                name == "mxfp8" || (name == "mxfp8p" && k.is_multiple_of(512))
+                name == "mxfp8" || (name == "mxfp8p" && k.is_multiple_of(256))
             })
     })
 }

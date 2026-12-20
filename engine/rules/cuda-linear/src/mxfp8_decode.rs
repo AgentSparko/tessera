@@ -311,9 +311,6 @@ fn mx8_or_planar(f: &dyn Stored) -> bool {
 
 fn pick_mm_site(tree: &Tree, mat: T) -> Option<DecSite> {
     let s = match_matmul_with(tree, mat, mx8_or_planar, 256)?;
-    if s.form.name() == "mxfp8p" && !s.k.is_multiple_of(512) {
-        return None;
-    }
     (!has_blocking_knobs(tree, s.m)).then_some(())?;
     check_bounds(s.m, s.n, s.k)?;
     Some(DecSite(s))
@@ -495,9 +492,6 @@ fn dm_launches(k: &CudaMxfp8DecodeMulti, step: &Step) -> Vec<Launch> {
 
 fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let head = match_matmul_with(tree, at, mx8_or_planar, 256)?;
-    if head.form.name() == "mxfp8p" && !head.k.is_multiple_of(512) {
-        return None;
-    }
     let tgt = Target {
         rows: head.m as u64,
         chip: &tree.chip,

@@ -210,7 +210,7 @@ fn check_parity(
     let exp = ref_out(&g, &ws, std::slice::from_ref(&x_t));
     let wrefs: Vec<_> = ws.iter().collect();
     let got = gpu_out(plan, s, &wrefs, std::slice::from_ref(&x_t));
-    if k.is_multiple_of(512) {
+    if k.is_multiple_of(256) {
         let ppins = pin_projs(ns.len(), yf, named("mxfp8p").unwrap()).pin("forward.in.0", xf);
         let mut pdev = Device::guess(s)
             .pinned(ppins)
@@ -505,7 +505,7 @@ fn decode_multi_parity() {
         let exp = ref_out(&g, &ws, std::slice::from_ref(&x));
         let wrefs: Vec<_> = ws.iter().collect();
         let got = gpu_out(plan, &s, &wrefs, std::slice::from_ref(&x));
-        if k.is_multiple_of(512) {
+        if k.is_multiple_of(256) {
             let mut pdev = Device::guess(&s)
                 .pinned(pin_projs(ns.len(), af, named("mxfp8p").unwrap()))
                 .with_compute(cm);

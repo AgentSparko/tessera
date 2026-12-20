@@ -340,6 +340,57 @@ fn repacks_moe_modes() {
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
     assert_eq!(forms(&ec, [&res, &o]), ["bf16", "ec_mxfp8"]);
+    // Dual weight-dtype repacks mxfp4p experts and mxfp8p dense.
+    let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
+    let mut cfg2 = KCfg::kimi_k31_small();
+    cfg2.stack = Stack::sized([64, 1024, 2, 4, 192, 576], 1, 16);
+    (cfg2.routed_hidden, cfg2.experts, cfg2.layers) = (1024, 4, vec![Mixing::Kda; 2]);
+    let mut b2 = bundle_of(
+        kstep::<Moe>(&cfg2),
+        Weights::Streamed(Box::new(NoStream(Vec::new()))),
+    );
+    let mut p2 = Pins::all(mx8);
+    p2.named
+        .extend(["gate", "up", "down"].map(|s| (format!("layers.1.moe.{s}"), mx4)));
+    b2.pins = Some(p2);
+    let dual = repack_weights(
+        b2,
+        Some("mxfp4p,mxfp8p"),
+        Some("native"),
+        &Parts::even(1),
+        MoeShard::Tp,
+    )
+    .unwrap();
+    assert_eq!(
+        forms(&dual, [&gate, &down, &o]),
+        ["mxfp4p", "mxfp4p", "mxfp8p"]
+    );
+    // Dual repack keeps native bf16 and stacked wo_a intact.
+    let mut dcfg = tessera_engine::ds41::Config::ds41_small();
+    dcfg.stack = Stack::sized([64, 512, 2, 8, 64, 512], 1, 16);
+    (dcfg.shared_ffn, dcfg.q_latent, dcfg.o_groups, dcfg.o_rank) = (512, 256, 2, 128);
+    (dcfg.compress_ratios, dcfg.kv_sources, dcfg.index_sources) = (vec![0, 1], vec![1], vec![1]);
+    dcfg.index.candidate_source = None;
+    let dg = tessera_engine::ds41::stepper::<tessera_engine::ds41::Moe>(&dcfg);
+    let mut db = bundle_of(dg, Weights::Streamed(Box::new(NoStream(Vec::new()))));
+    let mut dp = Pins::all(mx8);
+    let w_bf16 = [f("layers"), PathSeg::Index(1), f("attn"), f("wq_a")];
+    let w_wo_a = [f("layers"), PathSeg::Index(1), f("attn"), f("wo_a")];
+    let w_wo_b = [f("layers"), PathSeg::Index(1), f("attn"), f("wo_b")];
+    dp.named.push((PathSeg::dotted(&w_bf16), BF16_FORM));
+    db.pins = Some(dp);
+    let dout = repack_weights(
+        db,
+        Some("mxfp4p,mxfp8p"),
+        Some("native"),
+        &Parts::even(1),
+        MoeShard::Tp,
+    )
+    .unwrap();
+    assert_eq!(
+        forms(&dout, [&w_bf16, &w_wo_a, &w_wo_b]),
+        ["bf16", "mxfp8", "mxfp8p"]
+    );
 }
 
 #[test]

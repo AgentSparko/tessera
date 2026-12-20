@@ -263,7 +263,7 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
         "unexpected first step {:?}",
         names(&p)
     );
-    if !kvs.is_empty() {
+    if kvs.iter().any(|s| s.starts_with("inline_max_n=")) {
         assert!(p.steps[0].kernel.source().entry().contains("_128_in_"));
     }
     assert_eq!(p.steps.last().unwrap().kernel.name(), tail);
@@ -280,7 +280,7 @@ fn run_prefill_case(s: &Settings, c: (bool, bool, usize, usize, usize, &str, &st
     }
     let want = ref_out(&ref_g, std::slice::from_ref(&w_t), &ref_in);
     let got = gpu_out(p, s, &[&w_t], &ins);
-    if k.is_multiple_of(512) {
+    if k.is_multiple_of(256) {
         let pdev = with_knobs(
             Device::guess(s)
                 .pinned(pins_mx8(act, act).pin("w", named("mxfp8p").unwrap()))
@@ -383,6 +383,28 @@ fn prefill_knobs() {
         low(&g_nar, 4096, &gb10_dev(BF16_FORM, BF16_FORM)),
         K128
     ));
+    let p_dev = gb10_dev(BF16_FORM, BF16_FORM)
+        .pinned(pins_mx8(BF16_FORM, BF16_FORM).pin("w", named("mxfp8p").unwrap()));
+    // Odd-256 planar keeps min_rows_128 and lowers at m=128.
+    let p6 = low(&mm_graph(8192, 1280, false, DType::Bf16), 6, &p_dev);
+    assert!(avoids(&p6, "cuda_mm_mxfp8_"));
+    let p128 = low(&mm_graph(8192, 1280, false, DType::Bf16), 128, &p_dev);
+    assert!(
+        p128.steps
+            .iter()
+            .any(|s| s.kernel.source().entry() == "cuda_mxfp8p_128_plain")
+    );
+    let p128_nar = low(
+        &mm_graph(256, 1280, false, DType::Bf16),
+        128,
+        &p_dev.clone().favoring(K128),
+    );
+    assert!(
+        p128_nar
+            .steps
+            .iter()
+            .any(|s| s.kernel.source().entry().starts_with("cuda_mxfp8p_"))
+    );
 }
 
 #[test]
@@ -427,6 +449,10 @@ fn mxfp8_prefill_cuda_parity() {
     ];
     run_prefill_case(&s, (true, false, 160, 576, 7168, K128, KRED), in_k);
     run_prefill_case(&s, (true, false, 160, 576, 2048, K128, K128), in_p);
+    // Odd-256 planar parity on 128x128 and 256x128 tiles.
+    run_prefill_case(&s, (true, false, 128, 256, 1280, K128, KRED), &[]);
+    let k256_odd = &["min_rows_256=256", "min_groups_256=1"];
+    run_prefill_case(&s, (true, false, 256, 256, 768, K256, K256), k256_odd);
 }
 
 #[test]
@@ -456,6 +482,28 @@ fn mxfp8_multi_lowering() {
         for &(kernel, n) in want {
             assert_eq!(count(&ns, kernel), n, "m={m} {kernel}: {ns:?}");
         }
+    }
+    // Odd-multiple planar siblings (K=1280) lower via cuda_mxfp8p_128_m2*.
+    let p_ws = [("w0", 2048), ("w1", 2048)];
+    let p_g = multi_graph(1280, &p_ws, DType::Bf16, true);
+    let mx8p = named("mxfp8p").expect("mxfp8p form");
+    let p_pins = ["w0", "w1"]
+        .iter()
+        .fold(Pins::all(BF16_FORM), |p, n| p.pin(n, mx8p));
+    let p_dev = Device::guess(&Settings::default())
+        .on(cuda_gb10("sm_121"))
+        .pinned(p_pins)
+        .with_compute(Compute::Bf16);
+    assert!(avoids(&low(&p_g, 6, &p_dev), "cuda_mm_mxfp8_"));
+    for m in [128u64, 256] {
+        let p = low(&p_g, m, &p_dev);
+        assert!(
+            p.steps
+                .iter()
+                .any(|s| s.kernel.source().entry().starts_with("cuda_mxfp8p_128_m2")),
+            "odd-planar multi m={m}: {:?}",
+            names(&p)
+        );
     }
 }
 
