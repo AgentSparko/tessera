@@ -834,25 +834,39 @@ TESSERA_FN void dsi_commit_k_nvf4(const DsiKPref& pf, DsIdxNvf4Stage& st, u32 kr
     *reinterpret_cast<uint2*>(&st.k[kr][cw]) = make_uint2(blo, bhi);
     st.ksc[kr][c] = u8(((pf.flags & 1u) != 0u && sb < 0x7Fu) ? sb : 0u);
 }
+TESSERA_FN void dsi_nvf4_finish(
+    const float s0[4], const float s1[4], const DsiNvf4QReg& qr, float out2[2]) {
+    float w00 = qr.qw[0][0], w08 = qr.qw[0][1], w10 = qr.qw[1][0], w18 = qr.qw[1][1];
+    out2[0] = (fmaxf(s0[0], 0.0f) * w00 + fmaxf(s0[2], 0.0f) * w08) + (fmaxf(s1[0], 0.0f) * w10 + fmaxf(s1[2], 0.0f) * w18);
+    out2[1] = (fmaxf(s0[1], 0.0f) * w00 + fmaxf(s0[3], 0.0f) * w08) + (fmaxf(s1[1], 0.0f) * w10 + fmaxf(s1[3], 0.0f) * w18);
+}
 TESSERA_FN void dsi_nvf4_dot8(
     const DsIdxNvf4Stage& st, const DsiNvf4QReg& qr, u32 kb, u32 lane, float out2[2]) {
     u32 b_all[4], r_ld = (kb & ~7u) + (lane & 7u);
     mma::ldmatrix_x4(b_all, &st.k[r_ld][((lane >> 3u) << 2u) ^ ((lane & 6u) << 1u)]);
     uint2 ks = *reinterpret_cast<const uint2*>(st.ksc[kb]);
     float s0[4] = {}, s1[4] = {};
-    dsi_mma_nvf4(s0, qr.qa0[0][0], b_all, qr.qs[0][0][0], ks.x);
-    dsi_mma_nvf4(s1, qr.qa0[1][0], b_all, qr.qs[0][1][0], ks.x);
-    dsi_mma_nvf4(s0, qr.qa0[0][1], b_all + 2u, qr.qs[0][0][1], ks.y);
-    dsi_mma_nvf4(s1, qr.qa0[1][1], b_all + 2u, qr.qs[0][1][1], ks.y);
-    dsi_mma_nvf4(s0, qr.qa1[0][0], b_all, qr.qs[1][0][0], ks.x);
-    dsi_mma_nvf4(s1, qr.qa1[1][0], b_all, qr.qs[1][1][0], ks.x);
-    dsi_mma_nvf4(s0, qr.qa1[0][1], b_all + 2u, qr.qs[1][0][1], ks.y);
-    dsi_mma_nvf4(s1, qr.qa1[1][1], b_all + 2u, qr.qs[1][1][1], ks.y);
-    float w00 = qr.qw[0][0], w08 = qr.qw[0][1], w10 = qr.qw[1][0], w18 = qr.qw[1][1];
-    out2[0] = (fmaxf(s0[0], 0.0f) * w00 + fmaxf(s0[2], 0.0f) * w08)
-            + (fmaxf(s1[0], 0.0f) * w10 + fmaxf(s1[2], 0.0f) * w18);
-    out2[1] = (fmaxf(s0[1], 0.0f) * w00 + fmaxf(s0[3], 0.0f) * w08)
-            + (fmaxf(s1[1], 0.0f) * w10 + fmaxf(s1[3], 0.0f) * w18);
+    dsi_mma_nvf4(s0, qr.qa0[0][0], b_all, qr.qs[0][0][0], ks.x); dsi_mma_nvf4(s1, qr.qa0[1][0], b_all, qr.qs[0][1][0], ks.x);
+    dsi_mma_nvf4(s0, qr.qa0[0][1], b_all + 2u, qr.qs[0][0][1], ks.y); dsi_mma_nvf4(s1, qr.qa0[1][1], b_all + 2u, qr.qs[0][1][1], ks.y);
+    dsi_mma_nvf4(s0, qr.qa1[0][0], b_all, qr.qs[1][0][0], ks.x); dsi_mma_nvf4(s1, qr.qa1[1][0], b_all, qr.qs[1][1][0], ks.x);
+    dsi_mma_nvf4(s0, qr.qa1[0][1], b_all + 2u, qr.qs[1][0][1], ks.y); dsi_mma_nvf4(s1, qr.qa1[1][1], b_all + 2u, qr.qs[1][1][1], ks.y);
+    dsi_nvf4_finish(s0, s1, qr, out2);
+}
+TESSERA_FN void dsi_nvf4_dot16(
+    const DsIdxNvf4Stage& st, const DsiNvf4QReg& qr, u32 kb, u32 lane, float a2[2], float b2[2]) {
+    u32 ba[4], bb[4], r0 = (kb & ~7u) + (lane & 7u), c = ((lane >> 3u) << 2u) ^ ((lane & 6u) << 1u);
+    mma::ldmatrix_x4(ba, &st.k[r0][c]); mma::ldmatrix_x4(bb, &st.k[r0 + 8u][c]);
+    uint2 ka = *reinterpret_cast<const uint2*>(st.ksc[kb]), ks = *reinterpret_cast<const uint2*>(st.ksc[kb + 8u]);
+    float s0[4] = {}, s1[4] = {}, s2[4] = {}, s3[4] = {};
+    dsi_mma_nvf4(s0, qr.qa0[0][0], ba, qr.qs[0][0][0], ka.x); dsi_mma_nvf4(s1, qr.qa0[1][0], ba, qr.qs[0][1][0], ka.x);
+    dsi_mma_nvf4(s2, qr.qa0[0][0], bb, qr.qs[0][0][0], ks.x); dsi_mma_nvf4(s3, qr.qa0[1][0], bb, qr.qs[0][1][0], ks.x);
+    dsi_mma_nvf4(s0, qr.qa0[0][1], ba + 2u, qr.qs[0][0][1], ka.y); dsi_mma_nvf4(s1, qr.qa0[1][1], ba + 2u, qr.qs[0][1][1], ka.y);
+    dsi_mma_nvf4(s2, qr.qa0[0][1], bb + 2u, qr.qs[0][0][1], ks.y); dsi_mma_nvf4(s3, qr.qa0[1][1], bb + 2u, qr.qs[0][1][1], ks.y);
+    dsi_mma_nvf4(s0, qr.qa1[0][0], ba, qr.qs[1][0][0], ka.x); dsi_mma_nvf4(s1, qr.qa1[1][0], ba, qr.qs[1][1][0], ka.x);
+    dsi_mma_nvf4(s2, qr.qa1[0][0], bb, qr.qs[1][0][0], ks.x); dsi_mma_nvf4(s3, qr.qa1[1][0], bb, qr.qs[1][1][0], ks.x);
+    dsi_mma_nvf4(s0, qr.qa1[0][1], ba + 2u, qr.qs[1][0][1], ka.y); dsi_mma_nvf4(s1, qr.qa1[1][1], ba + 2u, qr.qs[1][1][1], ka.y);
+    dsi_mma_nvf4(s2, qr.qa1[0][1], bb + 2u, qr.qs[1][0][1], ks.y); dsi_mma_nvf4(s3, qr.qa1[1][1], bb + 2u, qr.qs[1][1][1], ks.y);
+    dsi_nvf4_finish(s0, s1, qr, a2); dsi_nvf4_finish(s2, s3, qr, b2);
 }
 TESSERA_FN void dsi_nvf4_rescore(
     const void* q, const void* w, const void* k_buf, const u32* pt, u32 m, u32 slot,
@@ -933,8 +947,8 @@ TESSERA_FN void dsi_score_nvf4(
             u32 slot = rg >> 1u;
 #pragma unroll
             for (u32 kt = 0u; kt < 4u; kt++) {
-                float a[2], b[2]; u32 kb0 = (kt << 4u) + rg;
-                dsi_nvf4_dot8(st, qr, kb0, lane, a); dsi_nvf4_dot8(st, qr, kb0 + 8u, lane, b);
+                float a[2], b[2];
+                dsi_nvf4_dot16(st, qr, (kt << 4u) + rg, lane, a, b);
                 bool hi1 = (rg & 1u) != 0u;
                 float s0 = (hi1 ? b[0] : a[0]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[0] : b[0], 4u);
                 float s1 = (hi1 ? b[1] : a[1]) + __shfl_xor_sync(0xFFFFFFFFu, hi1 ? a[1] : b[1], 4u);
@@ -963,7 +977,6 @@ TESSERA_FN void dsi_score_nvf4(
     }
 }
 #endif
-
 #endif
 
 template <typename Val>
@@ -972,21 +985,14 @@ TESSERA_FN void dsi_bitonic_t(Val* arr, u32 n, u32 tid, Val pad) {
     u32 pow2 = 1u; while (pow2 < n) pow2 <<= 1u;
     for (u32 i = n + tid; i < pow2; i += DS_IDX_SEL_THREADS) arr[i] = pad;
     prim::block_sync();
-    for (u32 k = 2u; k <= pow2; k <<= 1u) {
-        for (u32 j = k >> 1u; j > 0u; j >>= 1u) {
-            for (u32 i = tid; i < pow2; i += DS_IDX_SEL_THREADS) {
-                u32 ixj = i ^ j;
-                if (ixj > i) {
-                    Val a = arr[i], b = arr[ixj];
-                    if (((i & k) == 0u) ? (a > b) : (a < b)) { arr[i] = b; arr[ixj] = a; }
-                }
-            }
-            prim::block_sync();
+    for (u32 k = 2u; k <= pow2; k <<= 1u) for (u32 j = k >> 1u; j > 0u; j >>= 1u) {
+        for (u32 i = tid; i < pow2; i += DS_IDX_SEL_THREADS) {
+            u32 ixj = i ^ j;
+            if (ixj > i) { Val a = arr[i], b = arr[ixj]; if (((i & k) == 0u) ? (a > b) : (a < b)) { arr[i] = b; arr[ixj] = a; } }
         }
+        prim::block_sync();
     }
 }
 TESSERA_FN void dsi_bitonic_sort(u32* arr, u32 n, u32 tid) { dsi_bitonic_t<u32>(arr, n, tid, 0xFFFFFFFFu); }
-
 } // namespace
-
 #endif
