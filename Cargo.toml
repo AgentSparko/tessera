@@ -211,6 +211,10 @@ opt-level = 3
 [profile.dev.package.tessera-jit]
 opt-level = 3
 
+# Every engine open and new batch shape lowers here.
+[profile.dev.package.tessera-lower]
+opt-level = 3
+
 [profile.dev.package.cranelift-codegen]
 opt-level = 2
 
