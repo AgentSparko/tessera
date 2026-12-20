@@ -1,10 +1,13 @@
 use super::{Model, ModelInput, StepInput, StepRunner};
+use tessera_engine_hooks::Error::Run;
+use tessera_engine_settings::{Memory, Pick};
 use tessera_graph::{Graph, Role};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::{Recipe, Settings, Wants, Weight};
 use tessera_models::drama3::{Config, tts_stepper};
 use tessera_models::shared::PlainExperts;
 use tessera_rules as _;
+use tessera_run::{Error::OverBudget, sizer};
 use tessera_run_device as _;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
@@ -13,11 +16,12 @@ fn opened(seed: u64) -> (Graph, Vec<Tensor>, Noise, StepRunner) {
     let g = tts_stepper::<PlainExperts>(&Config::small());
     let mut noise = Noise(seed);
     let ws = weights(&g, &mut noise);
-    let s = Settings::default();
-    let mut runner = StepRunner::open(g.clone(), 16, &Recipe::default(), &s).unwrap();
+    let mut runner =
+        StepRunner::open(g.clone(), 16, &Recipe::default(), &Settings::default()).unwrap();
     for (at, w) in ws.iter().enumerate() {
-        let w = Weight::Floats(w.clone());
-        runner.load_one(at as u32, &w).unwrap();
+        runner
+            .load_one(at as u32, &Weight::Floats(w.clone()))
+            .unwrap();
     }
     (g, ws, noise, runner)
 }
@@ -72,36 +76,29 @@ fn bucketed_matches_interp() {
     let _ = runner.read_stage_u32(1, 0, 0).unwrap();
     let sample_row = [tessera_run::SampleRow::new(0.0, 1.0, 0.0, 0.5, 1)];
     let _ = runner.sample_rows(slots0[0], h, &sample_row).unwrap();
-    assert!(
-        !runner
-            .sample_rows_into(slots0[0], h, &sample_row, 0, (0, 1))
-            .unwrap()
-    );
+    let ok = runner.sample_rows_into(slots0[0], h, &sample_row, 0, (0, 1));
+    assert!(!ok.unwrap());
     let dev = StepInput::DeviceU32 { addr: 0 };
     let bad = [StepInput::Host(&in0[0]), dev, StepInput::Host(&in0[2])];
-    let refused = runner.launch_step(0, &bad, 10, 9, 1, taps_only, true);
-    assert!(refused.is_err());
+    assert!(
+        runner
+            .launch_step(0, &bad, 10, 9, 1, taps_only, true)
+            .is_err()
+    );
     let got0 = runner.read_rows(slots0[0], 10, filled0).unwrap();
     assert_eq!(got0.len(), 10 * h);
     let last_r = runner.read_row(slots0[0], 9, filled0).unwrap();
     assert_eq!(last_r, &got0.floats().unwrap()[9 * h..10 * h]);
     // Run Forward unembed via Prepend before testing slot prefix copy.
-    let (head_slots, head_filled) = runner
-        .launch_step(
-            1,
-            &[StepInput::Prepend {
-                head: &last_r,
-                tail_addr: 0,
-                width: h,
-            }],
-            1,
-            0,
-            1,
-            Wants::ALL,
-            true,
-        )
+    let prep = [StepInput::Prepend {
+        head: &last_r,
+        tail_addr: 0,
+        width: h,
+    }];
+    let (hs, hf) = runner
+        .launch_step(1, &prep, 1, 0, 1, Wants::ALL, true)
         .unwrap();
-    let head_logits = runner.read_rows(head_slots[0], 1, head_filled).unwrap();
+    let head_logits = runner.read_rows(hs[0], 1, hf).unwrap();
     // Copy slot 0 prefix after Forward plan switch.
     assert!(runner.copy_slot_prefix(0, 1, 10).unwrap());
     let in1 = step_in(&mut noise, h, vec![10], vec![0]);
@@ -151,13 +148,11 @@ fn device_rows_handoff() {
     let want = runner.read_rows(slots[0], 10, filled).unwrap();
     let want_f = want.floats().unwrap();
     let m = Trace::new(vec![Dim::bounded(Rows, 32), Dim::fixed(Hidden, h as u64)]);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-    );
+    let port = Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, Hidden], DType::F32),
+    };
+    let [x] = m.entry(EntryKind::Forward, [port]);
     let mg = m.finish([(Role::Logits, &x.scale(2.0))]);
     let mut model = Model::open(mg, &Recipe::default(), &Settings::default()).unwrap();
     let host_t = Tensor::f32(vec![10, h], want_f.to_vec());
@@ -167,20 +162,40 @@ fn device_rows_handoff() {
         assert!((g - w * 2.0).abs() < 1e-5);
     }
     if let Some(addr) = runner.output_addr(slots[0]) {
-        let dev_out = model
-            .run_inputs(&[ModelInput::DeviceRows {
-                addr,
-                rows: 10,
-                filled: 16,
-                width: h,
-            }])
-            .unwrap();
+        let inp = ModelInput::DeviceRows {
+            addr,
+            rows: 10,
+            filled: 16,
+            width: h,
+        };
+        let dev_out = model.run_inputs(&[inp]).unwrap();
         let dev_f = dev_out[0].floats().unwrap();
-        assert_eq!(dev_f.len(), 16 * h);
-        assert_eq!(&dev_f[..10 * h], host_f);
-        let tail = &host_f[9 * h..10 * h];
+        assert_eq!((dev_f.len(), &dev_f[..10 * h]), (16 * h, host_f));
         for r in 10..16 {
-            assert_eq!(&dev_f[r * h..(r + 1) * h], tail);
+            assert_eq!(&dev_f[r * h..(r + 1) * h], &host_f[9 * h..10 * h]);
         }
     }
+}
+
+#[test]
+fn warm_step_budget() {
+    let g = tts_stepper::<PlainExperts>(&Config::small());
+    let rec = Recipe::default();
+    let cpu = |memory| Settings {
+        backend: Pick::Cpu,
+        memory,
+        ..Default::default()
+    };
+    let guard = sizer::sizing();
+    let mut r = StepRunner::open(g.clone(), 64, &rec, &cpu(Memory::Device)).unwrap();
+    let init = guard.sized();
+    r.warm_step_at(0, 32, 63, 1, Wants::ALL).unwrap();
+    let warm = guard.sized();
+    r.warm_step_at(0, 1, 0, 1, Wants::ALL).unwrap();
+    assert!(warm.scratch > init.scratch && guard.sized().scratch >= warm.scratch);
+    drop((r, guard));
+    let mid = Memory::Bytes(init.weights + init.kept + (init.scratch + warm.scratch) / 2);
+    let mut r = StepRunner::open(g, 64, &rec, &cpu(mid)).unwrap();
+    let res = r.warm_step_at(0, 32, 63, 1, Wants::ALL);
+    assert!(matches!(res, Err(Run(OverBudget { .. }))));
 }

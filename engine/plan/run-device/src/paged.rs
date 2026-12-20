@@ -743,7 +743,7 @@ pub(crate) fn prepare<'a, D: Device>(
 ) -> Result<std::borrow::Cow<'a, Plan>, Error> {
     if pager.is_none()
         && !ctx.unified()
-        && let Some(limit) = base.budget.map(|l| l.saturating_sub(reserve))
+        && let Some(limit) = base.avail_budget().map(|l| l.saturating_sub(reserve))
     {
         let forecast: Box<dyn Forecast> = match base.stages {
             true => Box::new(Dense::default()),

@@ -137,22 +137,14 @@ impl SplitCross {
         let total = width * 3;
         let (mut slices, mut map) = (Vec::new(), HashMap::new());
         for s in inner.slices() {
-            let split = [
-                (".attention.in_proj_weight", ".attention.", ".weight"),
-                (
-                    ".multihead_attn.in_proj_weight",
-                    ".multihead_attn.",
-                    ".weight",
-                ),
-                (".attention.in_proj_bias", ".attention.", ".bias"),
-                (".multihead_attn.in_proj_bias", ".multihead_attn.", ".bias"),
-            ]
-            .into_iter()
-            .find_map(|(suf, mid, tail)| {
-                s.name
-                    .strip_suffix(suf)
-                    .map(|p| (format!("{p}{mid}"), tail))
-            });
+            let mut split = None;
+            for mid in [".attention.", ".multihead_attn."] {
+                for (suf, tail) in [("in_proj_weight", ".weight"), ("in_proj_bias", ".bias")] {
+                    if let Some(p) = s.name.strip_suffix(&format!("{mid}{suf}")) {
+                        split = Some((format!("{p}{mid}"), tail));
+                    }
+                }
+            }
             let Some((pre, tail)) = split.filter(|_| s.shape.first() == Some(&total)) else {
                 slices.push(s);
                 continue;
@@ -182,16 +174,12 @@ impl Offer for SplitCross {
         self.slices.clone()
     }
     fn is_decoded_float(&self, name: &str) -> bool {
-        match self.map.get(name) {
-            Some((src, ..)) => self.inner.is_decoded_float(src),
-            None => self.inner.is_decoded_float(name),
-        }
+        self.inner
+            .is_decoded_float(self.map.get(name).map_or(name, |e| &e.0))
     }
     fn share_align(&self, name: &str) -> Option<[usize; 2]> {
-        match self.map.get(name) {
-            Some((src, ..)) => self.inner.share_align(src),
-            None => self.inner.share_align(name),
-        }
+        self.inner
+            .share_align(self.map.get(name).map_or(name, |e| &e.0))
     }
     fn input_scale(&self, name: &str) -> Option<f32> {
         let src = self.map.get(name).map_or(name, |m| &m.0);
@@ -278,36 +266,36 @@ impl Lexicon {
 
     /// The mean of the rows for `ids`.
     pub fn mean(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        for &id in ids {
+            if id as usize >= self.vocab {
+                return Err(format!("token {id} exceeds vocab {}", self.vocab).into());
+            }
+        }
         let mut sum = vec![0.0f32; self.width];
+        let mut acc = |row: &[f32]| {
+            for (s, &v) in sum.iter_mut().zip(row) {
+                *s += v;
+            }
+        };
         match &self.rows {
             Rows::Disk(offer, cache) => {
                 let mut map = cache.lock().map_err(|_| "lexicon cache poisoned")?;
                 for &id in ids {
-                    let at = id as usize;
-                    if at >= self.vocab {
-                        return Err(format!("token {id} exceeds vocab {}", self.vocab).into());
-                    }
                     let row = match map.entry(id) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(offer.float_rows(OUTPUT, (at, 1))?.into_boxed_slice())
-                        }
+                        std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                            offer
+                                .float_rows(OUTPUT, (id as usize, 1))?
+                                .into_boxed_slice(),
+                        ),
                     };
-                    for (s, &v) in sum.iter_mut().zip(row.iter()) {
-                        *s += v;
-                    }
+                    acc(row);
                 }
             }
             Rows::Whole(all) => {
                 for &id in ids {
-                    let at = id as usize;
-                    if at >= self.vocab {
-                        return Err(format!("token {id} exceeds vocab {}", self.vocab).into());
-                    }
-                    let row = &all[at * self.width..(at + 1) * self.width];
-                    for (s, &v) in sum.iter_mut().zip(row.iter()) {
-                        *s += v;
-                    }
+                    let at = id as usize * self.width;
+                    acc(&all[at..at + self.width]);
                 }
             }
         }
@@ -490,18 +478,11 @@ impl ClefLimits {
             }
         });
         let mut l = read.map_err(|e| format!("clef [config.pipeline]:\n{e}"))?;
-        if let Some(s) = slots {
-            l.slots = s;
+        l.slots = slots.unwrap_or(l.slots).clamp(1, 64);
+        l.batch_rows = batch.unwrap_or(l.batch_rows).clamp(1, l.rows.max(1));
+        if let (Some(b), None) = (batch, explicit_chunk) {
+            l.chunk_rows = b;
         }
-        if let Some(b) = batch {
-            l.batch_rows = b;
-            if explicit_chunk.is_none() {
-                l.chunk_rows = b;
-            }
-        }
-        let max = l.rows.max(1);
-        l.slots = l.slots.clamp(1, 64);
-        l.batch_rows = l.batch_rows.clamp(1, max);
         l.chunk_rows = l.chunk_rows.clamp(1, l.batch_rows);
         Ok(l)
     }
@@ -561,26 +542,16 @@ fn collect(
     let deadline = Instant::now() + COALESCE;
     while batch.len() < l.slots && rows < l.batch_rows {
         let next = match queue.try_recv() {
-            Ok((job, f)) => {
-                drop(f);
-                Some(job)
+            Ok((job, _)) => Some(job),
+            Err(mpsc::TryRecvError::Empty)
+                if pending.is_empty() && flight.load(Ordering::Acquire) > 0 =>
+            {
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|r| !r.is_zero())
+                    .and_then(|rem| queue.recv_timeout(rem).ok().map(|(j, _)| j))
             }
-            Err(mpsc::TryRecvError::Empty) => {
-                if !pending.is_empty() || flight.load(Ordering::Acquire) == 0 {
-                    None
-                } else {
-                    match deadline.checked_duration_since(Instant::now()) {
-                        Some(rem) if !rem.is_zero() => {
-                            queue.recv_timeout(rem).ok().map(|(j, f)| {
-                                drop(f);
-                                j
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(_) => None,
         };
         let Some(next) = next else {
             break;
@@ -602,14 +573,14 @@ fn run_batch(runner: &mut ClefRunner, mut batch: Vec<Job>, chunk_rows: usize) {
     let count = batch.len();
     let solo_chunked = count == 1 && batch[0].ids.len() > chunk_rows;
     let scope = (count == 1).then(|| batch[0].scope.take()).flatten();
-    let mut fields = 0u64;
-    let mut options = 0u64;
-    let mut inputs = Vec::with_capacity(count);
-    let mut replies = Vec::with_capacity(count);
-    let mut running = Vec::with_capacity(count);
+    let (mut fields, mut options) = (0u64, 0u64);
+    let (mut inputs, mut replies, mut running) = (
+        Vec::with_capacity(count),
+        Vec::with_capacity(count),
+        Vec::with_capacity(count),
+    );
     for job in batch {
-        let wait_us = started.saturating_duration_since(job.enqueued).as_micros() as u64;
-        QUEUE_WAIT.observe(wait_us);
+        QUEUE_WAIT.observe(started.saturating_duration_since(job.enqueued).as_micros() as u64);
         running.push(enter_request(job.ids.len(), true));
         fields += job.head.fields as u64;
         options += job.head.options as u64;
@@ -627,8 +598,7 @@ fn run_batch(runner: &mut ClefRunner, mut batch: Vec<Job>, chunk_rows: usize) {
         Some(s) => s.run(|| runner.score_batch(inputs)),
         None => runner.score_batch(inputs),
     };
-    drop(_batch);
-    drop(running);
+    drop((_batch, running));
     for (reply, res) in replies.into_iter().zip(out) {
         let _ = reply.send(res);
     }
@@ -660,12 +630,9 @@ impl ClefPool {
         let scopes = tessera_engine::sizer::Scopes::current();
         std::thread::spawn(move || {
             scopes.run(move || {
-                let bounds = [l.rows, l.fields, l.options];
                 let mut runner = match ClefRunner::open(
                     &dir,
-                    bounds,
-                    l.slots,
-                    l.chunk_rows,
+                    l,
                     manifest.as_deref(),
                     weight_dtype.as_deref(),
                     recipe,
@@ -681,17 +648,10 @@ impl ClefPool {
                     return;
                 }
                 let mut pending = VecDeque::new();
-                loop {
-                    let first = match pending.pop_front() {
-                        Some(job) => job,
-                        None => match queue.recv() {
-                            Ok((job, f)) => {
-                                drop(f);
-                                job
-                            }
-                            Err(_) => break,
-                        },
-                    };
+                while let Some(first) = pending
+                    .pop_front()
+                    .or_else(|| queue.recv().ok().map(|(j, _)| j))
+                {
                     let batch = collect(first, &queue, &mut pending, &w_flight, l);
                     run_batch(&mut runner, batch, l.chunk_rows);
                 }
@@ -748,14 +708,38 @@ enum RowSlice {
     Host(Tensor),
 }
 
+/// Reachable worst-case `(rows, furthest_pos, segments)` backbone warm shapes.
+pub fn warm_backbone_shapes(max_rows: usize, l: ClefLimits) -> Vec<(usize, usize, usize)> {
+    let (max_rows, chunk) = (max_rows.max(1), l.chunk_rows.max(1));
+    let (full_end, tail, mut out) = ((max_rows / chunk) * chunk, max_rows % chunk, Vec::new());
+    out.extend((full_end > 0).then(|| (chunk, full_end - 1, 1)));
+    out.extend((tail > 0).then(|| (tail, max_rows - 1, 1)));
+    let cap = chunk.min(max_rows);
+    let ragged = l.batch_rows.min(max_rows).min(l.slots.saturating_mul(cap));
+    if l.slots > 1 && ragged >= 2 {
+        let segs = l.slots.min(ragged);
+        let at_segs = cap.min(ragged + 1 - segs).saturating_sub(1);
+        out.push((ragged, at_segs, segs));
+        let at_two = cap.min(ragged - 1).saturating_sub(1);
+        out.extend((segs > 2 && at_two > at_segs).then_some((ragged, at_two, 2)));
+    }
+    out
+}
+
+/// Warms reachable worst-case solo and ragged backbone plans.
+fn warm_backbone(backbone: &mut StepRunner, max_rows: usize, l: ClefLimits) -> Result<()> {
+    for (rows, pos, segs) in warm_backbone_shapes(max_rows, l) {
+        backbone.warm_step_at(0, rows, pos, segs, Wants::ALL)?;
+    }
+    Ok(())
+}
+
 impl ClefRunner {
     /// Opens the backbone step graph and schema head in `dir`.
     #[allow(clippy::too_many_arguments)]
     fn open(
         dir: &Path,
-        bounds: [usize; 3],
-        slots: usize,
-        chunk_rows: usize,
+        l: ClefLimits,
         manifest: Option<&str>,
         weight_dtype: Option<&str>,
         recipe: impl FnOnce(Pins) -> Recipe,
@@ -763,14 +747,13 @@ impl ClefRunner {
         config: &Overrides,
         progress: &Progress,
     ) -> Result<Self> {
+        let (bounds, shape) = (
+            [l.rows, l.fields, l.options],
+            [l.slots as u64, l.rows as u64],
+        );
         let reading = progress.step("read model", Unit::Items, None);
-        let h = tessera_bundle_core::hidden_step(
-            dir,
-            [slots as u64, bounds[0] as u64],
-            config,
-            manifest,
-        )?
-        .ok_or("model has no hidden-state step graph")?;
+        let h = tessera_bundle_core::hidden_step(dir, shape, config, manifest)?
+            .ok_or("model has no hidden-state step graph")?;
         let h = tessera_bundle_core::repack_hidden(h, weight_dtype)?;
         let head = open(dir, bounds.map(|n| n as u64), config)?;
         reading.finish();
@@ -781,18 +764,21 @@ impl ClefRunner {
         h.weights
             .each_counted(progress, count, |_| None, |at, w| backbone.load_one(at, w))?;
         let ple = h.ple.map(PleStore::open).transpose()?;
-        let head_rec = Recipe {
+        let warming = progress.step("warm plans", Unit::Items, None);
+        warm_backbone(&mut backbone, bounds[0], l)?;
+        warming.finish();
+        let hrec = Recipe {
             pins: head.pins,
             require_favored: false,
             ..bb_rec
         };
-        let head = Model::open_loaded(head.graph, &head_rec, settings, &head.weights, progress)?;
+        let head = Model::open_loaded(head.graph, &hrec, settings, &head.weights, progress)?;
         Ok(Self {
             backbone,
             ple,
             head,
             bounds,
-            chunk_rows,
+            chunk_rows: l.chunk_rows,
         })
     }
 
@@ -864,11 +850,7 @@ impl ClefRunner {
             Vec::with_capacity(total),
             Vec::with_capacity(total),
         );
-        let mut ple_rows = self
-            .ple
-            .as_ref()
-            .map(|_| Vec::with_capacity(total))
-            .unwrap_or_default();
+        let mut ple_rows = Vec::with_capacity(if self.ple.is_some() { total } else { 0 });
         let mut furthest = 0usize;
         for (idx, ids) in seqs.iter().enumerate() {
             let (s, n) = (idx as u32, ids.len());

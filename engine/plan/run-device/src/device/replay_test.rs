@@ -803,6 +803,7 @@ fn validate_plan_parity() {
     check_parity(&mut r, &paged, false);
     r.clear_stash();
     check_parity(&mut r, &paged, true);
+    drop(r);
     let mut slot = Slot::floats(1, 1);
     slot.buffer = 1;
     slot.form = tessera_lower::form::BF16_FORM;

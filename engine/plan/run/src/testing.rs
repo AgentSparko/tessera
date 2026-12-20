@@ -84,8 +84,7 @@ pub fn pair() -> (Pair, Pair, Arc<AtomicUsize>) {
 
 /// A host runner that runs every tree in lockstep.
 pub fn lockstep(plan: Plan, settings: &Settings) -> Result<Box<dyn Run>, Error> {
-    let (lanes, memory) = (settings.host_lanes, settings.memory);
-    let runner = crate::cpu::Runner::new(plan, lanes, Precision::EXACT, memory, false)?;
+    let runner = crate::cpu::Runner::new(plan, settings, Precision::EXACT, false)?;
     Ok(Box::new(runner))
 }
 

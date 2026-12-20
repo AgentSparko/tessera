@@ -107,6 +107,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if self.tap_stage.slots.contains_key(&slot) {
                     self.ctx.finish()?;
                     self.tap_stage.slots.remove(&slot);
+                    self.sync_ledger();
                 }
                 Ok(TapStageOut::Done)
             }
@@ -143,22 +144,33 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let used = plan_bytes.max(base.held.total())
             + base.beside
             + base.stage
+            + self.mx4_kn.bytes()
             + self.stash.alloc_bytes()
             + self.tap_stage.alloc_bytes().saturating_sub(old);
-        if base
-            .budget
-            .is_some_and(|l| (cap as u64) > l.saturating_sub(used))
+        if self
+            .base
+            .try_reserve(used.saturating_add(cap as u64))
+            .is_err()
         {
             return Ok(TapStageOut::Unsupported);
         }
         if old > 0 {
-            self.ctx.finish()?;
+            if let Err(e) = self.ctx.finish() {
+                self.sync_ledger();
+                return Err(e.into());
+            }
             self.tap_stage.slots.remove(&slot);
         }
         let buf = match DeviceBuffer::alloc(self.ctx, cap) {
             Ok(buf) => buf,
-            Err(e) if is_alloc_oom(&e) => return Ok(TapStageOut::Unsupported),
-            Err(e) => return Err(e.into()),
+            Err(e) if is_alloc_oom(&e) => {
+                self.sync_ledger();
+                return Ok(TapStageOut::Unsupported);
+            }
+            Err(e) => {
+                self.sync_ledger();
+                return Err(e.into());
+            }
         };
         let ptr = buf.device_ptr();
         let epoch = self.tap_stage.next_epoch;
@@ -171,6 +183,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 live: false,
             },
         );
+        self.sync_ledger();
         Ok(TapStageOut::Addr { ptr, epoch })
     }
 

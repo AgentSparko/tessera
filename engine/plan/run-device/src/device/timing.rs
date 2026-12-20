@@ -625,6 +625,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
                 self.clear_plans();
                 self.trim_mx4_kn()?;
+                self.sync_ledger();
                 self.apply_unified_excess(0);
                 tessera_gpukit::heap::trim_heap();
                 Ok(())

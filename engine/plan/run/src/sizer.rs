@@ -468,7 +468,11 @@ pub fn stage_fits(
     let need_extra = [net_extra, gk, gt, gn, gc, gp]
         .into_iter()
         .fold(0u64, u64::saturating_add);
-    let reserve = runner.base().reserve.max(knob_reserve);
+    let reserve = runner
+        .base()
+        .reserve
+        .saturating_add(runner.base().other_bytes())
+        .max(knob_reserve);
     let mem = platform.memory;
     if platform.integrated || platform.backend == "host" {
         // Unified RAM also holds OS, load copies, and drafters.

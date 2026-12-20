@@ -339,7 +339,7 @@ impl StepRunner {
             return Ok((vec![(Rows, rows as u64)], &[], rows));
         }
         let filled = self.bucket_rows(rows);
-        let ctx = context_bucket(furthest_pos + 1, self.context);
+        let ctx = context_bucket(furthest_pos.saturating_add(1), self.context);
         self.ensure_pool(ctx as usize)?;
         Ok((
             vec![
@@ -361,7 +361,19 @@ impl StepRunner {
         segments: usize,
         wants: Wants,
     ) -> Result<(), Error> {
-        let (sizes, vary, _) = self.plan_sizes(entry, rows, 0, segments)?;
+        self.warm_step_at(entry, rows, 0, segments, wants)
+    }
+
+    /// Lowers and compiles a bucketed step plan at `furthest_pos`.
+    pub fn warm_step_at(
+        &mut self,
+        entry: usize,
+        rows: usize,
+        furthest_pos: usize,
+        segments: usize,
+        wants: Wants,
+    ) -> Result<(), Error> {
+        let (sizes, vary, _) = self.plan_sizes(entry, rows, furthest_pos, segments)?;
         let (plan, _) =
             self.plans
                 .wanting_shared(&self.graph, entry, wants, &sizes, vary, &self.device)?;
