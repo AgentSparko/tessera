@@ -220,11 +220,12 @@ Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.
-warn_rules = ["thin-edge", "placement", "type-copy"]
+warn_rules = ["thin-edge", "placement"]
 
 # Types with the same members in two crates that are not one concept.
 allowed_type_copies = [
     ["engine/settings/src/lib.rs::Pick", "engine/plan/sim/src/zone.rs::ZoneKind"],
+    ["engine/plan/steps/src/kernel.rs::Resident", "engine/rules/guest/src/site.rs::Resident"],
 ]
 
 # Statements in a function body before a copy elsewhere counts.
