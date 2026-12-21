@@ -684,3 +684,148 @@ fn decode_abi_override_isolation() {
         }
     }
 }
+
+#[test]
+fn decode_fused_gu_cuda() {
+    let cuda = sm120_platform();
+    let g = dec_graph();
+    for (form, tag) in [
+        ("trellis_k2_mul1", "k2_mul1"),
+        ("trellis_k3_mul1", "k3_mul1"),
+        ("trellis_k4_mul1", "k4_mul1"),
+        ("trellis_mix_mul1", "mul1"),
+        ("trellis_k4p5_pmul1x_f16", "k4p5_pmul1x_f16"),
+        ("trellis_k3_pmcgx", "k3_pmcgx"),
+        ("trellis_mix_pmcgx", "pmcgx"),
+        ("trellis_k4_pmul1x", "k4_pmul1x"),
+        ("trellis_mix_pmul1x", "pmul1x"),
+    ] {
+        let mut dev = moe_dev(&cuda, Compute::Bf16, form, false);
+        set_dec(
+            &mut dev,
+            &[
+                ("fc1_split_k", 1),
+                ("fused_gu_min_rows", 2),
+                ("fused_gu_min_ctas", 0),
+                ("fused_gu_books", 1),
+                ("fc1_gu_min_blocks", 2),
+            ],
+        );
+        let p2 = low(&g, 2, &dev);
+        let gu_entry = format!("dec_fc1_gu_{tag}_v3");
+        assert_eq!(
+            plan_entries(&p2),
+            [
+                "ptr_group".to_string(),
+                gu_entry.clone(),
+                format!("dec_down_s_{tag}_v3"),
+            ]
+        );
+        let wide = tag.starts_with("k4") || !tag.starts_with('k');
+        let blk_def = if wide {
+            "#define DEC_FC1_GU_WIDE_BLK 2"
+        } else {
+            "#define DEC_FC1_GU_BLK 2"
+        };
+        assert!(has_def(&p2, &gu_entry, blk_def), "{form} {blk_def}");
+        assert_eq!(
+            plan_entries(&low(&g, 1, &dev)),
+            [format!("dec_fc1_{tag}_v3"), format!("dec_down_s_{tag}_v3")]
+        );
+    }
+    // Default sm_120 knobs select dec_fc1_gu automatically once active CTAs saturate.
+    let g_1x = moe_graph(
+        moe_spec([288, 8, 4096, 2048], [true, true], None, true),
+        None,
+    );
+    let d_1x = moe_dev(&cuda, Compute::Bf16, "trellis_mix_mul1", true);
+    assert!(plan_entries(&low(&g_1x, 12, &d_1x)).contains(&"dec_fc1_mul1_v3"));
+    assert!(plan_entries(&low(&g_1x, 16, &d_1x)).contains(&"dec_fc1_gu_mul1_v3"));
+    let g_2x = moe_graph(
+        moe_spec([288, 8, 4096, 1024], [true, true], None, true),
+        None,
+    );
+    let d_2x = moe_dev(&cuda, Compute::Bf16, "trellis_k4_mul1", true);
+    assert!(plan_entries(&low(&g_2x, 16, &d_2x)).contains(&"dec_fc1_k4_mul1_v3"));
+    assert!(plan_entries(&low(&g_2x, 24, &d_2x)).contains(&"dec_fc1_gu_k4_mul1_v3"));
+    let Some((settings, platform)) = live_cuda() else {
+        return;
+    };
+    let mut rng = Noise(0xF05E_D901);
+    let live_spec = moe_spec([12, 4, 768, 256], [true, true], None, true);
+    let g_live = moe_graph(live_spec, None);
+    for form in [
+        "trellis_mix_mul1",
+        "trellis_k4_mul1",
+        "trellis_k4p5_pmul1x_f16",
+        "trellis_k3_pmcgx",
+    ] {
+        let fix = MoeFix::make(live_spec, form, 1, false, [0.5; 3], &mut rng);
+        for rows in [1usize, 4, 8] {
+            let routed = rows * 4;
+            let batch = [
+                fill_f32(vec![rows, 768], 0.5, &mut rng),
+                Tensor::u32(
+                    vec![rows, 4],
+                    (0..routed).map(|i| ((i * 5 + rows) % 12) as u32).collect(),
+                ),
+                Tensor::f32(
+                    vec![rows, 4],
+                    (0..routed).map(|i| 0.1 + 0.05 * (i % 5) as f32).collect(),
+                ),
+            ];
+            let expected = run(&g_live, &fix.ref_w, 0, &batch).unwrap()[0]
+                .floats()
+                .unwrap()
+                .to_vec();
+            let eval_cfg = |fused: u64, cmp: u64, fm: u64| {
+                let mut dev = moe_dev(&platform, Compute::Bf16, form, true);
+                let mut ks = vec![
+                    ("fc1_split_k", 1),
+                    ("compact_one", cmp),
+                    ("fast_math", fm),
+                    ("fused_gu_books", fused),
+                ];
+                if fused != 0 {
+                    ks.push(("fused_gu_min_rows", 1));
+                    ks.push(("fused_gu_min_ctas", 0));
+                }
+                set_dec(&mut dev, &ks);
+                let plan = low(&g_live, rows as u64, &dev);
+                let es = plan_entries(&plan);
+                assert_eq!(
+                    es.iter().any(|e| e.starts_with("dec_fc1_gu_")),
+                    fused != 0,
+                    "{form} rows={rows} fused={fused} es={es:?}"
+                );
+                let mut runner = open(plan, &settings).unwrap();
+                fix.load_into(&mut *runner);
+                first_out(&mut *runner, &batch)
+            };
+            let unfused = eval_cfg(0, 1, 0);
+            let fused_c1 = eval_cfg(1, 1, 0);
+            let fused_c0 = eval_cfg(1, 0, 0);
+            let fused_fm = eval_cfg(1, 1, 1);
+            assert!(
+                cosine_f32(&fused_c1, &expected) >= 0.9998,
+                "{form} rows={rows} fused vs ref: {}",
+                cosine_f32(&fused_c1, &expected)
+            );
+            assert!(
+                cosine_f32(&fused_c1, &unfused) >= 0.99995,
+                "{form} rows={rows} fused vs unfused: {} max={}",
+                cosine_f32(&fused_c1, &unfused),
+                max_abs_diff(&fused_c1, &unfused)
+            );
+            assert!(
+                max_abs_diff(&fused_c1, &fused_c0) <= 1e-5,
+                "{form} rows={rows} compact_one mismatch"
+            );
+            assert!(
+                cosine_f32(&fused_fm, &expected) >= 0.9998,
+                "{form} rows={rows} fast_math vs ref: {}",
+                cosine_f32(&fused_fm, &expected)
+            );
+        }
+    }
+}

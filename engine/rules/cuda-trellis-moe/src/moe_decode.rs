@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{U32_MOST, cuda_rule, f32_only, scale_accepts, scale_elem_bytes};
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
-use tessera_device::trellis_form::{batched_sk_cap, global_experts, is_batched};
+use tessera_device::trellis_form::{batched_sk_cap, exp_active_tiles, global_experts, is_batched};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -86,6 +86,8 @@ tessera_lower::knob_table! {
     gu_par = 0, knob 0..=1;
     down_par = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
+    fused_gu_min_ctas = 0, knob 0..=U32_MOST;
+    fused_gu_books = 0, knob 0..=1;
     fc1_gu_min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
     batch_sk_lo = 768, knob 0..=16384;
@@ -104,6 +106,9 @@ tessera_lower::knob_table! {
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
+    fused_gu_books = 1, chip "sm_120";
+    fused_gu_min_rows = 16, chip "sm_120";
+    fused_gu_min_ctas = 1100, chip "sm_120";
     max_rows = 32, chip "sm_121";
     relu2_max_rows = 0, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";
@@ -136,6 +141,7 @@ pub(crate) struct DecKnobs {
     pub(crate) fast_math: bool,
     pub(crate) gu_par: bool,
     pub(crate) down_par: bool,
+    pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
@@ -152,12 +158,19 @@ impl DecKnobs {
             fast_math: tune.fast_math() != 0,
             gu_par: tune.gu_par() != 0,
             down_par: tune.down_par() != 0,
+            fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
     fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
         if kind == 4 {
-            return ("DEC_FC1_GU_BLK", self.fc1_gu_blk);
+            let wide = p.k2.is_none() || p.k2.is_some_and(|k2| k2 >= 8);
+            let def = if wide {
+                "DEC_FC1_GU_WIDE_BLK"
+            } else {
+                "DEC_FC1_GU_BLK"
+            };
+            return (def, self.fc1_gu_blk);
         }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
@@ -367,16 +380,86 @@ fn q7x_pick_smem(mut p: Pick, slot: usize, q7x_smem: bool) -> Pick {
     }
     p
 }
+macro_rules! dec_gu_fast {
+    ($(($book:literal, $k2:literal, $tag:literal, $wt:literal)),*) => {
+        [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), dec_smem($wt)[0] + 96)),*]
+    };
+}
+const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
+    (0, 4, "k2_mcg", 1024),
+    (0, 6, "k3_mcg", 1536),
+    (0, 8, "k4_mcg", 2048),
+    (1, 4, "k2_mul1", 1024),
+    (1, 6, "k3_mul1", 1536),
+    (1, 8, "k4_mul1", 2048),
+    (2, 6, "k3_pmcgx", 1536),
+    (2, 8, "k4_pmcgx", 2048),
+    (3, 3, "k1p5_pmul1x_f16", 768),
+    (3, 4, "k2_pmul1x_f16", 1024),
+    (3, 6, "k3_pmul1x_f16", 1536),
+    (3, 8, "k4_pmul1x_f16", 2048),
+    (3, 9, "k4p5_pmul1x_f16", 2304),
+    (4, 4, "k2_pmul1x", 1024),
+    (4, 6, "k3_pmul1x", 1536),
+    (4, 8, "k4_pmul1x", 2048),
+    (5, 4, "k2_mul1_f16", 1024),
+    (5, 6, "k3_mul1_f16", 1536),
+    (5, 8, "k4_mul1_f16", 2048),
+    (6, 3, "k0p75_q7x", 384),
+    (6, 4, "k1_q7x", 512),
+    (6, 5, "k1p25_q7x", 640)
+];
+const DEC_GU_BOOK: [(u32, &str); 3] = [
+    (1, "dec_fc1_gu_mul1_v3"),
+    (2, "dec_fc1_gu_pmcgx_v3"),
+    (4, "dec_fc1_gu_pmul1x_v3"),
+];
+
+pub(crate) fn fused_gu_pick(
+    gk2: u32,
+    gbook: u32,
+    uk2: u32,
+    ubook: u32,
+    q7x_smem: bool,
+    all_books: bool,
+) -> Option<Pick> {
+    if (gk2, gbook) != (uk2, ubook) {
+        return None;
+    }
+    if gbook == 6 {
+        if !q7x_smem {
+            return None;
+        }
+    } else if !all_books {
+        return None;
+    }
+    if gk2 != 0 {
+        return DEC_GU_FAST
+            .iter()
+            .find(|&&(code, _, _)| code == (gbook, gk2))
+            .map(|&(_, entry, smem)| Pick::new(entry, smem, gbook, Some(gk2)));
+    }
+    DEC_GU_BOOK
+        .iter()
+        .find(|&&(b, _)| b == gbook)
+        .map(|&(_, entry)| Pick::new(entry, dec_smem(2048)[0] + 96, gbook, None))
+}
+
 fn fc1_pick(k: &DecFc1) -> Pick {
-    if k.fused_gu {
-        let entry = match k.gk2 {
-            3 => "dec_fc1_gu_k0p75_q7x_v3",
-            4 => "dec_fc1_gu_k1_q7x_v3",
-            _ => "dec_fc1_gu_k1p25_q7x_v3",
-        };
-        let wt = 128 * k.gk2 as usize * if k.knobs.gu_par && k.gk2 <= 4 { 2 } else { 1 };
-        let smem = dec_smem(wt)[0] + 96;
-        return Pick::new(entry, smem, k.gbook, Some(k.gk2));
+    if k.fused_gu
+        && let Some(mut p) = fused_gu_pick(
+            k.gk2,
+            k.gbook,
+            k.uk2,
+            k.ubook,
+            k.knobs.q7x_smem,
+            k.knobs.fused_gu_all,
+        )
+    {
+        if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
+            p.smem = dec_smem(256 * k.gk2 as usize)[0] + 96;
+        }
+        return p;
     }
     q7x_pick_smem(
         dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]),
@@ -849,9 +932,27 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         knob_sk,
         [tune.batch_sk_lo(), tune.batch_sk_hi()],
     );
-    let split_k = sk.map_or(1, |(slots, k)| {
-        pick_split_k(&tune, [m.gate.k, m.gate.n, slots], k)
-    });
+    let exp_gu_ctas = (m.gate.n / BLOCK) * exp_active_tiles(local_rows, m.down.count, DEC_BM);
+    let auto_gu = !u
+        && tune.fused_gu_min_ctas() > 0
+        && tune.fused_gu_min_rows().is_some_and(|v| m.rows >= v)
+        && exp_gu_ctas >= tune.fused_gu_min_ctas()
+        && fused_gu_pick(
+            m.gk2,
+            m.gbook,
+            m.uk2,
+            m.ubook,
+            tune.q7x_smem() != 0,
+            tune.fused_gu_books() != 0,
+        )
+        .is_some();
+    let split_k = if auto_gu {
+        1
+    } else {
+        sk.map_or(1, |(slots, k)| {
+            pick_split_k(&tune, [m.gate.k, m.gate.n, slots], k)
+        })
+    };
     let sk_ways: Vec<usize> = if knob_sk > 0 || split_k == 1 {
         vec![split_k]
     } else {

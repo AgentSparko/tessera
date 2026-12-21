@@ -123,6 +123,9 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_FC1_GU_BLK
 #define DEC_FC1_GU_BLK 3
 #endif
+#ifndef DEC_FC1_GU_WIDE_BLK
+#define DEC_FC1_GU_WIDE_BLK 1
+#endif
 #ifndef DEC_PMCGX_BLK
 #define DEC_PMCGX_BLK 2
 #endif

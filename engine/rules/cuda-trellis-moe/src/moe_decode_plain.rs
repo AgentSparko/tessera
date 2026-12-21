@@ -6,12 +6,12 @@ use super::moe_decode::{
     DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
     DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
     DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
-    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
+    DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes, fused_gu_pick,
 };
 use super::{
     BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
 };
-use tessera_device::trellis_form::global_experts;
+use tessera_device::trellis_form::{exp_active_tiles, global_experts};
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 
@@ -143,13 +143,24 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         let mut fc1_reads = base_fc1_reads.clone();
         fc1_reads[1] = ids_read;
         let (g, u, d) = (c.gate, c.up, c.down);
+        let local_rows = c
+            .total_rows
+            .saturating_mul(d.count)
+            .div_ceil(global_experts(tree, c.down_reads[1], d.count).max(1));
+        let exp_gu_ctas = chunks * exp_active_tiles(local_rows, d.count, DEC_BM);
         let fused_gu = !plain
             && sk == 1
-            && knobs.q7x_smem
-            && c.gbook == 6
-            && (c.gk2, c.gbook) == (c.uk2, c.ubook)
-            && matches!(c.gk2, 3..=5)
-            && tune.fused_gu_min_rows().is_some_and(|v| c.rows >= v);
+            && fused_gu_pick(
+                c.gk2,
+                c.gbook,
+                c.uk2,
+                c.ubook,
+                knobs.q7x_smem,
+                knobs.fused_gu_all,
+            )
+            .is_some()
+            && tune.fused_gu_min_rows().is_some_and(|v| c.rows >= v)
+            && exp_gu_ctas >= tune.fused_gu_min_ctas();
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,
