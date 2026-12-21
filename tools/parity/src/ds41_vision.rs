@@ -339,7 +339,8 @@ pub fn check_yoco() {
 /// Checks DS4.1 non-BOS router guard forward and TP=4 sharding parity.
 pub fn check_bos_guard() {
     use tessera_engine::ds41::{Config, Moe, NonBosGuard, program, rope_tables, stepper};
-    use tessera_graph::{DType, MoeShard, Parts, Placement, own_rows, shard_with};
+    use tessera_graph::{DType, Parts, Placement};
+    use tessera_graph_passes::{MoeShard, own_rows, shard_with};
     use tessera_interp::run_parts;
     use tessera_lower::{Cluster, ZoneKind};
     use tessera_testkit::weights;

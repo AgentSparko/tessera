@@ -2,8 +2,9 @@
 
 use tessera_graph::DimName::*;
 use tessera_graph::{
-    DType, Dim, EntryKind, Op, Parts, PathSeg, Placement, Port, Role, Row, Stage, TensorType, shard,
+    DType, Dim, EntryKind, Op, Parts, PathSeg, Placement, Port, Role, Row, Stage, TensorType,
 };
+use tessera_graph_passes::shard;
 use tessera_interp::{Tensor, run, run_parts};
 use tessera_trace::{Linear, Model, Weights, mask_port, pick};
 

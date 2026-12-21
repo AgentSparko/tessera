@@ -6,7 +6,8 @@ use tessera_engine::testing::{
 };
 use tessera_engine::{Event, PleStore, Request};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
-use tessera_graph::{DType, Graph, Parts, Role, shard_mode, trim};
+use tessera_graph::{DType, Graph, Parts, Role, trim};
+use tessera_graph_passes::shard_mode;
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cache, Cluster, Device, Limits, Pins, Platform, Settings, Wants, ZoneKind};

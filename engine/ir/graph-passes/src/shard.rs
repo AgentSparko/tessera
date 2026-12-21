@@ -20,13 +20,10 @@ use summed_k::{
     split_summed_k,
 };
 
-use crate::infer::{TypeError, infer, keeps_zero, poly};
-use crate::node::{Graph, Node, NodeId, Op, Row, Select, View};
-use crate::numerics::Numerics;
-use crate::parts::Parts;
-use crate::stages::Stage;
-use crate::types::{EpPart, Outer, Placement};
-use crate::verify::{VerifyError, verify};
+use tessera_graph::{
+    EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg, Placement, Row, Select,
+    Stage, TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
+};
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
 pub struct Sharded {
@@ -101,12 +98,12 @@ pub fn shard_with(
     let mut out = g.clone();
     let mut fast = is_typed(&out);
     let mut base_clean =
-        fast && crate::verify::check_routes(&out).is_ok() && misfit(&out, fit).is_none();
+        fast && tessera_graph::check_routes(&out).is_ok() && misfit(&out, fit).is_none();
     let mut whole = Vec::new();
     let has_overlay = out.weights.iter().any(|w| {
         w.path
             .iter()
-            .any(|seg| matches!(seg, crate::node::PathSeg::Field(s) if s == "overlay"))
+            .any(|seg| matches!(seg, PathSeg::Field(s) if s == "overlay"))
     });
     let mut uses = count_uses(&out);
     let mut at = 0;
@@ -170,7 +167,7 @@ pub fn shard_with(
     split_summed_k(&mut out, fit, fast, base_clean);
     gather(&mut out, fit, &mut whole);
     if let Ok(merged) = retype(&merge(&out))
-        && crate::verify::check_routes(&merged).is_ok()
+        && tessera_graph::check_routes(&merged).is_ok()
     {
         out = merged;
     }
@@ -187,7 +184,7 @@ pub fn coalesce_moe_sums(g: &Graph, ranks: usize) -> Graph {
     };
     retype(&coal)
         .ok()
-        .filter(|m| crate::verify::check_routes(m).is_ok())
+        .filter(|m| tessera_graph::check_routes(m).is_ok())
         .unwrap_or_else(|| g.clone())
 }
 
@@ -255,7 +252,7 @@ fn adopt(
         Ok(typed) if lost_rep_out(&typed, out).is_some() => {
             "split leaves non-replicated output".into()
         }
-        Ok(typed) => match crate::verify::check_routes(&typed) {
+        Ok(typed) => match tessera_graph::check_routes(&typed) {
             Err(e) => e.to_string(),
             Ok(()) => match misfit(&typed, fit) {
                 None if meets_min(&typed, &claimed, fit.parts, min_part) => {
@@ -346,7 +343,7 @@ pub(super) fn overlay_weight(g: &Graph, id: NodeId) -> bool {
     g.weights[w as usize]
         .path
         .iter()
-        .any(|seg| matches!(seg, crate::node::PathSeg::Field(s) if s == "overlay"))
+        .any(|seg| matches!(seg, PathSeg::Field(s) if s == "overlay"))
 }
 
 /// A matmul of a whole weight, read by an add.
@@ -721,7 +718,7 @@ fn gather_readers(g: &Graph, weight: NodeId) -> Option<Vec<NodeId>> {
 
 /// The node under any slices of `id`.
 fn set_of(g: &Graph, mut id: NodeId) -> NodeId {
-    while let Op::View(crate::node::View::Slice { .. }) = &g.node(id).op {
+    while let Op::View(tessera_graph::View::Slice { .. }) = &g.node(id).op {
         id = g.node(id).args[0];
     }
     id
@@ -813,8 +810,8 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             let mut arg_at = 1usize;
             for s in &r.0 {
                 let operand = s.facts().operand;
-                if operand != crate::stages::Takes::Nothing {
-                    if operand != crate::stages::Takes::RowWeight
+                if operand != tessera_graph::Takes::Nothing {
+                    if operand != tessera_graph::Takes::RowWeight
                         && let Some(&arg) = node.args.get(arg_at)
                     {
                         if g.node(arg).ty.rank() != 1 || matmul_tail(g, node.args[0]) {
@@ -932,12 +929,12 @@ fn insert(g: &mut Graph, at: NodeId, node: Node) {
 }
 
 /// Retypes every op in order. Kept rows follow their appends.
-pub(crate) fn retype(g: &Graph) -> Result<Graph, crate::infer::TypeError> {
+pub(crate) fn retype(g: &Graph) -> Result<Graph, tessera_graph::TypeError> {
     typed(g).map_err(|(_, e)| e)
 }
 
 /// `retype`, with the index of the op that failed.
-fn typed(g: &Graph) -> Result<Graph, (usize, crate::infer::TypeError)> {
+fn typed(g: &Graph) -> Result<Graph, (usize, tessera_graph::TypeError)> {
     let mut out = g.clone();
     for i in 0..out.nodes.len() {
         retype_node(&mut out, i).map_err(|e| (i, e))?;
@@ -946,7 +943,7 @@ fn typed(g: &Graph) -> Result<Graph, (usize, crate::infer::TypeError)> {
 }
 
 /// Retypes op `i` from its arguments' types.
-pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), crate::infer::TypeError> {
+pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), tessera_graph::TypeError> {
     let p0 = |idx: usize| out.node(out.nodes[i].args[idx]).ty.placement;
     let upd: Option<(u32, Placement)> = match &out.nodes[i].op {
         Op::Append(k) => match p0(0) {

@@ -1,6 +1,7 @@
-use crate::verify_test::push;
 use crate::*;
 use DimName::*;
+use tessera_graph::testing::push;
+use tessera_graph::*;
 
 /// A `[Rows, Hidden]` input, then one node per weight.
 fn graph(dims: Vec<Dim>, weights: Vec<Weight>) -> Graph {

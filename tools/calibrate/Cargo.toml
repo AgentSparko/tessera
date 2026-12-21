@@ -23,6 +23,7 @@ tessera-bundle = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-frontend-settings = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-models = { workspace = true }
 tessera-recipe = { workspace = true }

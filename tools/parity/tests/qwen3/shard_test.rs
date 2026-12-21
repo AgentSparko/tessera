@@ -1,6 +1,7 @@
 //! The toy decoder over two ranks matches one.
 
-use tessera_graph::{Graph, Parts, Placement, shard};
+use tessera_graph::{Graph, Parts, Placement};
+use tessera_graph_passes::shard;
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::{Device, Plan, View, lower};
 use tessera_models::decoder::{Config, program, stepper};

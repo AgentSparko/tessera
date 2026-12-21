@@ -281,14 +281,17 @@ fn tapped_own_rows() {
         let mut c = mla::Config::glm53_small();
         (c.stack.taps, c.multimodal) = (vec![1, 2], multimodal);
         let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
-        let (parts, mode) = (tessera_graph::Parts::even(4), tessera_graph::MoeShard::Tp);
-        let sh = tessera_graph::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
+        let (parts, mode) = (
+            tessera_graph::Parts::even(4),
+            tessera_graph_passes::MoeShard::Tp,
+        );
+        let sh = tessera_graph_passes::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
         for g in [
             sh.graph.clone(),
             tessera_engine::split_batch(&sh.graph, 0).unwrap(),
         ] {
-            tessera_graph::verify(&tessera_graph::own_rows(&g).unwrap()).unwrap();
-            tessera_graph::verify(&tessera_graph::own_rows_attn(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows(&g).unwrap()).unwrap();
+            tessera_graph::verify(&tessera_graph_passes::own_rows_attn(&g).unwrap()).unwrap();
         }
     }
     let graph = || {
@@ -664,7 +667,8 @@ fn bounded_taps_err() {
 #[test]
 fn ready_rejects_guard_mismatch() {
     use tessera_engine::ds41::{Config, Moe, NonBosGuard, stepper};
-    use tessera_graph::{MoeShard, Parts, shard_with};
+    use tessera_graph::Parts;
+    use tessera_graph_passes::{MoeShard, shard_with};
 
     let base = Config::ds41_small();
     let guarded = |expert| Config {

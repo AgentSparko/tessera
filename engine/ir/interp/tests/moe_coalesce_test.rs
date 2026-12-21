@@ -1,8 +1,9 @@
 use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, MoeShard, Node,
-    NodeId, Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage,
-    TensorType, View, Weight, coalesce_moe_sums, own_rows, shard, shard_mode, verify,
+    Act, Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, Node, NodeId,
+    Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage,
+    TensorType, View, Weight, verify,
 };
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, own_rows, shard, shard_mode};
 use tessera_interp::{Tensor, run, run_ranks};
 
 fn sum_count(g: &Graph) -> usize {

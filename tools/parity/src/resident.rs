@@ -2,7 +2,8 @@
 
 use tessera_engine::Row;
 use tessera_graph::DimName::{Context, EditWords, Picks, Rows, Segments, Seqs};
-use tessera_graph::{Graph, Parts, shard_aligned, trim};
+use tessera_graph::{Graph, Parts, trim};
+use tessera_graph_passes::shard_aligned;
 use tessera_lower::{Cluster, Device, Limits, Plan, Platform, Recipe, lower};
 
 /// Rank `rank` of `ranks`' plan of `g` for two rows.

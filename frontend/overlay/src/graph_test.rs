@@ -1,6 +1,6 @@
 use crate::{GraphOverlay, apply_overlays};
 use tessera_engine::graph::DimName::Rows;
-use tessera_engine::graph::{Composite, Dim, NodeId, Op, Parts, PathSeg, Region, shard, verify};
+use tessera_engine::graph::{Composite, Dim, NodeId, Op, Parts, PathSeg, Region, verify};
 
 #[test]
 fn applies_and_shards_overlays() {
@@ -42,7 +42,7 @@ fn applies_and_shards_overlays() {
     assert_eq!(path(6), format!("{back}.overlay.1.qt"));
     assert_eq!(path(7), format!("{back}.overlay.1.q"));
     verify(&over).unwrap();
-    let sharded = shard(&over, &Parts::even(2)).unwrap();
+    let sharded = tessera_engine::graph_passes::shard(&over, &Parts::even(2)).unwrap();
     verify(&sharded.graph).unwrap();
     assert!(sharded.whole.is_empty(), "unsharded: {:?}", sharded.whole);
 }

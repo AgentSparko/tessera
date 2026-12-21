@@ -1,6 +1,7 @@
 //! TP=2 sharding and numerical parity tests for Hy4-flash.
 
-use tessera_graph::{Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Stage, shard_mode};
+use tessera_graph::{Graph, NodeId, Op, Parts, PathSeg, Placement, Stage};
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run, run_parts};
 use tessera_models_moe::hy4::{Config, PlainLatent, RotatedLatent, program, stepper};
 use tessera_testkit::{Noise, max_abs_diff, weights};

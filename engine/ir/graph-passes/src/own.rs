@@ -1,13 +1,10 @@
 //! Row ownership: each rank keeps its share of summed rows.
 
-use crate::dims::{DimExpr, DimName};
-use crate::infer::TypeError;
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, Select, View};
-use crate::numerics::Numerics;
 use crate::shard::{open, retype_node};
-use crate::stages::Stage;
-use crate::types::{DType, Placement};
-use crate::verify::{VerifyError, verify};
+use tessera_graph::{
+    Composite, DType, DimExpr, DimName, Graph, Node, NodeId, Numerics, Op, Placement, Region, Role,
+    Row, Select, Stage, TypeError, VerifyError, View, verify,
+};
 
 fn gather_op() -> Op {
     Op::Row(Row(vec![Stage::GatherRows]))
@@ -224,7 +221,7 @@ fn weight_of(g: &Graph, mut id: NodeId) -> Option<u32> {
     loop {
         match g.node(id).op {
             Op::Weight(w) => return Some(w),
-            Op::View(crate::node::View::Concat) => return None,
+            Op::View(tessera_graph::View::Concat) => return None,
             Op::View(_) => id = g.node(id).args[0],
             _ => return None,
         }
@@ -650,7 +647,7 @@ fn unshard_ple_matmuls(g: &mut Graph, owned_attn: &mut Vec<bool>, cap: usize) {
         if wt.ty.placement != Placement::split(0) || wns.is_empty() {
             continue;
         }
-        let head = matches!(wt.path.as_slice(), [crate::PathSeg::Field(f)] if f == "head");
+        let head = matches!(wt.path.as_slice(), [tessera_graph::PathSeg::Field(f)] if f == "head");
         let elems = wt.ty.shape.0.iter().try_fold(1, dim);
         let small = cap > 0 && !head && elems.is_some_and(|e| e <= cap);
         let (mut gathers, mut ok) = (Vec::new(), true);

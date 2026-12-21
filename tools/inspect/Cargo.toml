@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-models = { workspace = true }
 tessera-platform = { workspace = true }

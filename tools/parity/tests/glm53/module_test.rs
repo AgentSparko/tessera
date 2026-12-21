@@ -6,7 +6,8 @@ use tessera_engine::Engine;
 use tessera_engine::wasm::Module;
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_graph::DimName::{Context, Hidden, Picks, Rows, Segments, Seqs};
-use tessera_graph::{Composite, F16, MoeShard, Parts};
+use tessera_graph::{Composite, F16, Parts};
+use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Cluster, Device, Limits, Pins, Plan, Platform, Rule, Weight, lower};
@@ -186,7 +187,7 @@ fn module_takes_shards() {
         c.stack.ffn = ffn;
         let step = stepper::<RotatedMoe>(&c);
         let sharded =
-            tessera_graph::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
+            tessera_graph_passes::shard_mode(&step, &Parts::even(ranks), &|_, _, _, _| true, moe)
                 .unwrap()
                 .graph
                 .wired(tessera_graph::DType::F32);
@@ -321,7 +322,7 @@ fn matches_interp(book: &str, router_bf16: bool, ranks: usize, moe: MoeShard) {
     let floats: Vec<Tensor> = stored.iter().map(|(t, _)| t.clone()).collect();
     let hidden = c.stack.hidden as usize;
     let sharded = split.then(|| {
-        tessera_graph::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
+        tessera_graph_passes::shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, moe)
             .unwrap()
             .graph
             .wired(tessera_graph::DType::F32)

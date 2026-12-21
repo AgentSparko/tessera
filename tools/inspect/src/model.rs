@@ -1,7 +1,8 @@
 //! The front end's graph, its sharded form, and their link.
 
 use std::error::Error;
-use tessera_graph::{DimName, EntryKind, Graph, NodeId, Op, Parts, Row, Size, Stage, Whole, shard};
+use tessera_graph::{DimName, EntryKind, Graph, NodeId, Op, Parts, Row, Size, Stage};
+use tessera_graph_passes::{Whole, shard};
 use tessera_models::preset;
 
 /// A graph before and after the ranks split it.
@@ -38,7 +39,7 @@ fn sum() -> Op {
 
 impl Model {
     pub fn new(name: String, source: Graph, parts: &Parts) -> Result<Self, Box<dyn Error>> {
-        let tessera_graph::Sharded {
+        let tessera_graph_passes::Sharded {
             graph: sharded,
             whole,
         } = shard(&source, parts)?;

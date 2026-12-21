@@ -1,7 +1,8 @@
 //! Verifies `sm_121` CUDA lowering for Nano and Flash step graphs.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, MoeShard, Parts, coalesce_moe_sums, shard_mode};
+use tessera_graph::{DType, Parts};
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
     Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Source, ZoneKind, lower,

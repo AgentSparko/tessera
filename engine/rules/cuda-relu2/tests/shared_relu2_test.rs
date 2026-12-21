@@ -5,9 +5,9 @@ use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    DType, Dim, DimExpr, F16, Graph, MoeShard, NodeId, Numerics, Op, Parts, Row, Stage, TensorType,
-    shard_mode,
+    DType, Dim, DimExpr, F16, Graph, NodeId, Numerics, Op, Parts, Row, Stage, TensorType,
 };
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;

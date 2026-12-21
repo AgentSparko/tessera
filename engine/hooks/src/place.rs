@@ -2,9 +2,8 @@
 
 use crate::Error;
 use tessera_engine_comm::Transport;
-use tessera_graph::{
-    DEFAULT_MIN_GATHER_ELEMS, DType, DimName, Graph, MoeShard, Parts, Whole, shard_with,
-};
+use tessera_graph::{DType, DimName, Graph, Parts};
+use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, Whole, shard_with};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{
     Cluster, Compute, Device, Knobs, Pins, Recipe, Settings, Site, Tag, Wires, ZoneKind, lower,

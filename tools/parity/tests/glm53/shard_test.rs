@@ -1,6 +1,7 @@
 //! The GLM step graph over ranks matches one rank.
 
-use tessera_graph::{EpPart, MoeShard, Outer, Parts, PathSeg, Placement};
+use tessera_graph::{EpPart, Outer, Parts, PathSeg, Placement};
+use tessera_graph_passes::MoeShard;
 use tessera_models::mla::{RotatedMoe, stepper};
 use tessera_parity::{step_ranks, step_ranks_moe};
 

@@ -10,8 +10,9 @@ use tessera_checkpoint::{Error, Offer, Slice, Stored};
 use tessera_engine::fitq::FitqCode;
 use tessera_engine::graph::{
     Act, DType, Dim, DimExpr, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output,
-    PathSeg, Port, Role, Row, Select, Shape, Stage, TensorType, View, Weight, infer, shard_aligned,
+    PathSeg, Port, Role, Row, Select, Shape, Stage, TensorType, View, Weight, infer,
 };
+use tessera_engine::graph_passes::shard_aligned;
 use tessera_engine::{MoeShard, Parts, Placement, shard_mode};
 use tessera_fitq::testing::{TensorEntry, packed_rec, write_fitq};
 

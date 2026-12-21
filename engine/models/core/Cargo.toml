@@ -8,6 +8,7 @@ description = "Parts that model descriptions share"
 
 [dependencies]
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-trace = { workspace = true }
 tessera-registry = { workspace = true }
 serde = { version = "1", features = ["derive"] }

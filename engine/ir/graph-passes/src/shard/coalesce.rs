@@ -1,12 +1,10 @@
 //! Coalesces two independent MoE `AllReduce` sums into one.
 
 use super::Fit;
-use crate::dims::{Dim, DimExpr, Shape};
-use crate::infer::{poly, same};
-use crate::node::{Composite, Graph, Node, NodeId, Op, Region, Role, Row, Select, View};
-use crate::numerics::{Numerics, Order};
-use crate::stages::Stage;
-use crate::types::{DType, Placement, TensorType};
+use tessera_graph::{
+    Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Numerics, Op, Order, Placement, Region,
+    Role, Row, Select, Shape, Stage, TensorType, View, poly, same,
+};
 
 fn product_expr(dims: &[DimExpr]) -> DimExpr {
     dims.iter()
@@ -72,7 +70,7 @@ pub(super) fn attend_args(g: &Graph, node: &Node, pending: &mut Vec<NodeId>) -> 
         .args
         .get(1)
         .and_then(|&k| g.node(k).ty.shape.0.get(kv_axis))
-        .and_then(|d| crate::infer::poly(&g.dims, d).ok())
+        .and_then(|d| tessera_graph::poly(&g.dims, d).ok())
         .and_then(|p| p.as_const())
         == Some(1);
     if rel_i.is_none() && pick_i.is_none() && !shared_kv {
@@ -608,7 +606,7 @@ pub(super) fn scale_fits(g: &Graph, w: u32, place: Placement, fit: &Fit) -> bool
 /// Keeps the node after `id` outside regions ending there.
 pub(super) fn leave_region(g: &mut Graph, id: NodeId, named_only: bool) {
     let (new, end) = (NodeId(id.0 + 1), NodeId(id.0 + 2));
-    let can = |r: &crate::node::Region| {
+    let can = |r: &tessera_graph::Region| {
         r.end == end
             && if named_only {
                 r.named.is_some() && r.outputs.contains(&new)

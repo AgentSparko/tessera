@@ -2,7 +2,7 @@
 
 use super::{device, model};
 use tessera_graph::DimName::{Context, Seqs};
-use tessera_graph::shard;
+use tessera_graph_passes::shard;
 use tessera_interp::Tensor;
 use tessera_lower::lower;
 use tessera_run::Loopback;

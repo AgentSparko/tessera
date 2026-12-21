@@ -1,10 +1,8 @@
 //! Plain-MoE, preset, and release-config lowering tests.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{
-    DType, Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Row, Stage, own_rows,
-    shard_mode, trim, verify,
-};
+use tessera_graph::{DType, Graph, NodeId, Op, Parts, PathSeg, Placement, Row, Stage, trim, verify};
+use tessera_graph_passes::{MoeShard, own_rows, shard_mode};
 use tessera_interp::{Tensor, run, run_ranks};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Limits, Pins, Platform, ZoneKind, lower};

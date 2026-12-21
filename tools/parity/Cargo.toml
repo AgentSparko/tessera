@@ -22,6 +22,7 @@ tessera-checkpoint = { workspace = true }
 tessera-device-grid = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-tasks = { workspace = true }

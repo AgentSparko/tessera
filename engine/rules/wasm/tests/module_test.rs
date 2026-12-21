@@ -6,8 +6,9 @@ use tessera_linear as _;
 
 use serde_json::{Value, json};
 use tessera_graph::DimName::{Context, Ffn, Hidden, Rows, Seqs};
+use tessera_graph::Parts;
 use tessera_graph::{Act, Composite};
-use tessera_graph::{Parts, shard};
+use tessera_graph_passes::shard;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{

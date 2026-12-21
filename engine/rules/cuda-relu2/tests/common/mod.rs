@@ -2,10 +2,10 @@
 
 use tessera_graph::DimName::Rows;
 use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, MoeShard, NodeId, Numerics, Op,
-    Output, Parts, Port, Region, Role, Row, Select, Shape as GShape, Stage, TensorType, View,
-    name_region, shard_mode,
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Numerics, Op, Output,
+    Parts, Port, Region, Role, Row, Select, Shape as GShape, Stage, TensorType, View, name_region,
 };
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Knobs, Pins, Plan, Platform, ZoneKind};
 use tessera_rule_cases::testing::cuda::{find_step, push_f32_weight, step_entry};

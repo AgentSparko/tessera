@@ -1,8 +1,7 @@
 //! ERNIE 5.5 HCA attention splits by heads under TP=2.
 
-use tessera_graph::{
-    Graph, MoeShard, Op, Output, Parts, PathSeg, Placement, Role, Select, shard_mode, verify,
-};
+use tessera_graph::{Graph, Op, Output, Parts, PathSeg, Placement, Role, Select, verify};
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run, run_parts};
 use tessera_models_ds41::ernie55::{Config, Moe, RotatedMoe, program, stepper};
 use tessera_testkit::{Noise, max_abs_diff, weights};

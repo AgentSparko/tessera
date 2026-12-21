@@ -89,6 +89,7 @@ tessera-http = { path = "frontend/http" }
 tessera-images = { path = "frontend/images" }
 tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
+tessera-graph-passes = { path = "engine/ir/graph-passes" }
 tessera-guest = { path = "engine/rules/guest" }
 tessera-interp = { path = "engine/ir/interp" }
 tessera-host = { path = "engine/plan/host" }
@@ -205,6 +206,10 @@ opt-level = 3
 
 # Weight loads widen and narrow every small float through this crate.
 [profile.dev.package.tessera-graph]
+opt-level = 3
+
+# Every sharded engine open splits its graph here.
+[profile.dev.package.tessera-graph-passes]
 opt-level = 3
 
 # Host JIT compilation and helpers run inside every CPU test.

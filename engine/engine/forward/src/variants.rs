@@ -28,9 +28,9 @@ pub(crate) fn build_owned(
         return None;
     }
     let out = if attn {
-        tessera_graph::own_rows_attn_with(graph, max_unshard)
+        tessera_graph_passes::own_rows_attn_with(graph, max_unshard)
     } else {
-        tessera_graph::own_rows(graph)
+        tessera_graph_passes::own_rows(graph)
     };
     out.ok().map(|g| (g, min))
 }

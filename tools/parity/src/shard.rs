@@ -1,7 +1,8 @@
 //! The small graph over two ranks matches one rank.
 
 use super::{Spec, host, runs};
-use tessera_graph::{Graph, MoeShard, Parts, Placement, Sharded, own_rows, shard, shard_mode};
+use tessera_graph::{Graph, Parts, Placement};
+use tessera_graph_passes::{MoeShard, Sharded, own_rows, shard, shard_mode};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cluster, Device, Link, View, Weight, lower};

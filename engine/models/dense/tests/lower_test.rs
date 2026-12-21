@@ -1,6 +1,7 @@
 //! Model graph trimming and rule-fusion lowering checks.
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType, shard_mode};
+use tessera_graph::{DType, Dim, Mask, Op, Parts, Role, TensorType};
+use tessera_graph_passes::shard_mode;
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, INT4_FORM, NVFP4_FORM, named};
 use tessera_lower::{

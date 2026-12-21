@@ -28,10 +28,8 @@ fn buckets_round_up() {
 }
 
 fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
-    use tessera_graph::{
-        Act, DType, Dim, DimName, Entry, EntryKind, Graph, MoeShard, Node, NodeId, Numerics, Op,
-        Output, Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight, shard_with,
-    };
+    use tessera_graph::{Act, DType, Dim, DimName, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts, PathSeg, Port, Role, Row, Stage, TensorType, Weight};
+    use tessera_graph_passes::{MoeShard, shard_with};
     let act = TensorType::new([DimName::Rows, DimName::Hidden], DType::F32);
     let wt = TensorType::new([DimName::Hidden, DimName::Hidden], DType::F32);
     let mut g = Graph::new(vec![
@@ -91,7 +89,8 @@ fn sharded_branch(seg: tessera_graph::PathSeg) -> tessera_graph::Graph {
 
 #[test]
 fn own_unshard_opt_in() {
-    use tessera_graph::{Op, PathSeg, Placement, Row, Stage, own_rows_attn, own_rows_attn_with};
+    use tessera_graph::{Op, PathSeg, Placement, Row, Stage};
+    use tessera_graph_passes::{own_rows_attn, own_rows_attn_with};
     let mut knobs = tessera_lower::Knobs::default();
     assert_eq!(super::own_unshard_elems(&knobs), 0);
     knobs.parse("shard:own_unshard_elems=1048576").unwrap();

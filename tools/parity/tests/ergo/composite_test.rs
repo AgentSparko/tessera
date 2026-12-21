@@ -1,9 +1,7 @@
 //! Checks the named mix of `ergo` against its rule.
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{
-    DType, Graph, MoeShard, NodeId, Op, Order, Parts, Stage, coalesce_moe_sums, own_rows,
-    shard_mode, verify,
-};
+use tessera_graph::{DType, Graph, NodeId, Op, Order, Parts, Stage, verify};
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, own_rows, shard_mode};
 use tessera_interp::{Tensor, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{

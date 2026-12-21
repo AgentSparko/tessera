@@ -50,6 +50,7 @@ tessera-tree-kda = { workspace = true }
 
 [dev-dependencies]
 tessera-gpukit = { workspace = true }
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }

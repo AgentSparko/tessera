@@ -2,10 +2,8 @@ use super::{
     BiasSpace, Config, FLASH_PATTERN, FfnKind, MixerKind, Moe, NANO_PATTERN, RotatedMoe,
     parse_pattern, program, stepper, stepper_host_embed,
 };
-use tessera_graph::{
-    Composite, DType, MoeShard, Op, Parts, PathSeg, Placement, Row, Stage, coalesce_moe_sums,
-    shard_mode, verify,
-};
+use tessera_graph::{Composite, DType, Op, Parts, PathSeg, Placement, Row, Stage, verify};
+use tessera_graph_passes::{MoeShard, coalesce_moe_sums, shard_mode};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
 use tessera_testkit::{Noise, weights};
 

@@ -4,8 +4,9 @@ use tessera_cuda_dflash as _;
 use tessera_gpukit::backend::{Backend as Gpu, picked};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName::Rows, EntryKind, Graph, Numerics, Op, PathSeg, Placement, Row,
-    Stage, TensorType, own_rows,
+    Stage, TensorType,
 };
+use tessera_graph_passes::own_rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Platform, Source, ZoneKind, lower};

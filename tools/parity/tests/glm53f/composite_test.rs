@@ -1,7 +1,8 @@
 //! KDA composite lowering tests for GLM-5.3-Flash.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{DType, Parts, shard};
+use tessera_graph::{DType, Parts};
+use tessera_graph_passes::shard;
 use tessera_models::glm53f::{Config, Plain, Rotated, program, stepper};
 use tessera_parity::{fused, fused_mxfp8, fused_rank, kda_gates_lower};
 use tessera_trace::Graph;

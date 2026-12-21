@@ -13,6 +13,7 @@ tessera-graph = { workspace = true }
 tessera-trace = { workspace = true }
 
 [dev-dependencies]
+tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-rules = { workspace = true }

@@ -10,7 +10,7 @@ use crate::types::{DType, EpPart, Outer, Placement, TensorType};
 use attend::{
     attend, cache_comp, dual_attend, hca, heads_fit, pool_kv, sparse_index, ssm, ssm_rows,
 };
-pub(crate) use rows::keeps_zero;
+pub use rows::keeps_zero;
 use rows::{max_axis, mean, mix, row, shift};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +72,7 @@ fn undeclared(name: DimName) -> TypeError {
     ErrorKind::Reference.err(format!("undeclared dimension {name:?}"))
 }
 
-pub(crate) fn poly(dims: &[Dim], e: &DimExpr) -> Result<Poly, TypeError> {
+pub fn poly(dims: &[Dim], e: &DimExpr) -> Result<Poly, TypeError> {
     e.poly(dims).map_err(undeclared)
 }
 
@@ -80,7 +80,7 @@ pub(crate) fn elements(dims: &[Dim], s: &Shape) -> Result<Poly, TypeError> {
     s.elements(dims).map_err(undeclared)
 }
 
-pub(crate) fn same(dims: &[Dim], a: &DimExpr, b: &DimExpr) -> Result<bool, TypeError> {
+pub fn same(dims: &[Dim], a: &DimExpr, b: &DimExpr) -> Result<bool, TypeError> {
     Ok(poly(dims, a)? == poly(dims, b)?)
 }
 

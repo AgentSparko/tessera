@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "The model graph: typed nodes, symbolic shapes, a JSON form"
 
+[features]
+# Graph builders for the tests of graph pass crates.
+testing = []
+
 [dependencies]
 tessera-automod = { workspace = true }
 thiserror = "2"
