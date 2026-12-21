@@ -450,6 +450,7 @@ impl BatchAdaptive {
         }
         let mut ks = vec![0usize; n];
         let mut caps = vec![0usize; n];
+        let mut slot_exp = vec![1.0f64; n];
         let mut next_surv = vec![0.0f64; n];
         let mut conds: Vec<[f64; MAX_K]> = Vec::with_capacity(n);
         let mut rows = fixed_rows + n;
@@ -475,7 +476,8 @@ impl BatchAdaptive {
             } else {
                 ks[si] = 1;
                 rows += 1;
-                exp_sum += 1.0 + p0;
+                slot_exp[si] = 1.0 + p0;
+                exp_sum += slot_exp[si];
                 next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
         }
@@ -493,7 +495,7 @@ impl BatchAdaptive {
                 if ks[i] >= caps[i] {
                     continue;
                 }
-                let gain = next_surv[i];
+                let gain = next_surv[i] / slot_exp[i].sqrt();
                 if gain > best_gain {
                     best_gain = gain;
                     pick = Some(i);
@@ -518,7 +520,9 @@ impl BatchAdaptive {
                 }
                 break;
             }
-            exp_sum += best_gain;
+            let add = next_surv[si];
+            slot_exp[si] += add;
+            exp_sum += add;
             ks[si] += 1;
             let k = ks[si];
             next_surv[si] = if k < caps[si] {

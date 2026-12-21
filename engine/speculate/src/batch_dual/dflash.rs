@@ -534,6 +534,13 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         let Some((tag, ms)) = timing else {
             return;
         };
+        if let Some((rows, step_ms, dm, any_draft)) = StepTiming::unpack_batch(tag, ms) {
+            if let Some(dm) = dm {
+                r.cfg.adaptive.observe_draft_jump(dm);
+            }
+            r.cfg.adaptive.observe_step_for(rows, step_ms, any_draft);
+            return;
+        }
         let (changed, step) = r.draft.timing.apply_tagged(tag, ms);
         if changed {
             r.cfg.spec_len.sync_timing(&r.draft.timing);
@@ -961,9 +968,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
                     None
                 }
             } else if adaptive && (!any_draft || steady_all) && !verify_cold && !draft_cold {
-                Some(StepTiming::pack_single(
-                    any_draft, rows, max_f, block, verify_ms, draft_ms,
-                ))
+                Some(StepTiming::pack_batch(any_draft, rows, verify_ms, draft_ms))
             } else {
                 None
             };

@@ -1,6 +1,6 @@
 //! Draft depth from measured round times.
 
-use super::{MAX_K, SpecLen};
+use super::{MAX_K, SpecLen, StepTiming};
 use std::collections::BTreeMap;
 use tessera_engine_hooks::{mtp_row_bucket, row_bucket};
 
@@ -37,6 +37,42 @@ pub fn is_single_timing_tag(tag: u32) -> bool {
     let both = VERIFY_TAG | DRAFT_TAG;
     (tag & both) == both || ((tag & VERIFY_TAG) != 0 && ((tag & !VERIFY_TAG) >> 16) == 0)
 }
+/// Wire tag bit for verify-only multi-slot batch timing.
+const BATCH_VERIFY_TAG: u32 = 1 << 29;
+/// Wire tag bit for split multi-slot batch timing.
+const BATCH_SPLIT_TAG: u32 = 1 << 28;
+const MAX_BATCH_DRAFT_US: u32 = (1 << 20) - 1;
+
+impl StepTiming {
+    /// Packs a multi-slot batch timing sample for `BatchAdaptive`.
+    pub fn pack_batch(any_draft: bool, rows: usize, verify_ms: f64, draft_ms: f64) -> (u32, f64) {
+        if !any_draft {
+            return (BATCH_VERIFY_TAG | (rows as u32 & 0x0FFF_FFFF), verify_ms);
+        }
+        let us = (draft_ms * 1000.0).round();
+        if rows <= 0xFF && (1.0..=MAX_BATCH_DRAFT_US as f64).contains(&us) {
+            return (BATCH_SPLIT_TAG | ((us as u32) << 8) | rows as u32, verify_ms);
+        }
+        (rows as u32 & 0x0FFF_FFFF, verify_ms + draft_ms)
+    }
+
+    /// Decodes a multi-slot batch timing tag without mutating single-slot curves.
+    pub fn unpack_batch(tag: u32, ms: f64) -> Option<(usize, f64, Option<f64>, bool)> {
+        if (tag & (VERIFY_TAG | DRAFT_TAG)) != 0 {
+            return None;
+        }
+        if (tag & BATCH_VERIFY_TAG) != 0 {
+            return Some(((tag & !BATCH_VERIFY_TAG) as usize, ms, None, false));
+        }
+        if (tag & BATCH_SPLIT_TAG) != 0 {
+            let raw = tag & !BATCH_SPLIT_TAG;
+            let (rows, dm) = ((raw & 0xFF) as usize, (raw >> 8) as f64 / 1000.0);
+            return Some((rows, ms + dm, Some(dm), true));
+        }
+        Some((tag as usize, ms, None, true))
+    }
+}
+
 /// Consecutive zero-draft rounds before one re-probe.
 const REPROBE_SKIPS: u16 = 24;
 /// Gain threshold before dropping an eligible slot to zero.

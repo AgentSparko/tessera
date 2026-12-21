@@ -250,6 +250,18 @@ fn calibrated_timing_cooldown() {
     let (bt, bm) = StepTiming::pack_single(true, 4, 2, 16, 6.4, 1.85);
     let (r, tot) = wt.apply_tagged(bt, bm).1.expect("steady feeds EKF");
     assert!(wt.apply_tagged(st, sm).1.is_none() && r == 4 && (tot - 8.25).abs() < 2e-3);
+    // Multi-slot batch tags decode cleanly without mutating single-slot timing.
+    assert!(StepTiming::unpack_batch(bt, bm).is_none());
+    let (bs_t, bs_m) = StepTiming::pack_batch(true, 64, 15.2, 3.45);
+    let (bv_t, bv_m) = StepTiming::pack_batch(false, 16, 11.0, 0.0);
+    let (br_t, br_m) = StepTiming::pack_batch(true, 300, 20.0, 4.0);
+    let (r1, tot1, dm1, d1) = StepTiming::unpack_batch(bs_t, bs_m).expect("split batch");
+    assert!(r1 == 64 && d1 && (tot1 - 18.65).abs() < 2e-3 && (dm1.unwrap() - 3.45).abs() < 2e-3);
+    let (r2, tot2, dm2, d2) = StepTiming::unpack_batch(bv_t, bv_m).expect("verify batch");
+    assert!(r2 == 16 && !d2 && dm2.is_none() && (tot2 - 11.0).abs() < 1e-6);
+    let (r3, tot3, dm3, d3) = StepTiming::unpack_batch(br_t, br_m).expect("wide batch");
+    assert!(r3 == 300 && d3 && dm3.is_none() && (tot3 - 24.0).abs() < 1e-6);
+    assert!(!wt.apply_tagged(bs_t, bs_m).0 && !wt.apply_tagged(bv_t, bv_m).0);
     let mut prose = SpecLen::adaptive(15, CostModel::dual_dflash())
         .with_pow2_levels()
         .with_allow_zero();

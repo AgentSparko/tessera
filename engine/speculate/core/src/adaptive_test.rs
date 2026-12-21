@@ -125,4 +125,30 @@ fn adaptive_c4_alloc() {
         rows == row_bucket(rows) && rows > 4 && rows <= 16,
         "rows={rows} ks={ks_m:?}"
     );
+    // Mixed C=8 batch does not starve moderate slots.
+    let mut ctl_mix = BatchAdaptive::new(15, (7.0, 0.5, 2.5), Some((256, 8)));
+    let smix = ctl_mix.new_slot();
+    let (fast, slow) = ([0.92; 15], [0.58; 15]);
+    let ask15 = |r, c| SlotAsk {
+        rates: r,
+        avail: 15,
+        cond: Some(c),
+    };
+    let ks_mix = ctl_mix.alloc_drafts(
+        (0, 0, 0.0),
+        &[
+            ask15(&smix, &fast),
+            ask15(&smix, &fast),
+            ask15(&smix, &fast),
+            ask15(&smix, &fast),
+            ask15(&smix, &slow),
+            ask15(&smix, &slow),
+            ask15(&smix, &slow),
+            ask15(&smix, &slow),
+        ],
+    );
+    assert!(
+        ks_mix[4..].iter().all(|&k| k >= 2),
+        "moderate slots starved: {ks_mix:?}"
+    );
 }
