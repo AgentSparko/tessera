@@ -13,7 +13,7 @@ use tessera_lower::form::{
 };
 use tessera_lower::{Compute, Device, Pins, Settings, lower};
 use tessera_rule_cases::testing::cuda::{cuda_runs, find_step, step_entry};
-use tessera_rule_cases::testing::{close, run_step};
+use tessera_rule_cases::testing::{close, run_step, test_platform};
 use tessera_run::{Run, open};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 use tessera_trace::Model;
@@ -341,14 +341,10 @@ struct RopeNormW {
 #[test]
 fn norm_rope_cuda_parity() {
     use tessera_graph::Pairs;
-    let run_case = |positions, heads, width, turned: Option<u32>, weighted: bool, bf16, inplace| {
-        let m = Model::new(vec![
-            Dim::bounded(Rows, positions as u64),
-            Dim::fixed(Heads, heads as u64),
-            Dim::fixed(HeadDim, width as u64),
-        ]);
-        let nw = weighted.then(|| tessera_trace::declare::<RopeNormW>(&m));
-        let ports = [
+    let plat = test_platform("cuda", "sm_120", 96 << 10);
+    let sm120 = |f| Device::default().on(plat.clone()).pinned(Pins::all(f));
+    let ports = || {
+        [
             Port {
                 role: Role::Tokens,
                 ty: TensorType::new([Rows, Heads, HeadDim], DType::F32),
@@ -357,8 +353,23 @@ fn norm_rope_cuda_parity() {
                 role: Role::Positions,
                 ty: TensorType::new([Rows], DType::U32),
             },
-        ];
-        let ins = m.entry_many(EntryKind::Step, &ports);
+        ]
+    };
+    let run_case = |positions,
+                    heads,
+                    width,
+                    turned: Option<u32>,
+                    weighted: bool,
+                    bf16,
+                    inplace,
+                    scale: Option<f32>| {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, positions as u64),
+            Dim::fixed(Heads, heads as u64),
+            Dim::fixed(HeadDim, width as u64),
+        ]);
+        let nw = weighted.then(|| tessera_trace::declare::<RopeNormW>(&m));
+        let ins = m.entry_many(EntryKind::Step, &ports());
         let src = if inplace {
             ins[0].add(&ins[0])
         } else {
@@ -368,29 +379,37 @@ fn norm_rope_cuda_parity() {
             Some(w) => src.rms_norm(&w.w, 1e-6),
             None => src.rms(1e-6),
         };
+        let normed = scale.map_or(normed.clone(), |s| normed.scale(s));
         let out = match turned {
             Some(t) => normed.rope_part(&ins[1], 1e6, Pairs::Halves, t),
             None => normed.rope(&ins[1], 1e6, Pairs::Halves),
         };
         let graph = m.finish([(Role::Logits, &out)]);
-        if picked() != Some(Backend::Cuda) {
-            return;
-        }
-        let settings = cuda_runs().into_iter().next().expect("a CUDA run");
         let form = if bf16 { BF16_FORM } else { F32_FORM };
-        let mut pins = Pins::default().activations(form).outputs(form);
-        pins.weights = form;
         let sz = [(Rows, positions as u64)];
-        let probe = lower(&graph, 0, &sz, &Device::guess(&settings)).unwrap();
-        let plat = open(probe, &settings).unwrap().platform();
-        let dev = Device::guess(&settings).on(plat).pinned(pins);
-        let plan = lower(&graph, 0, &sz, &dev).unwrap();
         let want = match (weighted, inplace) {
             (true, true) => "norm_rope_cuda",
             (true, false) => "norm_rope_cuda_out",
             (false, true) => "rms_rope_cuda",
             (false, false) => "rms_rope_cuda_out",
         };
+        let low = lower(&graph, 0, &sz, &sm120(form)).unwrap();
+        assert!(
+            low.steps
+                .iter()
+                .any(|s| s.kernel.name() == want && &*s.kernel.entry() == "norm_rope_cuda_v2"),
+            "{want}"
+        );
+        if picked() != Some(Backend::Cuda) {
+            return;
+        }
+        let settings = cuda_runs().into_iter().next().expect("a CUDA run");
+        let mut pins = Pins::default().activations(form).outputs(form);
+        pins.weights = form;
+        let probe = lower(&graph, 0, &sz, &Device::guess(&settings)).unwrap();
+        let plat = open(probe, &settings).unwrap().platform();
+        let dev = Device::guess(&settings).on(plat).pinned(pins);
+        let plan = lower(&graph, 0, &sz, &dev).unwrap();
         assert!(plan.steps.iter().any(|s| s.kernel.name() == want));
         let xv: Vec<f32> = (0..positions * heads * width)
             .map(|i| ((i * 37 + 13) % 97) as f32 * 0.03 - 1.4)
@@ -422,12 +441,34 @@ fn norm_rope_cuda_parity() {
         close(
             &got,
             &expected,
-            if bf16 { 2e-2 } else { 2e-5 },
+            (if bf16 { 2e-2 } else { 2e-5 }) * scale.map_or(1.0, |s| s.abs().max(1.0)),
             0.9999,
             &format!("w={width} wt={weighted} bf={bf16} ip={inplace}"),
         );
     };
-    run_case(64, 4, 256, None, true, true, true);
-    run_case(16, 4, 512, None, true, true, false);
-    run_case(8, 2, 128, Some(32), false, false, true);
+    run_case(64, 4, 256, None, true, true, true, None);
+    run_case(16, 4, 512, None, true, true, false, None);
+    run_case(8, 2, 128, Some(32), false, false, true, None);
+    run_case(8, 4, 256, None, false, false, false, Some(3.87));
+    run_case(8, 4, 256, None, false, false, true, Some(3.87));
+    run_case(8, 4, 512, None, true, true, false, Some(3.87));
+    run_case(8, 2, 128, Some(32), true, false, true, Some(3.87));
+    for share_scale in [false, true] {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 8),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(HeadDim, 256),
+        ]);
+        let ins = m.entry(EntryKind::Step, ports());
+        let rms = ins[0].rms(1e-6);
+        let s = share_scale.then(|| rms.scale(3.87));
+        let (out, shared) = match s {
+            Some(s) => (s.rope(&ins[1], 1e6, Pairs::Halves), s.clone()),
+            None => (rms.scale(3.87).rope(&ins[1], 1e6, Pairs::Halves), rms),
+        };
+        let g = m.finish([(Role::Logits, &out), (Role::Logits, &shared)]);
+        let err = lower(&g, 0, &[(Rows, 8)], &sm120(F32_FORM)).unwrap_err();
+        assert!(matches!(&err, tessera_lower::Error::Unsupported(_)));
+        assert!(err.to_string().contains("Rope"));
+    }
 }

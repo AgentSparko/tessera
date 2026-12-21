@@ -10,7 +10,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, View, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Qsa, Vector};
 
@@ -24,6 +24,8 @@ enum Mode {
     ZeroCenteredPartial { rotary: u64 },
     QkvZeroCenteredPartial { rotary: u64, strided_q: bool },
     QkvMropePartial { rotary: u64, sections: [u32; 3] },
+    QkvScaledBareRms(Option<Pairs>, f32),
+    QkvScaledNegative(bool),
 }
 
 impl Mode {
@@ -34,7 +36,10 @@ impl Mode {
             | Mode::QkvZeroCenteredPartial { .. }
             | Mode::QkvMropePartial { .. } => 2,
             Mode::WeightedRms(_) | Mode::TurnedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
-            Mode::L2Clip | Mode::BareRms => 0,
+            Mode::L2Clip
+            | Mode::BareRms
+            | Mode::QkvScaledBareRms(..)
+            | Mode::QkvScaledNegative(_) => 0,
         }
     }
 
@@ -126,6 +131,7 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     let ins = m.entry_many(EntryKind::Step, &ports);
     let (q_in, k_in, v_in) = (ins[0].clone(), ins[1].clone(), ins[2].clone());
     let (slots, pos) = (ins[3 + w_n].clone(), ins[4 + w_n].clone());
+    let mut extra = None;
     let (q, k_ready, v_ready) = match mode {
         Mode::TurnedRms(turned) => {
             let normed = k_in.rms_norm(&Norm::of(ins[3].clone()), 1e-6);
@@ -180,6 +186,28 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
                 v_in,
             )
         }
+        Mode::QkvScaledBareRms(pairs, q_scale) => {
+            let qn = q_in.rms(1e-6).scale(q_scale);
+            let kn = k_in.rms(1e-6);
+            let (q_ready, k_ready) = match pairs {
+                Some(p) => (qn.rope(&pos, 1_000_000.0, p), kn.rope(&pos, 1_000_000.0, p)),
+                None => (qn, kn),
+            };
+            (q_ready, k_ready, v_in)
+        }
+        Mode::QkvScaledNegative(reshape) => {
+            let s = q_in.rms(1e-6);
+            let qn = s.scale(3.87);
+            let qr = if reshape {
+                qn.reshape(vec![Rows.into(), 16u64.into(), 64u64.into()])
+                    .rope(&pos, 1e6, Pairs::Halves)
+                    .reshape(vec![Rows.into(), 8u64.into(), 128u64.into()])
+            } else {
+                extra = Some(s.add(&s));
+                qn.rope(&pos, 1e6, Pairs::Halves)
+            };
+            (qr, k_in.rms(1e-6).rope(&pos, 1e6, Pairs::Halves), v_in)
+        }
         Mode::L2Clip | Mode::BareRms => {
             let k_ready = match mode {
                 Mode::L2Clip => k_in.l2_clip(4.0, 1e-6),
@@ -193,7 +221,10 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
     let (k_app, v_app) = (k_ready.append(&keys, by), v_ready.append(&vals, by));
     let mask = window.map_or(Mask::Causal, Mask::Back);
     let out = m.attend_rows(mask, 0.125, [&q, &k_app, &v_app], by, None);
-    m.finish([(Role::Logits, &out)])
+    match extra {
+        Some(ref e) => m.finish([(Role::Logits, &out), (Role::Logits, e)]),
+        None => m.finish([(Role::Logits, &out)]),
+    }
 }
 
 /// A mock GPU platform on assumed limits.
@@ -341,6 +372,59 @@ fn kv_rope_scatter_matches() {
             fs,
             &mut draws,
         );
+    }
+}
+
+#[test]
+fn kv_scaled_q_matches() {
+    use Mode::QkvScaledBareRms as Qsb;
+    use Pairs::Halves as Hlv;
+    let mut draws = Noise(113);
+    let bs = [(vec![0; 6], (0..6).collect()), (vec![0, 1], vec![6, 0])];
+    let fs: Forms<'_> = &[(F32_FORM, F32_FORM, 1e-4), (BF16_FORM, BF16_FORM, 2e-2)];
+    for (win, mode, expect) in [
+        (Some(12), Qsb(Some(Hlv), 3.87), "qkv_rope_scatter"),
+        (None, Qsb(None, 3.87), "qkv_norm_scatter"),
+        (Some(12), Qsb(Some(Hlv), -2.5), "qkv_rope_scatter"),
+        (None, Qsb(None, -2.5), "qkv_norm_scatter"),
+    ] {
+        verify_case(([8, 2, 128], win, false), mode, expect, &bs, fs, &mut draws);
+    }
+    // Shared Q norm or reshaped Q RoPE must not fuse.
+    let dev = Device::default()
+        .on(sm_120())
+        .pinned(Pins::all(F32_FORM))
+        .favoring("kv_norm_scatter");
+    for reshape in [false, true] {
+        let g = scatter_graph(8, 2, 128, Some(12), Mode::QkvScaledNegative(reshape));
+        let plan = lower(&g, 0, &[(Context, 32), (Rows, 4)], &dev).unwrap();
+        assert!(
+            plan.steps
+                .iter()
+                .all(|s| s.kernel.name() != "qkv_rope_scatter")
+        );
+    }
+    let hdev = Device::guess(&host()).favoring("kv_norm_scatter");
+    let inputs = [
+        Tensor::f32(vec![4, 8, 128], vec![1e-4; 4 * 8 * 128]),
+        Tensor::f32(vec![4, 2, 128], vec![0.5; 4 * 2 * 128]),
+        Tensor::f32(vec![4, 2, 128], vec![0.25; 4 * 2 * 128]),
+        Tensor::u32(vec![4], vec![0; 4]),
+        Tensor::u32(vec![4], vec![0, 1, 2, 3]),
+    ];
+    let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+    for (win, mode, expect) in [
+        (Some(12), Qsb(Some(Hlv), 1e36), "qkv_rope_scatter"),
+        (None, Qsb(None, 1e36), "qkv_norm_scatter"),
+    ] {
+        let g2 = scatter_graph(8, 2, 128, win, mode);
+        let pl2 = lower(&g2, 0, &[(Context, 32), (Rows, 4)], &hdev).unwrap();
+        assert!(pl2.steps.iter().any(|s| s.kernel.name() == expect));
+        assert!(pl2.steps.iter().any(|s| s.kernel.entry().ends_with("_v2")));
+        let want = run_kept(&g2, &[], &mut Store::default(), 0, &inputs).unwrap();
+        let got = open(pl2, &host()).unwrap().run(&views).unwrap().remove(0);
+        assert!(got.floats().unwrap().iter().all(|v| v.is_finite()));
+        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
     }
 }
 

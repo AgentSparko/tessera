@@ -110,22 +110,23 @@ static __device__ __forceinline__ float nr_load_sq4(
 
 template <bool XB, bool WB>
 static __device__ __forceinline__ void nr_load_scaled4(
-    const nr_x_t* x, const nr_w_t* weight, u64 base, u32 off, float inv, float (&v)[4]) {
+    const nr_x_t* x, const nr_w_t* weight, u64 base, u32 off, float inv, float scale,
+    float (&v)[4]) {
     nr_load4<XB>(x, base + off, v);
     if constexpr (NR_WEIGHTED != 0) {
         float w[4];
         nr_load4<WB>(weight, off, w);
 #pragma unroll
-        for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] * inv) * w[i];
+        for (u32 i = 0u; i < 4u; i++) v[i] = ((v[i] * inv) * w[i]) * scale;
     } else {
 #pragma unroll
-        for (u32 i = 0u; i < 4u; i++) v[i] *= inv;
+        for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] * inv) * scale;
     }
 }
 
 template <bool YB>
 static __device__ __forceinline__ void nr_emit4(
-    nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, const float (&x0)[4], const float (&x1)[4],
+    nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, float scale, const float (&x0)[4], const float (&x1)[4],
     const float (&w0)[4], const float (&w1)[4], const float (&cs)[4], const float (&sn)[4]) {
     float o0[4], o1[4];
 #pragma unroll
@@ -136,6 +137,8 @@ static __device__ __forceinline__ void nr_emit4(
             y0 *= w0[i];
             y1 *= w1[i];
         }
+        y0 *= scale;
+        y1 *= scale;
         o0[i] = y0 * cs[i] - y1 * sn[i];
         o1[i] = y0 * sn[i] + y1 * cs[i];
     }
@@ -143,9 +146,9 @@ static __device__ __forceinline__ void nr_emit4(
     nr_store4<YB>(out, base + pairs + p0, o1);
 }
 
-extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_rope_cuda(
+extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_rope_cuda_v2(
     const nr_x_t* x, const u32* positions, const nr_w_t* weight, nr_y_t* out, u32 npos, u32 heads,
-    u32 width, u32 turned, u32 h_per_warp, float eps, float log2_step) {
+    u32 width, u32 turned, u32 h_per_warp, float eps, float log2_step, float scale) {
     constexpr bool XB = sizeof(nr_x_t) == 2;
     constexpr bool YB = sizeof(nr_y_t) == 2;
     constexpr bool WB = NR_W_BF16 != 0;
@@ -191,7 +194,7 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         float inv = rsqrtf(nr_warp_sum(sq) * INV_W + eps);
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
-            nr_emit4<YB>(yp, 0u, P, c << 7u, inv, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
+            nr_emit4<YB>(yp, 0u, P, c << 7u, inv, scale, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
         }
     }
 #else
@@ -207,8 +210,8 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         float inv = rsqrtf(nr_warp_sum(sq) * inv_w + eps);
         for (u32 p0 = lane << 2u; p0 < pairs; p0 += 128u) {
             float x0[4], x1[4];
-            nr_load_scaled4<XB, WB>(x, weight, base, p0, inv, x0);
-            nr_load_scaled4<XB, WB>(x, weight, base, pairs + p0, inv, x1);
+            nr_load_scaled4<XB, WB>(x, weight, base, p0, inv, scale, x0);
+            nr_load_scaled4<XB, WB>(x, weight, base, pairs + p0, inv, scale, x1);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 float cs, sn;

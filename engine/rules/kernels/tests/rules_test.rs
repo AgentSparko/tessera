@@ -7,12 +7,13 @@ use tessera_tree_attn as _;
 
 use std::slice::from_ref;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
+use tessera_graph::Stage;
 use tessera_graph::{DType, Dim, DimName, Graph, NodeId, TensorType, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::{
-    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, Unsupported, View, Wants, lower,
-    rules,
+    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, T, Term, Tree, Unsupported, View,
+    Wants, lower, rules,
 };
 use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages, rule_step};
 use tessera_run::open;
@@ -576,6 +577,69 @@ fn gelu_and_mrope() {
                 "w={width} interleaved={interleaved} {:?}: {off:e}",
                 settings.backend
             );
+        }
+    }
+}
+
+/// A scaled RMS norm fuses into norm-rope. `fused_norm` stays scale-blind.
+#[test]
+fn scaled_norm_rope() {
+    let rows = 5usize;
+    let at_t = Tensor::u32(vec![rows], (0..rows).map(|i| (i * 7 + 3) as u32).collect());
+    let build = |scale| {
+        let m = Model::new(vec![
+            Dim::bounded(Rows, 8),
+            Dim::fixed(Heads, 2),
+            Dim::fixed(HeadDim, 128),
+        ]);
+        let [x, at] = m.entry(
+            EntryKind::Forward,
+            [floats([Rows, Heads, HeadDim]), ids([Rows])],
+        );
+        let out = x.rms(1e-6).scale(scale).rope(&at, 1e4, Pairs::Halves);
+        m.finish([(Role::Logits, &out)])
+    };
+    let g1 = build(3.87);
+    let p = Pins::default();
+    let tree = Tree::new(&g1, 0, &[(Rows, 5)], &p, &tessera_lower::kept::Dense).unwrap();
+    let scaled = (0..tree.len() as u32)
+        .map(T)
+        .find(|&t| matches!(tree.node(t).term, Term::Stage(Stage::Scale(_))))
+        .expect("a scale node");
+    assert!(tessera_kernels::rope::fused_norm(&tree, scaled, 128).is_none());
+    let mut noise = Noise(23);
+    let cases = [
+        (g1, noise.tensor(vec![rows, 2, 128]), false),
+        (
+            build(1e36),
+            Tensor::f32(vec![rows, 2, 128], vec![1e-4; rows * 2 * 128]),
+            true,
+        ),
+    ];
+    for (g, x, rel) in cases {
+        let inputs = [x, at_t.clone()];
+        let want = run(&g, &[], 0, &inputs).unwrap();
+        let norm = if rel {
+            want[0]
+                .floats()
+                .unwrap()
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max)
+                .max(1e-30)
+        } else {
+            1.0
+        };
+        for settings in runs() {
+            let plan = lower(&g, 0, &[(Rows, rows as u64)], &Device::guess(&settings)).unwrap();
+            let ns = names(&plan);
+            assert!(
+                ns.contains(&"rms_rope4") || ns.contains(&"rms_rope"),
+                "{ns:?}"
+            );
+            assert!(plan.steps.iter().any(|s| s.kernel.entry().contains("_v2")));
+            let off = testing::gap(plan, &settings, &[], &inputs, &want);
+            assert!(off / norm < 1e-4, "{:?}: {off:e}", settings.backend);
         }
     }
 }

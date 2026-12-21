@@ -8,7 +8,7 @@ use tessera_lower::{
     Tree, load_key, sites,
 };
 
-const ENTRY: &str = "norm_rope_cuda";
+const ENTRY: &str = "norm_rope_cuda_v2";
 
 tessera_device::device_module!(norm_rope_text = Cuda("norm_rope.cu", include_str!("norm_rope.cu")));
 
@@ -31,6 +31,7 @@ struct Spec {
     warps: usize,
     eps_bits: u32,
     theta_bits: u32,
+    scale_bits: u32,
     weighted: bool,
     x_bf16: bool,
     w_bf16: bool,
@@ -115,6 +116,7 @@ impl Spec {
             Arg::count(self.h_per_warp),
             Arg::value(&eps),
             Arg::value(&step_f),
+            Arg::value(&f32::from_bits(self.scale_bits)),
         ];
         vec![Launch {
             args,
@@ -222,7 +224,13 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if positions == 0 || width == 0 || !width.is_multiple_of(8) || tree.root(x) {
         return None;
     }
-    let norm = tree.node(x);
+    let (norm_id, scale) = match tree.node(x).term {
+        Term::Stage(Stage::Scale(s)) if s.is_finite() && !tree.root(tree.node(x).args[0]) => {
+            (tree.node(x).args[0], s)
+        }
+        _ => (x, 1.0),
+    };
+    let norm = tree.node(norm_id);
     if norm.shape.last() != Some(&width) {
         return None;
     }
@@ -259,6 +267,7 @@ fn check(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         warps: tune.warps(),
         eps_bits: eps.to_bits(),
         theta_bits: theta.to_bits(),
+        scale_bits: scale.to_bits(),
         weighted: weight.is_some(),
         x_bf16,
         w_bf16,

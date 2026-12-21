@@ -71,6 +71,7 @@ pub(crate) struct KvNormScatter {
     pub turned: usize,
     pub threshold: f32,
     pub eps: f32,
+    pub q_scale: f32,
     pub theta: f32,
     pub kept: &'static dyn Layout,
     pub sparse: bool,
@@ -255,6 +256,7 @@ fn norm_scatter_body(k: &KvNormScatter) -> tessera_codegen::ir::Body {
             !matches!(
                 p.name(),
                 "q_in" | "v_in" | "q_w" | "k_out" | "k_out_b" | "q_out" | "q_heads" | "q_stride"
+                    | "q_scale"
             )
         });
     }
@@ -308,7 +310,7 @@ fn norm_scatter_source(k: &KvNormScatter) -> Source {
         k.out_form.name()
     ));
     if k.qkv() {
-        entry.push_str(&format!("_q{}", k.q_form.name()));
+        entry.push_str(&format!("_q{}_v2", k.q_form.name()));
     }
     Source::named(body, entry)
 }
@@ -371,6 +373,9 @@ fn norm_scatter_launches(k: &KvNormScatter, step: &Step) -> Vec<Launch> {
     args.push(Arg::value(&k.eps));
     let step_ln = -2.0f32 * k.theta.ln() / k.rotary_width as f32;
     args.push(Arg::value(&step_ln));
+    if k.qkv() {
+        args.push(Arg::value(&k.q_scale));
+    }
     let kept_vals = k.kept.values(k.slots, k.context);
     args.extend(kept_vals.into_iter().map(|v| Arg::count(v as usize)));
     vec![Launch {
@@ -424,6 +429,21 @@ fn peel_reshapes(tree: &Tree, mut t: T) -> T {
     t
 }
 
+fn peel_scale(tree: &Tree, raw: T, require_inner: bool) -> (T, f32) {
+    let t = peel_reshapes(tree, raw);
+    if !tree.leaf(t)
+        && (!require_inner || !tree.root(t))
+        && let Term::Stage(Stage::Scale(s)) = tree.node(t).term
+        && s.is_finite()
+    {
+        let inner = peel_reshapes(tree, tree.node(t).args[0]);
+        if !tree.root(inner) {
+            return (inner, s);
+        }
+    }
+    (raw, 1.0)
+}
+
 fn peel_hadamard(tree: &Tree, raw: T, require_inner: bool) -> (T, bool) {
     let t = peel_reshapes(tree, raw);
     if !tree.leaf(t)
@@ -451,6 +471,7 @@ struct RopeMatch {
     pairs: Pairs,
     turned: Option<u32>,
     rotary_width: Option<usize>,
+    input_width: usize,
     mrope: Option<(T, usize, usize)>,
 }
 
@@ -471,6 +492,7 @@ fn match_rope_stage(tree: &Tree, id: T, positions: T, tok_rows: usize) -> Option
                 pairs,
                 turned,
                 rotary_width: None,
+                input_width: *n.shape.last()?,
                 mrope: None,
             },
         )),
@@ -494,6 +516,7 @@ fn match_rope_stage(tree: &Tree, id: T, positions: T, tok_rows: usize) -> Option
                         pairs: Pairs::Halves,
                         turned: None,
                         rotary_width: None,
+                        input_width: *n.shape.last()?,
                         mrope: Some((mr, sections[1] as usize, sections[2] as usize)),
                     },
                 ))
@@ -552,6 +575,7 @@ fn match_rope(tree: &Tree, raw: T, positions: T, tok_rows: usize) -> (T, Option<
             {
                 rm.turned = Some((fw / 2) as u32);
                 rm.rotary_width = Some(fw);
+                rm.input_width = fw + bw;
                 return (peel_reshapes(tree, src), Some(rm));
             }
         }
@@ -782,6 +806,7 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
         return None;
     }
     let (q_norm_id, q_rope) = match_rope(tree, q_pre, v_pos, k.tok_rows);
+    let (q_norm_id, q_scale) = peel_scale(tree, q_norm_id, q_norm_id != q_out);
     match (k.rope_mode != ROPE_NONE, q_rope) {
         (true, Some(rm)) => {
             let want_pairs = if k.rope_mode == ROPE_ADJ {
@@ -803,6 +828,7 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
                 || rm.pairs != want_pairs
                 || q_rot_w != k.rotary_width
                 || q_turned != k.turned
+                || rm.input_width != k.head_width
             {
                 return None;
             }
@@ -838,6 +864,7 @@ fn find_qkv_site(tree: &Tree, at: T) -> Option<Draft> {
     }
     k.q_heads = q_heads;
     k.q_stride = q_stride;
+    k.q_scale = q_scale;
     k.q_form = writable(q_node.form);
     reads.push(Read::Node(q_in));
     reads.push(Read::Node(v_in));

@@ -34,6 +34,7 @@ pub(super) fn resolve_rope(
             rotary_width: head_width,
             mrope: None,
         }),
+        Some(rm) if rm.input_width != head_width => None,
         Some(rm) if rm.pairs == Pairs::Adjacent && rm.mrope.is_none() && chunks > 0 => {
             let rot_w = rm.rotary_width.unwrap_or(head_width);
             Some(ResolvedRope {
@@ -162,6 +163,7 @@ pub(super) fn build_scatter(
         turned: rr.turned,
         threshold: nm.threshold,
         eps: nm.eps,
+        q_scale: 1.0,
         theta: rr.theta,
         kept,
         sparse: tree.is_sparse_kept(index),
