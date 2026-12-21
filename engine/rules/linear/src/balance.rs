@@ -399,7 +399,7 @@ fn bal_load(k: &BalanceIds, _: usize) -> Option<Load> {
     })
 }
 
-fn split_row_extents(exts: &[Extent]) -> (usize, Vec<Extent>) {
+pub fn split_row_extents(exts: &[Extent]) -> (usize, Vec<Extent>) {
     let mut rt = Vec::new();
     let mut fixed = 1usize;
     for &e in exts {
