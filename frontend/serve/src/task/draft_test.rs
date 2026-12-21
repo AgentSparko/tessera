@@ -323,14 +323,8 @@ fn spec_kv_startup() {
     let (ok1, s1, k1_skip, b1) = f.join().unwrap();
     let (s1, b1) = (s1.unwrap_err(), b1.unwrap_err());
     assert!(ok0 && ok1 && k0_skip.is_none() && k1_skip.is_none() && e.kv_store_stats().is_some());
-    assert!(
-        s0 == s1 && s0.contains("ranks differ, active [0, 1]"),
-        "{s0} | {s1}"
-    );
-    assert!(
-        b0.contains("rank 1:") && b1.contains("rank 1:"),
-        "{b0} | {b1}"
-    );
+    assert!(s0 == s1 && s0.contains("ranks differ, active [0, 1]"));
+    assert!(b0.contains("rank 1:") && b1.contains("rank 1:"));
 }
 #[test]
 fn draft_head_recipe() {

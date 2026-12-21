@@ -245,7 +245,7 @@ impl_spec_batch!(BatchMtp<'_>, BatchDfly<'_>);
 
 fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), String> {
     let o = load.options;
-    let b = begin(load, &settings, (o.slots > 1, false, false))?;
+    let b = begin(load, &settings, (o.slots > 1, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -697,7 +697,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         return (b.open)(load, settings, cap);
     }
     super::reject_draft_head(o, "native MTP drafter is headless")?;
-    let b = begin(load, &settings, (false, false, true))?;
+    let b = begin(load, &settings, (false, true))?;
     let (target_links, draft_links) = split_links(b.links);
     let at = [o.slots as u64, o.max_model_len as u64];
     let config = config_with_vision(o, &settings);
@@ -786,7 +786,7 @@ fn split_dual(links: Option<Links>) -> (Option<Links>, Option<DraftLinks>, Optio
 fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (o, depth) = (load.options, mtp_depth(load));
     let draft_dir = super::draft::draft_path(load.given("--draft"), &o.model);
-    let b = begin(load, &settings, (o.slots > 1, false, false))?;
+    let b = begin(load, &settings, (o.slots > 1, false))?;
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);

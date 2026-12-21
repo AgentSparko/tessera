@@ -218,7 +218,7 @@ pub(super) fn guided_steps(
 pub(super) fn begin<'a>(
     load: &'a Load,
     settings: &Settings,
-    flags: (bool, bool, bool),
+    flags: (bool, bool),
 ) -> Result<Begin<'a>, String> {
     if super::bounded::config(load.options)?.is_some() {
         return Err("--bounded-kv does not combine with --mtp".into());
@@ -229,7 +229,7 @@ pub(super) fn begin<'a>(
 fn begin_inner<'a>(
     load: &'a Load,
     settings: &Settings,
-    (refuse_guided, dual_arx, allow_marks): (bool, bool, bool),
+    (refuse_guided, allow_marks): (bool, bool),
 ) -> Result<Begin<'a>, String> {
     if !allow_marks && super::mtp::prefix_marks(load.options) > 0 {
         return Err("--prefix-marks only combines with native --mtp, not --draft".into());
@@ -237,9 +237,7 @@ fn begin_inner<'a>(
     let (mode, steps) = guided_steps(refuse_guided, load.on("--guided"))?;
     let start = Instant::now();
     let o = load.options;
-    let links = o
-        .ranks
-        .joined(settings, &o.knobs(), &o.progress, None, dual_arx)?;
+    let links = o.ranks.join(settings, &o.knobs(), &o.progress)?;
     Ok(Begin {
         start,
         links,
@@ -322,9 +320,7 @@ pub(super) fn split_links(links: Option<Links>) -> (Option<Links>, Option<DraftL
     };
     let [target_sums, draft_sums] = Drafter::share_transport(sums);
     let (mut target_grids, mut draft_grid) = (grids, None);
-    if let Grids::DualSums(t, d) = target_grids {
-        (target_grids, draft_grid) = (Grids::Sums(t), Some(d));
-    } else if let Grids::Sums(grid) = target_grids {
+    if let Grids::Sums(grid) = target_grids {
         let [g0, g1] = Drafter::share_sum(grid);
         (target_grids, draft_grid) = (Grids::Sums(g0), Some(g1));
     }
@@ -595,10 +591,8 @@ pub(super) fn open_dflash(
     } else {
         0
     };
-    let dual_arx = tree_budget <= 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let bounded = super::bounded::draft_config(load, tree_budget)?;
-    let b = begin_inner(load, &settings, (false, dual_arx, false))?;
-    let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
+    let b = begin_inner(load, &settings, (false, false))?;
     let (target_links, draft_links) = split_links(b.links);
     let (start, rules, manifest) = (b.start, b.rules, b.manifest);
     let at = [o.slots as u64, o.max_model_len as u64];
@@ -622,8 +616,7 @@ pub(super) fn open_dflash(
         })?;
         let (bundle, target, spec_defaults) = DraftBundle::from_dflash(pair);
         let d_recipe = initial_draft_recipe(o, bundle.pins.clone());
-        let mut d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
-        d.set_dedicated_sum(dedicated_sum);
+        let d = open_drafter_at(o, draft_links, &bundle, &d_recipe, &settings)?;
         let chain = if d.has_cached() {
             o.knobs()
                 .get("spec", "draft_chain")
@@ -698,7 +691,7 @@ pub(super) fn open_dflash(
         (load, s),
         (&mut engine, drafter),
         (served, tuner.as_deref()),
-        (recipe, draft_recipe, draft_kept, dedicated_sum),
+        (recipe, draft_recipe, draft_kept),
         (sl, reuse, (max_k, tree_budget), reserved),
     )?;
     let _ = engine.dismiss();
@@ -721,13 +714,13 @@ fn drain_live<T>(
     Ok(None)
 }
 
-type DFlashKeep = (Recipe, Recipe, Option<DraftBundle>, bool);
+type DFlashKeep = (Recipe, Recipe, Option<DraftBundle>);
 
 fn serve_dflash(
     (load, settings): (&Load, &Settings),
     (engine, mut drafter): (&mut Engine, Drafter),
     (served, tuner): (Served, Option<&Tuner>),
-    (mut current, mut draft_recipe, draft_kept, dedicated_sum): DFlashKeep,
+    (mut current, mut draft_recipe, draft_kept): DFlashKeep,
     (sl, reuse, caps, reserved): (SpecLen, bool, (usize, usize), DraftAllowance),
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1);
@@ -781,7 +774,7 @@ fn serve_dflash(
             (o, settings, tuner),
             (engine, drafter),
             (&mut current, &mut draft_recipe, draft_kept.as_ref()),
-            (asked, dedicated_sum, caps, reserved),
+            (asked, caps, reserved),
         )?;
     }
     Ok(())
@@ -792,7 +785,7 @@ fn apply_slow_dflash(
     (o, settings, tuner): (&Options, &Settings, &Tuner),
     (engine, mut drafter): (&mut Engine, Drafter),
     (current, draft_recipe, bundle): (&mut Recipe, &mut Recipe, Option<&DraftBundle>),
-    (asked, dedicated_sum, caps, reserved): (Asked, bool, (usize, usize), DraftAllowance),
+    (asked, caps, reserved): (Asked, (usize, usize), DraftAllowance),
 ) -> Result<Drafter, String> {
     let start = Instant::now();
     let plan = reload_plan(
@@ -832,11 +825,7 @@ fn apply_slow_dflash(
                     drafter,
                     (draft_recipe, next_draft),
                     (settings, o.max_batch_rows, reserved),
-                    |r| {
-                        let mut d = open_drafter_at(o, None, bundle, r, settings)?;
-                        d.set_dedicated_sum(dedicated_sum);
-                        Ok(d)
-                    },
+                    |r| open_drafter_at(o, None, bundle, r, settings),
                     (Drafter::attic_bytes, Drafter::peak_bytes),
                     |d| warm_drafter(o, engine, d),
                 );

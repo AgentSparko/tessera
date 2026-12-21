@@ -240,10 +240,8 @@ pub fn tp_overlap_and_layout() {
     let dense = Recipe::default();
     let open = |rank, s: tessera_engine::comm::Sockets, c: tessera_engine::comm::Sockets| {
         let o = (&dense, &settings);
-        let mut dr =
-            Drafter::open_ranked(dg.clone(), 64, 4, 0, o, two_place(false), Box::new(s), None)
-                .unwrap();
-        dr.set_dedicated_sum(true);
+        let dr = Drafter::open_ranked(dg.clone(), 64, 4, 0, o, two_place(false), Box::new(s), None)
+            .unwrap();
         let ov = dr.supports_overlap();
         let bad_r = if rank == 0 { &dense } else { &paged };
         let bad = Drafter::open_ranked(

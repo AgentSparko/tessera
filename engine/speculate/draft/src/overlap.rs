@@ -62,9 +62,6 @@ pub(crate) struct OverlapState {
 }
 
 impl Drafter {
-    /// Retained no-op hook for overlap sum grid ownership.
-    pub fn set_dedicated_sum(&mut self, _dedicated: bool) {}
-
     /// Whether this drafter graph includes the Entry-2 `ctx_pre` pass.
     pub fn has_ctx_pre(&self) -> bool {
         self.core.graph.entries.len() >= 3
