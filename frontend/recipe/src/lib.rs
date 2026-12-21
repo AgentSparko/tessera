@@ -440,6 +440,7 @@ pub const REMOTE_ALLOW: &[&str] = &[
     "default_thinking_budget",
     "diarizer_manifest",
     "draft_head_dtype",
+    "draft_quant",
     "draft_shape",
     "dtype",
     "explain_lowering",

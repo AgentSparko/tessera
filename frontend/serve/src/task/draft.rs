@@ -29,6 +29,7 @@ use tessera_tasks::{Generate, Job, Steer};
 super::serve_entry!("generate" given ["--draft"] {
     flags: &[
         Flag::text("--draft", "<path>"),
+        super::mtp::DRAFT_QUANT,
         ADAPTIVE,
         SPEC_LEN,
         Flag::switch("--reuse-prefix"),
@@ -586,10 +587,11 @@ pub(super) fn open_dflash(
     mtp_cap: Option<usize>,
 ) -> Result<(), String> {
     let o = load.options;
-    let tree_budget = if o.slots == 1 {
-        o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64)
+    let raw = o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64);
+    let tree_budget = if raw > 1 {
+        tessera_engine::row_bucket(raw)
     } else {
-        0
+        raw
     };
     let bounded = super::bounded::draft_config(load, tree_budget)?;
     let b = begin_inner(load, &settings, (false, false))?;
@@ -598,6 +600,9 @@ pub(super) fn open_dflash(
     let at = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
     super::bounded::dense_frame_override(&o.model, bounded, &mut config, &o.progress);
+    if let Some(q) = load.given("--draft-quant") {
+        config.set("draft/config.json", "draft_quant", q.into());
+    }
     if tree_budget > 1 {
         config.enable_tree_verify();
     }

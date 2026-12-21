@@ -474,7 +474,8 @@ pub(crate) fn shared_rules(slices: &[Slice]) -> Vec<Rule> {
             && is_embed(&s.name)
             && (stem.ends_with(".embed")
                 || stem == "tok_embeddings"
-                || stem.ends_with(".tok_embeddings"))
+                || stem.ends_with(".tok_embeddings")
+                || stem.ends_with("word_embeddings"))
         {
             rules.push(("embed".into(), stem.into()));
             embed = true;
@@ -531,4 +532,30 @@ pub(crate) fn resolve_baked_dir<'a>(target: &Path, draft: &'a Path) -> Cow<'a, P
         true => Cow::Owned(b),
         false => Cow::Borrowed(draft),
     }
+}
+
+/// Drops stale `markov_rank` if markov tensors are absent.
+pub(crate) fn strip_stale_markov(
+    over: &mut tessera_bundle_core::Overrides,
+    plain: Option<&dyn Offer>,
+) {
+    if let Some(o) = plain
+        && !o.slices().iter().any(|s| s.name.contains("markov_head."))
+    {
+        over.set("config.json", "markov_rank", 0.into());
+    }
+}
+
+/// Applies explicit `draft_quant` overrides from config overrides.
+pub(crate) fn apply_quant_override(
+    over: &tessera_bundle_core::Overrides,
+    quant: &mut tessera_engine::dflash::DraftQuant,
+) -> Result<()> {
+    if let Ok(Some(q)) = over.read("config.json", None, |k| {
+        k.prefer::<Option<String>>(&["draft_quant", "dflash_config.quant"], None)
+    }) {
+        *quant = tessera_engine::dflash::DraftQuant::parse(&q)
+            .ok_or_else(|| format!("unknown draft quant `{q}`"))?;
+    }
+    Ok(())
 }

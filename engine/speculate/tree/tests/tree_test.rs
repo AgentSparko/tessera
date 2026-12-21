@@ -7,9 +7,9 @@ use tessera_speculate_tree::eval::{direct_chi2, eval_gain, gumbel_chi2, residual
 use tessera_speculate_tree::{
     DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_MIX, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH,
     MAX_TREE_NODES, MarkovStep, ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig,
-    TreeError, TreeVerify, build_gumbel, build_logits, build_markov, build_markov_at,
-    build_markov_gumbel, parents_from_meta, verify_direct, verify_greedy, verify_gumbel,
-    verify_residual, verify_sampled,
+    TreeError, TreeVerify, align_tree_budget, build_gumbel, build_lattice_tree, build_logits,
+    build_markov, build_markov_at, build_markov_gumbel, parents_from_meta, verify_direct,
+    verify_greedy, verify_gumbel, verify_residual, verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -244,35 +244,33 @@ fn gumbel_exact_parity() {
         1.6, 0.7, 0.3, 1.2, 1.1, 0.8, 0.5, 0.9, 1.0, 0.4,
     ];
     let ms: Vec<_> = (0..3)
-        .map(|d| MarkovStep {
-            candidates: cands[d * 3..d * 3 + 3]
-                .iter()
-                .map(|&id| (id, 0.0))
-                .collect(),
-            is_logits: true,
-            conf: None,
-            transitions: Some(
+        .map(|d| {
+            let mut m = step(cands[d * 3..d * 3 + 3].iter().map(|&i| (i, 0.0)).collect());
+            m.is_logits = true;
+            m.transitions = Some(
                 (0..3)
-                    .map(|p| sc[(d * 3 + p) * 3..(d * 3 + p) * 3 + 3].to_vec())
+                    .map(|p| sc[(d * 3 + p) * 3..][..3].to_vec())
                     .collect(),
-            ),
-            backbone: None,
+            );
+            m
         })
         .collect();
     for cap in [None, Some(0.5)] {
         let (k, bc) = (gk(sampling, 99, cap), TreeConfig::budgeted(10, 3));
-        let (lin, br) = (
-            build_markov_gumbel(0, &ms, k, &TreeConfig::linear(4)),
-            build_markov_gumbel(0, &ms, k, &bc),
-        );
+        let lin = build_markov_gumbel(0, &ms, k, &TreeConfig::linear(4));
+        let br = build_markov_gumbel(0, &ms, k, &bc);
+        let br2 = build_lattice_tree(0, 3, &cands, &sc, 3, Some(k), &bc).unwrap();
         let want = decode_lattice(&cands, &sc, 3, 3, &[Some(k)])[0].0.clone();
-        assert!(lin.tokens()[1..] == want && br.validate().is_ok() && br.len() == 10);
+        assert!(lin.tokens()[1..] == want && br == br2 && br.validate().is_ok() && br.len() == 10);
     }
     let (z, bc) = (
         gk(samp(0.0, 1.0, 0, 0.0, 1), 1, None),
         TreeConfig::budgeted(8, 3),
     );
-    assert!(build_markov_gumbel(0, &ms, z, &bc) == build_markov(0, &ms, &bc));
+    let m1 = build_markov_gumbel(0, &ms, z, &bc);
+    let l1 = build_lattice_tree(0, 3, &cands, &sc, 3, Some(z), &bc).unwrap();
+    let l2 = build_lattice_tree(0, 3, &cands, &sc, 3, None, &bc).unwrap();
+    assert!(m1 == build_markov(0, &ms, &bc) && l1 == m1 && l1 == l2);
     // Pando mix retains tail Gumbel argmax within max_width.
     let mr = [2.0f32, 1.9, 0.1, 0.0];
     let (msd, top1) = (0u64..1000)
@@ -360,16 +358,39 @@ fn kl_zero_chi2() {
 
 #[test]
 fn prose_acc_gain() {
+    for (b, c, w) in [(10, 32, 12), (16, 14, 12), (12, 10, 9)] {
+        assert_eq!(align_tree_budget(b, c), w);
+    }
+    let tc = TreeConfig::budgeted(8, 2);
+    for (k, c, d) in [
+        (2, &[0u32][..], 1),
+        (0, &[], 1),
+        (usize::MAX, &[], 2),
+        (1 << 32, &[], 1),
+    ] {
+        assert!(build_lattice_tree(0, k, c, &[0.0; 4], d, None, &tc) == Err(TreeError::Geometry));
+    }
+    assert!(
+        build_lattice_tree(0, 2, &[1, 2], &[2.0, 1.0, 0.0, 0.0], 1, None, &tc)
+            .unwrap()
+            .len()
+            == 3
+    );
+    for c in 1..=64 {
+        for b in 1..=64 {
+            let a = align_tree_budget(b, c);
+            assert!(a >= 1 && a <= c && tessera_engine_hooks::row_bucket(a) == a);
+        }
+    }
     for temp in [0.0f32, 0.6, 0.8, 1.0] {
         let mut prev = 0.0;
         for b in [8usize, 12, DEFAULT_BUDGET] {
             let rep = eval_gain(1_500, b, temp, 0.55, 0x5EED_0001);
             assert!(rep.budget == b && rep.temp == temp && rep.tree_acc >= rep.linear_acc);
-            assert!(rep.tree_acc + 0.05 >= prev);
+            assert!(
+                rep.tree_acc + 0.05 >= prev && (b != DEFAULT_BUDGET || rep.rel_gain_pct >= 15.0)
+            );
             prev = rep.tree_acc;
-            if b == DEFAULT_BUDGET {
-                assert!(rep.rel_gain_pct >= 15.0);
-            }
         }
     }
 }

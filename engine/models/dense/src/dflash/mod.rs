@@ -915,10 +915,7 @@ fn stepper_with<N: HeadNorm, F: Dense, D: Dense>(c: &Config, host_embed: bool) -
         fc.apply(&ctx_in).rms_norm(&hidden_norm, c.eps)
     };
     let ctx = project_ctx(taps0);
-    let g0 = run_pass(&p0, Some(&ctx));
-    if !c.causal {
-        return g0;
-    }
+    let _ = run_pass(&p0, Some(&ctx));
     let p1 = entry_ports(
         &m,
         c.block_size,

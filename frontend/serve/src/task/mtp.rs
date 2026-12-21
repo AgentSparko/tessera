@@ -28,6 +28,14 @@ use tessera_engine::{
 };
 use tessera_tasks::Generate;
 
+/// Overrides the on-load draft weight quantization policy.
+pub(super) const DRAFT_QUANT: Flag = Flag {
+    name: "--draft-quant",
+    value: "<mxfp8|mxfp8_all|int4|int4_all|bf16>",
+    check: |v| tessera_engine::dflash::DraftQuant::parse(v).is_some(),
+    repeat: false,
+};
+
 super::serve_entry!("generate" given ["--mtp"] {
     flags: &[
         Flag {
@@ -790,6 +798,9 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
     let (target_links, dflash_links, mtp_links) = split_dual(b.links);
     let at_batch = [o.slots as u64, o.max_model_len as u64];
     let mut config = config_with_vision(o, &settings);
+    if let Some(q) = load.given("--draft-quant") {
+        config.set("draft/config.json", "draft_quant", q.into());
+    }
     let (mut drafter, dflash_block, mut taps, spec_defaults) = {
         let p = [&o.model, draft_dir];
         let pair = phase(&o.progress, "read dflash", |_| {

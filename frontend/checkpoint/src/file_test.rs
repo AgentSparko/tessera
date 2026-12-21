@@ -30,18 +30,19 @@ fn header_data() -> Vec<u8> {
 fn widens_to_f32() {
     let path = write("widen", HEADER, &header_data());
     let f = File::open(&path).unwrap();
-    assert_eq!(f.floats("a").unwrap(), [1.5, -2.0]);
-    assert_eq!(f.floats("b").unwrap(), [1.0, -0.5]);
+    assert_eq!((f.floats("a").unwrap(), f.floats("b").unwrap()), (vec![1.5, -2.0], vec![1.0, -0.5]));
     assert_eq!(f.shape("b"), Some(&[1, 2][..]));
-    assert!(matches!(f.floats("c"), Err(Error::DType(_))));
-    assert!(matches!(f.floats("d"), Err(Error::Missing(_))));
+    assert!(matches!((f.floats("c"), f.floats("d")), (Err(Error::DType(_)), Err(Error::Missing(_)))));
     let stored: Vec<Stored> = f.slices().iter().map(|s| s.stored).collect();
     assert_eq!(stored, [Stored::F32, Stored::BF16, Stored::Other]);
     assert!(matches!(Offer::packed(&f, "a"), Err(Error::DType(_))));
     assert_eq!(Offer::packed(&f, "b").unwrap(), B);
     assert_eq!(Offer::packed_rows(&f, "b", (0, 1)).unwrap(), B);
     assert_eq!(crate::open(&path, None).unwrap().packed("b").unwrap(), B);
-    std::fs::remove_file(path).unwrap();
+    let np = write("null-meta", r#"{"__metadata__":null,"h":{"dtype":"F16","shape":[3],"data_offsets":[0,6]}}"#, &[0x00, 0x3c, 0x66, 0x2e, 0x80, 0xc2]);
+    let nf = File::open(&np).unwrap();
+    assert!(nf.floats("h").unwrap() == [1.0, 0.099_975_586, -3.25] && nf.meta("format").is_none());
+    let _ = [np, path].map(std::fs::remove_file);
 }
 
 #[test]

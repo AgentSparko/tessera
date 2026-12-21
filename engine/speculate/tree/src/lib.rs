@@ -149,3 +149,71 @@ impl TreeConfig {
         })
     }
 }
+
+/// Snaps `budget` to a `row_bucket` boundary within `[1, cap]`.
+pub fn align_tree_budget(budget: usize, cap: usize) -> usize {
+    let cap = cap.clamp(1, MAX_TREE_NODES);
+    let b = budget.clamp(1, cap);
+    let up = tessera_engine_hooks::row_bucket(b);
+    if up <= cap {
+        return up;
+    }
+    if cap <= 9 {
+        cap
+    } else if cap < 12 {
+        9
+    } else if cap < 16 {
+        12
+    } else {
+        (cap / 8) * 8
+    }
+}
+
+/// Builds a `SpecTree` from drafter lattice candidates and scores.
+pub fn build_lattice_tree(
+    anchor: u32,
+    k: usize,
+    cands: &[u32],
+    scores: &[f32],
+    depth_n: usize,
+    gkey: Option<tessera_engine_hooks::GumbelKey>,
+    cfg: &TreeConfig,
+) -> Result<SpecTree, TreeError> {
+    build_lattice_tree_at(anchor, (k, depth_n), (cands, scores), gkey, cfg, None)
+}
+
+/// Builds a `SpecTree` from lattice outputs with optional verify-cost pruning.
+pub fn build_lattice_tree_at(
+    anchor: u32,
+    (k, depth_n): (usize, usize),
+    (cands, scores): (&[u32], &[f32]),
+    gkey: Option<tessera_engine_hooks::GumbelKey>,
+    cfg: &TreeConfig,
+    cost: Option<&dyn Fn(usize) -> f64>,
+) -> Result<SpecTree, TreeError> {
+    if k == 0 {
+        return Err(TreeError::Geometry);
+    }
+    let nk = depth_n.checked_mul(k).ok_or(TreeError::Geometry)?;
+    let nkk = nk.checked_mul(k).ok_or(TreeError::Geometry)?;
+    if cands.len() < nk || scores.len() < nkk {
+        return Err(TreeError::Geometry);
+    }
+    let steps: Vec<MarkovStep> = (0..depth_n)
+        .map(|d| {
+            let c_row = &cands[d * k..(d + 1) * k];
+            let candidates = c_row.iter().map(|&id| (id, 0.0)).collect();
+            let transitions = (0..k)
+                .map(|p| scores[(d * k + p) * k..(d * k + p + 1) * k].to_vec())
+                .collect();
+            MarkovStep {
+                candidates,
+                is_logits: true,
+                conf: None,
+                transitions: Some(transitions),
+                backbone: None,
+            }
+        })
+        .collect();
+    Ok(build_markov_at(anchor, &steps, gkey, cfg, cost))
+}

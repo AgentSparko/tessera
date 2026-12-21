@@ -290,4 +290,10 @@ fn kfly_reads_config() {
     for (a, b) in [("32,", "0,"), ("32,", "129,"), ("false,", "true,")] {
         assert!(parse(&dv.replace(a, b), &fspec).is_err());
     }
+    let dq = dv.replacen("{", r#"{"draft_quant":"int4_all","#, 1);
+    assert_eq!(
+        parse(&dq, &fspec).unwrap().quant,
+        super::DraftQuant::Int4All
+    );
+    assert_eq!(super::DraftQuant::parse("bogus"), None);
 }

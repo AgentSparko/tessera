@@ -12,7 +12,7 @@ use tessera_models_core::shared::{Stack, Steps, TapSink, part, port, rows};
 use tessera_trace::DimName::*;
 use tessera_trace::{
     Composite, DType, Dim, DimExpr, DimName, Embed, EntryKind, Graph, Kept, Linear, Model, Norm,
-    PathSeg, Role, Size, Tensor, TensorType, mask_port, pick, step_ports_with, tokens,
+    PathSeg, Role, Size, Tensor, TensorType, pick, step_ports_with, tokens,
 };
 
 pub(super) const STREAMS: DimName = DimName::named("Streams");
@@ -566,26 +566,8 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     if !c.tree_verify {
         return g;
     }
-    // Tree-mask verification entry sharing weights and kept state.
-    let mut tports = vec![
-        port(Role::Tokens, [Rows], DType::U32),
-        port(Role::Positions, [Rows], DType::U32),
-        port(Role::Slots, [Rows], DType::U32),
-        port(Role::RopePositions, [Rows], DType::U32),
-        port(Role::TreeMeta, vec![Rows.into(), 3u64.into()], DType::U32),
-        port(Role::TreeParents, [Rows], DType::U32),
-    ];
-    if host_embed {
-        tports.push(port(Role::Ple, [Rows, Hidden], DType::F32));
-    }
-    if masked {
-        tports.push(mask_port());
-    }
-    let mut tins = m.entry_many(EntryKind::Step, &tports).into_iter();
-    let mut next = || tins.next().unwrap();
-    let [ttok, tkv, tslot, trope, tmeta, tpar] = [next(), next(), next(), next(), next(), next()];
-    let tple = host_embed.then(&mut next);
-    let tallowed = tins.next();
+    let ([ttok, tkv, tslot, trope, tmeta, tpar], tple, tallowed) =
+        crate::tree_verify_entry(&m, host_embed, masked);
     let tpass = Pass {
         m: &m,
         c,
@@ -595,27 +577,14 @@ fn build_step<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     };
     let (tlogits, ttaps) = tpass.logits_taps(&w, &ttok, tple.as_ref(), &c.stack.taps);
     let _ = pick(&m, &tlogits, tallowed.as_ref(), ttaps.as_ref());
-    // Snapshot KV compaction entry across MQA and indexer caches.
-    let [cs, csrc, cdst] = m.entry(
-        EntryKind::Step,
-        [
-            port(Role::Slots, [Rows], DType::U32),
-            port(Role::CompactSrc, [Rows], DType::U32),
-            port(Role::CompactDst, [Rows], DType::U32),
-        ],
-    );
-    let mut compacts = Vec::new();
+    let mut kept = Vec::new();
     for cache in &caches {
         if let BlockCache::Mqa { kv, index } = cache {
-            compacts.push(m.compact_kept(&kv[0], &cs, &csrc, &cdst));
-            compacts.push(m.compact_kept(&kv[1], &cs, &csrc, &cdst));
-            if let Some(idx) = index {
-                compacts.push(m.compact_kept(idx, &cs, &csrc, &cdst));
-            }
+            kept.extend([&kv[0], &kv[1]]);
+            kept.extend(index.as_ref());
         }
     }
-    let outs: Vec<(Role, &Tensor)> = compacts.iter().map(|t| (Role::CompactDst, t)).collect();
-    m.finish_many(&outs)
+    crate::compact_kv_entry(&m, kept)
 }
 
 tessera_models_core::traced!("mistral5", Config::mistral5_small, Config::nano, [Moe]);

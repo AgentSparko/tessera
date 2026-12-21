@@ -60,6 +60,12 @@ macro_rules! fwd_hooks_common {
     };
     (@m) => {};
     (@base) => {
+        $crate::fwd_hooks_common!(@no_grow);
+        $crate::fwd_hooks_common! { @m
+            fn grow_kept(&mut self, k: &mut tessera_engine_hooks::Kept, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
+        }
+    };
+    (@no_grow) => {
         $crate::fwd_hooks_common! { @m
             fn context(&self) -> usize;
             fn slots(&self) -> usize;
@@ -95,7 +101,6 @@ macro_rules! fwd_hooks_common {
             fn sync(&mut self, stop: bool, h: u32) -> Result<bool, tessera_engine_hooks::Error>;
             fn commit(&mut self, rows: usize) -> Result<(), tessera_engine_hooks::Error>;
             fn commit_rows(&mut self, keep: &[bool]) -> Result<(), tessera_engine_hooks::Error>;
-            fn grow_kept(&mut self, k: &mut tessera_engine_hooks::Kept, r: &[tessera_engine_hooks::Row]) -> Result<(), tessera_engine_hooks::Error>;
             fn copy_kept_pages(&mut self, p: usize, c: &[tessera_engine::kv::PageCopy], s: Option<bool>) -> Result<(), tessera_engine_hooks::Error>;
             fn restore_kv(&mut self, k: Option<&mut tessera_engine_hooks::Kept>, s: u32, t: &[u32], sk: usize, l: bool) -> Result<usize, tessera_engine_hooks::Error>;
             fn spill_kv(&mut self, k: Option<&tessera_engine_hooks::Kept>, s: u32, h: &[u32], l: bool);
