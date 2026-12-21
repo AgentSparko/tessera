@@ -158,12 +158,9 @@ impl Drafter {
             t(pos),
             t(slots),
         ]);
-        if let Some(pl) = ple {
-            feeds.push(Some(pl));
-        }
-        if let Some(a) = anchors {
-            feeds.push(Some(a));
-        }
+        let zeros = (gumbels.len() != picks).then(|| vec![None; picks]);
+        let keys = zeros.as_deref().unwrap_or(gumbels);
+        self.push_tail_feeds(&mut feeds, ple, anchors, (1, wants), keys);
         let ctx = context_bucket(max_end, self.core.context);
         let sizes = cached_sizes(self.core.slots, ctx, picks);
         let out = self

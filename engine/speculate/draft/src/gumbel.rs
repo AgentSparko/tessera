@@ -3,7 +3,7 @@
 use tessera_engine_hooks::Error;
 use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_graph::{
-    DType, DimExpr, DimName, Graph, Node, NodeId, Numerics, Op, PathSeg, Port, Role,
+    DType, DimExpr, DimName, Graph, Node, NodeId, Op, PathSeg, Port, Role,
     Row as GraphRow, Select, Shape, Stage, TensorType, View, verify,
 };
 use tessera_interp::Tensor;
@@ -157,7 +157,7 @@ pub(crate) fn attach_shortlist_gumbel(graph: &mut Graph, draft_k: usize) -> bool
                 op: Op::Row(GraphRow(vec![Stage::Scale(0.0)])),
                 args: vec![n2],
                 ty: f1,
-                numerics: Some(Numerics::default()),
+                numerics: None,
             },
             Node {
                 op: Op::View(View::Expand {
@@ -178,7 +178,7 @@ pub(crate) fn attach_shortlist_gumbel(graph: &mut Graph, draft_k: usize) -> bool
                 op: Op::Row(GraphRow(vec![Stage::Add])),
                 args: vec![ids_f, n5],
                 ty: ids_f_ty,
-                numerics: Some(Numerics::default()),
+                numerics: None,
             },
         ];
         graph.nodes.splice(pos..pos, new_nodes);
