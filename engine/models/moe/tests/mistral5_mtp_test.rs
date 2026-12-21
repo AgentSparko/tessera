@@ -1,13 +1,19 @@
 //! Mistral 5 MTP graph parity, unembed entry, and TP/EP sharding.
 
-use tessera_graph::{DimName, MoeShard, Parts, PathSeg, Placement, Role, shard_mode, verify};
+use tessera_graph::{
+    DType, DimName, MoeShard, Numerics, Op, Parts, PathSeg, Placement, Role, Row, Stage,
+    shard_mode, shard_with, verify,
+};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
+use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::{Cluster, Device, Pins, Platform, Settings, lower};
 use tessera_models_moe::mistral5::{
     Config, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer,
     stepper,
 };
 use tessera_models_moe::mtp;
-use tessera_testkit::{Noise, weights};
+use tessera_rules as _;
+use tessera_testkit::{Noise, max_abs_diff, weights};
 
 #[test]
 fn mtp_parity_and_sharding() {
@@ -39,15 +45,47 @@ fn mtp_parity_and_sharding() {
     let parts2 = Parts::even(2);
     let sh_t = shard_mode(&target, &parts2, &|_, _, _, _| true, MoeShard::Ep).unwrap();
     verify(&sh_t.graph).unwrap();
-    let got_u = run_parts(&sh_t.graph, &tws, 1, &[h_in], &parts2).unwrap();
-    let u_diff = got_u[1]
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(unembed[1].floats().unwrap())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let got_u = run_parts(&sh_t.graph, &tws, 1, std::slice::from_ref(&h_in), &parts2).unwrap();
+    let u_diff = max_abs_diff(got_u[1].floats().unwrap(), unembed[1].floats().unwrap());
     assert!(u_diff < 1e-4, "unembed tp2 diff={u_diff:.3e}");
+
+    let sh_k = shard_with(&target, &parts2, &|_, _, _, _| true, MoeShard::Ep, 1).unwrap();
+    verify(&sh_k.graph).unwrap();
+    let hw = sh_k
+        .graph
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "head");
+    assert_eq!(hw.unwrap().ty.placement, Placement::split(1));
+    let got_k = run_parts(&sh_k.graph, &tws, 1, std::slice::from_ref(&h_in), &parts2).unwrap();
+    assert!(max_abs_diff(got_k[1].floats().unwrap(), unembed[1].floats().unwrap()) < 1e-4);
+    let i4 = named("int4_g32").unwrap();
+    let pins = Pins::default().activations(BF16_FORM).pin("head", i4);
+    let dev = Device::guess(&Settings::default())
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .zoned(Cluster::two("gpu0", "gpu1"))
+        .ranked(vec![0, 1])
+        .as_rank(1)
+        .pinned(pins);
+    let wired = sh_k.graph.wired(DType::Fp8);
+    let ar_f32 = |n: &tessera_graph::Node| {
+        n.op == Op::Row(Row(vec![Stage::AllReduce]))
+            && n.numerics == Some(Numerics::pinned(DType::F32))
+    };
+    assert_eq!(wired.nodes.iter().filter(|n| ar_f32(n)).count(), 2);
+    let draft = DimName::named("DraftVocab");
+    use DimName::{Context, Rows, Seqs};
+    let d0 = [(Rows, 3), (Context, 4), (Seqs, 1), (draft, 16)];
+    let p0 = lower(&wired, 0, &d0, &dev).unwrap();
+    let p1 = lower(&wired, 1, &[(Rows, 1), (draft, 16)], &dev).unwrap();
+    let has_head = |p: &tessera_lower::Plan| {
+        p.steps.iter().any(|s| {
+            s.kernel.name().contains("int4") && s.kernel.sizes().last() == Some(&(hid / 2))
+        }) && p.steps.iter().any(|s| {
+            s.kernel.name() == "all_reduce" && s.covers.iter().any(|&id| ar_f32(wired.node(id)))
+        })
+    };
+    assert!(has_head(&p0) && has_head(&p1));
 
     let u = |v: &[u32]| T::u32(vec![v.len()], v.to_vec());
     for shortcut_moe in [true, false] {

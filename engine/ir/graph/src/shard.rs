@@ -169,6 +169,7 @@ pub fn shard_with(
     }
     split_summed_k(&mut out, fit, fast, base_clean);
     gather(&mut out, fit, &mut whole);
+    coalesce::shard_sliced_k(&mut out, fit, &mut whole);
     if let Ok(merged) = retype(&merge(&out))
         && crate::verify::check_routes(&merged).is_ok()
     {

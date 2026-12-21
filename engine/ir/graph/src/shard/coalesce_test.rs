@@ -434,3 +434,31 @@ fn malformed_inputs_untouched() {
         assert_eq!(coalesce_moe_sums(&w, 2), w);
     }
 }
+
+#[test]
+fn shard_sliced_k() {
+    let sh = |ax: Option<u32>, mg| {
+        let d = [(Rows, 8), (Hidden, 4), (Vocab, 16)].map(|(n, v)| Dim::fixed(n, v));
+        let ty = TensorType::new([Vocab, Hidden], DType::F32);
+        let mut g = graph(d.into(), vec![Weight { path: vec![], ty }]);
+        let y = push(&mut g, Op::Matmul, &[NodeId(0), NodeId(1)]);
+        if let Some(axis) = ax {
+            let (start, len) = (0u64.into(), (8u64 >> axis).into());
+            let op = Op::View(View::Slice { axis, start, len });
+            let s = push(&mut g, op, &[NodeId(1)]);
+            push(&mut g, Op::Matmul, &[NodeId(0), s]);
+        }
+        g.entries[0].outputs.push(out(y.0));
+        let p = Parts::even(2);
+        let r = shard_with(&g, &p, &|_, _, _, _| true, MoeShard::Ep, mg);
+        r.unwrap().graph
+    };
+    let (s, a) = (sh(Some(0), 1), Op::Row(Row(vec![Stage::AllReduce])));
+    let p = Some(Numerics::pinned(DType::F32));
+    assert_eq!(s.weights[0].ty.placement, Placement::split(1));
+    let ok = |n: &&Node| n.op == a && n.numerics == p;
+    assert_eq!(s.nodes.iter().filter(ok).count(), 2);
+    let pl = |ax, mg| sh(ax, mg).weights[0].ty.placement;
+    let (r, s0) = (Placement::Replicated, Placement::split(0));
+    assert_eq!([pl(None, 1), pl(Some(1), 1), pl(Some(0), 999)], [s0, r, r]);
+}
