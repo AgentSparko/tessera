@@ -195,7 +195,6 @@ fn targets(op: Op, pool: Pool) -> u64 {
     match op {
         Op::Recv => 0,
         Op::Fetch => 1u64 << pool.me,
-        Op::Send => 1u64 << (1 - pool.me),
         _ => (u64::MAX >> (u64::BITS - pool.group)) & !(1u64 << pool.me),
     }
 }

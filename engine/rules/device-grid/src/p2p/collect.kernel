@@ -264,8 +264,9 @@ P2P_FN void sum_body(
         ? (P2P_W_VAL == WIRE_FP8 ? 16u : 8u)
         : (nr * (P2P_W_VAL == WIRE_FP8 ? 8u : 2u));
 
-    for (uint off = 0u; off < total; seq++) {
-        uint rem = total - off;
+    // Avoid u32 wrap near UINT_MAX.
+    for (ulong off = 0; off < total; seq++) {
+        uint rem = (uint)((ulong)total - off);
         uint n = min(chunk, rem);
         ulong src = io_off(from_ptr, off, io_bf16);
         ulong dst_buf = io_off(to_ptr, off, io_bf16);

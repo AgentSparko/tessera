@@ -922,6 +922,9 @@ pub(crate) fn flash_needs(a: &Attn, bk: u32, held: bool) -> Needs {
 
 /// Checks head width against tiled flash limits.
 pub(crate) fn check_width(w: usize) -> Result<(), String> {
+    if w == 0 {
+        return Err("head width must be nonzero".into());
+    }
     if !w.is_multiple_of(WIDE as usize) {
         return Err(format!("head width {w} is not a multiple of {WIDE}"));
     }

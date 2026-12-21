@@ -393,12 +393,13 @@ where
         let pools = plan.proxy_pools(rank);
         let groups = plan.pools.iter().map(|p| p.group.clone()).collect();
         let mut wired = Wired::new(link, &pools, &plan.bytes(), groups)?;
+        let control = DeviceBuffer::alloc(ctx, 16)?;
         let (page, device_page) = ctx.pin(PAGE)?;
         unsafe { std::ptr::write_bytes(page as *mut u8, 0, PAGE) };
         let mut made = Resident {
             ctx: ctx.clone(),
             kernel,
-            control: DeviceBuffer::alloc(ctx, 16)?,
+            control,
             places: Places {
                 launch: 0,
                 status: 0,

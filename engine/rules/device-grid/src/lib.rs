@@ -33,3 +33,24 @@ pub(crate) fn read_ticks<D: tessera_gpukit::device::Device>(
     *last = now;
     Ok(spent)
 }
+
+/// Moves overlapping forward source into destination before chunked writes.
+pub(crate) fn stage_forward_overlap<D>(
+    ctx: &D,
+    kernel: &<D as tessera_gpukit::device::Device>::Kernel,
+    (threads, pdl, chunked): (u32, bool, bool),
+    (from, to, bytes): (u64, u64, u64),
+) -> Result<u64, tessera_device::resident::Error>
+where
+    D: tessera_gpukit::device::Device
+        + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>,
+{
+    if !chunked || !arx::forward_overlap(from, to, bytes) {
+        return Ok(from);
+    }
+    let mut args = tessera_gpukit::launch::KernelArgs::new();
+    args.u64(from).u64(to).u64(bytes);
+    ctx.programmatic(pdl);
+    ctx.launch(kernel, (1, 1, 1), (threads, 1, 1), 0, &mut args)?;
+    Ok(to)
+}

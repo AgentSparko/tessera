@@ -25,6 +25,7 @@ pub(crate) use fused::{
 };
 
 const ENTRY: &str = "tessera_p2p_sum";
+const MOVE_ENTRY: &str = "tessera_p2p_move_fwd";
 const GATHER_ENTRY: &str = "tessera_p2p_gather";
 const GATHER_ROWS_ENTRY: &str = "tessera_p2p_gather_rows";
 const GATHER_ROWS_BF16_ENTRY: &str = "tessera_p2p_gather_rows_bf16";
@@ -202,6 +203,7 @@ pub(crate) const fn pick(
 pub struct P2p<D: Device> {
     ctx: D,
     kernel: D::Kernel,
+    move_fwd: D::Kernel,
     gather_kernel: D::Kernel,
     gather_rows_kernel: D::Kernel,
     gather_rows_bf16_kernel: D::Kernel,
@@ -331,6 +333,7 @@ where
             }
         };
         let kernel = compile(ENTRY)?;
+        let move_fwd = compile(MOVE_ENTRY)?;
         let gather_kernel = compile(GATHER_ENTRY)?;
         let gather_rows_kernel = compile(GATHER_ROWS_ENTRY)?;
         let gather_rows_bf16_kernel = compile(GATHER_ROWS_BF16_ENTRY)?;
@@ -461,6 +464,7 @@ where
         Ok(P2p {
             ctx: ctx.clone(),
             kernel,
+            move_fwd,
             gather_kernel,
             gather_rows_kernel,
             gather_rows_bf16_kernel,
@@ -596,13 +600,20 @@ where
         let elems = n as usize;
         let elem_bytes = if bf16 { 2 } else { 4 };
         let wbytes = wire_bytes(elems, wire);
+        let total_bytes = u64::from(n) * elem_bytes as u64;
         let grid_hint = if self.ranks >= 3 && self.ranks != 4 && wbytes >= COLLECT_GRID_BYTES {
             self.collect_grid
         } else {
             self.large_grid
         };
+        let src = crate::stage_forward_overlap(
+            &self.ctx,
+            &self.move_fwd,
+            (self.threads, self.pdl, elems > wire_chunk(wire)),
+            (from, to, total_bytes),
+        )?;
         let (sched, grid, mut args) =
-            self.prepare(elems * elem_bytes, wbytes, from, to, Some(grid_hint))?;
+            self.prepare(elems * elem_bytes, wbytes, src, to, Some(grid_hint))?;
         let sched = if bf16 { sched | SCHED_IO_BF16 } else { sched };
         args.u32(n);
         fused::report_path(&mut self.seen_paths, self.rank, sched, bf16, wire, grid, n);

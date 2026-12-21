@@ -19,7 +19,7 @@ fn p2p_kernel_flattens() {
         let flat = flatten("p2p.kernel", &source, &|_| None, &options).unwrap();
         texts.push(flat.text);
     }
-    let syms = "tessera_p2p_sum tessera_p2p_sum_bf16 tessera_p2p_sum_fp16 tessera_p2p_sum_fp8 \
+    let syms = "tessera_p2p_sum tessera_p2p_move_fwd tessera_p2p_sum_bf16 tessera_p2p_sum_fp16 tessera_p2p_sum_fp8 \
         tessera_p2p_rs_fp8 tessera_p2p_gather tessera_p2p_gather_rows tessera_p2p_gather_rows_bf16 \
         tessera_p2p_gather_rows_fp16 tessera_p2p_gather_rows_fp8 rs_ag_n rs_reduce_own sum_range \
         add_pair seq_ptr timeout_ticks SCHED_IO_BF16 load_io4";

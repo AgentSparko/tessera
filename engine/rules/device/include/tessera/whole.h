@@ -13,6 +13,7 @@ namespace tessera {
 template <typename S>
 TESSERA_FN S values(const table* t) {
     static_assert(sizeof(S) % 4 == 0, "values are 32-bit words");
+    static_assert(sizeof(S) / 4 <= VALUES, "too many launch values");
     S s;
     u32* w = reinterpret_cast<u32*>(&s);
     for (u32 i = 0; i < sizeof(S) / 4; i++) w[i] = value(t, i);

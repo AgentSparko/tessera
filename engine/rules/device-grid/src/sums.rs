@@ -196,6 +196,7 @@ where
 {
     res: Option<GridResources<D, L>>,
     ctx: D,
+    move_fwd: <D as Device>::Kernel,
     /// Generation stamped into `tessera_sums` on each start.
     start_gen: u64,
     /// Monotonic counter of main-stream `tessera_hand` launches.
@@ -664,6 +665,9 @@ where
         let lane = self.ctx.active_lane();
         self.lanes.record(lane);
         let seq = self.hand_seq + 1;
+        let (eb, room) = if wide { (4u64, ROOM) } else { (2u64, ROOM << 1) };
+        let opts = (THREADS, false, rows == 0 && n > room);
+        let from = crate::stage_forward_overlap(&self.ctx, &self.move_fwd, opts, (from, to, u64::from(n) * eb))?;
         let res = self.res_mut()?;
         launch_hand(res, lane, from, to, n, (rows, total), wide, limit, seq)?;
         self.hand_seq = seq;
@@ -942,6 +946,7 @@ where
     }
     let plan = plan_with(link.ranks(), threads, share);
     let hand = ctx.compile(&text, HAND)?;
+    let move_fwd = ctx.compile(&text, "tessera_sums_move_fwd")?;
     let job = DeviceBuffer::alloc(ctx, JOB)?;
     ctx.zero(job.device_ptr(), JOB)?;
     ctx.upload(job.device_ptr() + FENCE_ONE as u64, &1u64.to_ne_bytes())?;
@@ -963,6 +968,7 @@ where
             ctl,
         }),
         ctx: ctx.clone(),
+        move_fwd,
         start_gen: 0,
         hand_seq: 0,
         lanes: LaneLog::default(),

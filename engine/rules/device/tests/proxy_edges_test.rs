@@ -151,3 +151,27 @@ fn unordered_events() {
         assert!(host.aborted);
     }
 }
+
+#[test]
+fn send_targets_peers() {
+    let pool = Pool {
+        depth: 4,
+        one_way: false,
+        group: 4,
+        me: 3,
+    };
+    let lanes = vec![Lane {
+        op: Op::Send,
+        pool: 0,
+        width: 4,
+        block: 1,
+    }];
+    let mut host = StubHost::default();
+    let mut link = StubLink::default();
+    let mut fetch = NoFetch;
+    let mut proxy = Proxy::new(&mut host, vec![pool], lanes, 10).unwrap();
+    host.triggers[10 % 4] = trigger_word(0, 10);
+    host.epoch = 1;
+    assert!(proxy.step(&mut host, &mut link, &mut fetch).unwrap());
+    assert_eq!(link.puts, vec![(10, 0), (10, 1), (10, 2)]);
+}

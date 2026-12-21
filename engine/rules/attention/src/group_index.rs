@@ -562,6 +562,9 @@ fn propose(zone: ZoneKind, tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let ratio = site.cfg.ratio as usize;
+    if ratio == 0 || !site.dim.is_multiple_of(ratio) {
+        return None;
+    }
     let total_rows = match site.state {
         Some(_) => site.rows,
         None => Extent::Fixed(site.seqs * site.rows.most()),

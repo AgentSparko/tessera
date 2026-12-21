@@ -287,6 +287,9 @@ pub(super) fn group_setup(tree: &Tree, site: &sites::GroupIndex, gk: u32) -> Opt
     let (context, kept) = kept_stride(tree.kept, raw_ctx)?;
     let rows = site.rows.most();
     let ratio = site.cfg.ratio as usize;
+    if ratio == 0 || !site.dim.is_multiple_of(ratio) {
+        return None;
+    }
     let max_groups = (site.context / ratio).max(1);
     let mut bf16_flags = 0u8;
     for (i, t) in site.reads.into_iter().enumerate() {

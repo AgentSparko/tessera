@@ -308,6 +308,24 @@ extern "C" __global__ SUM_BOUNDS void tessera_sums(const table* t) {
     mark_grid_done(j, ctl, gen);
 }
 
+// Move overlapping source before chunked writes.
+extern "C" __global__ SUM_BOUNDS void tessera_sums_move_fwd(u64 src_p, u64 dst_p, u64 bytes) {
+    TESSERA_PDL();
+    constexpr u64 TILE = 8192ull;
+    __shared__ u8 tile[TILE];
+    const u8* src = reinterpret_cast<const u8*>(src_p);
+    u8* dst = reinterpret_cast<u8*>(dst_p);
+    for (u64 end = bytes; end > 0ull;) {
+        u64 w = end < TILE ? end : TILE;
+        u64 lo = end - w;
+        for (u64 i = threadIdx.x; i < w; i += blockDim.x) tile[i] = src[lo + i];
+        prim::block_sync();
+        for (u64 i = threadIdx.x; i < w; i += blockDim.x) dst[lo + i] = tile[i];
+        prim::block_sync();
+        end = lo;
+    }
+}
+
 // Main stream: serializes by ack_val, submits job, waits.
 extern "C" __global__ void tessera_hand(const table* t, job* j, u64 from, u64 to, u32 n,
                                         u32 rows, u32 total, u32 wide, u64 timeout, u64* ack,

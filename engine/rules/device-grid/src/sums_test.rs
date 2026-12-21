@@ -130,6 +130,7 @@ fn sums_bf16_vs_f16() {
     assert!(STOP_TIMEOUT > Duration::ZERO && STOP_TIMEOUT <= Duration::from_secs(30));
     let opt = Options::plain(Backend::Cuda);
     let t = flatten("sum.cu", KERNEL, &|_| None, &opt).unwrap().text;
+    assert!(t.contains("tessera_sums_move_fwd"));
     assert!(t.contains("want_prev") && t.contains("store_release_gpu64(&j->seq, ack_val)"));
     assert!(t.contains("n == 0u && ack != nullptr") && t.contains("n > total"));
     assert!(!t.contains("load_acquire_gpu64(&j->seq) + 1") && t.contains("width_sum != cols"));
