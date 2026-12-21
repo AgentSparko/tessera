@@ -290,15 +290,31 @@ fn delta_dec_lowering() {
         &[
             "cuda_delta_dec_fast:fast_exp=0",
             "cuda_delta_dec_fast:evict=0",
+            "cuda_delta_dec_fast:lds4=0",
         ],
     ));
     let (s120, _) = src_of(&cuda_dev("sm_120", Compute::Bf16));
-    assert!(s121.contains("DDEC_FAST_EXP 1") && s121.contains("DDEC_EVICT 2") && k121 != k_off);
+    assert!(
+        s121.contains("DDEC_FAST_EXP 1")
+            && s121.contains("DDEC_EVICT 2")
+            && s121.contains("DDEC_LDS4 1")
+            && k121 != k_off
+    );
     assert!(
         !s_off.contains("DDEC_FAST_EXP")
             && !s_off.contains("DDEC_EVICT")
+            && !s_off.contains("DDEC_LDS4")
             && !s120.contains("DDEC_EVICT")
+            && !s120.contains("DDEC_LDS4")
     );
+    let (s_bf, _) = {
+        let p = low(&g_vbf, &[(Rows, 4)], &d_bf);
+        let Source::Fixed { text, .. } = p.steps[0].kernel.source() else {
+            panic!()
+        };
+        (format!("{text:?}"), p.steps[0].kernel.load_key())
+    };
+    assert!(s_bf.contains("DDEC_ALL_BF16 1") && !s121.contains("DDEC_ALL_BF16"));
 }
 
 /// Live CUDA parity across F32, BF16, mixed, resets, and peeks.

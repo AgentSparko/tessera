@@ -29,6 +29,8 @@ tessera_lower::knob_table! {
     fast_exp = 1, chip "sm_121";
     evict = 0, knob 0..=2;
     evict = 2, chip "sm_121";
+    lds4 = 0, knob 0..=1;
+    lds4 = 1, chip "sm_121";
 }
 
 fn dec_cfg(wide: bool, v4_warps: usize) -> (usize, usize, usize, usize) {
@@ -101,6 +103,17 @@ fn dec_source(k: &CudaDeltaDecFast) -> Source {
     if k.evict > 0 {
         defs.push(("DDEC_EVICT", k.evict));
     }
+    if k.lds4 {
+        defs.push(("DDEC_LDS4", 1));
+    }
+    let all_bf16 = if commit {
+        (k.flags & 0x1e) == 0x1e
+    } else {
+        (k.flags & 0x3f) == 0x3f
+    };
+    if all_bf16 {
+        defs.push(("DDEC_ALL_BF16", 1));
+    }
     let text = tessera_device::cuda_prefixed(delta_dec_text(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(move |_| text),
@@ -135,6 +148,7 @@ struct CudaDeltaDecFast {
     groups: usize,
     fast_exp: bool,
     evict: usize,
+    lds4: bool,
 }
 
 fn dec_needs(wide: bool, v4_warps: usize, commit: bool, vector_decay: bool) -> Needs {
@@ -157,6 +171,7 @@ fn dec_load_key(k: &CudaDeltaDecFast) -> u64 {
             k.groups,
             k.fast_exp,
             k.evict,
+            k.lds4,
         ),
     ))
 }
@@ -299,6 +314,7 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         groups,
         fast_exp: tune.fast_exp() != 0,
         evict: tune.evict(),
+        lds4: tune.lds4() != 0,
     };
     Some(vec![Draft::new(k, reads, s.out())])
 }
