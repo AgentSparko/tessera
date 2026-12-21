@@ -40,8 +40,14 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #define DTR_T1_BLK DTR_T1_DEF
 #endif
 #endif
+#if defined(MMA_K2_BOOK) && defined(MMA_K2_BITS) && defined(MMA_K2_TURNED) && defined(MMA_K2_SPLIT) \
+    && (MMA_K2_BITS >= 3 && MMA_K2_BITS <= 8)
+#define MMA_K2_SPEC 1
+#else
+#define MMA_K2_SPEC 0
+#endif
 #ifndef DTR_T2_BLK
-#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX) || defined(MMA_ONLY_DTR_K4)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX) || defined(MMA_ONLY_DTR_K4) || (defined(MMA_ONLY_K2_GEN) && MMA_K2_SPEC)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_T2_BLK 4
 #else
 #define DTR_T2_BLK 2
@@ -118,13 +124,9 @@ template <typename Out, u32 W>
 union alignas(16) stage_db_smem { struct { u32 btab[2048]; u32 wtiles[2][W]; } k; Out out; };
 template <typename S> struct is_db_smem { static constexpr bool value = false; };
 template <typename Out, u32 W> struct is_db_smem<stage_db_smem<Out, W>> { static constexpr bool value = true; };
-#if defined(MMA_K2_BOOK) && defined(MMA_K2_BITS) && defined(MMA_K2_TURNED) && defined(MMA_K2_SPLIT) \
-    && (MMA_K2_BITS >= 3 && MMA_K2_BITS <= 8)
-#define MMA_K2_SPEC 1
+#if MMA_K2_SPEC
 using dtr_db1_smem = stage_db_smem<float[8][128], 256u * MMA_K2_BITS>;
 using dtr_db2_smem = stage_db_smem<float[16][128], 256u * MMA_K2_BITS>;
-#else
-#define MMA_K2_SPEC 0
 #endif
 
 #ifndef PTR_ONLY_SPLIT

@@ -54,6 +54,7 @@ dtr_knobs! {
     no_split_min_ob = 0, knob 0..=1024;
     no_split_max_rows = 7, knob 1..=64;
     no_split_mid_max_ibs = 0, knob 0..=64;
+    no_split_mid_aligned = 0, knob 0..=1;
     tile_rows, knob 8..=32, unset;
     tile8_max_rows = 8, knob 1..=32;
     tile8_min_groups = 0, knob 0..=1024;
@@ -94,6 +95,7 @@ dtr_knobs! {
     split_min_blk_mid = 6, chip "sm_121";
     no_split_min_ob = 48, chip "sm_121";
     no_split_mid_max_ibs = 16, chip "sm_121";
+    no_split_mid_aligned = 1, chip "sm_121";
     prefill_swizzle = 4, chip "sm_121";
     w_keep_l2 = 1, chip "sm_121";
     prep_stream_mb = 20, chip "sm_121";

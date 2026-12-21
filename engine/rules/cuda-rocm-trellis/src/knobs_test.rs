@@ -209,9 +209,11 @@ fn scoped_trellis_knobs() {
                 ks(16, 4096, 512),
                 ks(16, 3072, 1536),
                 ks(16, 6144, 2048),
+                ks(12, 7168, 1536),
+                ks(12, 7168, 512),
                 ks(16, 128, 512),
             );
-            assert_eq!(s121_got, (2, 4, 1, 2, 1, 4));
+            assert_eq!(s121_got, (2, 4, 1, 2, 1, 2, 1, 4));
         }
     }
     let lo = scoped_tree(&g, 16, "sm_120", &["picked_trellis:group_min_rows=8"]);

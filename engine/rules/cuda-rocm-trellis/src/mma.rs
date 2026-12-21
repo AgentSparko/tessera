@@ -61,14 +61,13 @@ fn dtr_pick(t: &TrellisMma) -> DtrPick {
         _ if is_q7x(t.book) => (["dtr_q7x_1", "dtr_q7x_2", "dtr_q7x_4"], true),
         _ if is_mul1_f16(t.book) => (["dtr_m1f1", "dtr_m1f2", "dtr_m1f4"], true),
         (9, ..) => (["dtr_k4p5_gen1", "dtr_k4p5_gen2", "dtr_k4p5_gen4"], false),
-        (k2, book, _) if is_k2_form(k2, book) => {
-            let spec = is_k2_spec(k2, book);
-            (["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"], spec)
-        }
         (8, 0, false) if t.tile == 8 => return one(["dtr_k4_p1", "dtr_k4_p1s"][s], true, k4),
         (8, 0 | 1, true) => return one(DTR_K4[t.book as usize][2 * ti + s], true, k4),
         (8, 2, true) => return one(DTR_K4[2][2 * ti + s], true, Some("MMA_ONLY_DTR_PMCGX")),
         (8, 4, true) => return one(DTR_K4[3][2 * ti + s], true, Some("MMA_ONLY_DTR_PMUL1X")),
+        (k2, book, _) if is_k2_form(k2, book) || is_dtr_spec(k2, book) => {
+            (["dtr_k2_gen1", "dtr_k2_gen2", "dtr_k2_gen4"], is_dtr_spec(k2, book))
+        }
         _ => {
             let entry = ["dtr_gen1", "dtr_gen2", "dtr_gen4"][ti];
             return DtrPick {
@@ -138,13 +137,17 @@ fn gen1_groups() -> usize {
         .min(SM_SHARED / DTR_SMEM)
 }
 
+fn is_dtr_spec(bits: u32, book: u32) -> bool {
+    !is_mul1_f16(book) && !is_q7x(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
+}
+
 pub(crate) fn is_k2_spec(bits: u32, book: u32) -> bool {
-    is_k2_form(bits, book) && !is_mul1_f16(book) && matches!(bits, 3 | 4 | 5 | 6 | 8)
+    is_k2_form(bits, book) && is_dtr_spec(bits, book)
 }
 
 fn dtr_source(t: &TrellisMma) -> Source {
     let p = dtr_pick(t);
-    let spec_k2 = is_k2_spec(t.bits, t.book);
+    let spec_k2 = p.only.is_none() && is_dtr_spec(t.bits, t.book);
     let def = if p.tiled {
         ["DTR_T1_BLK", "DTR_T2_BLK", "DTR_T4_BLK"]
             [usize::from(t.tile > 8) + usize::from(t.tile > 16)]
@@ -167,7 +170,7 @@ fn dtr_source(t: &TrellisMma) -> Source {
         ]);
     } else if let Some(only) = p.only {
         defs.push((only, 1));
-    } else if is_k2_form(t.bits, t.book) {
+    } else if is_k2_form(t.bits, t.book) || spec_k2 {
         defs.push(("MMA_ONLY_K2_GEN", 1));
         if t.bits == 9 {
             defs.push(("TRELLIS_K4P5", 1));
@@ -278,7 +281,7 @@ dtr_mma_kernel! {
                 (2048 + 2 * 128 * t.bits as usize) * 4
             } else if t.bits == 9 {
                 DTR_SMEM + 1024
-            } else if is_k2_spec(t.bits, t.book) && t.tile < 32 {
+            } else if dtr_pick(t).only.is_none() && is_dtr_spec(t.bits, t.book) && t.tile < 32 {
                 (2048 + 2 * 256 * t.bits as usize) * 4
             } else {
                 DTR_SMEM
