@@ -23,7 +23,7 @@ mod vision {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("nemotron_parse_vision", SPEC);
 }
 
 mod text {
@@ -50,5 +50,5 @@ mod text {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("nemotron_parse", SPEC);
 }

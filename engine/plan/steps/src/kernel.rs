@@ -10,10 +10,10 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
+use tessera_graph::ZoneKind;
 use tessera_graph::{DType, DimName, Order};
 use tessera_mem::Backend;
 use tessera_platform::platform::LowerPlatform;
-use tessera_sim::ZoneKind;
 use tessera_work::Load;
 
 /// Canonical `source()` key. Each kernel type encodes a fixed schema.

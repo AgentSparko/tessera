@@ -20,5 +20,5 @@ pub use regions::{Number, body_hash, cut, cut_region, name_region, tap, value};
 pub use scalar::{Bf16, E2M1, E4M3, E8M0, F16};
 pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
-pub use types::{DType, EpPart, Outer, Placement, TensorType};
+pub use types::{DType, EpPart, Outer, Placement, TensorType, ZoneKind};
 pub use verify::{VerifyError, check_routes, verify};

@@ -30,4 +30,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("nemotron_h", SPEC);

@@ -41,4 +41,4 @@ const SPEC: Spec = Spec {
     }),
 };
 
-suite!(SPEC);
+suite!("nanogpt", SPEC);

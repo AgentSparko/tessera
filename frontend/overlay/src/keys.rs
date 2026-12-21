@@ -1,27 +1,25 @@
 //! Registry of model key mappers for overlay stems.
 
 use crate::merge::SliceOp;
-use tessera_frontend_registry::adopt;
-pub use tessera_frontend_registry::scatter;
+#[doc(hidden)]
+pub use tessera_frontend_registry::register;
 
 /// Targets for a stem it owns, else `None`.
 pub type KeyMapper = fn(&str) -> Option<Vec<(String, SliceOp)>>;
 
-adopt! {
+tessera_frontend_registry::registry! {
     /// Every registered key mapper.
     pub static KEY_MAPPERS: All<KeyMapper>;
 }
 
-/// Registers a key mapper function.
+/// Registers a key mapper function under its model family.
 #[macro_export]
 macro_rules! key_mapper {
-    ($map:path) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::KEY_MAPPERS)]
-                static MAPPER: $crate::KeyMapper = $map;
-            }
-        };
+    ($family:literal, $map:path) => {
+        $crate::register! {
+            [$crate::KEY_MAPPERS]: All<$crate::KeyMapper>,
+            $family => $map
+        }
     };
 }
 
@@ -30,7 +28,7 @@ pub fn mapped_targets(stem: &str) -> Vec<(String, SliceOp)> {
     let mut out = Vec::new();
     let mut owned = false;
     for map in KEY_MAPPERS.iter() {
-        if let Some(targets) = map(stem) {
+        if let Some(targets) = (map.value)(stem) {
             out.extend(targets);
             owned = true;
         }

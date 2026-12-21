@@ -23,7 +23,7 @@ const BASE: Spec = Spec {
     golden: None,
 };
 
-suite!(BASE);
+suite!("nemotron_transcribe_proj", BASE);
 
 mod asr {
     use super::*;
@@ -34,7 +34,7 @@ mod asr {
         regions: &[(Attention, 32), (Mlp, 32)],
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_transcribe_asr", SPEC);
 }
 
 mod diar {
@@ -46,7 +46,7 @@ mod diar {
         regions: &[(Attention, 31), (Mlp, 31)],
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_transcribe_diar", SPEC);
 }
 
 mod ctc {
@@ -58,5 +58,5 @@ mod ctc {
         regions: &[(Attention, 2), (Mlp, 2)],
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_transcribe_ctc", SPEC);
 }

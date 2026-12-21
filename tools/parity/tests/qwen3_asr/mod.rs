@@ -23,7 +23,7 @@ mod audio {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("qwen3_asr_audio", SPEC);
 }
 
 mod text {
@@ -44,5 +44,5 @@ mod text {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("qwen3_asr_text", SPEC);
 }

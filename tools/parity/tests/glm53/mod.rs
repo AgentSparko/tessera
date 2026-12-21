@@ -41,4 +41,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("glm53", SPEC);

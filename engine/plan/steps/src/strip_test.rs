@@ -63,11 +63,10 @@ fn strip_cases() {
         assert_eq!(got.as_ref().map_or(0, |p| p.regions[0][0][0].rows), u(5));
         if f[0] == "hc512" {
             let p = got.unwrap();
-            let r = &p.regions[0];
+            let (r, rd) = (&p.regions[0], &p.regions[0][1][0].reads);
             assert_eq!([p.regions.len(), r.len(), r[0].len()], [1, 4, 7]);
             assert_eq!(p.edges, (0..27).map(|i| (i, i + 1)).collect::<Vec<_>>());
             assert!(!p.interior()[0] && p.interior()[1..].iter().all(|&x| x));
-            let rd = &r[1][0].reads;
             assert!(rd[0] == sl(0, 4194304, 4194304) && rd[3] == Ref::Keep(3));
         } else if f[0] == "tail" {
             let ls: Vec<_> = got.unwrap().regions[0].iter().map(|s| s[0].rows).collect();
@@ -86,8 +85,7 @@ fn strip_cases() {
             st.iter().map(|&(a, w)| a * s / r + w).max()
         })
     };
-    let s0 = [(84_410_368, 0), (17_301_504, 2_260_992)];
-    assert_eq!(pk(2048, 128, &s0), Some(512));
+    assert_eq!(pk(2048, 128, &[(84_410_368, 0), (17_301_504, 2_260_992)]), Some(512));
     assert_eq!(pk(512, 128, &[(21_102_592, 0)]), None);
     assert_eq!(pk(1664, 256, &[(45_000_000, 0)]), Some(640));
     assert_eq!(pk(640, 256, &[(30_000_000, 0)]), Some(384));

@@ -38,4 +38,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("hy4", SPEC);

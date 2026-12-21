@@ -37,4 +37,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("bailing", SPEC);

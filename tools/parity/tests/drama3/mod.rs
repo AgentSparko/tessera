@@ -39,4 +39,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("drama3", SPEC);

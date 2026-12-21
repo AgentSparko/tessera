@@ -3,6 +3,15 @@
 use crate::dims::Shape;
 use serde::{Deserialize, Serialize};
 
+/// The hardware a zone is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZoneKind {
+    Gpu,
+    Cpu,
+    /// A box holding other zones.
+    Host,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {
     F32,

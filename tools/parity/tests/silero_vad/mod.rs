@@ -21,4 +21,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("silero_vad", SPEC);

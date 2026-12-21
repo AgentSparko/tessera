@@ -4114,6 +4114,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tessera-automod",
+ "tessera-graph",
  "tessera-work",
 ]
 
@@ -4246,7 +4247,6 @@ dependencies = [
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",
- "tessera-sim",
  "tessera-work",
 ]
 

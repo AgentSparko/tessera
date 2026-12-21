@@ -13,5 +13,4 @@ tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-mem = { workspace = true }
 tessera-platform = { workspace = true }
-tessera-sim = { workspace = true }
 tessera-work = { workspace = true }

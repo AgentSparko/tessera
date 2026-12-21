@@ -20,4 +20,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("nemotron3_diarization", SPEC);
