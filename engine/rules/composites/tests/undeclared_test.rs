@@ -1,4 +1,4 @@
-use tessera_composites::{Want, undeclared};
+use tessera_composites::Want;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, EntryKind, Graph, Role, TensorType};
 use tessera_trace::{Act, Model, Port};
@@ -51,7 +51,7 @@ fn sourced_wants() {
         (&sourced, &bare, ("even", &with), Some("no model registers")),
         (&sourced, &bare, ("odd", &bare), Some("composite `soft`")),
     ] {
-        let lost = undeclared(want, &[release], &[source]);
+        let lost = want.undeclared(&[release], &[source]);
         assert_eq!(lost.is_some(), end.is_some(), "{lost:?}");
         assert!(lost.unwrap_or_default().ends_with(end.unwrap_or_default()));
     }

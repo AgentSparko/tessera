@@ -169,8 +169,8 @@ pub fn wants_met() {
         let twin = sources[..at].iter().any(|(known, _)| known == name);
         assert!(!twin, "two sources share the name `{name}`");
     }
-    for want in tessera_composites::wants() {
-        let lost = tessera_composites::undeclared(want, &graphs, &sources);
+    for want in tessera_composites::Want::all() {
+        let lost = want.undeclared(&graphs, &sources);
         assert_eq!(lost, None, "rule `{}`", want.rule);
     }
 }
@@ -243,10 +243,10 @@ pub fn traces(spec: &Spec) {
     for &(kind, n) in spec.regions {
         assert_eq!(marked(kind), n, "{} {kind:?} regions", spec.name);
     }
-    for want in tessera_composites::wants() {
+    for want in tessera_composites::Want::all() {
         let named = g.regions.iter().filter_map(|r| r.named.as_ref());
         if named.clone().any(|n| n.name == want.name) {
-            let lost = tessera_composites::unmet(want, &[&g]);
+            let lost = want.unmet(&[&g]);
             assert_eq!(lost, None, "{} composites", spec.name);
         }
     }

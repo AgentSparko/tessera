@@ -96,13 +96,13 @@ fn propose_ssm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draf
     load_key = load_key((self.spec.load_key_bits(self.warps), self.tune)),
 )]
 struct RocmSsmGateNorm {
-    spec: tessera_composites::gate_norm::PostGateNorm,
+    spec: tessera_kernels::gate_norm::PostGateNorm,
     warps: usize,
     tune: base::Tune,
 }
 
 fn propose_gate_norm(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Draft>> {
-    let spec: tessera_composites::gate_norm::PostGateNorm = tree.site(at)?;
+    let spec: tessera_kernels::gate_norm::PostGateNorm = tree.site(at)?;
     let warps = if spec.groups_total() <= GN_SMALL_GROUPS {
         1
     } else {

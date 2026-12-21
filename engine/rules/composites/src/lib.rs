@@ -1,9 +1,6 @@
 //! Named composites: what a rule reads from one.
 
 pub mod dflash_bridge;
-pub mod gate_norm;
-pub mod hc_post;
-pub mod resid_gate;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;
@@ -55,17 +52,95 @@ impl Want {
             )
         })
     }
+    /// Every want a rule linked into this binary.
+    pub fn all() -> impl Iterator<Item = &'static Want> {
+        RAW_WANTS.iter().map(|w| &w.value)
+    }
+
+    /// Why no release or named source declares this want.
+    pub fn undeclared(&self, release: &[&Graph], sources: &[(&str, &Graph)]) -> Option<String> {
+        let lost = self.unmet(release);
+        let Some(source) = self.source else {
+            return lost;
+        };
+        let (rule, name) = (self.rule, self.name);
+        if lost.is_none() {
+            return Some(format!(
+                "rule `{rule}`: a release declares `{name}`; remove source `{source}`"
+            ));
+        }
+        let Some((_, graph)) = sources.iter().find(|(known, _)| *known == source) else {
+            return Some(format!(
+                "rule `{rule}` names source `{source}`, which no model registers"
+            ));
+        };
+        self.unmet(&[graph])
+    }
+
+    /// Why no region of `graphs` meets this want.
+    pub fn unmet(&self, graphs: &[&Graph]) -> Option<String> {
+        let regions = graphs
+            .iter()
+            .flat_map(|g| g.regions.iter().map(move |r| (*g, r)));
+        let mut named = regions
+            .filter_map(|at| Some((at, at.1.named.as_ref()?)))
+            .filter(|(_, n)| n.name == self.name)
+            .peekable();
+        if named.peek().is_none() {
+            return Some(format!(
+                "the models do not declare composite `{}`",
+                self.name
+            ));
+        }
+        for (at, n) in named {
+            if let Some(why) = self.unverified(n.body) {
+                return Some(why);
+            }
+            let values: Vec<String> = n.values.iter().map(|v| v.name.clone()).collect();
+            let taps: Vec<String> = n.taps.iter().map(|p| p.name.clone()).collect();
+            let sides = [
+                ("tap", self.taps, &taps),
+                ("input", self.inputs, &n.inputs),
+                ("output", self.outputs, &n.outputs),
+                ("value", self.values, &values),
+                ("value", self.counts, &values),
+            ];
+            for (kind, wanted, declared) in sides {
+                if let Some(lost) = wanted.iter().find(|w| !declared.iter().any(|d| d == *w)) {
+                    let name = self.name;
+                    return Some(format!(
+                        "composite `{name}` does not declare {kind} `{lost}`"
+                    ));
+                }
+            }
+            let floats = self.values.iter().map(|v| self.read(at, v, FLOAT).err());
+            let counts = self.counts.iter().map(|v| self.read(at, v, COUNT).err());
+            if let Some(why) = floats.chain(counts).flatten().next() {
+                return Some(why);
+            }
+        }
+        None
+    }
+
+    /// The anchor of the one `want` inside `self` at `at`.
+    pub fn nested(&self, tree: &Tree, at: T, want: &Want) -> Option<T> {
+        let named = |r: &&Region, name: &str| r.named.as_ref().is_some_and(|n| n.name == name);
+        let mut regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
+        let outer = regions.find(|r| named(r, self.name))?;
+        let inside = tree.g.regions.iter();
+        let mut inside =
+            inside.filter(|r| outer.start <= r.start && r.end <= outer.end && named(r, want.name));
+        let (one, None) = (inside.next()?, inside.next()) else {
+            return None;
+        };
+        tree.anchor(one)
+    }
 }
 
 tessera_registry::registry! {
     /// Linked wants, by rule and name. Only `want!` names this.
     #[doc(hidden)]
     pub static RAW_WANTS: All<Want>;
-}
-
-/// Every want a rule linked into this binary.
-pub fn wants() -> impl Iterator<Item = &'static Want> {
-    RAW_WANTS.iter().map(|w| &w.value)
 }
 
 /// Declares a `Want` constant and registers it.
@@ -195,85 +270,6 @@ impl<const I: usize, const O: usize, const V: usize, const C: usize, const P: us
     }
 }
 
-/// The anchor of the one `want` inside `outer` at `at`.
-pub fn nested(tree: &Tree, at: T, outer: &Want, want: &Want) -> Option<T> {
-    let named = |r: &&Region, name: &str| r.named.as_ref().is_some_and(|n| n.name == name);
-    let mut regions = tree.regions_at(at).iter().map(|&i| &tree.g.regions[i]);
-    let outer = regions.find(|r| named(r, outer.name))?;
-    let inside = tree.g.regions.iter();
-    let mut inside =
-        inside.filter(|r| outer.start <= r.start && r.end <= outer.end && named(r, want.name));
-    let (one, None) = (inside.next()?, inside.next()) else {
-        return None;
-    };
-    tree.anchor(one)
-}
-
-/// Why no release or named source declares `want`.
-pub fn undeclared(want: &Want, release: &[&Graph], sources: &[(&str, &Graph)]) -> Option<String> {
-    let lost = unmet(want, release);
-    let Some(source) = want.source else {
-        return lost;
-    };
-    let (rule, name) = (want.rule, want.name);
-    if lost.is_none() {
-        return Some(format!(
-            "rule `{rule}`: a release declares `{name}`; remove source `{source}`"
-        ));
-    }
-    let Some((_, graph)) = sources.iter().find(|(known, _)| *known == source) else {
-        return Some(format!(
-            "rule `{rule}` names source `{source}`, which no model registers"
-        ));
-    };
-    unmet(want, &[graph])
-}
-
-/// Why no region of `graphs` meets `want`, if none does.
-pub fn unmet(want: &Want, graphs: &[&Graph]) -> Option<String> {
-    let regions = graphs
-        .iter()
-        .flat_map(|g| g.regions.iter().map(move |r| (*g, r)));
-    let mut named = regions
-        .filter_map(|at| Some((at, at.1.named.as_ref()?)))
-        .filter(|(_, n)| n.name == want.name)
-        .peekable();
-    if named.peek().is_none() {
-        return Some(format!(
-            "the models do not declare composite `{}`",
-            want.name
-        ));
-    }
-    for (at, n) in named {
-        if let Some(why) = want.unverified(n.body) {
-            return Some(why);
-        }
-        let values: Vec<String> = n.values.iter().map(|v| v.name.clone()).collect();
-        let taps: Vec<String> = n.taps.iter().map(|p| p.name.clone()).collect();
-        let sides = [
-            ("tap", want.taps, &taps),
-            ("input", want.inputs, &n.inputs),
-            ("output", want.outputs, &n.outputs),
-            ("value", want.values, &values),
-            ("value", want.counts, &values),
-        ];
-        for (kind, wanted, declared) in sides {
-            if let Some(lost) = wanted.iter().find(|w| !declared.iter().any(|d| d == *w)) {
-                let name = want.name;
-                return Some(format!(
-                    "composite `{name}` does not declare {kind} `{lost}`"
-                ));
-            }
-        }
-        let floats = want.values.iter().map(|v| want.read(at, v, FLOAT).err());
-        let counts = want.counts.iter().map(|v| want.read(at, v, COUNT).err());
-        if let Some(why) = floats.chain(counts).flatten().next() {
-            return Some(why);
-        }
-    }
-    None
-}
-
 /// One line per named region a rule declines here.
 fn declined(tree: &Tree, runs: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut lines = Vec::new();
@@ -281,7 +277,7 @@ fn declined(tree: &Tree, runs: &dyn Fn(&str) -> bool) -> Vec<String> {
         let (Some(named), Some(_)) = (&region.named, tree.anchor(region)) else {
             continue;
         };
-        let wants: Vec<_> = wants()
+        let wants: Vec<_> = Want::all()
             .filter(|w| w.name == named.name && runs(w.rule))
             .collect();
         if wants.is_empty() {
