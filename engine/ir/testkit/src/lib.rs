@@ -1,28 +1,6 @@
 //! Helpers that tests in every crate share.
 
-mod attend;
-mod attn_res;
-mod compare;
-mod epi;
-mod fill;
-mod gate;
-mod gate_blend;
-mod gate_down;
-mod hc_mix;
-mod hc_post;
-mod hyper;
-mod matmul;
-mod matvec;
-mod mix;
-mod mixers;
-mod narrow;
-mod net;
-mod noise;
-mod norm_gate;
-mod picked;
-mod route;
-mod scratch;
-mod shared_mlp;
+tessera_automod::dir!("src", private, skip = ["graphs", "tools"]);
 pub mod tools;
 
 pub use compare::{argmax, cosine_f32, max_abs_diff};

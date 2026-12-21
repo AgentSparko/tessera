@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Draft models that speculate for a target model"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-bundle-core = { workspace = true }
 tessera-bundle-dense = { workspace = true }
 tessera-bundle-moe = { workspace = true }

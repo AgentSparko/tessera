@@ -69,43 +69,78 @@ impl Graph {
 
     /// Which weights feed only the right side of matmuls.
     pub fn matmul_weights(&self) -> Vec<bool> {
-        self.matmul_uses(true)
+        self.matmul_uses(MatmulUse::All)
     }
 
     /// Which weights feed only direct matmul right sides.
     pub fn direct_matmul_weights(&self) -> Vec<bool> {
-        self.matmul_uses(false)
+        self.matmul_uses(MatmulUse::Direct)
     }
 
-    fn matmul_uses(&self, indirect: bool) -> Vec<bool> {
-        let (mut of, mut g) = (vec![None; self.nodes.len()], vec![false; self.nodes.len()]);
+    /// Which 2D weights feed only reshaped stacked matmul right sides.
+    pub fn stacked_matmul_weights(&self) -> Vec<bool> {
+        self.matmul_uses(MatmulUse::Stacked)
+    }
+
+    fn matmul_uses(&self, mode: MatmulUse) -> Vec<bool> {
+        let val = |e: &DimExpr| e.value(&self.dims, &|_| None);
+        let (mut of, mut st) = (vec![None; self.nodes.len()], vec![0u8; self.nodes.len()]);
         for (i, n) in self.nodes.iter().enumerate() {
             if let Op::Weight(w) = n.op {
-                of[i] = Some(w as usize);
-            } else if indirect
-                && let Some(&a) = n.args.first()
+                if mode != MatmulUse::Stacked || n.ty.shape.0.len() == 2 {
+                    of[i] = Some(w as usize);
+                }
+            } else if let Some(&a) = n.args.first()
                 && let Some(w) = of[a.0 as usize]
-                && self.passes_weight(n, &self.nodes[a.0 as usize], g[a.0 as usize])
             {
-                of[i] = Some(w);
-                g[i] = n.op == Op::Select(Select::Gather);
+                let ai = a.0 as usize;
+                match mode {
+                    MatmulUse::All if self.passes_weight(n, &self.nodes[ai], st[ai] != 0) => {
+                        of[i] = Some(w);
+                        st[i] = u8::from(n.op == Op::Select(Select::Gather));
+                    }
+                    MatmulUse::Stacked => {
+                        let d = st[ai];
+                        let ok = match &n.op {
+                            Op::View(View::Reshape(sh)) if d == 0 && sh.0.len() == 3 => {
+                                let (sl, dl) = (&self.nodes[ai].ty.shape.0[1], &sh.0[2]);
+                                sl == dl || val(sl).is_some_and(|v| Some(v) == val(dl))
+                            }
+                            Op::View(View::Slice { axis: 1, .. }) if d == 1 => true,
+                            _ => false,
+                        };
+                        if ok {
+                            (of[i], st[i]) = (Some(w), d + 1);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let nw = self.weights.len();
         let (mut ok, mut used) = (vec![true; nw], vec![false; nw]);
-        for n in &self.nodes {
+        for (ni, n) in self.nodes.iter().enumerate() {
             for (pos, &a) in n.args.iter().enumerate() {
                 let ai = a.0 as usize;
                 if let Some(w) = of[ai]
-                    && (!indirect || pos != 0 || !self.passes_weight(n, &self.nodes[ai], g[ai]))
+                    && (mode == MatmulUse::Direct || pos != 0 || of[ni] != Some(w))
                 {
                     used[w] = true;
-                    ok[w] &= n.op == Op::Matmul && pos == 1;
+                    ok[w] &= n.op == Op::Matmul
+                        && pos == 1
+                        && (mode != MatmulUse::Stacked || st[ai] >= 1);
                 }
             }
         }
         ok.into_iter().zip(used).map(|(d, u)| d && u).collect()
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatmulUse {
+    All,
+    Direct,
+    Stacked,
 }
 
 /// A weight the loader binds by path.

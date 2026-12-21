@@ -1,82 +1,22 @@
 //! Thin `Engine` adapter over `tessera_engine_forward::BoundedState`.
 
 use crate::ranks::BOUNDED_OPS;
-use crate::{Engine, Error, Head, Place, Row, ends};
+use crate::{Engine, Error, Head, Row, ends};
 use tessera_engine_comm::{Reader, Writer};
+pub(crate) use tessera_engine_forward::bounded_kv::{
+    check_float_kept, check_recipe, localize, placement, rewrite,
+};
 use tessera_engine_forward::{
-    BoundedKvConfig, BoundedKvPlan, BoundedStats, apply_bounded_kv, chunk_picks, global_kept_bytes,
+    BoundedKvConfig, BoundedKvPlan, BoundedStats, chunk_picks, global_kept_bytes,
 };
 pub(crate) use tessera_engine_forward::{BoundedState, add_frame_dim};
-use tessera_graph::{ErrorKind, Graph, Op, Placement, Role, TypeError, VerifyError};
+use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::open;
 
 /// Reset word. Others rewind to that row count.
 const RESET: u32 = u32::MAX;
-
-/// Rewrites `graph` for `cfg`. None without global attention.
-pub(crate) fn rewrite(
-    graph: &mut Graph,
-    cfg: Option<&BoundedKvConfig>,
-) -> Result<Option<BoundedKvPlan>, Error> {
-    let Some(cfg) = cfg else {
-        return Ok(None);
-    };
-    let plan = apply_bounded_kv(graph, cfg)?;
-    Ok(plan.active().then_some(plan))
-}
-
-/// Narrows layers to this rank's key heads.
-pub(crate) fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) {
-    let Some(place) = place else {
-        return;
-    };
-    for l in &mut plan.layers {
-        let Some(k) = graph.nodes.iter().find(|n| n.op == Op::Append(l.k_kept)) else {
-            continue;
-        };
-        if let Placement::Split { groups, .. } = k.ty.placement
-            && let Some((first, count)) =
-                place
-                    .parts
-                    .split_part(l.kv_heads, groups, place.rank as usize)
-        {
-            l.bias_offset += first;
-            l.kv_heads = count;
-        }
-    }
-}
-
-/// A placement error with `message`.
-fn placement(message: String) -> Error {
-    let error = TypeError {
-        kind: ErrorKind::Placement,
-        message,
-    };
-    Error::Graph(VerifyError { node: None, error })
-}
-
-/// Fails when `form` is not a float dtype.
-fn check_float_kept(form: &str) -> Result<(), Error> {
-    if tessera_graph::DType::float_named(form).is_some() {
-        return Ok(());
-    }
-    Err(placement(format!(
-        "bounded kv requires float kept cache (f32, bf16, fp8), not {form}"
-    )))
-}
-
-/// Fails when `recipe` pins a non-float kept cache form.
-pub(crate) fn check_recipe(recipe: &Recipe) -> Result<(), Error> {
-    check_float_kept(recipe.pins.kept.name())?;
-    for spot in &recipe.pins.spots {
-        if let Some(form) = spot.kept {
-            check_float_kept(form.name())?;
-        }
-    }
-    Ok(())
-}
 
 impl Engine {
     /// Opens an engine with bounded global KV cache rewriting.

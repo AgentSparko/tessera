@@ -2,7 +2,7 @@
 
 use crate::delta_metal::{GUESS, LACKS};
 use crate::{io_match, plain_bf16};
-use tessera_attention::conv::match_site;
+use tessera_lower::sites::match_conv_site as match_site;
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::{

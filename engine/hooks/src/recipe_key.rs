@@ -36,6 +36,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         spots,
         input_scales,
         mixed,
+        share_align,
     } = pins;
     let Wires {
         all: sum_all,
@@ -139,6 +140,20 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         out.extend([lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]);
     }
     push_opt(&mut out, config.as_deref(), push_str);
+    if !share_align.is_empty() {
+        out.push(3);
+        out.push(share_align.len() as u32);
+        for (path, [out_a, in_a]) in share_align.iter() {
+            push_str(&mut out, path);
+            let (out_a, in_a) = (*out_a as u64, *in_a as u64);
+            out.extend([
+                out_a as u32,
+                (out_a >> 32) as u32,
+                in_a as u32,
+                (in_a >> 32) as u32,
+            ]);
+        }
+    }
     Some(out)
 }
 

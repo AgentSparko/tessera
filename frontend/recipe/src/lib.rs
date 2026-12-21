@@ -1,41 +1,8 @@
 //! A recipe: weights, lowering choices and serve flags.
 
-mod build;
-mod catalog;
-#[cfg(test)]
-mod catalog_test;
-mod dense;
-#[cfg(test)]
-mod dense_test;
-mod hub;
-#[cfg(test)]
-mod hub_test;
+tessera_automod::dir!("src", private, skip = ["kindling", "profile", "v2"]);
 pub mod kindling;
-#[cfg(test)]
-mod kindling_test;
-#[cfg(test)]
-mod lib_test;
-mod live;
-#[cfg(test)]
-mod live_test;
-mod loader;
-#[cfg(test)]
-mod loader_test;
-mod magnet;
-#[cfg(test)]
-mod magnet_test;
-mod manifest;
 pub mod profile;
-#[cfg(test)]
-mod profile_test;
-#[cfg(test)]
-mod resolve_test;
-mod source;
-#[cfg(test)]
-mod source_test;
-mod tuned;
-#[cfg(test)]
-mod tuned_test;
 pub mod v2;
 
 pub use catalog::{Catalog, Miss, Pick};
@@ -236,17 +203,14 @@ impl Recipe {
         let Some(path) = self.module() else {
             return Ok(None);
         };
-        let file = match path.join("Cargo.toml").is_file() {
-            true if self.remote => {
-                return Err(Error::Source(
-                    self.name.clone(),
-                    "remote recipe cannot build a crate: clone and pass a local folder",
-                ));
-            }
-            true => build::module(&path, cache.ok_or(Error::NoCache)?)?,
-            false => path,
-        };
-        Ok(Some(std::fs::read(&file).map_err(io(&file))?))
+        match path.join("Cargo.toml").is_file() {
+            true if self.remote => Err(Error::Source(
+                self.name.clone(),
+                "remote recipe cannot build a crate: clone and pass a local folder",
+            )),
+            true => Ok(Some(build::module(&path, cache.ok_or(Error::NoCache)?)?)),
+            false => Ok(Some(std::fs::read(&path).map_err(io(&path))?)),
+        }
     }
 
     /// The weights directory, fetched into `cache` when remote.
@@ -605,9 +569,10 @@ pub(crate) fn safe_extra_magnets(extra_magnets: &BTreeMap<String, String>) -> bo
     })
 }
 
-/// Rejects disallowed scripts, serve, or extra weights remotely.
+/// Rejects disallowed scripts, serve, config, or extra weights remotely.
 pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
     let allowed = |table: &toml::Table| table.iter().all(|(k, v)| safe_serve_entry(k, v));
+    let safe_cfg = |table: &toml::Table| table.keys().all(|k| safe_path(k));
     let has_script = recipe.script.is_some() || recipe.profile.values().any(|p| p.script.is_some());
     let extras_ok = safe_extras(&recipe.weights.extra)
         && safe_extra_magnets(&recipe.weights.extra_magnets)
@@ -618,6 +583,8 @@ pub(crate) fn check_remote(recipe: &Recipe, source: &str) -> Result<(), Error> {
         });
     if has_script
         || !extras_ok
+        || !safe_cfg(&recipe.config)
+        || !recipe.profile.values().all(|p| safe_cfg(&p.config))
         || !allowed(&recipe.serve)
         || !recipe.profile.values().all(|p| allowed(&p.serve))
     {

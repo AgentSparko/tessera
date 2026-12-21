@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Chat templates and the replies a model writes back"
 
 [dependencies]
+tessera-automod = { workspace = true }
 fancy-regex = "0.14"
 jiff = "0.2"
 minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }

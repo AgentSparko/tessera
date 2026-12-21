@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Reads exlr8 releases: trellis, block and fp8 matrices"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-settings = { workspace = true }

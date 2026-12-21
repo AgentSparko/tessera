@@ -5,6 +5,8 @@ mod container;
 mod fitq_test;
 mod offer;
 mod ple;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use container::{FitqFile, is_release};
 pub use offer::open;

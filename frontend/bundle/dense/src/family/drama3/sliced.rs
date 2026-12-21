@@ -15,8 +15,14 @@ impl Offer for ArcOffer {
     fn slices(&self) -> Vec<Slice> {
         self.0.slices()
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        self.0.input_scale(name)
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.0.mixed_widths(name)
+    }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        self.0.share_align(name)
     }
     fn is_decoded_float(&self, name: &str) -> bool {
         self.0.is_decoded_float(name)
@@ -221,9 +227,16 @@ impl Offer for SlicedHeadOffer {
         let row_bytes = all.len() / spec.padded_rows;
         Ok(all[rows.0 * row_bytes..(rows.0 + rows.1) * row_bytes].to_vec())
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.specs.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(name)
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
     }
+    tessera_checkpoint::forward_offer!(self.inner, name => name; share_align);
     fn is_decoded_float(&self, name: &str) -> bool {
         self.inner.is_decoded_float(name)
     }

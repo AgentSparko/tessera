@@ -1,21 +1,8 @@
 //! A Hugging Face model directory: graph, weights, tokenizer, chat config.
 
 pub mod arch;
-pub mod family;
-pub mod names;
-#[cfg(test)]
-mod names_test;
+tessera_automod::dir!("src", skip = ["arch", "overlay", "testing"]);
 mod overlay;
-#[cfg(test)]
-mod overrides_test;
-pub mod parts;
-pub mod repack;
-#[cfg(test)]
-mod repack_test;
-pub mod rope;
-pub mod stream;
-#[cfg(test)]
-mod stream_test;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -627,7 +614,7 @@ pub fn pull_raw(
         load_claim(graph, offer, &by_name, &claims[at], at, wanted[at])
     })?;
     let forms: Vec<_> = loaded.iter().map(Loaded::form).collect();
-    let pins = attach_mixed(names::pins(graph, &forms, layers), graph, offer, &claims);
+    let pins = names::attach_mixed(names::pins(graph, &forms, layers), graph, offer, &claims);
     Ok((loaded, pins))
 }
 
@@ -660,30 +647,12 @@ pub fn pins(
         let slice = by_name[c.name.as_str()];
         forms.push(form(slice.stored, !c.parts.is_empty())?);
     }
-    Ok(attach_mixed(
+    Ok(names::attach_mixed(
         names::pins(graph, &forms, layers),
         graph,
         offer,
         &claims,
     ))
-}
-
-pub(crate) fn attach_mixed(
-    mut pins: Pins,
-    graph: &Graph,
-    offer: &dyn Offer,
-    claims: &[names::Claim],
-) -> Pins {
-    for (at, c) in claims.iter().enumerate() {
-        let key = || tessera_engine::PathSeg::dotted(&graph.weights[at].path);
-        if let Some(v) = offer.input_scale(&c.name) {
-            std::sync::Arc::make_mut(&mut pins.input_scales).insert(key(), v);
-        }
-        if let Some(widths) = offer.mixed_widths(&c.name) {
-            pins.mixed.insert(key(), widths);
-        }
-    }
-    pins
 }
 
 /// A slice's form. A `set` joins many slices.

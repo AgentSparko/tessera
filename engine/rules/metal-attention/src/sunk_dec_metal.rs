@@ -1,7 +1,7 @@
 //! Metal shared-KV split-K multi-row decode attention with sinks.
 
 use crate::sunk_metal::{peel_rel, sunk_kept_params, sunk_kv_fmt};
-use tessera_attention::flash::sunk::{GUESS, sited};
+use tessera_attention::listed::sunk::{GUESS, sited};
 use tessera_attention::listed::Sizes;
 use tessera_graph::Order;
 use tessera_lower::Backend;

@@ -1,10 +1,10 @@
 //! RDNA 3/3.5 ROCm picked trellis matmul for MoE experts.
 
 use crate::{plan_target, rocm_source};
-use tessera_cuda_rocm_trellis::{DOT_CUH, match_mix};
 use tessera_device::{f32_only, rocm_rule};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, rocm_needs};
+use tessera_linear::match_mix;
 use tessera_linear::trellis_form::{
     PickGroup, PickGroupBackend, PickedReduce, PickedReduceBackend,
 };
@@ -34,7 +34,7 @@ pub(crate) const DECODE_SMEM: usize = 16 * 1024 + 512;
 const ROCM_MOE: &str = include_str!("moe.cu");
 
 /// Helpers that the picked trellis kernels share.
-pub(crate) const MOE_LOCAL: &[(&str, &str)] = &[("moe.cuh", include_str!("moe.cuh")), DOT_CUH];
+pub(crate) const MOE_LOCAL: &[(&str, &str)] = &[("moe.cuh", include_str!("moe.cuh"))];
 
 tessera_device::device_module!(pub(crate) rocm_moe_source = Rocm("rocm_moe.kernel", ROCM_MOE, MOE_LOCAL));
 

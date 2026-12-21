@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 description = "Reads FITQ 1.0 containers: trellis, plain8 and row tables"
 
+[features]
+default = []
+testing = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

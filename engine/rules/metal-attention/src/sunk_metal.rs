@@ -1,6 +1,6 @@
 //! Metal bf16 matrix-unit tiles for wide ragged prefill.
 
-use tessera_attention::flash::sunk::{
+use tessera_attention::listed::sunk::{
     FlashSunk, GUESS, LACKS, check_sunk, sited, sunk_accepts, sunk_emits,
 };
 use tessera_attention::listed::Sizes;

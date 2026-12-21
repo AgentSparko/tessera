@@ -1,16 +1,6 @@
 //! Disk-backed episodic recall.
 
-mod bm25;
-#[cfg(test)]
-mod bm25_test;
-mod chunk;
-#[cfg(test)]
-mod chunk_test;
-#[cfg(test)]
-mod recall_test;
-mod store;
-#[cfg(test)]
-mod store_test;
+tessera_automod::dir!("src/recall", private);
 
 use crate::task::{Flag, Load, phase};
 use bm25::{
@@ -655,7 +645,7 @@ impl RecallInner {
         let mut out = String::from(RECALL_HEAD);
         for (_, text) in chosen {
             out.push_str("\n- ");
-            out.push_str(&text);
+            out.push_str(&chunk::sanitize_recalled_unicode(&text));
         }
         out.push('\n');
         out.push_str(RECALL_TAIL);

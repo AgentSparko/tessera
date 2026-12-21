@@ -12,6 +12,7 @@ cuda = ["tessera-gpukit/cuda"]
 rocm = ["tessera-gpukit/rocm"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }

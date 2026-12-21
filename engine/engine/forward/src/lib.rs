@@ -1,37 +1,29 @@
 //! Multi-slot runner for step graphs with kept state.
 
 pub mod bounded_compact;
-#[cfg(test)]
-mod bounded_compact_test;
-mod bounded_io;
-#[cfg(test)]
-mod bounded_io_test;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = [
+        "bounded_compact",
+        "bounded_kv",
+        "owned",
+        "probe",
+        "recipe",
+        "retune",
+        "variants"
+    ]
+);
 pub mod bounded_kv;
-#[cfg(test)]
-mod bounded_kv_test;
-mod bounded_pool;
-mod live;
-mod lower;
-#[cfg(test)]
-mod lower_test;
-mod model;
-mod offload;
-#[cfg(test)]
-mod offload_test;
+pub mod owned;
 pub mod probe;
 pub mod recipe;
 pub mod retune;
-mod scorer;
-#[cfg(test)]
-mod scorer_test;
-mod split;
-#[cfg(test)]
-mod step_graph_test;
 pub mod variants;
 
 pub use bounded_compact::{BoundedState, BoundedStats, add_frame_dim};
 pub use bounded_io::{chunk_picks, global_kept_bytes};
-pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan, apply_bounded_kv};
+pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};
 pub use live::{Live, LiveMark};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};
@@ -336,7 +328,7 @@ impl StepRunner {
             return Ok((vec![(Rows, rows as u64)], &[], rows));
         }
         let filled = self.bucket_rows(rows);
-        let ctx = context_bucket(furthest_pos + 1, self.context);
+        let ctx = context_bucket(furthest_pos.saturating_add(1), self.context);
         self.ensure_pool(ctx as usize)?;
         Ok((
             vec![
@@ -358,7 +350,19 @@ impl StepRunner {
         segments: usize,
         wants: Wants,
     ) -> Result<(), Error> {
-        let (sizes, vary, _) = self.plan_sizes(entry, rows, 0, segments)?;
+        self.warm_step_at(entry, rows, 0, segments, wants)
+    }
+
+    /// Lowers and compiles a bucketed step plan at `furthest_pos`.
+    pub fn warm_step_at(
+        &mut self,
+        entry: usize,
+        rows: usize,
+        furthest_pos: usize,
+        segments: usize,
+        wants: Wants,
+    ) -> Result<(), Error> {
+        let (sizes, vary, _) = self.plan_sizes(entry, rows, furthest_pos, segments)?;
         let (plan, _) =
             self.plans
                 .wanting_shared(&self.graph, entry, wants, &sizes, vary, &self.device)?;

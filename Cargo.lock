@@ -2146,6 +2146,7 @@ dependencies = [
 name = "tessera-attention"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-cuda-delta",
  "tessera-gpukit",
@@ -2162,12 +2163,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-automod"
+version = "0.1.0"
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle-core",
  "tessera-bundle-dense",
  "tessera-bundle-draft",
@@ -2188,6 +2194,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-chat",
  "tessera-checkpoint",
  "tessera-engine",
@@ -2205,6 +2212,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle-core",
  "tessera-chat",
  "tessera-chat-formats",
@@ -2221,6 +2229,7 @@ name = "tessera-bundle-draft"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle-core",
  "tessera-bundle-dense",
  "tessera-bundle-moe",
@@ -2236,6 +2245,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle-core",
  "tessera-checkpoint",
  "tessera-engine",
@@ -2252,6 +2262,7 @@ dependencies = [
  "naga",
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-codegen",
  "tessera-engine",
@@ -2280,6 +2291,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tessera-automod",
  "tessera-chat-formats",
  "tessera-chat-kimi",
  "tessera-frontend-registry",
@@ -2313,6 +2325,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tessera-automod",
  "tessera-engine",
  "tessera-frontend-registry",
  "tessera-frontend-settings",
@@ -2412,6 +2425,7 @@ dependencies = [
 name = "tessera-codegen"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
@@ -2425,6 +2439,7 @@ version = "0.1.0"
 dependencies = [
  "include_dir",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
@@ -2455,6 +2470,7 @@ dependencies = [
 name = "tessera-cpu"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
@@ -2470,6 +2486,7 @@ name = "tessera-cuda-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -2487,6 +2504,7 @@ name = "tessera-cuda-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-cuda-rocm-qsa",
  "tessera-device",
  "tessera-gpukit",
@@ -2499,12 +2517,14 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+ "tessera-tree-kda",
 ]
 
 [[package]]
 name = "tessera-cuda-dflash"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
@@ -2523,6 +2543,7 @@ dependencies = [
 name = "tessera-cuda-ds41"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",
@@ -2575,6 +2596,7 @@ dependencies = [
 name = "tessera-cuda-head"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-cuda-linear",
  "tessera-device",
  "tessera-gpukit",
@@ -2615,6 +2637,7 @@ name = "tessera-cuda-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-composites",
  "tessera-cuda-mhc",
  "tessera-device",
@@ -2637,6 +2660,7 @@ dependencies = [
 name = "tessera-cuda-linear"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-composites",
  "tessera-cuda-kernels",
  "tessera-device",
@@ -2675,6 +2699,7 @@ dependencies = [
 name = "tessera-cuda-relu2"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-cuda-ds41",
  "tessera-cuda-int8",
  "tessera-cuda-linear",
@@ -2703,6 +2728,7 @@ name = "tessera-cuda-rocm-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-cuda-attention",
  "tessera-cuda-delta",
  "tessera-cuda-gqa256",
@@ -2742,6 +2768,7 @@ name = "tessera-cuda-rocm-qsa"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-cuda-attention",
  "tessera-cuda-rocm-attention",
  "tessera-device",
@@ -2763,6 +2790,7 @@ dependencies = [
 name = "tessera-cuda-rocm-trellis"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-cuda-trellis-a8",
  "tessera-cuda-trellis-moe",
  "tessera-device",
@@ -2820,6 +2848,7 @@ dependencies = [
 name = "tessera-device"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-engine-comm",
  "tessera-gpukit",
@@ -2835,6 +2864,7 @@ dependencies = [
 name = "tessera-device-grid"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-device",
  "tessera-engine-comm",
  "tessera-gpukit",
@@ -2847,6 +2877,7 @@ dependencies = [
 name = "tessera-device-linear"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-gpukit",
@@ -2869,6 +2900,7 @@ version = "0.1.0"
 name = "tessera-engine"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codec",
  "tessera-codec-ds41",
  "tessera-codec-glm53",
@@ -2906,6 +2938,7 @@ dependencies = [
 name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-dl",
  "tessera-mem",
  "tessera-testkit",
@@ -2917,6 +2950,7 @@ name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-automod",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",
@@ -2937,6 +2971,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "sha2",
+ "tessera-automod",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",
@@ -2981,6 +3016,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tessera-automod",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-settings",
@@ -3008,6 +3044,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-engine",
  "tessera-frontend-settings",
  "tessera-graph",
@@ -3041,6 +3078,7 @@ dependencies = [
 name = "tessera-fused"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-composites",
  "tessera-gpukit",
@@ -3079,6 +3117,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "serde_json",
+ "tessera-automod",
  "tessera-dl",
  "tessera-engine-settings",
  "tessera-mem",
@@ -3105,6 +3144,7 @@ dependencies = [
  "derive_more",
  "serde",
  "serde_json",
+ "tessera-automod",
  "thiserror",
 ]
 
@@ -3120,6 +3160,7 @@ dependencies = [
 name = "tessera-hca"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
@@ -3154,6 +3195,7 @@ dependencies = [
 name = "tessera-host"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-graph",
 ]
@@ -3178,6 +3220,7 @@ name = "tessera-images"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-checkpoint",
@@ -3216,7 +3259,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
- "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3226,6 +3269,7 @@ name = "tessera-intel-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3234,7 +3278,6 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
@@ -3244,6 +3287,7 @@ dependencies = [
 name = "tessera-intel-trellis"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-device",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -3263,6 +3307,7 @@ dependencies = [
 name = "tessera-interp"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-graph",
  "tessera-mem",
  "tessera-trace",
@@ -3279,6 +3324,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "rayon",
+ "tessera-automod",
  "tessera-codegen",
  "tessera-host",
 ]
@@ -3298,6 +3344,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-graph",
  "tessera-mem",
  "tessera-platform",
@@ -3310,6 +3357,7 @@ name = "tessera-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-codegen",
  "tessera-graph",
  "tessera-interp",
@@ -3327,6 +3375,7 @@ dependencies = [
 name = "tessera-kv"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "thiserror",
 ]
 
@@ -3334,6 +3383,7 @@ dependencies = [
 name = "tessera-linear"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-cuda-head",
  "tessera-device",
@@ -3376,6 +3426,7 @@ dependencies = [
  "derive_more",
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-codegen",
  "tessera-engine-settings",
  "tessera-graph",
@@ -3397,6 +3448,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "sha2",
+ "tessera-automod",
  "tessera-graph",
  "tessera-registry",
  "thiserror",
@@ -3407,6 +3459,7 @@ name = "tessera-metal-attention"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3423,6 +3476,7 @@ name = "tessera-metal-delta"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3437,6 +3491,7 @@ dependencies = [
 name = "tessera-metal-kernels"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-composites",
  "tessera-graph",
  "tessera-interp",
@@ -3454,6 +3509,7 @@ dependencies = [
 name = "tessera-metal-linear"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3470,6 +3526,7 @@ dependencies = [
 name = "tessera-metal-trellis"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-codegen",
  "tessera-gpukit",
  "tessera-graph",
@@ -3530,6 +3587,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-codegen",
  "tessera-cuda-dflash",
  "tessera-gpukit",
@@ -3554,6 +3612,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-graph",
  "tessera-interp",
  "tessera-models-core",
@@ -3582,6 +3641,8 @@ name = "tessera-models-encoders"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
+ "tessera-engine-hooks",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -3599,6 +3660,7 @@ name = "tessera-models-moe"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
@@ -3617,7 +3679,9 @@ name = "tessera-overlay"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
+ "tessera-bundle-core",
  "tessera-checkpoint",
  "tessera-engine",
  "tessera-frontend-registry",
@@ -3640,6 +3704,7 @@ name = "tessera-parity"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-checkpoint",
@@ -3649,6 +3714,7 @@ dependencies = [
  "tessera-engine",
  "tessera-engine-settings",
  "tessera-exlr8",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-lower",
@@ -3671,6 +3737,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tessera-automod",
 ]
 
 [[package]]
@@ -3679,7 +3746,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
+ "tessera-automod",
  "tessera-gpukit",
+ "tessera-graph",
  "tessera-lower",
  "tessera-testkit",
  "toml",
@@ -3693,6 +3762,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
+ "tessera-automod",
  "toml",
 ]
 
@@ -3740,6 +3810,7 @@ name = "tessera-realtime"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
@@ -3758,6 +3829,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-engine",
  "tessera-exlr8",
  "tessera-frontend-settings",
@@ -3803,6 +3875,7 @@ name = "tessera-rocm-kernels"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
@@ -3822,6 +3895,7 @@ name = "tessera-rocm-linear"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-cuda-rocm-attention",
  "tessera-cuda-rocm-trellis",
  "tessera-device",
@@ -3848,6 +3922,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-chat",
  "tessera-engine",
  "tessera-frontend-registry",
@@ -3880,6 +3955,7 @@ name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-composites",
  "tessera-cpu",
  "tessera-cuda-attention",
@@ -3933,6 +4009,7 @@ name = "tessera-run"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -3955,6 +4032,7 @@ name = "tessera-run-device"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-gpukit",
@@ -3986,6 +4064,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
@@ -4011,6 +4090,7 @@ name = "tessera-sim"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-automod",
  "tessera-work",
 ]
 
@@ -4018,6 +4098,7 @@ dependencies = [
 name = "tessera-speculate"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-engine",
  "tessera-engine-hooks",
  "tessera-engine-settings",
@@ -4065,6 +4146,7 @@ name = "tessera-speculate-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-automod",
  "tessera-engine-comm",
  "tessera-engine-hooks",
  "tessera-engine-settings",
@@ -4079,6 +4161,7 @@ dependencies = [
 name = "tessera-speculate-draft"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-engine",
  "tessera-engine-comm",
  "tessera-engine-hooks",
@@ -4111,6 +4194,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-engine",
  "tessera-frontend-settings",
@@ -4133,6 +4217,7 @@ name = "tessera-steps"
 version = "0.1.0"
 dependencies = [
  "derive_more",
+ "tessera-automod",
  "tessera-codegen",
  "tessera-graph",
  "tessera-mem",
@@ -4157,6 +4242,7 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-chat",
  "tessera-engine",
@@ -4175,6 +4261,7 @@ dependencies = [
  "base64 0.23.1",
  "serde_json",
  "tern-sdk",
+ "tessera-automod",
  "tessera-engine",
  "tessera-tasks",
 ]
@@ -4184,6 +4271,7 @@ name = "tessera-testkit"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-automod",
  "tessera-graph",
  "tessera-mem",
  "tessera-trace",
@@ -4198,6 +4286,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-testkit",
  "tokenizers",
 ]
@@ -4206,6 +4295,7 @@ dependencies = [
 name = "tessera-trace"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-graph",
  "tessera-trace-derive",
 ]
@@ -4224,6 +4314,7 @@ name = "tessera-tree-attn"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-automod",
  "tessera-device",
  "tessera-graph",
  "tessera-interp",
@@ -4274,6 +4365,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-automod",
  "tessera-device",
  "tessera-graph",
  "tessera-guest",
@@ -4295,6 +4387,7 @@ name = "tessera-weightmap"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tessera-automod",
  "tessera-bundle",
  "tessera-bundle-core",
  "tessera-http",
@@ -4309,6 +4402,7 @@ version = "0.1.0"
 name = "tessera-ws"
 version = "0.1.0"
 dependencies = [
+ "tessera-automod",
  "tessera-http",
  "tessera-testkit",
 ]

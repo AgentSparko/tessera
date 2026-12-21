@@ -55,7 +55,8 @@ impl Offer for DiarOffer<'_> {
 
     tessera_checkpoint::forward_offer!(
         self.inner, name => name;
-        packed_rows, packed_share, packed_axis, packed_axes, mixed_widths, is_decoded_float,
+        packed_rows, packed_share, packed_axis, packed_axes, mixed_widths, share_align,
+        is_decoded_float, input_scale,
     );
 }
 

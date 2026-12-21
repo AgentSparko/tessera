@@ -176,25 +176,6 @@ TESSERA_FN float mx4_fma_q8(u32 q, float sc, float4 xa, float4 xb, float acc) {
     return mx4_fma_h4_x4(h2, h3, sc, xb, acc);
 }
 
-template <u32 MAX_NR>
-TESSERA_FN void mx4_rows_q8(
-    u32 q, float sc, const mma::x_t* __restrict__ x, const u64* sm_xoff, u64 col_k, u32 nr,
-    float (&acc)[MAX_NR]) {
-    u32 h0, h1, h2, h3;
-    mx4_e2m1_h4(q, h0, h1, h2, h3);
-#pragma unroll
-    for (u32 r = 0u; r < MAX_NR; r++) {
-        if (r < nr) {
-            const mma::x_t* xp = x + sm_xoff[r] + col_k;
-            float4 x4;
-            mx4_ldg_x4(xp, x4);
-            acc[r] = mx4_fma_h4_x4(h0, h1, sc, x4, acc[r]);
-            mx4_ldg_x4(xp + 4u, x4);
-            acc[r] = mx4_fma_h4_x4(h2, h3, sc, x4, acc[r]);
-        }
-    }
-}
-
 TESSERA_FN void mx4_store_pair(mma::y_t* out, u64 base, float y0, float y1) {
     if ((base & 1ull) == 0ull) {
         mma::store_y2(out + base, y0, y1);
@@ -218,51 +199,122 @@ TESSERA_FN void mx4_st768_pair(u32* sm, u32 lane, uint4 pf0, uint4 pf1) {
 template <u32 MAX_NR>
 TESSERA_FN void mx4_k768_run(
     u32* sm, const mma::x_t* __restrict__ x, const u8* __restrict__ wp, mma::y_t* __restrict__ out,
-    const u32* sm_rid, const u64* sm_xoff, u32 nr, u32 np, u32 n, u32 col_w, u32 lane, u64 pol) {
+    const u32* sm_rid, const u64* sm_xoff, u32 np, u32 n, u32 col_w, u32 lane, u64 pol,
+    const mma::x_t* __restrict__ x_sm) {
     const u8* s8 = reinterpret_cast<const u8*>(sm);
     u32 lb = lane >> 2u;
     u32 sub_off = 1u + ((lane & 3u) << 2u);
     u32 sh = ((lb + 1u) & 3u) << 3u;
-    uint4 pf0, pf1;
-    mx4_ld768_pair(wp, lane, pol, pf0, pf1);
-#pragma unroll 1
-    for (u32 p = 0u; p < np; p++) {
-        mx4_st768_pair(sm, lane, pf0, pf1);
-        __syncwarp();
-        if (p + 1u < np) {
-            mx4_ld768_pair(wp + u64(p + 1u) * 816ull, lane, pol, pf0, pf1);
-        }
-        float acc0[MAX_NR], acc1[MAX_NR];
+    if constexpr (MAX_NR == 1u) {
+        // Preload x steps into registers.
+#if defined(X_BF16)
+        uint4 xr[3];
 #pragma unroll
-        for (u32 r = 0u; r < MAX_NR; r++) {
-            acc0[r] = 0.0f;
-            acc1[r] = 0.0f;
-        }
-#if defined(MX4_ONLY_KIND) && MX4_ONLY_KIND == 1
-#pragma unroll
-#else
-#pragma unroll 1
-#endif
         for (u32 step = 0u; step < 3u; step++) {
-            u32 bo0 = ((step << 3u) + lb) * 17u;
-            u32 wi0 = (bo0 + sub_off) >> 2u;
             u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
-            if constexpr (MAX_NR == 1u) {
-                float4 xa, xb;
-                mx4_ldg_x8(x + sm_xoff[0] + col_k, xa, xb);
-                acc0[0] = mx4_fma_q8(mx4_ld_sm1(sm, wi0, sh), mx4_e8m0(s8[bo0]), xa, xb, acc0[0]);
-                acc1[0] = mx4_fma_q8(mx4_ld_sm1(sm, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]), xa,
-                                     xb, acc1[0]);
-            } else {
-                mx4_rows_q8<MAX_NR>(mx4_ld_sm1(sm, wi0, sh), mx4_e8m0(s8[bo0]), x, sm_xoff, col_k,
-                                    nr, acc0);
-                mx4_rows_q8<MAX_NR>(mx4_ld_sm1(sm, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]), x,
-                                    sm_xoff, col_k, nr, acc1);
-            }
+            xr[step] = __ldg(reinterpret_cast<const uint4*>(x + sm_xoff[0] + col_k));
         }
+#else
+        float4 xa_reg[3], xb_reg[3];
 #pragma unroll
-        for (u32 r = 0u; r < MAX_NR; r++) {
-            if (r < nr) {
+        for (u32 step = 0u; step < 3u; step++) {
+            u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
+            const mma::x_t* xp = x + sm_xoff[0] + col_k;
+            xa_reg[step] = __ldg(reinterpret_cast<const float4*>(xp));
+            xb_reg[step] = __ldg(reinterpret_cast<const float4*>(xp + 4u));
+        }
+#endif
+        uint4 pf0, pf1;
+        mx4_ld768_pair(wp, lane, pol, pf0, pf1);
+#pragma unroll 1
+        for (u32 p = 0u; p < np; p++) {
+            mx4_st768_pair(sm, lane, pf0, pf1);
+            __syncwarp();
+            if (p + 1u < np) {
+                mx4_ld768_pair(wp + u64(p + 1u) * 816ull, lane, pol, pf0, pf1);
+            }
+            float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+            for (u32 step = 0u; step < 3u; step++) {
+                u32 bo0 = ((step << 3u) + lb) * 17u;
+                u32 wi0 = (bo0 + sub_off) >> 2u;
+#if defined(X_BF16)
+                uint4 h = xr[step];
+                float4 xa = make_float4(__uint_as_float(h.x << 16u),
+                                        __uint_as_float(h.x & 0xFFFF0000u),
+                                        __uint_as_float(h.y << 16u),
+                                        __uint_as_float(h.y & 0xFFFF0000u));
+                float4 xb = make_float4(__uint_as_float(h.z << 16u),
+                                        __uint_as_float(h.z & 0xFFFF0000u),
+                                        __uint_as_float(h.w << 16u),
+                                        __uint_as_float(h.w & 0xFFFF0000u));
+#else
+                float4 xa = xa_reg[step];
+                float4 xb = xb_reg[step];
+#endif
+                acc0 = mx4_fma_q8(mx4_ld_sm1(sm, wi0, sh), mx4_e8m0(s8[bo0]), xa, xb, acc0);
+                acc1 = mx4_fma_q8(mx4_ld_sm1(sm, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]), xa,
+                                  xb, acc1);
+            }
+            float s0 = lu_warp_sum(acc0);
+            float s1 = lu_warp_sum(acc1);
+            if (lane == 0u) {
+                u64 out_base = u64(sm_rid[0]) * u64(n) + u64(col_w + (p << 1u));
+                mx4_store_pair(out, out_base, mx4_finish(s0), mx4_finish(s1));
+            }
+            __syncwarp();
+        }
+    } else {
+        // x rows preloaded into SMEM.
+        uint4 pf0, pf1;
+        mx4_ld768_pair(wp, lane, pol, pf0, pf1);
+#pragma unroll 1
+        for (u32 p = 0u; p < np; p++) {
+            mx4_st768_pair(sm, lane, pf0, pf1);
+            __syncwarp();
+            if (p + 1u < np) {
+                mx4_ld768_pair(wp + u64(p + 1u) * 816ull, lane, pol, pf0, pf1);
+            }
+            float acc0[MAX_NR], acc1[MAX_NR];
+#pragma unroll
+            for (u32 r = 0u; r < MAX_NR; r++) {
+                acc0[r] = 0.0f;
+                acc1[r] = 0.0f;
+            }
+#pragma unroll 1
+            for (u32 step = 0u; step < 3u; step++) {
+                u32 bo0 = ((step << 3u) + lb) * 17u;
+                u32 wi0 = (bo0 + sub_off) >> 2u;
+                u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
+                // Decode weights once for all rows.
+                u32 q0 = mx4_ld_sm1(sm, wi0, sh);
+                u32 q1 = mx4_ld_sm1(sm, wi0 + 102u, sh);
+                float sc0 = mx4_e8m0(s8[bo0]);
+                float sc1 = mx4_e8m0(s8[bo0 + 408u]);
+                u32 h0a, h1a, h2a, h3a, h0b, h1b, h2b, h3b;
+                mx4_e2m1_h4(q0, h0a, h1a, h2a, h3a);
+                mx4_e2m1_h4(q1, h0b, h1b, h2b, h3b);
+                // Load one row at a time from SMEM.
+#pragma unroll
+                for (u32 r = 0u; r < MAX_NR; r++) {
+                    float4 xa, xb;
+#if defined(X_BF16)
+                    const mma::x_t* xp = x_sm + u64(r) * 768ull + col_k;
+                    mx4_load_x8(xp, xa, xb);
+#else
+                    const float4* lo = reinterpret_cast<const float4*>(x_sm);
+                    const float4* hi = lo + 4 * 96;
+                    xa = lo[r * 96 + step * 32 + lane];
+                    xb = hi[r * 96 + step * 32 + lane];
+#endif
+                    acc0[r] = mx4_fma_h4_x4(h0a, h1a, sc0, xa, acc0[r]);
+                    acc0[r] = mx4_fma_h4_x4(h2a, h3a, sc0, xb, acc0[r]);
+                    acc1[r] = mx4_fma_h4_x4(h0b, h1b, sc1, xa, acc1[r]);
+                    acc1[r] = mx4_fma_h4_x4(h2b, h3b, sc1, xb, acc1[r]);
+                }
+            }
+#pragma unroll
+            for (u32 r = 0u; r < MAX_NR; r++) {
                 float s0 = lu_warp_sum(acc0[r]);
                 float s1 = lu_warp_sum(acc1[r]);
                 if (lane == 0u) {
@@ -270,8 +322,8 @@ TESSERA_FN void mx4_k768_run(
                     mx4_store_pair(out, out_base, mx4_finish(s0), mx4_finish(s1));
                 }
             }
+            __syncwarp();
         }
-        __syncwarp();
     }
 }
 #else
@@ -529,7 +581,7 @@ cuda_picked_mxfp4_dec_wide(const mma::x_t* __restrict__ x, const u8* __restrict_
 #else
     u64 pol = 0ull;
 #endif
-    mx4_k768_run<1u>(sm_buf[warp], x, wp, out, &row, &xoff, 1u, np, n, col_w, lane, pol);
+    mx4_k768_run<1u>(sm_buf[warp], x, wp, out, &row, &xoff, np, n, col_w, lane, pol, nullptr);
 #else
     __shared__ __align__(16) u32 sm_buf[4][140];
     u32 col = (blockIdx.x << 2u) + warp;
@@ -593,6 +645,11 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
     __shared__ __align__(16) u32 sm_buf[4][208];
     __shared__ __align__(8) u64 sm_xoff[4];
     __shared__ u32 sm_rid[4];
+#if defined(X_BF16)
+    __shared__ __align__(16) mma::x_t sm_x[4 * 768];
+#else
+    __shared__ __align__(16) float4 sm_x_planes[2 * 4 * 96];
+#endif
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
     u32 tid = threadIdx.x;
@@ -621,6 +678,35 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
         sm_xoff[tid] = u64(row / repeat) * 768ull;
     }
     prim::block_sync();
+    if (nr > 1u) {
+        // Vectorized cooperative load of x rows into SMEM.
+#if defined(X_BF16)
+        constexpr u32 vecs_per_row = 96u;  // 768 bf16 = 1536 B = 96 uint4
+        for (u32 r = 0u; r < nr; r++) {
+            if (tid < vecs_per_row) {
+                const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
+                uint4* dst = reinterpret_cast<uint4*>(sm_x + u64(r) * 768ull);
+                dst[tid] = src[tid];
+            }
+        }
+#else
+        constexpr u32 vecs_per_row = 192u;  // 768 f32 = 3072 B = 192 uint4
+        for (u32 r = 0u; r < nr; r++) {
+            const uint4* src = reinterpret_cast<const uint4*>(x + sm_xoff[r]);
+            float4* lo = sm_x_planes + r * 96;
+            float4* hi = sm_x_planes + 4 * 96 + r * 96;
+            for (u32 idx = tid; idx < vecs_per_row; idx += MX4_GRP_THREADS) {
+                uint4 v = src[idx];
+                if ((idx & 1u) == 0u) {
+                    lo[idx >> 1u] = *reinterpret_cast<float4*>(&v);
+                } else {
+                    hi[idx >> 1u] = *reinterpret_cast<float4*>(&v);
+                }
+            }
+        }
+#endif
+        prim::block_sync();
+    }
     if (col_w >= n) return;
     u32 np = min(4u, (n - col_w) >> 1u);
     u64 w_row0 = u64(e) * u64(stride) + u64(offset) + u64(col_w);
@@ -630,15 +716,23 @@ cuda_picked_mxfp4_grp4(const mma::x_t* __restrict__ x, const u8* __restrict__ w,
 #else
     u64 pol = 0ull;
 #endif
+#if defined(X_BF16)
+    const mma::x_t* x_sm_ptr = sm_x;
+#else
+    const mma::x_t* x_sm_ptr = reinterpret_cast<const mma::x_t*>(sm_x_planes);
+#endif
     if (nr == 1u) {
-        mx4_k768_run<1u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, 1u, np, n, col_w, lane,
-                             pol);
+        mx4_k768_run<1u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, np, n, col_w, lane, pol,
+                         x_sm_ptr);
     } else if (nr == 2u) {
-        mx4_k768_run<2u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, 2u, np, n, col_w, lane,
-                             pol);
+        mx4_k768_run<2u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, np, n, col_w, lane, pol,
+                         x_sm_ptr);
+    } else if (nr == 3u) {
+        mx4_k768_run<3u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, np, n, col_w, lane, pol,
+                         x_sm_ptr);
     } else {
-        mx4_k768_run<4u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, nr, np, n, col_w, lane,
-                             pol);
+        mx4_k768_run<4u>(sm_buf[warp], x, wp, out, sm_rid, sm_xoff, np, n, col_w, lane, pol,
+                         x_sm_ptr);
     }
 #else
     __shared__ __align__(16) u32 sm_buf[4][140];

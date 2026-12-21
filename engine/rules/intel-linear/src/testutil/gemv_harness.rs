@@ -194,10 +194,12 @@ static inline OV void vstore4(ushort4 v, size_t o, ushort *p) {
 
 pub(super) const HOST_RT: &str = r#"
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <string.h>
 #include <ucontext.h>
 typedef uint32_t uint;
@@ -206,12 +208,21 @@ typedef uint8_t uchar;
 typedef uint32_t uint8_v __attribute__((ext_vector_type(8)));
 #define MAX_T 256
 #define STACK_SZ 16384
-static ucontext_t g_sched, g_ctx[MAX_T];
+static ucontext_t g_ctx[MAX_T];
+static jmp_buf g_sched_jb, g_jb[MAX_T];
+static int g_fresh[MAX_T];
 static char g_stacks[MAX_T][STACK_SZ];
 static int g_state[MAX_T], g_nt;
 static uint g_tid, g_gid0, g_gid1;
 static float g_sg[16][16];
 static void (*g_fn)(void);
+// Switches use _setjmp, as swapcontext makes a syscall each.
+static void host_yield(void) { if (!_setjmp(g_jb[g_tid])) _longjmp(g_sched_jb, 1); }
+static void host_enter(int t) {
+    if (_setjmp(g_sched_jb)) return;
+    if (g_fresh[t]) { g_fresh[t] = 0; setcontext(&g_ctx[t]); }
+    _longjmp(g_jb[t], 1);
+}
 uint host_gid(uint d) { return d == 0u ? g_gid0 : g_gid1; }
 uint host_lid(void) { return g_tid; }
 uint host_sg(void) { return g_tid >> 4u; }
@@ -225,12 +236,12 @@ float host_sg_sum(float v) {
     uint s = g_tid >> 4u, l = g_tid & 15u;
     g_sg[s][l] = v;
     g_state[g_tid] = 1;
-    swapcontext(&g_ctx[g_tid], &g_sched);
+    host_yield();
     float acc = 0.0f;
     for (int i = 0; i < 16; i++) acc += g_sg[s][i];
     return acc;
 }
-void host_bar(uint f) { (void)f; g_state[g_tid] = 2; swapcontext(&g_ctx[g_tid], &g_sched); }
+void host_bar(uint f) { (void)f; g_state[g_tid] = 2; host_yield(); }
 float host_expf(float x) { return expf(x); }
 float host_tanhf(float x) { return tanhf(x); }
 float host_erff(float x) { return erff(x); }
@@ -238,7 +249,7 @@ float host_fmaf(float a, float b, float c) { return fmaf(a, b, c); }
 static void tramp(void) {
     g_fn();
     g_state[g_tid] = 3;
-    swapcontext(&g_ctx[g_tid], &g_sched);
+    _longjmp(g_sched_jb, 1);
 }
 static void run_grid(uint g0, uint g1, int nt, void (*fn)(void)) {
     g_fn = fn; g_nt = nt;
@@ -249,14 +260,15 @@ static void run_grid(uint g0, uint g1, int nt, void (*fn)(void)) {
                 getcontext(&g_ctx[t]);
                 g_ctx[t].uc_stack.ss_sp = g_stacks[t];
                 g_ctx[t].uc_stack.ss_size = STACK_SZ;
-                g_ctx[t].uc_link = &g_sched;
+                g_ctx[t].uc_link = NULL;
                 makecontext(&g_ctx[t], tramp, 0);
+                g_fresh[t] = 1;
                 g_state[t] = 0;
             }
             for (;;) {
                 int p = 0;
                 for (int t = 0; t < nt; t++) {
-                    if (g_state[t] == 0) { g_tid = (uint)t; swapcontext(&g_sched, &g_ctx[t]); p = 1; }
+                    if (g_state[t] == 0) { g_tid = (uint)t; host_enter(t); p = 1; }
                 }
                 if (p) continue;
                 int sg = 0, bar = 0, live = 0;
@@ -585,7 +597,7 @@ pub fn parity() {
             let want =
                 tessera_interp::run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x))
                     .unwrap();
-            let mut runner = tessera_run::open(plan, &settings).unwrap();
+            let mut runner = tessera_run_device::open(plan, &settings).unwrap();
             runner.load(0, w.view()).unwrap();
             let got = runner.run(&[x.view()]).unwrap().remove(0);
             let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
@@ -635,7 +647,7 @@ pub fn mxfp8_v2_gpu_parity() {
     assert_eq!(x1.dtype(), DType::Bf16);
     let g = with_bf16_x(linear(&[Dim::bounded(Rows, 16)], k as u64, n as u64));
     let plan1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-    let mut r1 = tessera_run::open(plan1, &settings).unwrap();
+    let mut r1 = tessera_run_device::open(plan1, &settings).unwrap();
     r1.load_packed(0, &packed).unwrap();
     let out1 = r1
         .run(&[x1.view()])
@@ -672,7 +684,7 @@ pub fn mxfp8_v2_gpu_parity() {
     for m in [2usize, 4, 9, 16] {
         let (xm, _) = bf16_tensor(vec![m, k], &x_vals[..m * k]);
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let mut runner = tessera_run::open(plan, &settings).unwrap();
+        let mut runner = tessera_run_device::open(plan, &settings).unwrap();
         runner.load_packed(0, &packed).unwrap();
         let out = runner
             .run(&[xm.view()])
@@ -944,7 +956,7 @@ pub fn picked_size_gate() {
             );
             let (hg, hplan) = picked_plan(&host_plat, PICKED_OFF, rows, n, k, Compute::Exact);
             let (hgate, hset) = (picked_slot(&hg, 2), picked_slot(&hg, 3));
-            let mut runner = tessera_run::open(hplan, &host).expect("host open");
+            let mut runner = tessera_run_device::open(hplan, &host).expect("host open");
             runner
                 .load(hgate, bf16_grid(&router).view())
                 .expect("load router");

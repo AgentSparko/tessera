@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 use tessera_bundle_core::arch::{parse_keys, spot};
 use tessera_bundle_core::names::{has_rotated_experts, resolve};
-use tessera_bundle_core::testing::FloatOffer;
+use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, slice};
 use tessera_checkpoint::{Offer, Slice, Stored};
 use tessera_engine::ds41::vision::{VisionConfig, vision_program};
 use tessera_engine::ds41::{Config, Moe, RotatedMoe, stepper};
@@ -67,7 +67,6 @@ fn vis_slices() -> Vec<Slice> {
     }
     out
 }
-
 #[test]
 fn ds41_rules_match() {
     assert_eq!(spot(SAMPLE_CFG).unwrap().name, "ds41");
@@ -151,7 +150,6 @@ fn ds41_rules_match() {
         16
     );
 }
-
 #[test]
 fn ds41_vision_check() {
     let vcfg = parse_keys(SAMPLE_CFG, |k| VisionConfig::read(k, 0))
@@ -168,7 +166,6 @@ fn ds41_vision_check() {
         (263, "vision.patch_embed.proj.weight")
     );
 }
-
 #[test]
 fn engram_dead_token() {
     let dir = tessera_testkit::Scratch::new("ds41-dead-ple");
@@ -224,7 +221,6 @@ fn engram_dead_token() {
         .collect();
     assert_eq!(got, want);
 }
-
 #[test]
 fn ds41_guard_check() {
     for yes in [
@@ -293,12 +289,13 @@ fn ds41_guard_check() {
     exp.sort();
     got.sort();
     assert_eq!(got, exp);
-    let mock = FloatOffer {
-        slices: vec![],
-        floats: HashMap::new(),
-    };
-    let offer = Ds41Offer::with_rope(Box::new(mock), &cfg);
+    let (pc, me) = ("__ds41.plain_cos", "model.embed.weight");
+    let sc = [(pc, 0.9), (me, 0.5)];
+    let s = ScaledOffer::named(vec![slice(me, [2, 2], Stored::F32)], &sc);
+    let offer = Ds41Offer::with_rope(Box::new(s), &cfg);
     let l15 = offer.floats("__ds41.router_guard.15").unwrap();
     assert_eq!(l15.len(), 384);
     assert!(l15[355] < -1e8 && l15[0] == 0.0 && offer.floats("__ds41.router_guard.36").is_err());
+    let g = |n: &str| offer.input_scale(n);
+    assert_eq!([g(pc), g(me), g("missing")], [None, Some(0.5), None]);
 }

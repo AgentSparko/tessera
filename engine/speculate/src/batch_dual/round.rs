@@ -14,7 +14,7 @@ use tessera_engine_hooks::sample::{
 };
 use tessera_engine_hooks::{
     Error, Hooks, Reason, Request, Row, Sink, TapsBuf, TokenLogprob, VerifyOut, prompt_tail_split,
-    split_len,
+    split_len, yoco_tail_split,
 };
 use tessera_speculate_core::adaptive::{ModeTokens, SlotRates};
 use tessera_speculate_core::dflash_ttt::TttState;
@@ -293,56 +293,6 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
         }
         Ok(())
     }
-}
-
-/// Largest `row_bucket` at or below `x`, or `0` below `256`.
-fn prev_row_bucket(x: usize) -> usize {
-    if x < 256 {
-        return 0;
-    }
-    if x <= tessera_engine_settings::FAST_MAX_ROWS {
-        return (x / 256) * 256;
-    }
-    let p = x.next_power_of_two();
-    if x == p {
-        return p;
-    }
-    let mid = p - (p >> 2);
-    if x >= mid { mid } else { p >> 1 }
-}
-
-/// Splits a YOCO prompt before its tail when buckets shrink.
-pub(super) fn yoco_tail_split(
-    n: usize,
-    start: usize,
-    pos: usize,
-    (chunk, yoco, exact): (usize, usize, usize),
-) -> usize {
-    const LAUNCH_MARGIN: usize = 1536;
-    let cut = n.saturating_sub(yoco);
-    let rem = n.saturating_sub(pos);
-    let len = rem.min(chunk);
-    if yoco > 0 && cut > pos && pos + len > cut {
-        let early = cut - pos;
-        let b = tessera_engine_hooks::row_bucket;
-        let mut best = (2 * b(len), 0usize);
-        let c_exact = b(early) + 2 * b(yoco) + LAUNCH_MARGIN;
-        if c_exact < best.0 {
-            best = (c_exact, yoco);
-        }
-        let ef = prev_row_bucket(early);
-        if ef > 0 && ef < early && rem - ef <= chunk {
-            let tail = rem - ef;
-            let c_floor = b(ef) + 2 * b(tail) + LAUNCH_MARGIN;
-            if c_floor <= best.0 && c_floor < 2 * b(len) {
-                best = (c_floor, tail);
-            }
-        }
-        if best.1 > 0 {
-            return best.1;
-        }
-    }
-    prompt_tail_split(n, start, exact)
 }
 
 impl<'a, D: RoundDraft<'a>> Round<'a, D> {

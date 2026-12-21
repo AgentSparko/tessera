@@ -70,6 +70,31 @@ pub struct Seq {
 }
 
 impl Seq {
+    /// An answer in `slot` with `skip` prompt tokens fed.
+    fn new(slot: u32, request: Request, sink: Sink, skip: usize, snaps: SnapTrack) -> Self {
+        let n = request.tokens.len();
+        Seq {
+            slot,
+            pending: request.tokens[skip..].iter().copied().collect(),
+            history: request.tokens[..skip].to_vec(),
+            prompt_len: n,
+            refeed: n,
+            waited: 0,
+            snaps,
+            sampler: Sampler::of(&request),
+            request,
+            sink,
+            fed: skip,
+            start_pos: skip,
+            made: 0,
+            next: Allowed::Any,
+            edits: Vec::new(),
+            marks: Vec::new(),
+            prompt_lp_sent: 0,
+            live: None,
+        }
+    }
+
     /// The row feeding pending token `i`.
     pub fn row(&self, i: usize) -> Option<Row> {
         Some(Row {
@@ -633,27 +658,9 @@ impl<'a> Batch<'a> {
                 PROMPT_CACHED.add(skip as u64);
             }
             QUEUE_WAIT.observe(enqueued.elapsed().as_micros() as u64);
-            let sampler = Sampler::of(&request);
-            let mut seq = Seq {
-                slot: ad.slot,
-                pending: request.tokens[skip..].iter().copied().collect(),
-                history: request.tokens[..skip].to_vec(),
-                prompt_len: request.tokens.len(),
-                refeed: request.tokens.len(),
-                waited: 0,
-                snaps: SnapTrack::adopted(ad.snaps, ad.restored),
-                request,
-                sink,
-                fed: skip,
-                start_pos: skip,
-                made: 0,
-                next: Allowed::Any,
-                edits: Vec::new(),
-                sampler,
-                marks,
-                prompt_lp_sent: 0,
-                live: None,
-            };
+            let snaps = SnapTrack::adopted(ad.snaps, ad.restored);
+            let mut seq = Seq::new(ad.slot, request, sink, skip, snaps);
+            seq.marks = marks;
             self.engine
                 .set_slot_visual(ad.slot, seq.request.visual.clone());
             if skip > 0 {

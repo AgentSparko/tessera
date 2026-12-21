@@ -1,24 +1,14 @@
 //! Generated matmul kernels, registered as lowering rules.
 
-mod balance;
-mod dwconv;
-mod lanes;
-mod picked;
-mod product;
-#[cfg(test)]
-mod product_test;
-mod site;
-mod stacked;
-mod thin;
-mod tiled;
-mod turned;
+tessera_automod::dir!("src", private);
 
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
 pub use product::{Product, Variant};
 pub use site::{
-    BatchedSite, Epi, MatmulBase, MmDims, check_mm_base, check_mm_base_f16, check_mm_base_with,
-    epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site, match_epi_site,
-    match_f16_site, match_mm_site, match_trellis_site,
+    BatchedSite, Epi, MatmulBase, MixSite, MmDims, check_mm_base, check_mm_base_f16,
+    check_mm_base_with, epi_mid_bf16, gemv_epilogue, is_io, match_batched, match_cuda_site,
+    match_epi_site, match_f16_site, match_mix, match_mm_site, match_trellis_site,
+    peel_row_prefix_weight,
 };
 pub use stacked::blocks;
 pub use tessera_device::{Dense, io, launch_args, trellis_form};
@@ -79,7 +69,7 @@ pub fn find_mxfp8_siblings(
     let first = check_mm_base_with(tree, at, true, false)?.ok()?;
     let planar = first.form.name() == "mxfp8p";
     if (!planar && !io::mx8_weight(first.form))
-        || (planar && !first.k.is_multiple_of(512))
+        || (planar && !first.k.is_multiple_of(256))
         || first.x_mx8
         || first.n < min_n
         || !first.n.is_multiple_of(16)

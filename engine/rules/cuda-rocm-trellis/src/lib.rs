@@ -1,24 +1,11 @@
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
-mod chain;
-#[cfg(test)]
-mod knobs_test;
-mod mma;
+tessera_automod::dir!("src", private, skip = ["moe"]);
 pub(crate) mod moe;
-mod moe_split;
-#[cfg(test)]
-mod moe_split_test;
-mod prep_fuse;
-#[cfg(test)]
-mod prep_fuse_test;
-mod reduce;
-mod rocm_mma;
-mod trellis_geglu;
-mod tune;
 
 use tune::PreSkTune;
 
-pub use chain::{CodedChain, MixSite, match_mix, walk_chain};
+pub use chain::{CodedChain, walk_chain};
 pub use mma::{TrellisMma, TrellisPreMma};
 pub use moe::{coded_compute, down_two_phase, group_draft, parse_trellis, prefill_min_rows};
 pub use moe_split::wide_k2_def;
@@ -26,7 +13,7 @@ pub use prep_fuse::resolve_tile;
 pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
-pub use rocm_mma::{DOT_CUH, rocm_trellis_source};
+pub use rocm_mma::rocm_trellis_source;
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};
@@ -35,6 +22,7 @@ pub(crate) use tessera_linear::trellis_form::{
 };
 pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_trellis_site};
+pub use tessera_linear::{MixSite, match_mix};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
 pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
@@ -44,13 +32,24 @@ const DTR_SMEM: usize = 4096 * 4;
 /// Shared bytes of mul1-f16 kernels: K6 needs 3072 words.
 const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
-tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
+tessera_device::device_module!(
+    pub(crate) trellis_source,
+    pub(crate) trellis_source_with = Cuda(
+        "trellis.kernel",
+        TRELLIS,
+        &[("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh"))]
+    )
+);
 tessera_device::device_module!(
     pub(crate) prefill_source,
     pub(crate) prefill_source_with = Cuda(
         "prefill.kernel",
         PREFILL,
-        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh")), ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
+        &[
+            ("prefill_wide.cuh", include_str!("prefill_wide.cuh")),
+            ("pmcgx_pre.cuh", include_str!("pmcgx_pre.cuh")),
+            ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
+        ]
     )
 );
 

@@ -1,7 +1,8 @@
 //! The dense trellis matmul that the device trellis rules lower.
 
+use crate::form_bf16;
 use tessera_graph::Op;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites::Rotated;
 use tessera_lower::{Arg, Step, T, Term, Tree};
 use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_cuda, parse_form_half};
@@ -190,4 +191,68 @@ pub fn launch_args(step: &Step, sizes: [usize; 4], bits: u32, book: u32, turned:
         Arg::value(&book),
         Arg::count(usize::from(turned)),
     ]
+}
+
+/// Matched 2D matmul site with leaf weight.
+pub struct MatmulSite {
+    pub x_t: T,
+    pub w_t: T,
+    pub form: &'static dyn Stored,
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub x_bf16: bool,
+    pub y_bf16: bool,
+}
+
+pub fn match_matmul(tree: &Tree, at: T, form_name: &str, k_mult: usize) -> Option<MatmulSite> {
+    match_matmul_with(tree, at, |f| f.name() == form_name, k_mult)
+}
+
+pub fn match_matmul_with(
+    tree: &Tree,
+    at: T,
+    weight: impl Fn(&dyn Stored) -> bool,
+    k_mult: usize,
+) -> Option<MatmulSite> {
+    let node = tree.node(at);
+    if node.term != Term::Op(Op::Matmul) {
+        return None;
+    }
+    let [x_t, w_t] = node.args[..] else {
+        return None;
+    };
+    if !tree.leaf(w_t) {
+        return None;
+    }
+    let w_node = tree.node(w_t);
+    if !weight(w_node.form) {
+        return None;
+    }
+    let [n, k] = w_node.shape[..] else {
+        return None;
+    };
+    if k == 0 || !k.is_multiple_of(k_mult) {
+        return None;
+    }
+    let x_bf16 = form_bf16(tree.node(x_t).form)?;
+    let y_bf16 = form_bf16(writable(node.form))?;
+    let x_elems = tree.elements(x_t);
+    if !x_elems.is_multiple_of(k) {
+        return None;
+    }
+    let m = x_elems / k;
+    if tree.elements(at) != m.checked_mul(n)? {
+        return None;
+    }
+    Some(MatmulSite {
+        x_t,
+        w_t,
+        form: w_node.form,
+        m,
+        n,
+        k,
+        x_bf16,
+        y_bf16,
+    })
 }

@@ -1,6 +1,6 @@
 //! CUDA picked trellis matmul for MoE experts.
 
-use super::chain::{MixSite, match_mix, walk_chain};
+use super::chain::walk_chain;
 use super::mma::is_k2_spec;
 use super::moe_split::{
     DecodeKnobs, PtrPick, apply_decode_trip, book_k_entry, pf_blk, pre_entry_row, propose_split,
@@ -17,6 +17,7 @@ use crate::{Backend, cuda_rule, f32_only, io_defs, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS, x_accepts};
 use tessera_linear::trellis_form::global_experts;
+use tessera_linear::{MixSite, match_mix};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::sites::{Coded, group_launch};
 use tessera_lower::{

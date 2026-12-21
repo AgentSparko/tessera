@@ -39,6 +39,18 @@ impl Offer for StubOffer {
         assert_eq!(name, FUSED);
         Ok(self.bytes.clone())
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match name {
+            FUSED => Some(0.25),
+            "other" => Some(0.5),
+            _ => None,
+        }
+    }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        (name == FUSED)
+            .then_some([128, 128])
+            .or((name == "other").then_some([64, 32]))
+    }
     fn packed_rows(&self, name: &str, _: (usize, usize)) -> Result<Vec<u8>, CpError> {
         if let Some(msg) = &self.rows_err {
             return Err(CpError::Format(msg.clone()));
@@ -100,6 +112,19 @@ fn axis_and_axes() {
     assert_eq!(offer.packed_axes(Q, (0, 1), (1, 0, 8)).unwrap().len(), 32);
     let v_axes = offer.packed_axes(V, (0, 1), (1, 0, 8)).unwrap();
     assert_eq!((v_axes.len(), v_axes), (64, offer.packed(V).unwrap()));
+}
+
+#[test]
+fn forwards_share_align() {
+    let offer = stub_offer(BF16_FORM, Vec::new(), Vec::new(), None);
+    assert_eq!(offer.share_align(Q), Some([128, 128]));
+    assert_eq!(offer.share_align(K), Some([128, 128]));
+    assert_eq!(offer.share_align(V), Some([128, 128]));
+    assert_eq!(offer.share_align("other"), Some([64, 32]));
+    assert_eq!(offer.input_scale(Q), Some(0.25));
+    assert_eq!(offer.input_scale(K), Some(0.25));
+    assert_eq!(offer.input_scale(V), Some(0.25));
+    assert_eq!(offer.input_scale("other"), Some(0.5));
 }
 
 #[test]

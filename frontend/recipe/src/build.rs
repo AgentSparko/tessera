@@ -1,7 +1,7 @@
 //! A module crate in a recipe, built for wasm.
 
 use crate::{Error, io};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 const TARGET: &str = "wasm32-unknown-unknown";
@@ -18,11 +18,16 @@ fn package(manifest: &Path) -> Result<String, Error> {
     Ok(name.replace('-', "_"))
 }
 
-/// Builds the crate in `dir`. Returns the module's path.
-pub(crate) fn module(dir: &Path, cache: &Path) -> Result<PathBuf, Error> {
+/// Builds the crate in `dir`. Returns the module's bytes.
+pub(crate) fn module(dir: &Path, cache: &Path) -> Result<Vec<u8>, Error> {
     let manifest = dir.join("Cargo.toml");
     let target = cache.join("modules");
     let target = std::path::absolute(&target).map_err(io(&target))?;
+    std::fs::create_dir_all(&target).map_err(io(&target))?;
+    // Another build may change the output, so reads hold it.
+    let lock = target.join("tessera.lock");
+    let held = std::fs::File::create(&lock).map_err(io(&lock))?;
+    held.lock().map_err(io(&lock))?;
     let mut cargo = Command::new("cargo");
     // rustup reads the crate's pinned toolchain from the working directory.
     cargo.current_dir(dir);
@@ -35,8 +40,9 @@ pub(crate) fn module(dir: &Path, cache: &Path) -> Result<PathBuf, Error> {
         return Err(Error::Command("cargo build".into(), said));
     }
     let name = package(&manifest)?;
-    Ok(target
+    let file = target
         .join(TARGET)
         .join("release")
-        .join(format!("{name}.wasm")))
+        .join(format!("{name}.wasm"));
+    std::fs::read(&file).map_err(io(&file))
 }

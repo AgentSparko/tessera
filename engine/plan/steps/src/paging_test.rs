@@ -28,6 +28,29 @@ fn decayed_swaps_expert() {
 }
 
 #[test]
+fn decayed_slots() {
+    let (mut p, slots) = (Decayed::default(), [None, None, None]);
+    let view = |s| {
+        [Paged {
+            slots: s,
+            stride: 8,
+            ready: true,
+        }]
+    };
+    p.observe(0, &[0, 3, 0]);
+    assert_eq!(p.swaps(&view(&slots)), []);
+    assert_eq!(p.fills(&view(&slots)), [(0, 1)]);
+    let (mut p, lent) = (Decayed::default(), [Some(usize::MAX), None, None]);
+    p.observe(0, &[0, 4, 0]);
+    let swap = Swap {
+        weight: 0,
+        cold: 1,
+        hot: 0,
+    };
+    assert_eq!(p.swaps(&view(&lent)), [swap]);
+}
+
+#[test]
 fn dense_stages_reads() {
     let mut forecast = Dense::default();
     assert!(!forecast.stages(7));

@@ -1,20 +1,6 @@
 //! Tensor-Core MLA, GQA, and Lightning Indexer rules for CUDA.
 
-#[cfg(test)]
-mod attend_test;
-mod flash512;
-mod flash_mma;
-mod flash_mma512;
-mod gqa512;
-mod group_index;
-mod group_tree;
-mod indexer;
-mod norm_rope;
-mod split_q;
-mod stage;
-#[cfg(test)]
-mod stage_test;
-mod tune;
+tessera_automod::dir!("src", private);
 
 #[cfg(test)]
 use indexer::check_indexer;
@@ -33,7 +19,13 @@ use tessera_lower::{
 };
 
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
-const KERNEL: &str = concat!(include_str!("mla.cu"), "\n", include_str!("indexer.cu"));
+const KERNEL: &str = concat!(
+    include_str!("mla.cu"),
+    "\n",
+    include_str!("mla32.cu"),
+    "\n",
+    include_str!("indexer.cu")
+);
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
@@ -42,12 +34,7 @@ const MLA64_KV3_SMEM: usize = 94_096;
 const MLA64_MR_SMEM: usize = 100_240;
 const GQA_WIDTH: usize = 128;
 const RING_SHIFT: usize = 32;
-const MLA_I4_32_ENTRY: &str = "tessera_mla_attend_int4_32_v512";
-const MLA_NOPE_I4_32_ENTRY: &str = "tessera_mla_attend_nope_int4_32_v512";
-
-fn is_i4_32(entry: &str) -> bool {
-    matches!(entry, MLA_I4_32_ENTRY | MLA_NOPE_I4_32_ENTRY)
-}
+use split_q::{MLA_32_I4_ENTRY, MLA_I4_32_ENTRY, MLA_NOPE_I4_32_ENTRY, is_32h, is_i4_32};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AttendKind {
@@ -213,7 +200,7 @@ struct SplitAttend {
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
-    q_split: Option<(bool, bool)>,
+    q_split: Option<(bool, bool, usize, usize)>,
 }
 
 impl SplitAttend {
@@ -226,7 +213,7 @@ impl SplitAttend {
     }
 
     fn threads(&self) -> usize {
-        if is_i4_32(self.entry) {
+        if is_32h(self.entry) {
             512
         } else {
             self.kind.threads()
@@ -235,7 +222,7 @@ impl SplitAttend {
 
     fn hgroups(&self) -> usize {
         match self.kind {
-            AttendKind::Mla | AttendKind::MlaNoPe if is_i4_32(self.entry) => self.heads / 32,
+            AttendKind::Mla | AttendKind::MlaNoPe if is_32h(self.entry) => self.heads.div_ceil(32),
             AttendKind::Mla | AttendKind::MlaNoPe => self.heads.div_ceil(16),
             AttendKind::Mla64 | AttendKind::Mla64NoPe => (self.heads / 64).max(1),
             AttendKind::Gqa => self.kv_heads * (self.heads / self.kv_heads).div_ceil(16),
@@ -271,7 +258,13 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     } else {
         k.kind.dynamic_smem()
     };
-    let smem = if k.fp8_db { 47_984 } else { k.kind.smem() };
+    let smem = if k.entry == MLA_32_I4_ENTRY {
+        48_144
+    } else if k.fp8_db {
+        47_984
+    } else {
+        k.kind.smem()
+    };
     Needs {
         dynamic_shared,
         fp16_tile: true,
@@ -542,10 +535,17 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     if fb && !i4_32 {
         return None;
     }
+    let i4_bf16_32 = kind == AttendKind::Mla
+        && kv == "int4"
+        && out_width == MLA_LATENT
+        && !i4_v512
+        && heads > 16;
     let entry = if i4_32 && !fb {
         Some(i4_32_e)
     } else if i4_v512 {
         Some(i4_16_e)
+    } else if i4_bf16_32 {
+        Some(MLA_32_I4_ENTRY)
     } else {
         kind.kv_entry(kv, out_width, fp8_q)
     };
@@ -582,6 +582,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         let (group_heads, exact) = match (kind, entry) {
             (AttendKind::Mla64 | AttendKind::Mla64NoPe, _) => (64, true),
             (_, Some(e)) if is_i4_32(e) => (32, true),
+            (_, Some(MLA_32_I4_ENTRY)) => (32, false),
             _ => (16, false),
         };
         let (ids, picks) = match a.ids_arg() {
@@ -624,7 +625,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         ));
     };
     let entry = entry?;
-    let eff = hgroups << usize::from(is_i4_32(entry));
+    let eff = hgroups << usize::from(is_32h(entry));
     let r_groups = kind.row_groups(rows, heads, kv_heads, kv_form);
     let keys = tree.node(k).extents[1];
     let window = a.mask.window(most);
@@ -671,7 +672,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),
-        q_split: q_split.map(|(_, ns, rs)| (ns, rs)),
+        q_split: q_split.map(|(_, ns, rs, rw, roff)| (ns, rs, rw, roff)),
     };
     let mut drafts = Vec::with_capacity(3);
     let mut attend_reads: Vec<Read> = reads.into_iter().map(Read::Node).collect();
@@ -683,7 +684,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         ));
         attend_reads.push(Read::Draft(0));
     }
-    split_q::push_read(&mut attend_reads, q_split.map(|(r, _, _)| r));
+    split_q::push_read(&mut attend_reads, q_split.map(|(r, _, _, _, _)| r));
     let (lists, at_idx) = (rows * heads, drafts.len());
     if splits == 1 {
         drafts.push(Draft::new(attend, attend_reads, lists * out_width));

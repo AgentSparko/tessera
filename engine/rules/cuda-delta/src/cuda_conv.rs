@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use tessera_attention::conv::match_site;
+use tessera_lower::sites::match_conv_site as match_site;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain};
@@ -371,7 +371,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let target = tessera_attention::plan_target(tree, rows.most());
+    let target = tessera_lower::plan_target(tree, rows.most());
     let span_tune = SpanTune::at(&tree.knobs, target);
     let span = rows.most() >= span_tune.span_rows();
     if site.post == 5 && (!span || !width.is_multiple_of(128)) {

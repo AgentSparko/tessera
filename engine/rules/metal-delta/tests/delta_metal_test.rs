@@ -471,10 +471,12 @@ fn delta_hh_metal_matches() {
     );
     for (g, r, k, w) in [
         (&g_m5, 1, "", "mdh_one_128"),
-        (&g_m5, 16, "", "mdh_rec_v1_128"),
+        (&g_m5, 16, "", "mdh_rec_w16_128"),
+        (&g_m5, 16, "delta_hh_metal:v1_wide_max=0", "mdh_rec_v1_128"),
+        (&g_m5, 64, "", "mdh_rec_v1_128"),
         (&g_m5, 512, "", "mdh_rec_v1_128"),
         (&g_m5, 256, "delta_hh_metal:rec_v1=0", "mdh_rec_128"),
-        (&g_m5, 1, "delta_hh_metal:one_row=0", "mdh_rec_v1_128"),
+        (&g_m5, 1, "delta_hh_metal:one_row=0", "mdh_rec_w16_128"),
         (&g64, 1, "", "mdh_one_64"),
         (&g64, 64, "", "mdh_rec_64"),
     ] {
@@ -487,6 +489,11 @@ fn delta_hh_metal_matches() {
         assert!(has(&p, "delta_hh_metal_rows"));
         assert!(matches!(p.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == w));
     }
+    let m4_dev = Device::guess(&host()).on(m4_pro(true));
+    let p_m4 = lower(&g_m5, 0, &[(Seqs, 4), (Rows, 16)], &m4_dev).unwrap();
+    assert!(
+        matches!(p_m4.steps[0].kernel.source(), Source::Fixed { entry, .. } if entry == "mdh_rec_v1_128")
+    );
 
     let Some(settings) = metal() else { return };
     let mut draws = Noise(211);
@@ -512,6 +519,20 @@ fn delta_hh_metal_matches() {
     for ([h, kh, dk, dv], hh, bf, knob, tol) in [
         ([4u64, 4, 128, 64], 3u32, false, "", 3e-4f32),
         ([4, 4, 128, 64], 3, true, "", 2e-2),
+        (
+            [4, 2, 128, 20],
+            3,
+            false,
+            "delta_hh_metal:v1_wide_max=63",
+            3e-4,
+        ),
+        (
+            [4, 2, 128, 64],
+            3,
+            false,
+            "delta_hh_metal:v1_wide_max=0",
+            3e-4,
+        ),
         ([4, 2, 128, 64], 3, false, "delta_hh_metal:rec_v1=0", 3e-4),
         ([4, 2, 64, 32], 2, false, "", 3e-4),
     ] {
@@ -594,7 +615,7 @@ fn conv_rms_commit() {
     let pk = lower(&g_k, 0, &[(Seqs, 16), (Rows, 4), (PEEK, 1)], &dev).unwrap();
     assert!(pk.steps.len() == 2 && matches!(grid(&pk, 1), Grid { down: 4, .. }));
     let g_hh = hh_graph(16, [24, 24, 128, 64], 3);
-    for (r, w) in [(1u64, 96usize), (4, 768)] {
+    for (r, w) in [(1u64, 96usize), (4, 384)] {
         let p = lower(&g_hh, 0, &[(Seqs, 16), (Rows, r)], &dev).unwrap();
         assert!(matches!(grid(&p, 0), Grid { across, .. } if across == w));
     }

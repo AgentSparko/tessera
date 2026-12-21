@@ -11,6 +11,7 @@ description = "Lowers a graph to a plan of kernel launches"
 testing = []
 
 [dependencies]
+tessera-automod = { workspace = true }
 thiserror = "2"
 derive_more = { version = "2.1", features = ["from", "eq", "deref", "debug"] }
 tessera-graph = { workspace = true }

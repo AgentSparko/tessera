@@ -75,8 +75,6 @@ fn knobs_and_bounds() {
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
         ("cuda_mxfp8_decode:evict", 3),
-        ("cuda_picked_mxfp4:evict", 3),
-        ("cuda_picked_mxfp4:bf16_narrow_n", 1025),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
         ("mxfp8_narrow:min_narrow_k", 128),
@@ -110,30 +108,11 @@ fn mxfp8_decode_rejects_wrap() {
     assert!(dec::check_bounds(1, dec::MAX_N + 1, 2048).is_none());
     assert!(dec::check_bounds(1, 2048, dec::MAX_K + 1).is_none());
     assert!(dec::check_bounds(4, 2048, 8192).is_some());
-}
-
-#[test]
-fn picked_mxfp4_rejects_wrap() {
-    use crate::picked_mxfp4 as pm;
-    assert!(pm::check_bounds(0, 64, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 0, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 0, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 48, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 0, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 0, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 0, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 3, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 1, 1, 0).is_none());
-    assert!(pm::check_bounds(pm::MAX_ROWS + 1, 64, 32, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, pm::MAX_N + 1, 32, 4, pm::MAX_N + 1, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, pm::MAX_K + 1, 4, 64, 0, 1, 0).is_none());
-    assert!(pm::check_bounds(8, 64, 32, 4, 64, 0, 1, 1usize << 32).is_none());
-    assert!(pm::check_bounds(8, 4096, 8192, 256, 4096, 0, 8, 0).is_some());
-    assert!(pm::check_bounds(512, 8192, 4096, 32, 8192, 0, 1, 64).is_some());
-    assert_eq!(pm::max_tiles(16, 4), Some(9));
-    assert_eq!(pm::max_tiles(16, 256), Some(16));
-    assert!(pm::meta_len(512, 32).is_some());
-    assert!(pm::meta_len(512, 2048).is_some());
+    assert!(dec::check_bounds(4, 7168, 576).is_some());
+    assert!(dec::check_bounds(4, 7168, 608).is_some());
+    assert!(dec::check_bounds(4, 7168, 896).is_some());
+    assert!(dec::check_bounds(1, 256, 320).is_none());
+    assert!(dec::check_bounds(1, 7168, 540).is_none());
 }
 
 #[test]

@@ -1,11 +1,6 @@
 //! Qwen3-TTS 12Hz checkpoint rules and Dual-AR runner.
 
-mod cp_offer;
-mod prompt;
-mod runner;
-#[cfg(test)]
-mod runner_test;
-mod sample;
+tessera_automod::dir!("src/family/qwen3_tts", private);
 
 pub use prompt::{PromptInputs, VoicePrompt};
 pub use runner::{Qwen3TtsMeta, Qwen3TtsRunner};

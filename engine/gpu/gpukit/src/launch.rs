@@ -1,6 +1,6 @@
 //! Kernel arguments and launch helpers shared by CUDA and ROCm.
 
-use crate::Error;
+pub use crate::Error;
 use crate::backend::Backend;
 use std::ffi::{CStr, c_void};
 use tessera_platform::limits::GRID_DOWN;

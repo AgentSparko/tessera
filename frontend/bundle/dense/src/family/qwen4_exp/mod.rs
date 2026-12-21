@@ -501,8 +501,20 @@ impl Offer for SplitQkvOffer {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
     }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        match self.parts.get(name) {
+            Some(p) => self.inner.input_scale(&p.src),
+            None => self.inner.input_scale(name),
+        }
+    }
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
+    }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        match self.parts.get(name) {
+            Some(p) => self.inner.share_align(&p.src),
+            None => self.inner.share_align(name),
+        }
     }
     fn is_decoded_float(&self, name: &str) -> bool {
         match self.parts.get(name) {

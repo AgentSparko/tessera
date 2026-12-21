@@ -1,31 +1,33 @@
 //! Kernels and their lowering rules. Linking this crate registers them.
 
-mod allow;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = [
+        "argmax",
+        "attn_res",
+        "batched",
+        "gate",
+        "gate_down",
+        "gate_mm",
+        "mean",
+        "neighbours",
+        "rope",
+        "route",
+        "ssm"
+    ]
+);
 pub mod argmax;
 pub mod attn_res;
 pub mod batched;
-mod by_sum;
-mod cast;
-mod causal;
 pub mod gate;
 pub mod gate_down;
 pub mod gate_mm;
-mod gather;
-mod hadamard;
-mod l2_clip;
-mod log_scale;
-mod mask;
 pub mod mean;
 pub mod neighbours;
-mod norm;
-mod radix;
 pub mod rope;
 pub mod route;
-mod softmax;
-mod softmax_lanes;
 pub mod ssm;
-mod take;
-mod view;
 
 pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
 pub use norm::rms_norm::RmsNorm;

@@ -17,6 +17,7 @@ rocm = ["tessera-serve/rocm"]
 intel = ["tessera-serve/intel"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 include_dir = "0.7"
 tessera-bundle = { workspace = true }
 tessera-chat = { workspace = true }

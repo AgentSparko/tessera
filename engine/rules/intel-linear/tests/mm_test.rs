@@ -214,7 +214,7 @@ fn mm_bf16_gpu() {
     use tessera_graph::{Dim, DimName::Rows};
     use tessera_interp::run;
     use tessera_lower::{Compute, lower};
-    use tessera_run::open;
+    use tessera_run_device::open;
     use tessera_testkit::graphs::{linear, with_bf16_x};
     use tessera_testkit::{Noise, cosine_f32, max_abs_diff};
 

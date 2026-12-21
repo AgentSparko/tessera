@@ -27,7 +27,7 @@ use tessera_rule_cases::testing::{
 use tessera_run::{Run, open};
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::{picked_ffn, push_node};
+use tessera_testkit::graphs::{picked_ffn, push_node, push_relu2};
 
 #[test]
 fn ds41_mx4_lowering() {
@@ -103,8 +103,17 @@ fn ds41_pmx4_parity() {
     assert!(
         has_k(&g_real, 1, "ds41_pmx4_dmix")
             && has_k(&g_real, 5, "ds41_pmx4_dgrp")
-            && has_k(&g_real, 96, "ds41_pmx4_dgrp_tc")
+            && has_k(&g_real, 96, "ds41_pmx4_dgrp")
             && has_k(&g_real, 384, "ds41_mx4_dmix")
+    );
+    let mut dev_tc = dev.clone();
+    dev_tc.knobs.parse("cuda_ds41_pmx4:tc=1").unwrap();
+    assert!(
+        lower(&g_real, 0, &[(Rows, 96)], &dev_tc)
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.kernel.name() == "ds41_pmx4_dgrp_tc")
     );
     let Some((plat, s)) = cuda_env() else {
         return;
@@ -166,36 +175,14 @@ fn relu2_ffn(max_rows: u64, dims: [u64; 4], clamp: f32) -> Graph {
     let mut g = picked_ffn(max_rows, dims, false, false);
     let up = g.entries[0].outputs[0].node;
     let ty = g.nodes[up.0 as usize].ty.clone();
-    let act_in = if clamp > 0.0 {
-        let s0 = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(clamp.recip())])),
-            vec![up],
-            ty.clone(),
-        );
-        let th = push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Act(Act::Tanh)])),
-            vec![s0],
-            ty.clone(),
-        );
-        push_node(
-            &mut g,
-            Op::Row(Row(vec![Stage::Scale(clamp)])),
-            vec![th],
-            ty.clone(),
-        )
-    } else {
-        up
-    };
-    let r = push_node(
-        &mut g,
-        Op::Row(Row(vec![Stage::Act(Act::Relu)])),
-        vec![act_in],
-        ty.clone(),
-    );
-    let sq = push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty);
-    g.entries[0].outputs[0].node = sq;
+    let row = |g: &mut Graph, st, a| push_node(g, Op::Row(Row(vec![st])), vec![a], ty.clone());
+    let mut act_in = up;
+    if clamp > 0.0 {
+        let s0 = row(&mut g, Stage::Scale(clamp.recip()), up);
+        let th = row(&mut g, Stage::Act(Act::Tanh), s0);
+        act_in = row(&mut g, Stage::Scale(clamp), th);
+    }
+    g.entries[0].outputs[0].node = push_relu2(&mut g, act_in, ty);
     g
 }
 
@@ -338,9 +325,7 @@ fn relu2_moe(ex: u64, tk: u64, hid: u64, ffn: u64) -> Graph {
     let mut g = moe_down_graph(128, [ex, tk, hid, ffn], 0.0);
     let (mix, down) = (g.nodes.pop().unwrap(), g.nodes.pop().unwrap());
     let ty = g.nodes[down.args[0].0 as usize].ty.clone();
-    let relu = Op::Row(Row(vec![Stage::Act(Act::Relu)]));
-    let r = push_node(&mut g, relu, vec![down.args[0]], ty.clone());
-    let sq = push_node(&mut g, Op::Row(Row(vec![Stage::Mul])), vec![r, r], ty);
+    let sq = push_relu2(&mut g, down.args[0], ty);
     let d = push_node(&mut g, down.op, vec![sq, down.args[1]], down.ty);
     g.entries[0].outputs[0].node = push_node(&mut g, mix.op, vec![d, mix.args[1]], mix.ty);
     g
@@ -495,7 +480,7 @@ fn ds41_mxfp4p_parity() {
     assert!(
         has_e(&dev_d, &g_lo, 1, "ds41_pmx4_dmix")
             && has_e(&dev_d, &g_lo, 5, "ds41_pmx4_dgrp")
-            && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp_tc")
+            && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 640, "ds41_mx4_dmr256p_sq")
             && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmr256p_sq")
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")

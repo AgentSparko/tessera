@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Sans-I/O RFC 6455 WebSocket framing, handshake, and TCP transport"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-http = { workspace = true }
 
 [dev-dependencies]

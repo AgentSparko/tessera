@@ -370,6 +370,11 @@ where
     Ok(true)
 }
 
+/// Norm launch flags: bit 0 `w_bf16`, bit 1 `plus_one`.
+pub(crate) fn norm_flags(w_bf16: bool, plus_one: bool) -> u32 {
+    u32::from(w_bf16) | (u32::from(plus_one) << 1)
+}
+
 /// Queues fused all-reduce plus add and RMS norm, or declines.
 pub(super) fn launch_sum_add_norm<D>(p: &mut P2p<D>, a: AddNorm) -> Result<bool, Error>
 where
@@ -410,7 +415,7 @@ where
             .u32(a.rows as u32)
             .u32(a.width as u32)
             .u32(a.eps.to_bits())
-            .u32(u32::from(a.w_bf16));
+            .u32(norm_flags(a.w_bf16, a.plus_one));
     })
 }
 

@@ -2,21 +2,7 @@
 
 use std::sync::OnceLock;
 
-mod attend;
-mod batched;
-mod dense;
-#[cfg(test)]
-mod dense_test;
-mod dwconv;
-mod elemwise;
-mod gated_act;
-mod hadamard;
-mod near;
-mod norm;
-mod rope;
-mod softmax;
-mod trellis;
-mod view;
+tessera_automod::dir!("src", private);
 
 /// Host hardware thread count, queried once.
 pub(crate) fn host_threads() -> usize {

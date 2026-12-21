@@ -3,7 +3,7 @@
 use super::fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
     VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fused_by_wire, hc_post_fusable, intel_sched,
-    intel_source, resident_payload, resident_ranges, source, touched_ranges,
+    intel_source, norm_flags, resident_payload, resident_ranges, source, touched_ranges,
 };
 use super::{LARGE_GRID, MAX_BYTES, resolve_knobs};
 use tessera_lower::Knobs;
@@ -37,7 +37,12 @@ fn intel_only_entries() {
         assert!(intel.contains(entry), "{entry} missing from Intel");
         assert!(!source().contains(entry), "{entry} leaked into CUDA");
     }
-    assert!(intel.contains("#ifdef P2P_INTEL"));
+    assert!(intel.contains("#ifdef P2P_INTEL") && !intel.contains("add4(r, r * wv)"));
+    assert!(intel.contains("plus_one ? (r + r * wv) : (r * wv)"));
+    let (r, w) = (f32::from_bits(0x3f00_8001), -0.99609375f32);
+    let bf = |x: f32| ((x.to_bits() + 0x7fff + ((x.to_bits() >> 16) & 1)) >> 16) as u16;
+    assert_eq!(bf(r.mul_add(w, r)), 0x3b01);
+    assert_eq!(bf(r + std::hint::black_box(r * w)), 0x3b00);
 }
 
 #[test]
@@ -58,6 +63,7 @@ fn wire_picks_the_kernel() {
         fused_by_wire(&missing, &present, DType::Bf16),
         Some(&"hc_post_bf16")
     );
+    (0..4u32).for_each(|b| assert_eq!(norm_flags(b & 1 != 0, b & 2 != 0), b));
 }
 
 #[test]

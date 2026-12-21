@@ -9,7 +9,7 @@ use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{Backend, Pick, Plan, Settings};
-use tessera_run::open;
+use tessera_run_device::open;
 
 fn check_indices(got: &Tensor, want: &Tensor, max_miss_pct: usize, tag: &str) {
     let (g, w) = (got.indices().unwrap(), want.indices().unwrap());

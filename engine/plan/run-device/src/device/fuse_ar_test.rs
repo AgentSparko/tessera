@@ -1,41 +1,32 @@
 use super::fuse_ar::{
     bind_args, check_add_norm, check_hc_post, check_map_norm_with, check_narrow_add_norm,
-    check_narrow_step, direct_slot, slot_dead_after,
+    check_narrow_step, direct_slot, rs_scratch_bytes, slot_dead_after,
 };
-use super::replay_test::OneLaunch;
+use super::replay_test::{NormLaunch, OneLaunch};
 use tessera_gpukit::launch::Bound;
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::kernels::{AllReduce, Map, MapStage, ReduceScatter};
 use tessera_lower::{Arg, Extent, KernelRef, Output, Plan, Slot, Step};
 use tessera_mem::DType;
-
-fn kr(k: &'static str, w: Slot) -> KernelRef {
-    let len = w.len;
-    let wire = DType::F32;
-    let bf16 = w.form.name() == "bf16";
-    let ar = AllReduce { len, wire, bf16 };
-    if k.is_empty() {
-        KernelRef::new(ar)
-    } else {
-        KernelRef::new(OneLaunch(k))
-    }
-}
+use tessera_run::{Error as RunError, Sum};
 
 fn st(r: &[Slot], w: Slot, a: &[Slot], k: &'static str) -> Step {
+    let (len, wire, bf16) = (w.len, DType::F32, w.form.name() == "bf16");
+    let kr = if k.is_empty() {
+        KernelRef::new(AllReduce { len, wire, bf16 })
+    } else {
+        KernelRef::new(OneLaunch(k))
+    };
     let also = a.into();
     Step {
         also,
-        ..Step::new(kr(k, w), "t", r.into(), w)
+        ..Step::new(kr, "t", r.into(), w)
     }
 }
 
-fn out(slot: Slot) -> Output {
-    let shape = vec![6144];
-    Output { slot, shape }
-}
-
 fn pl(steps: Vec<Step>, o: Option<Slot>) -> Plan {
-    let outputs = o.into_iter().map(out).collect();
+    let shape = vec![6144];
+    let outputs = o.map(|slot| Output { slot, shape }).into_iter().collect();
     Plan {
         outputs,
         steps,
@@ -86,9 +77,6 @@ fn fuse_ar_checks() {
     let off = |s: Slot| s.buffer as u64 + 10;
     let v = [1, 6144, 1e-5f32.to_bits()];
     let p = two(st(&[s0], s1, &[], ""), st(&[s1, s2], s3, &[], "block_norm"));
-    let g = check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, off).unwrap();
-    let got = (g.from, g.resid, g.weight, g.out, g.rows, g.width);
-    assert_eq!(got, (10, 0, 12, 13, 1, 6144));
     let bad = st(&[s1, Slot::floats(2, 2048)], s3, &[], "lane_norm");
     assert!(check_add_norm(&p, &p.steps[0], 1, &bad, &v, p_id).is_none());
     let live = pl(p.steps, Some(s1));
@@ -117,16 +105,50 @@ fn fuse_ar_checks() {
     assert!(mg.io_bf16 && !mg.resid_bf16 && mg.w_bf16 && mg.out_bf16 && !mg.save_bf16);
     assert!(!mg.ar_round_bf16);
     let (nar_b, out_b) = (slot(5, 6144, true), slot(4, 6144, true));
+    let ck = |name: &'static str, want: bool| {
+        let (save, add) = (name.ends_with("_save"), name.contains("add_norm"));
+        let reads: &[Slot] = if add { &[s1, s2, c] } else { &[s1, c] };
+        let also: &[Slot] = if save { &[nar_b] } else { &[] };
+        let p = two(st(&[s0], s1, &[], ""), st(reads, out_b, also, name));
+        let g = check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &v, off).unwrap();
+        let t = (g.from, g.weight, g.out, g.rows, g.width);
+        let u = (g.plus_one, g.save.is_some(), g.resid != 0);
+        assert_eq!((t, u), ((10, 13, 14, 1, 6144), (want, save, add)));
+    };
+    let pair = |a: &'static str, b: &'static str| (ck(a, false), ck(b, true));
+    pair("block_add_norm_save", "block_add_norm1_save");
+    pair("lane_add_norm_save", "lane_add_norm1_save");
+    pair("block_add_norm", "block_add_norm1");
+    pair("lane_add_norm", "lane_add_norm1");
+    pair("block_norm", "block_norm1");
+    pair("lane_norm", "lane_norm1");
     let cn = |p: &Plan| check_narrow_add_norm(p, &p.steps[0], 1, 2, &v, p_id);
-    let ns = vec![
-        st(&[s0], s1, &[], ""),
-        st(&[s1], nar_b, &[], "narrow"),
-        st(&[nar_b, s2, c], out_b, &[s2], "block_add_norm_save"),
-    ];
-    let ng = cn(&pl(ns.clone(), None)).unwrap();
-    assert!(!ng.io_bf16 && ng.ar_round_bf16 && !ng.resid_bf16 && ng.out_bf16 && !ng.save_bf16);
-    assert!(cn(&pl(ns.clone(), Some(s1))).is_none());
-    assert!(cn(&pl(ns, Some(nar_b))).is_none());
+    let narrow = |name: &'static str, one| {
+        let ns = vec![
+            st(&[s0], s1, &[], ""),
+            st(&[s1], nar_b, &[], "narrow"),
+            st(&[nar_b, s2, c], out_b, &[s2], name),
+        ];
+        let ng = cn(&pl(ns.clone(), None)).unwrap();
+        assert!(!ng.io_bf16 && ng.ar_round_bf16 && !ng.resid_bf16 && ng.out_bf16 && !ng.save_bf16);
+        assert_eq!((ng.plus_one, ng.save.is_some()), (one, true), "{name}");
+        assert!(cn(&pl(ns.clone(), Some(s1))).is_none());
+        assert!(cn(&pl(ns, Some(nar_b))).is_none());
+    };
+    narrow("block_add_norm_save", false);
+    narrow("block_add_norm1_save", true);
+    let rej = |s: Step, vals: &[u32]| {
+        let p = two(st(&[s0], s1, &[], ""), s);
+        assert!(check_add_norm(&p, &p.steps[0], 1, &p.steps[1], vals, p_id).is_none());
+    };
+    let wide = Slot { len: 12288, ..c };
+    let extra = [1, 6144, v[2], 8192, 64];
+    rej(st(&[s1, wide], out_b, &[], "block_norm1"), &v);
+    rej(st(&[s1, c], out_b, &[], "lane_norm1"), &extra);
+    rej(
+        st(&[s1, s2, c], out_b, &[nar_b], "block_add3_norm1_save"),
+        &v,
+    );
     let over = |write: Slot, also: Slot| {
         let p = two(
             st(&[s0], s1, &[], ""),
@@ -205,24 +227,15 @@ fn hc_post_gates() {
     assert!(post(&p, &p.steps[1], &four).is_none());
     // `y` must be the all-reduce output slot.
     let (p, (src, hyper, inj, out)) = case(false, false, false, false);
+    let ar = Slot::floats(1, hidden);
     let swapped = st(&[hyper, inj, src], out, &[], "intel_hc_post");
     assert!(post(&p, &swapped, &vals).is_none());
     // Writing over `inj` corrupts later lanes.
     let alias = win(out, 0, hc);
-    let aliased = st(
-        &[hyper, Slot::floats(1, hidden), alias],
-        out,
-        &[],
-        "intel_hc_post",
-    );
+    let aliased = st(&[hyper, ar, alias], out, &[], "intel_hc_post");
     assert!(post(&p, &aliased, &vals).is_none());
     // `out` over `src` corrupts the fused re-read.
-    let over = st(
-        &[hyper, Slot::floats(1, hidden), inj],
-        src,
-        &[],
-        "intel_hc_post",
-    );
+    let over = st(&[hyper, ar, inj], src, &[], "intel_hc_post");
     assert!(post(&p, &over, &vals).is_none());
     // Counts must describe the all-reduce output exactly.
     let short = [1, hc as u32, hidden as u32 - 4];
@@ -230,67 +243,117 @@ fn hc_post_gates() {
     assert!(post(&p, &p.steps[1], &short).is_none());
     assert!(post(&p, &p.steps[1], &wide).is_none());
     // A plain `hc_post` entry never matches the fused path.
-    let other = st(&[hyper, Slot::floats(1, hidden), inj], out, &[], "hc_post");
+    let other = st(&[hyper, ar, inj], out, &[], "hc_post");
     assert!(post(&p, &other, &vals).is_none());
     // A live all-reduce output blocks the fold.
-    let live = pl(p.steps, Some(Slot::floats(1, hidden)));
+    let live = pl(p.steps, Some(ar));
     assert!(post(&live, &live.steps[1], &vals).is_none());
 }
 
 #[test]
 fn rs_map_norm_checks() {
     let (rows, width) = (512usize, 6144usize);
-    let (len, total) = (rows * width, rows * width * 4);
-    let (rs_f32, nar_b, resid, sum) = (
-        slot(1, len, false),
-        slot(2, len, true),
-        slot(3, len, false),
-        slot(4, len, false),
-    );
-    let (w, out) = (slot(5, width, true), slot(6, len, true));
-    let mk_rs = |bf16, dst| {
-        let (start, wire) = (0, DType::Fp8);
-        let k = KernelRef::new(ReduceScatter {
-            start,
+    let (len, total, r32, w32) = (rows * width, rows * width * 2, rows as u32, width as u32);
+    let (rs_f32, nar_b) = (slot(1, len, false), slot(2, len, true));
+    let (resid, sum) = (slot(3, len, false), slot(4, len, false));
+    let (w, out, res_b) = (slot(5, width, true), slot(6, len, true), slot(3, len, true));
+    let (src_f, src_b) = (slot(0, len, false), slot(0, len, true));
+    let vals = [r32, w32, 1e-5f32.to_bits()];
+    let mk_rs = |wire, bf16, dst| {
+        let k = ReduceScatter {
+            start: 0,
             total,
             wire,
             bf16,
-        });
-        Step::new(k, "t", vec![slot(0, total, bf16)], dst)
+        };
+        Step::new(KernelRef::new(k), "t", vec![slot(0, total, bf16)], dst)
     };
-    let mk_map = |stage| {
-        let forms = vec![F32_FORM, BF16_FORM];
-        let k = KernelRef::new(Map(vec![stage], vec![None], forms, F32_FORM, true));
-        Step::new(k, "t", vec![resid, nar_b], sum)
+    let mk_map = |stage, dst| {
+        let fs = vec![F32_FORM, BF16_FORM];
+        let k = KernelRef::new(Map(vec![stage], vec![None], fs, F32_FORM, true));
+        Step::new(k, "t", vec![resid, nar_b], dst)
     };
-    let (rs, add) = (mk_rs(false, rs_f32), mk_map(MapStage::Add));
-    let (norm, nar) = (
-        st(&[sum, w], out, &[], "block_norm"),
-        st(&[rs_f32], nar_b, &[], "narrow"),
-    );
-    let vals = [rows as u32, width as u32, 1e-5f32.to_bits()];
+    let nl = |n, r, w| KernelRef::new(NormLaunch(n, r, w, vals[2]));
+    let nm_at = |n, r, wd, reads: &[Slot], dst| Step::new(nl(n, r, wd), "t", reads.into(), dst);
+    let nm = |n, reads: &[Slot], dst| nm_at(n, r32, w32, reads, dst);
+    let rs = mk_rs(DType::Fp8, false, rs_f32);
+    let rs_b = mk_rs(DType::Fp8, true, nar_b);
+    let nar = st(&[rs_f32], nar_b, &[], "narrow");
+    let add = mk_map(MapStage::Add, sum);
     let addr = |s: Slot| (s.buffer as u64 + 1) * 1000;
+    let pl_of = |s: &[&Step], live| pl(s.iter().map(|x| (*x).clone()).collect(), live);
     let run =
         |p: &Plan, ar, a, n, ov| check_map_norm_with(p, &p.steps[0], ar, a, n, &vals, ov, addr);
-    let plan = pl(vec![rs.clone(), nar, add.clone(), norm.clone()], Some(sum));
-    let narrowed = check_narrow_step(&plan, &plan.steps[0], 1).unwrap();
-    let got = run(&plan, (narrowed, true), 2, 3, None).unwrap();
-    assert_eq!(
-        (got.rows, got.width, got.save, got.ar_round_bf16),
-        (rows, width, Some(5000), true)
-    );
-    // Aliased output over residual requires a scratch redirect.
-    let norm_alias = st(&[sum, w], slot(3, len, true), &[], "block_norm");
-    let aliased = pl(vec![rs.clone(), add.clone(), norm_alias], Some(sum));
-    assert!(run(&aliased, (nar_b, false), 1, 2, None).is_none());
-    assert_eq!(
-        run(&aliased, (nar_b, false), 1, 2, Some(9999)).unwrap().out,
-        9999
-    );
-    // Dead sum elides save and non-add map is rejected.
-    let p2 = pl(vec![mk_rs(true, nar_b), add, norm.clone()], None);
-    let g2 = run(&p2, (nar_b, false), 1, 2, None).unwrap();
-    assert_eq!((g2.save, g2.io_bf16, g2.ar_round_bf16), (None, true, false));
-    let bad = pl(vec![rs, mk_map(MapStage::Mul), norm], None);
-    assert!(run(&bad, (nar_b, false), 1, 2, None).is_none());
+    let r1 = |p: &Plan, ov| run(p, (nar_b, false), 1, 2, ov);
+    let sc_on = |s: &[&Step], live, g: &dyn Sum| {
+        let mut p = pl_of(s, live);
+        p.ranks = 2;
+        rs_scratch_bytes(&p, 0..p.steps.len(), g)
+    };
+    struct RsGrid(usize);
+    impl Sum for RsGrid {
+        fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+            Ok(())
+        }
+        fn supports_rs_add_norm(&self, rows: usize, width: usize, wire: DType) -> bool {
+            rows * width <= self.0 && width <= 8192 && wire == DType::Fp8
+        }
+    }
+    let sc = |s: &[&Step], live| sc_on(s, live, &RsGrid(len));
+    let gr = |inp| st(&[inp], slot(7, len, true), &[], "gather_rows");
+    for name in ["block_norm", "block_norm1", "lane_norm", "lane_norm1"] {
+        let want = name.ends_with('1');
+        let norm = nm(name, &[sum, w], out);
+        let plan = pl_of(&[&rs, &nar, &add, &norm], Some(sum));
+        let narrowed = check_narrow_step(&plan, &plan.steps[0], 1).unwrap();
+        let g = run(&plan, (narrowed, true), 2, 3, None).unwrap();
+        let t = (g.rows, g.width, g.save, g.ar_round_bf16, g.plus_one);
+        assert_eq!(t, (rows, width, Some(5000), true, want), "{name}");
+        // Aliased output over residual requires a scratch redirect.
+        let al = nm(name, &[sum, w], res_b);
+        let aliased = pl_of(&[&rs_b, &add, &al], Some(sum));
+        let out_ov = r1(&aliased, Some(9999)).unwrap();
+        assert!(r1(&aliased, None).is_none() && (out_ov.out, out_ov.plus_one) == (9999, want));
+        let gra = gr(res_b);
+        let s2 = sc(&[&rs_b, &add, &al, &gra], Some(sum));
+        let s3 = sc(&[&rs, &nar, &add, &al, &gra], Some(sum));
+        let s0 = sc(&[&rs_b, &add, &norm, &gr(out)], Some(sum));
+        assert_eq!((s2, s3, s0), (res_b.bytes(), res_b.bytes(), 0), "{name}");
+        // Dead sum elides save.
+        let g2 = r1(&pl_of(&[&rs_b, &add, &norm], None), None).unwrap();
+        let g2s = (g2.save, g2.io_bf16, g2.ar_round_bf16, g2.plus_one);
+        assert_eq!(g2s, (None, true, false, want), "{name}");
+    }
+    let mul = mk_map(MapStage::Mul, sum);
+    let k = nm("block_norm", &[sum, w], out);
+    assert!(r1(&pl_of(&[&rs_b, &mul, &k], None), None).is_none());
+    // Ineligible grouped norm1 reserves zero scratch.
+    let grp = nm_at("block_norm1", r32 * 2, w32 / 2, &[sum, w], res_b);
+    assert_eq!(sc(&[&rs_b, &add, &grp, &gr(res_b)], Some(sum)), 0);
+    // Non-F32 RS declines src-aliasing dst/out/save, while F32 stays allowed.
+    let ck = |wire, bf16, dst, next: Step| {
+        let p = two(mk_rs(wire, bf16, dst), next);
+        check_add_norm(&p, &p.steps[0], 1, &p.steps[1], &vals, addr).is_some()
+    };
+    let n1 = nm("block_norm1", &[rs_f32, w], src_f);
+    let mut ns = nm("block_add_norm1_save", &[rs_f32, resid, w], out);
+    ns.also = vec![src_f];
+    let nd = nm("block_norm1", &[src_b, w], out);
+    assert!(!ck(DType::Bf16, false, rs_f32, n1.clone()) && !ck(DType::Bf16, false, rs_f32, ns));
+    assert!(!ck(DType::Fp8, true, src_b, nd) && ck(DType::F32, false, rs_f32, n1));
+    let n_src = nm("block_norm1", &[sum, w], src_b);
+    let p_src = pl_of(&[&rs_b, &add, &n_src], Some(sum));
+    assert!(r1(&p_src, None).is_none() && r1(&p_src, Some(9999)).is_some());
+    let gr_src = gr(src_b);
+    let s_src = [&rs_b, &add, &n_src, &gr_src];
+    assert_eq!(sc(&s_src, Some(sum)), src_b.bytes());
+    // Grid-ineligible shape or wire reserves zero scratch.
+    let rs_bf = mk_rs(DType::Bf16, true, nar_b);
+    assert_eq!(sc_on(&s_src, Some(sum), &RsGrid(len - 1)), 0);
+    assert_eq!(sc(&[&rs_bf, &add, &n_src, &gr_src], Some(sum)), 0);
+    let add_s = mk_map(MapStage::Add, src_f);
+    let n_sav = nm("block_norm1", &[src_f, w], res_b);
+    let p_sav = pl_of(&[&rs_b, &add_s, &n_sav], Some(src_f));
+    assert!(r1(&p_sav, None).is_none() && r1(&p_sav, Some(9999)).is_none());
+    assert_eq!(sc(&[&rs_b, &add_s, &n_sav, &gr(res_b)], Some(src_f)), 0);
 }

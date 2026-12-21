@@ -14,14 +14,17 @@ use tessera_linear::{
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term,
-    Tree, load_key,
+    Arg, Compute, Draft, Kernel, Launch, Load, Needs, Ops, Platform, Read, Shape, Source, Step, T,
+    Term, Tree, load_key,
 };
 use tessera_mem::ec_mxfp8::{CHUNK, NAME as EC_NAME, decode_smem, exp_stride};
 
 const SRC: &str = include_str!("ec_mxfp8.cu");
 const WARPS: usize = 4;
 const THREADS: usize = WARPS * 32;
+const TC_WARPS: usize = 8;
+const TC_THREADS: usize = TC_WARPS * 32;
+const TC_SMEM_FIXED: usize = 256 + TC_WARPS * 272 + 8 * 8 * 12 * 4 + 64;
 const MAX_N: usize = (u32::MAX as usize) - 16;
 const MAX_K: usize = (u32::MAX as usize) - 1024;
 const MAX_M: usize = (u32::MAX as usize) - 16;
@@ -46,6 +49,13 @@ tessera_lower::knob_table! {
     occ_wave_sms = 48, chip "sm_121";
     prefill_min_rows = 32, knob 9..=4096;
     prefill_min_rows = 17, chip "sm_121";
+    tc = 1, knob 0..=1;
+    tc_min_n = 1024, knob 1..=65536;
+    tc_min_rows = 9, knob 1..=4096;
+    tc_min_rows = 5, chip "sm_121";
+    tc_max_rows = 31, knob 0..=4096;
+    tc_max_rows = 64, chip "sm_121";
+    tc_min_blocks, knob 1..=6, unset;
 }
 
 fn pick_min_blocks(groups: usize, sms: usize, base: usize, want: Option<usize>) -> Option<u32> {
@@ -142,7 +152,7 @@ fn entry_name(m: usize) -> &'static str {
 /// Warp-parallel canonical Huffman `ec_mxfp8` CUDA matmul kernel.
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "cuda_ec_mxfp8",
+    name = if self.tc { "cuda_ec_mxfp8_tc" } else { "cuda_ec_mxfp8" },
     sizes = [self.dims[0], self.dims[1], self.dims[2]],
     work = self.dims[0] * self.dims[1] * self.dims[2],
     accepts = ec_accepts(self, input, form),
@@ -154,7 +164,7 @@ fn entry_name(m: usize) -> &'static str {
     shape = ec_shape(self),
     load = ec_load,
     load_key = load_key((
-        self.dims, self.mode, self.x_bf16, self.y_bf16, self.o_bf16,
+        self.dims, self.mode, self.tc, self.x_bf16, self.y_bf16, self.o_bf16,
         self.mid_bf16, self.evict, self.min_blocks, self.form.name(),
     )),
     unproven,
@@ -162,6 +172,7 @@ fn entry_name(m: usize) -> &'static str {
 struct CudaEcMxfp8 {
     dims: [usize; 3],
     mode: u32,
+    tc: bool,
     x_bf16: bool,
     y_bf16: bool,
     o_bf16: bool,
@@ -172,10 +183,19 @@ struct CudaEcMxfp8 {
 }
 
 fn ec_needs(k: &CudaEcMxfp8) -> Needs {
-    let smem = decode_smem(k.dims[2]);
-    Needs {
-        dynamic_shared: smem,
-        ..needs(Backend::Cuda, smem, THREADS)
+    if k.tc {
+        let smem = tc_smem(k.dims[2]);
+        Needs {
+            mxfp8_tile: true,
+            dynamic_shared: smem,
+            ..needs(Backend::Cuda, smem, TC_THREADS)
+        }
+    } else {
+        let smem = decode_smem(k.dims[2]);
+        Needs {
+            dynamic_shared: smem,
+            ..needs(Backend::Cuda, smem, THREADS)
+        }
     }
 }
 
@@ -186,10 +206,14 @@ fn ec_source(k: &CudaEcMxfp8) -> Source {
         defs.push(("EC_EVICT", ev as usize));
     }
     if let Some(mb) = k.min_blocks {
-        let key = match m {
-            1 => "EC_M1_BLK",
-            5..=8 => "EC_M8_BLK",
-            _ => "EC_MN_BLK",
+        let key = if k.tc {
+            "EC_TC_BLK"
+        } else {
+            match m {
+                1 => "EC_M1_BLK",
+                5..=8 => "EC_M8_BLK",
+                _ => "EC_MN_BLK",
+            }
         };
         defs.push((key, mb as usize));
     }
@@ -199,20 +223,31 @@ fn ec_source(k: &CudaEcMxfp8) -> Source {
     if k.mid_bf16 {
         defs.push(("EC_MID_BF16", 1));
     }
-    let mut io = io_defs(None, k.x_bf16, k.y_bf16, k.o_bf16);
+    let mut io = io_defs(None, !k.tc && k.x_bf16, k.y_bf16, k.o_bf16);
     io.extend(defs);
-    ec_mxfp8_source_with(entry_name(m), io)
+    let entry = if k.tc { tc_entry(m) } else { entry_name(m) };
+    ec_mxfp8_source_with(entry, io)
 }
 
 fn ec_accepts(k: &CudaEcMxfp8, input: usize, form: &dyn Stored) -> bool {
     if input >= 2 {
         return epi_accepts(k.mode, input, 2, k.o_bf16, form);
     }
+    if k.tc && input == 0 {
+        return form.name() == "u32";
+    }
     weight_x_accepts(input, k.x_bf16, k.form, form)
 }
 
 fn ec_shape(k: &CudaEcMxfp8) -> Shape {
     let [m, n, _] = k.dims;
+    if k.tc {
+        return Shape::Grid {
+            across: n.div_ceil(TC_WARPS),
+            down: m.div_ceil(tc_bm(m)),
+            threads: TC_THREADS,
+        };
+    }
     let down = if m <= 8 { 1 } else { m.div_ceil(4) };
     Shape::Grid {
         across: n.div_ceil(WARPS),
@@ -246,44 +281,75 @@ fn ec_launches(k: &CudaEcMxfp8, step: &Step) -> Vec<Launch> {
 
 fn ec_load(k: &CudaEcMxfp8, _: usize) -> Option<Load> {
     let [m, n, kk] = k.dims;
-    let (x_e, y_e) = (if k.x_bf16 { 2 } else { 4 }, if k.y_bf16 { 2 } else { 4 });
-    let down = if m <= 8 { 1 } else { m.div_ceil(4) };
-    let groups = n.div_ceil(WARPS) * down;
-    let w_bytes = (n * kk) as f64 * k.form.element_bytes() * down as f64;
-    let mut reads = vec![w_bytes, (x_e * m * kk) as f64];
-    push_epi_reads(&mut reads, k.mode, k.o_bf16, m, n);
-    let m_tile = if m <= 8 { m } else { 4 };
-    let trips = (kk / CHUNK) as f64;
-    let trip = Ops {
-        float: (20 * m_tile) as f64,
-        int: 36.0,
-        loads: 1.0 + 0.03125 * m_tile as f64,
-        width: 16.0,
-        fresh: 1.0,
-        shared: 1.0,
-        held: if m_tile == 1 { 59.0 } else { 80.0 },
-        e4m3: 16.0,
-        ..Ops::default()
+    let y_e = if k.y_bf16 { 2 } else { 4 };
+    let (warps, threads, down, x_bytes, trip, smem) = if k.tc {
+        let trip = Ops {
+            float: 8.0,
+            int: 32.0,
+            loads: 1.5,
+            width: 16.0,
+            fresh: 1.0,
+            shared: 2.0,
+            held: 64.0,
+            ..Ops::default()
+        };
+        (
+            TC_WARPS,
+            TC_THREADS,
+            m.div_ceil(tc_bm(m)),
+            (m * (kk + kk / 32)) as f64,
+            trip,
+            tc_smem(kk),
+        )
+    } else {
+        let x_e = if k.x_bf16 { 2 } else { 4 };
+        let m_tile = if m <= 8 { m } else { 4 };
+        let trip = Ops {
+            float: (20 * m_tile) as f64,
+            int: 36.0,
+            loads: 1.0 + 0.03125 * m_tile as f64,
+            width: 16.0,
+            fresh: 1.0,
+            shared: 1.0,
+            held: if m_tile == 1 { 59.0 } else { 80.0 },
+            e4m3: 16.0,
+            ..Ops::default()
+        };
+        (
+            WARPS,
+            THREADS,
+            if m <= 8 { 1 } else { m.div_ceil(4) },
+            (x_e * m * kk) as f64,
+            trip,
+            decode_smem(kk),
+        )
     };
+    let groups = n.div_ceil(warps) * down;
+    let w_bytes = (n * kk) as f64 * k.form.element_bytes() * down as f64;
+    let mut reads = vec![w_bytes, x_bytes];
+    push_epi_reads(&mut reads, k.mode, k.o_bf16, m, n);
     Some(Load {
-        threads: groups * THREADS,
-        group: THREADS,
-        trips,
+        threads: groups * threads,
+        group: threads,
+        trips: (kk / CHUNK) as f64,
         trip,
         reads,
         written: (y_e * m * n) as f64,
         flight: 256.0,
-        group_bytes: decode_smem(kk) as f64,
+        group_bytes: smem as f64,
     })
 }
 
-fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Option<Vec<Draft>> {
-    let c = epilogue::code(epi.mode);
+fn ec_epi_ok(epi: &Epi) -> bool {
     let bad = matches!(
-        c,
+        epilogue::code(epi.mode),
         EPI_BIAS_ADD | EPI_BIAS_SILU | EPI_GELU | EPI_GELU_TANH | EPI_ROW_SCALE_ADD
     );
-    if epi.y_mx8 || epi.o_mx8 || has_bias2(epi.mode) || bad {
+    !epi.y_mx8 && !epi.o_mx8 && !has_bias2(epi.mode) && !bad
+}
+
+fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Option<Vec<Draft>> {
+    if !ec_epi_ok(&epi) {
         return None;
     }
     let mid_bf16 =
@@ -299,6 +365,7 @@ fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Opt
     let kernel = CudaEcMxfp8 {
         dims: [site.m, site.n, site.k],
         mode: epi.mode,
+        tc: false,
         x_bf16: site.x_bf16,
         y_bf16: epi.y_bf16,
         o_bf16: epi.o_bf16,
@@ -311,6 +378,18 @@ fn draft_ec(tree: &Tree, at: T, site: EcSite, epi: Epi, tune: EcTune<'_>) -> Opt
     Some(vec![Draft::new(kernel, reads, site.m * site.n)])
 }
 
+fn tc_supported(tree: &Tree, at: T, site: &EcSite, epi: &Epi, tune: &EcTune<'_>) -> bool {
+    Platform::preset("cuda", &tree.chip).is_some_and(|p| p.mxfp8_tile().is_some())
+        && tree.compute_at(at) == Compute::Bf16
+        && tune.tc() != 0
+        && site.n >= tune.tc_min_n()
+        && site.m >= tune.tc_min_rows()
+        && (tune.tc_max_rows() == 0 || site.m <= tune.tc_max_rows())
+        && ec_epi_ok(epi)
+        && u32::try_from(site.n.div_ceil(TC_WARPS)).is_ok()
+        && u32::try_from(site.m.div_ceil(tc_bm(site.m))).is_ok()
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (site, epi) = match_cuda_site(tree, at, pick_site)?;
     let t = Target {
@@ -318,6 +397,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         chip: &tree.chip,
     };
     let tune = EcTune::at(&tree.knobs, t);
+    if tc_supported(tree, at, &site, &epi, &tune) {
+        return None;
+    }
     draft_ec(tree, at, site, epi, tune)
 }
 
@@ -522,6 +604,69 @@ fn propose_prefill_256(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     propose_prefill(tree, at, true)
 }
 
+fn tc_bm(m: usize) -> usize {
+    match m {
+        ..=16 => 16,
+        17..=32 => 32,
+        33..=64 => 64,
+        _ => 128,
+    }
+}
+
+fn tc_entry(m: usize) -> &'static str {
+    match m {
+        ..=16 => "cuda_ec_mxfp8_tc16",
+        17..=32 => "cuda_ec_mxfp8_tc32",
+        33..=64 => "cuda_ec_mxfp8_tc64",
+        _ => "cuda_ec_mxfp8_tc128",
+    }
+}
+
+fn tc_smem(k: usize) -> usize {
+    TC_SMEM_FIXED + TC_WARPS * exp_stride(k)
+}
+
+fn propose_tc(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+    use tessera_cuda_linear::mxfp8_prefill as pf;
+    let (site, epi) = match_cuda_site(tree, at, pick_site)?;
+    let t = Target {
+        rows: site.m as u64,
+        chip: &tree.chip,
+    };
+    let tune = EcTune::at(&tree.knobs, t);
+    if !tc_supported(tree, at, &site, &epi, &tune) {
+        return None;
+    }
+    let mid_bf16 =
+        epi.mode != 0 && epi_mid_bf16(tree, at, [Some(site.x), Some(site.w), epi.other])?;
+    let knobs = pf::prefill_knobs(tree, site.m);
+    let prep = pf::flat_prep_draft_for(
+        site.x,
+        site.m,
+        site.k,
+        site.x_bf16,
+        knobs.evict,
+        knobs.prep_blk,
+    );
+    let kernel = CudaEcMxfp8 {
+        dims: [site.m, site.n, site.k],
+        mode: epi.mode,
+        tc: true,
+        x_bf16: false,
+        y_bf16: epi.y_bf16,
+        o_bf16: epi.o_bf16,
+        mid_bf16,
+        evict: tune.evict().map(|v| v as u32),
+        min_blocks: tune.tc_min_blocks().map(|v| v as u32),
+        form: site.form,
+    };
+    let reads = [Read::Draft(0), Read::Node(site.w)]
+        .into_iter()
+        .chain(epi.other.map(Read::Node));
+    Some(vec![prep, Draft::new(kernel, reads, site.m * site.n)])
+}
+
 cuda_rule!("cuda_ec_mxfp8", propose);
+cuda_rule!("cuda_ec_mxfp8_tc", propose_tc);
 cuda_rule!("cuda_ec_mxfp8_prefill_128", propose_prefill_128);
 cuda_rule!("cuda_ec_mxfp8_prefill_256", propose_prefill_256);

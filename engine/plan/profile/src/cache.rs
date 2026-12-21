@@ -28,12 +28,12 @@ pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 /// Upper headroom-scaled plan step budget when host RAM permits.
 pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
 /// Max host headroom floor triggering unified-memory cache eviction (2 GiB).
-pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
+pub const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
 /// Critical host headroom floor for full cache wipe (1 GiB).
-pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
+pub const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
 
 /// Graph cache `(cap, max_steps)` scaled for device memory.
-pub(crate) fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
+pub fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
     if unified {
         (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS)
     } else if memory >= LARGE_MEM_BYTES {
@@ -44,7 +44,7 @@ pub(crate) fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
 }
 
 /// Prepared-plan step budget scaled for discrete or unified memory.
-pub(crate) fn prepared_budget(unified: bool) -> usize {
+pub fn prepared_budget(unified: bool) -> usize {
     if unified {
         UNIFIED_PREPARED_STEPS
     } else {
@@ -53,7 +53,7 @@ pub(crate) fn prepared_budget(unified: bool) -> usize {
 }
 
 /// Host headroom floor triggering unified-memory cache eviction.
-pub(crate) fn pressure_floor(total: u64) -> u64 {
+pub fn pressure_floor(total: u64) -> u64 {
     (total / 64).min(PRESSURE_FLOOR_MAX)
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn unified_excess(total: u64, avail: Option<u64>) -> u64 {
 }
 
 /// Host headroom above the floor, `None` when discrete telemetry misses.
-pub(crate) fn host_excess(total: u64, avail: Option<u64>, unified: bool) -> Option<u64> {
+pub fn host_excess(total: u64, avail: Option<u64>, unified: bool) -> Option<u64> {
     if unified {
         Some(unified_excess(total, avail))
     } else if total == 0 {
@@ -77,12 +77,12 @@ pub(crate) fn host_excess(total: u64, avail: Option<u64>, unified: bool) -> Opti
 }
 
 /// Discrete plan-step budget scaled from host headroom above the floor.
-pub(crate) fn discrete_plan_budget(excess: u64) -> usize {
+pub fn discrete_plan_budget(excess: u64) -> usize {
     ((excess / 4) / 2048).clamp(MAX_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64) as usize
 }
 
 /// Unified `(max_graphs, graph_steps, plan_steps)` scaled from headroom.
-pub(crate) fn unified_budget(excess: u64) -> (usize, usize, usize) {
+pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
     let plan_steps = ((excess / 4).saturating_mul(3) / 2048)
         .clamp(UNIFIED_PREPARED_STEPS as u64, MAX_UNIFIED_PLAN_STEPS as u64)
         as usize;
@@ -94,40 +94,26 @@ pub(crate) fn unified_budget(excess: u64) -> (usize, usize, usize) {
 }
 
 /// Host headroom floor triggering full unified-memory cache wipe.
-pub(crate) fn critical_floor(total: u64) -> u64 {
+pub fn critical_floor(total: u64) -> u64 {
     (total / 128).min(CRITICAL_FLOOR_MAX)
 }
 
-/// Unified-memory cache trim level from current host headroom.
-pub(crate) fn unified_pressure_level(total: u64, avail: Option<u64>) -> tessera_run::CacheTrim {
-    let Some(avail) = avail else {
-        return tessera_run::CacheTrim::None;
-    };
-    if total == 0 || avail >= pressure_floor(total) {
-        tessera_run::CacheTrim::None
-    } else if avail < critical_floor(total) {
-        tessera_run::CacheTrim::Full
-    } else {
-        tessera_run::CacheTrim::Partial
-    }
-}
-
 /// Plan id and bound dims sharing one graph set.
-pub(crate) type GraphKey = (u64, Vec<(DimName, u32)>);
+pub type GraphKey = (u64, Vec<(DimName, u32)>);
 
 /// Recorded step range plus L2 window policy.
-pub(crate) type GraphRange = (usize, usize, bool, usize, usize);
+pub type GraphRange = (usize, usize, bool, usize, usize);
 
 /// Recorded step ranges for one binding and its addresses.
-pub(crate) struct GraphSet<G> {
-    pub(crate) ptrs: Vec<u64>,
-    pub(crate) ranges: HashMap<GraphRange, G>,
+pub struct GraphSet<G> {
+    pub ptrs: Vec<u64>,
+    pub ranges: HashMap<GraphRange, G>,
     order: VecDeque<GraphRange>,
-    pub(crate) steps: usize,
+    pub steps: usize,
 }
 
 /// Inserts `graph` into `graphs`, returning every evicted graph handle.
-pub(crate) fn store_graph<G>(
+pub fn store_graph<G>(
     graphs: &mut Lru<GraphKey, GraphSet<G>>,
     key: GraphKey,
     range: GraphRange,
@@ -187,29 +173,29 @@ pub(crate) fn store_graph<G>(
 }
 
 /// Compiled kernel and dispatch tables for one inactive plan.
-pub(crate) struct Prepared<K> {
-    pub(crate) plan: Arc<Plan>,
-    pub(crate) kernels: Vec<K>,
-    pub(crate) planned: Vec<K>,
-    pub(crate) entries: Vec<(String, usize)>,
-    pub(crate) uses: Vec<usize>,
-    pub(crate) planned_waits: Vec<bool>,
-    pub(crate) waits: Vec<bool>,
-    pub(crate) resident: Vec<bool>,
-    pub(crate) planned_marked: Vec<bool>,
-    pub(crate) step_marked: Vec<bool>,
+pub struct Prepared<K> {
+    pub plan: Arc<Plan>,
+    pub kernels: Vec<K>,
+    pub planned: Vec<K>,
+    pub entries: Vec<(String, usize)>,
+    pub uses: Vec<usize>,
+    pub planned_waits: Vec<bool>,
+    pub waits: Vec<bool>,
+    pub resident: Vec<bool>,
+    pub planned_marked: Vec<bool>,
+    pub step_marked: Vec<bool>,
     /// The runner's `swaps` when `kernels` and `attrs` were current.
-    pub(crate) swaps: u64,
-    pub(crate) attrs: Vec<Option<KernelAttrs>>,
-    pub(crate) range_dims: HashMap<(usize, usize), Vec<DimName>>,
-    pub(crate) bound: Vec<usize>,
-    pub(crate) ptrs: Vec<u64>,
-    pub(crate) bound_gen: Option<u64>,
-    pub(crate) beside: u64,
+    pub swaps: u64,
+    pub attrs: Vec<Option<KernelAttrs>>,
+    pub range_dims: HashMap<(usize, usize), Vec<DimName>>,
+    pub bound: Vec<usize>,
+    pub ptrs: Vec<u64>,
+    pub bound_gen: Option<u64>,
+    pub beside: u64,
 }
 
 /// Bounded map evicting least recently used entries by weight.
-pub(crate) struct Lru<K, V> {
+pub struct Lru<K, V> {
     cap: usize,
     max_weight: usize,
     total_weight: usize,
@@ -218,11 +204,11 @@ pub(crate) struct Lru<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V> Lru<K, V> {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub fn new(cap: usize) -> Self {
         Self::bounded(cap, usize::MAX)
     }
 
-    pub(crate) fn bounded(cap: usize, max_weight: usize) -> Self {
+    pub fn bounded(cap: usize, max_weight: usize) -> Self {
         Self {
             cap,
             max_weight,
@@ -232,11 +218,11 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -244,27 +230,27 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         self.max_weight
     }
 
-    pub(crate) fn total_weight(&self) -> usize {
+    pub fn total_weight(&self) -> usize {
         self.total_weight
     }
 
-    pub(crate) fn set_budget(&mut self, cap: usize, max_weight: usize) {
+    pub fn set_budget(&mut self, cap: usize, max_weight: usize) {
         self.cap = cap;
         self.max_weight = max_weight;
     }
 
-    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+    pub fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(v, _)| v)
     }
 
-    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.entries.contains_key(key) {
             self.touch(key);
         }
         self.entries.get_mut(key).map(|(v, _)| v)
     }
 
-    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         let (value, weight) = self.entries.remove(key)?;
         self.total_weight = self.total_weight.saturating_sub(weight);
         if let Some(pos) = self.order.iter().position(|k| k == key) {
@@ -274,7 +260,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     /// Inserts `value` with `weight`, returning evicted entries.
-    pub(crate) fn insert_weighted(&mut self, key: K, value: V, weight: usize) -> Vec<V> {
+    pub fn insert_weighted(&mut self, key: K, value: V, weight: usize) -> Vec<V> {
         if let Some((_, old_w)) = self.entries.insert(key.clone(), (value, weight)) {
             self.total_weight = self.total_weight.saturating_sub(old_w);
         }
@@ -314,7 +300,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     /// Evicts oldest entries until at most `max_len` and `max_weight` remain.
-    pub(crate) fn trim_to(&mut self, max_len: usize, max_weight: usize) -> Vec<V> {
+    pub fn trim_to(&mut self, max_len: usize, max_weight: usize) -> Vec<V> {
         let mut evicted = Vec::new();
         let keep_min = usize::from(max_len > 0 && max_weight > 0);
         while self.entries.len() > keep_min
@@ -332,7 +318,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     /// Removes entries whose key matches `drop_when` and returns them.
-    pub(crate) fn drain_if_key(&mut self, mut drop_when: impl FnMut(&K) -> bool) -> Vec<V> {
+    pub fn drain_if_key(&mut self, mut drop_when: impl FnMut(&K) -> bool) -> Vec<V> {
         let mut dropped = Vec::new();
         let mut kept = VecDeque::with_capacity(self.order.len());
         for key in std::mem::take(&mut self.order) {
@@ -350,7 +336,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
     }
 
     /// Removes entries matching `drop_when` and returns them.
-    pub(crate) fn drain_if(&mut self, mut drop_when: impl FnMut(&V) -> bool) -> Vec<V> {
+    pub fn drain_if(&mut self, mut drop_when: impl FnMut(&V) -> bool) -> Vec<V> {
         let mut dropped = Vec::new();
         let mut kept = VecDeque::with_capacity(self.order.len());
         for key in std::mem::take(&mut self.order) {
@@ -367,7 +353,7 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         dropped
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
         self.total_weight = 0;

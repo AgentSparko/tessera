@@ -1,6 +1,6 @@
 //! Tensor Core FP16 MMA kernel for `fp8_g128` matmul.
 
-use tessera_cuda_linear::match_matmul;
+use tessera_device::match_matmul;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_linear::io::{weight_x_accepts, x_accepts};

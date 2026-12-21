@@ -401,7 +401,14 @@ static inline void tm_pickmix_pf_body(
             if constexpr (K2 == 8u) {
                 tm_decode_tile<8u, BOOK>(tiles[at + lane], wm, wa, wb, lut);
             } else {
-                uint w2 = (K2 > 8u) ? tiles[at + i2] : 0u;
+                uint w2 = 0u;
+                if constexpr (K2 > 8u) {
+                    if constexpr (K2 == 12u) {
+                        if ((lane & 1u) == 0u) w2 = tiles[at + i2];
+                    } else {
+                        w2 = tiles[at + i2];
+                    }
+                }
                 tm_decode_words<K2, BOOK>(tiles[at + i0], tiles[at + i1], sh, rsh, rsh3, wa, wb, lut, w2);
             }
             tm_pf_mma_step<TM, TM_PF_WST_STRIDE, TM_PF_XS_STRIDE>(

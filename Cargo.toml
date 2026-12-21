@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine/automod",
     "engine/codecs/*",
     "engine/engine",
     "engine/engine/forward",
@@ -48,6 +49,7 @@ repository = "https://github.com/kindlingai/tessera"
 
 # Every crate here, so members name each other without paths.
 [workspace.dependencies]
+tessera-automod = { path = "engine/automod" }
 tessera-calibrate = { path = "tools/calibrate" }
 tessera-chat = { path = "frontend/chat/chat" }
 tessera-chat-formats = { path = "frontend/chat/formats" }
@@ -207,6 +209,10 @@ opt-level = 3
 
 # Host JIT compilation and helpers run inside every CPU test.
 [profile.dev.package.tessera-jit]
+opt-level = 3
+
+# Every engine open and new batch shape lowers here.
+[profile.dev.package.tessera-lower]
 opt-level = 3
 
 [profile.dev.package.cranelift-codegen]

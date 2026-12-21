@@ -1,18 +1,7 @@
 //! Generic response parser driven by `tokenizer_config.json`.
 
-mod call;
-mod closer;
+tessera_automod::dir!("src/response", private, skip = ["formats"]);
 mod formats;
-mod json;
-mod pattern;
-#[cfg(test)]
-mod pattern_test;
-mod reply;
-#[cfg(test)]
-mod reply_test;
-mod schema;
-mod spec;
-mod tool_stream;
 
 use crate::template::{FunctionCall, Message, Template, ToolCall, spaced};
 use closer::Closers;

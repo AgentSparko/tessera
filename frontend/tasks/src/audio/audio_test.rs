@@ -24,10 +24,10 @@ fn decode_resample_split() {
     let wav = make_wav(8_000, 8_000);
     let clip = decode_audio(&wav, Some("wav"), None).unwrap();
     assert_eq!(clip.sample_rate, 8_000);
-    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE);
+    let pcm = resample(&clip.samples, clip.sample_rate, SAMPLE_RATE, 16);
     assert_eq!(pcm.len(), 16_000);
     let silence = vec![0.0f32; 16_000 * 65];
-    assert_eq!(split_chunks(&silence, 16_000 * 30).len(), 3);
+    assert_eq!(split_chunks(&silence, 16_000 * 30, 16_000 * 5).len(), 3);
 }
 
 pub(crate) fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {

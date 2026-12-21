@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{R2Cfg, entry_of, ergo_moe_graph, r2_knobs, shard4};
+use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
@@ -29,19 +29,28 @@ use tessera_linear as _;
 use tessera_rules as _;
 
 const R2_PF: &str = "picked_trellis_relu2_prefill";
-
-fn cuda_plat(arch: &str, name: &str, units: usize, bw: f64, mx8: bool) -> Platform {
-    cuda_sized(arch, name, units, bw, Some(mx8))
-}
+#[rustfmt::skip]
+const PF_PARITY: &[(u64, u64, &str, &str, u8, u64)] = &[
+    (384, 256, "trellis_k2_mul1", "trellis_k2_mul1", 7, 96),
+    (256, 256, "trellis_k4_mul1", "trellis_k4_mul1", 1, 96),
+    (256, 256, "trellis_k3_pmcgx", "trellis_k3_pmcgx", 6, 96),
+    (256, 256, "trellis_k2_mul1", "trellis_k3_pmcgx", 8, 96),
+    (256, 256, "trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16", 3, 96),
+    (256, 256, "trellis_k2_mul1_f16", "trellis_k2_mul1_f16", 1, 96),
+    (256, 256, "trellis_k3_mul1_f16", "trellis_k3_mul1_f16", 6, 96),
+    (256, 256, "trellis_k4_mul1_f16", "trellis_k4_mul1_f16", 0, 96),
+    (256, 256, "trellis_k5_mul1_f16", "trellis_k5_mul1_f16", 3, 96),
+    (256, 256, "trellis_k6_mul1_f16", "trellis_k6_mul1_f16", 2, 96),
+];
 
 fn gb10_plat() -> Platform {
-    cuda_plat("sm_121", "NVIDIA GB10", 48, 273e9, true)
+    cuda_sized("sm_121", "NVIDIA GB10", 48, 273e9, Some(true))
 }
 fn sm120_plat() -> Platform {
-    cuda_plat("sm_120", "NVIDIA RTX 5090", 170, 1792e9, true)
+    cuda_sized("sm_120", "NVIDIA RTX 5090", 170, 1792e9, Some(true))
 }
 fn sm89_plat() -> Platform {
-    cuda_plat("sm_89", "NVIDIA sm_89", 128, 1008e9, false)
+    cuda_sized("sm_89", "NVIDIA sm_89", 128, 1008e9, Some(false))
 }
 
 fn r2_device(
@@ -389,6 +398,87 @@ fn r2_needs_and_smem() {
     }
 }
 
+#[test]
+fn mul1_f16_prefill_metadata() {
+    let g = ergo_moe_graph(R2Cfg::small());
+    let (up, dn) = ("picked_trellis_r2_pf_up", "picked_trellis_r2_pf_down");
+    let forms = [
+        ("trellis_k2_mul1_f16", 4u32),
+        ("trellis_k3_mul1_f16", 6),
+        ("trellis_k4_mul1_f16", 8),
+        ("trellis_k5_mul1_f16", 10),
+        ("trellis_k6_mul1_f16", 12),
+    ];
+    for (form, k2) in forms {
+        let ww = 256 * k2 as usize;
+        let f16 = (2 * 4096 + if ww <= 2048 { 2 * ww } else { ww }) * 4;
+        for (plat, mx8) in [
+            (sm89_plat(), false),
+            (sm120_plat(), true),
+            (gb10_plat(), true),
+        ] {
+            let mut dev = r2_dev(&plat, form, form, true);
+            for (dual, dn_e) in [(0u64, "r2_pf_dn1_k2_f16"), (1, "r2_pf_dn2_k2_f16")] {
+                dev.knobs = pf_knobs(&[("bm", 64), ("dual_ob", dual)]);
+                let p = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+                let lbl = format!("{form}/mx8={mx8}/dual={dual}");
+                assert_pf_selected(&p, &lbl);
+                assert_eq!(entry_of(&p, up), "r2_pf_up_k2_f16", "{lbl}");
+                assert_eq!(entry_of(&p, dn), dn_e, "{lbl}");
+                for s in [up, dn] {
+                    let step = find_step(&p, s);
+                    let bits = format!("#define R2_PF_K2_BITS {k2}");
+                    assert!(has_def(&p, s, "#define R2_PF_FORCE_FP16 1"), "{lbl}/{s}");
+                    assert!(has_def(&p, s, "#define R2_PF_K2_BOOK 5"), "{lbl}/{s}");
+                    assert!(has_def(&p, s, &bits), "{lbl}/{s}");
+                    assert_eq!(step.kernel.needs().group_bytes, f16, "{lbl}/{s}");
+                    assert_eq!(step.kernel.load(0).unwrap().group_bytes, f16 as f64);
+                }
+            }
+            if !mx8 {
+                continue;
+            }
+            dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", 64), ("dual_ob", 0)]);
+            let p = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
+            if k2 <= 8 {
+                assert_eq!(entry_of(&p, up), "r2_pf_up_k2_mx8");
+                assert_eq!(entry_of(&p, dn), "r2_pf_dn1_k2_mx8");
+                assert!(!has_def(&p, up, "#define R2_PF_FORCE_FP16 1"));
+                let (u, d) = (find_step(&p, up), find_step(&p, dn));
+                assert_eq!(
+                    (u.kernel.needs().group_bytes, d.kernel.needs().group_bytes),
+                    (21_248, 17_408)
+                );
+                assert_eq!(u.kernel.load(0).unwrap().group_bytes, 21_248.0);
+                assert_eq!(d.kernel.load(0).unwrap().group_bytes, 17_408.0);
+            } else {
+                assert_eq!(entry_of(&p, up), "r2_pf_up_k2_f16");
+                assert_eq!(entry_of(&p, dn), "r2_pf_dn1_k2_f16");
+                assert!(has_def(&p, up, "#define R2_PF_FORCE_FP16 1"));
+                assert_eq!(find_step(&p, up).kernel.needs().group_bytes, f16);
+                assert_eq!(find_step(&p, dn).kernel.needs().group_bytes, f16);
+            }
+        }
+    }
+    for &(h, f, up_f, dn_f, mask, rows) in PF_PARITY {
+        let (si, so, bf16, tail) = (
+            mask & 1 != 0,
+            mask & 2 != 0,
+            mask & 4 != 0,
+            mask & 8 != 0 || mask == 7,
+        );
+        let cfg = R2Cfg::new(8, 2, h, f, si, so, tail);
+        let g = opt_bf16_x(ergo_moe_graph(cfg), bf16);
+        for plat in [gb10_plat(), sm120_plat()] {
+            let a8 = up_f.ends_with("pmul1x_f16");
+            let mut dev = r2_dev(&plat, up_f, dn_f, bf16);
+            dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
+            let p = lower(&g, 0, &[(Rows, rows)], &dev.favoring(R2_PF)).unwrap();
+            assert_pf_selected(&p, &format!("{up_f}/{dn_f}/m={mask}"));
+        }
+    }
+}
+
 /// A8 needs int8 `mma.sync` and `cp.async`, so sm_86 qualifies.
 #[test]
 fn a8_ampere_select() {
@@ -451,7 +541,10 @@ fn r2_source_symbols() {
         Backend::Cuda,
         "moe_relu2_pf.kernel",
         include_str!("../src/relu2/prefill.cu"),
-        &[("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)],
+        &[
+            ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
+            tessera_cuda_relu2::RELU2_COMMON,
+        ],
     );
     for needle in [
         "r2_pf_prep",
@@ -473,7 +566,7 @@ fn r2_source_symbols() {
     let (g, mut rng) = (ergo_moe_graph(cfg), Noise(19));
     let w = R2Weights::make(cfg, "trellis_k2_mul1", "trellis_k2_mul1", &mut rng);
     let ins = [
-        rand_f32(vec![2, 128], 0.5, &mut rng),
+        rng.scaled(&[2, 128], false, 0.5),
         Tensor::u32(vec![2, 2], vec![0, 2, 1, 3]),
         Tensor::f32(vec![2, 2], vec![0.6, 0.4, 0.3, 0.7]),
     ];
@@ -483,11 +576,6 @@ fn r2_source_symbols() {
 
 fn cuda_mx8_runner() -> Option<(Settings, Platform)> {
     cuda_runner().filter(|(_, gpu)| gpu.mxfp8_tile().is_some())
-}
-
-fn rand_f32(shape: Vec<usize>, scale: f32, rng: &mut Noise) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::f32(shape, (0..n).map(|_| rng.draw() * scale).collect())
 }
 
 fn rand_signs(len: usize, rng: &mut Noise) -> Tensor {
@@ -529,13 +617,13 @@ impl R2Weights {
             dn_form: named(dn_name).unwrap(),
             signs_in: cfg.signs_in.then(|| rand_signs(h, rng)),
             up_w: pack_trellis(e, h, f, up_name, rng),
-            up_su: rand_f32(vec![e, h], 0.5, rng),
-            up_sv: rand_f32(vec![e, f], 0.5, rng),
+            up_su: rng.scaled(&[e, h], false, 0.5),
+            up_sv: rng.scaled(&[e, f], false, 0.5),
             dn_w: pack_trellis(e, f, h, dn_name, rng),
-            dn_su: rand_f32(vec![e, f], 0.5, rng),
-            dn_sv: rand_f32(vec![e, h], 0.5, rng),
+            dn_su: rng.scaled(&[e, f], false, 0.5),
+            dn_sv: rng.scaled(&[e, h], false, 0.5),
             signs_out: cfg.signs_out.then(|| rand_signs(h, rng)),
-            expert_norm: cfg.with_tail.then(|| rand_f32(vec![e, h], 0.8, rng)),
+            expert_norm: cfg.with_tail.then(|| rng.scaled(&[e, h], false, 0.8)),
         }
     }
 
@@ -596,7 +684,7 @@ fn pf_inputs(cfg: R2Cfg, rows: usize, bf16: bool, rng: &mut Noise) -> [Vec<Tenso
     let ids = make_ids(rows, cfg.top_k as usize, cfg.experts as u32, rng);
     let (mut r_ins, mut g_ins) = (vec![xr, ids.clone()], vec![xg, ids]);
     if cfg.with_tail {
-        let gates = rand_f32(vec![rows, cfg.top_k as usize], 0.5, rng);
+        let gates = rng.scaled(&[rows, cfg.top_k as usize], false, 0.5);
         r_ins.push(gates.clone());
         g_ins.push(gates);
     }
@@ -658,28 +746,7 @@ fn cuda_pf_parity() {
     };
     let mut rng = Noise(0x2A1E_5090);
     // Covers odd n_ob=3 (384), k2/k3/k4, signs, bf16_io, and tail.
-    let cases = [
-        (
-            384u64,
-            256u64,
-            "trellis_k2_mul1",
-            "trellis_k2_mul1",
-            7u8,
-            96u64,
-        ),
-        (256, 256, "trellis_k4_mul1", "trellis_k4_mul1", 1, 96),
-        (256, 256, "trellis_k3_pmcgx", "trellis_k3_pmcgx", 6, 96),
-        (256, 256, "trellis_k2_mul1", "trellis_k3_pmcgx", 8, 96),
-        (
-            256,
-            256,
-            "trellis_k2p5_pmul1x_f16",
-            "trellis_k3_pmul1x_f16",
-            3,
-            96,
-        ),
-    ];
-    for (h, f, up_f, dn_f, mask, rows) in cases {
+    for &(h, f, up_f, dn_f, mask, rows) in PF_PARITY {
         let (si, so, bf16, tail) = (
             mask & 1 != 0,
             mask & 2 != 0,
@@ -693,7 +760,7 @@ fn cuda_pf_parity() {
         let mut dev = r2_dev(&gpu, up_f, dn_f, bf16);
         let a8 = up_f.ends_with("pmul1x_f16");
         dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
-        let fused = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
+        let fused = lower(&g, 0, &[(Rows, rows)], &dev.clone().favoring(R2_PF)).unwrap();
         let lbl = format!("{up_f}/{dn_f}/h={h}/bf={bf16}/tail={tail}");
         assert_pf_selected(&fused, &lbl);
         let a8_up = has_def(&fused, "picked_trellis_r2_pf_up", "#define R2_PF_A8 1");
@@ -708,6 +775,11 @@ fn cuda_pf_parity() {
         assert!(got.iter().all(|v| v.is_finite()), "{lbl}: non-finite");
         let (cu, cr) = (cosine_f32(&got, &unf), cosine_f32(&got, &ref_y));
         assert!(cu >= 0.995 && cr >= 0.995, "{lbl}: cu={cu} cr={cr}");
+        if !tail {
+            assert!(l2(&ref_y) > 0.0, "{lbl}: zero ref");
+            let (rr, ru) = (rel_l2(&got, &ref_y), rel_l2(&got, &unf));
+            assert!(rr < 0.1 && ru < 0.1, "{lbl}: rr={rr} ru={ru}");
+        }
     }
 }
 
@@ -864,32 +936,53 @@ fn cuda_pf_mx8f16_parity() {
         return;
     };
     let mut rng = Noise(0x2A1E_5095);
-    let cfg = R2Cfg::new(8, 2, 256, 256, true, true, true);
+    let cfg = R2Cfg::new(8, 2, 256, 256, true, true, false);
     let base = ergo_moe_graph(cfg);
     let g = with_bf16_x(base.clone());
+    let (up, dn) = ("picked_trellis_r2_pf_up", "picked_trellis_r2_pf_down");
     for (up_f, dn_f) in [
         ("trellis_k2p5_pmul1x_f16", "trellis_k3_pmul1x_f16"),
         ("trellis_k2_pmul1x_f16", "trellis_k4_pmul1x_f16"),
+        ("trellis_k2_mul1_f16", "trellis_k3_mul1_f16"),
+        ("trellis_k4_mul1_f16", "trellis_k4_mul1_f16"),
     ] {
         let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
         let [r_ins, g_ins] = pf_inputs(cfg, 96, true, &mut rng);
         let ref_y = eval_ref(&base, &w, cfg, &r_ins);
+        assert!(l2(&ref_y) > 0.0, "{up_f}/{dn_f}: zero ref");
         let mut dev = r2_dev(&gpu, up_f, dn_f, true);
-        for (lbl, bm, dual) in [
-            ("bm64-dn1", 64u64, 0u64),
-            ("bm64-dn2", 64, 1),
-            ("bm128-dn1", 128, 0),
+        for (lbl, bm, dual, up_e, dn_e) in [
+            (
+                "bm64-dn1",
+                64u64,
+                0u64,
+                "r2_pf_up_k2_mx8",
+                "r2_pf_dn1_k2_mx8",
+            ),
+            ("bm64-dn2", 64, 1, "r2_pf_up_k2_mx8", "r2_pf_dn2_k2_mx8"),
+            (
+                "bm128-dn1",
+                128,
+                0,
+                "r2_pf16_up_k2_mx8",
+                "r2_pf16_dn1_k2_mx8",
+            ),
         ] {
             dev.knobs = pf_knobs(&[("mx8_f16", 1), ("bm", bm), ("dual_ob", dual)]);
             let fused = lower(&g, 0, &[(Rows, 96)], &dev).unwrap();
             assert_pf_selected(&fused, lbl);
+            assert_eq!(
+                [entry_of(&fused, up), entry_of(&fused, dn)],
+                [up_e, dn_e],
+                "{up_f}/{lbl}"
+            );
             let got = eval_plan(fused, &set, &w, &g_ins);
             assert!(
                 got.iter().all(|v| v.is_finite()),
                 "{up_f}/{lbl}: non-finite"
             );
-            let cr = cosine_f32(&got, &ref_y);
-            assert!(cr >= 0.995, "{up_f}/{lbl}: cr={cr}");
+            let (cr, rl) = (cosine_f32(&got, &ref_y), rel_l2(&got, &ref_y));
+            assert!(cr >= 0.995 && rl < 0.15, "{up_f}/{lbl}: cr={cr} rel={rl}");
         }
     }
 }

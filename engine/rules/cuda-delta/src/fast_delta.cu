@@ -57,23 +57,24 @@ TESSERA_FN void delta_store_f2(void* p, u64 idx, float a, float b, u32 is_bf16) 
     if (!is_bf16) { *reinterpret_cast<float2*>(static_cast<float*>(p) + idx) = make_float2(a, b); return; }
     *reinterpret_cast<u32*>(static_cast<u16*>(p) + idx) = mma::f32x2_to_bf16x2(a, b);
 }
-TESSERA_FN float delta_sum4(float v, u32 lane0) {
-    return (__shfl_sync(0xFFFFFFFFu, v, lane0) + __shfl_sync(0xFFFFFFFFu, v, lane0 + 8u)) +
-        __shfl_sync(0xFFFFFFFFu, v, lane0 + 16u) + __shfl_sync(0xFFFFFFFFu, v, lane0 + 24u);
-}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+TESSERA_FN float2 delta_ld_state_f2(const float* p) { u64 pol; float2 o; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol)); asm volatile("ld.global.L2::cache_hint.v2.f32 {%0,%1}, [%2], %3;" : "=f"(o.x), "=f"(o.y) : "l"(p), "l"(pol) : "memory"); return o; }
+TESSERA_FN float delta_ld_state_f(const float* p) { u64 pol; float o; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol)); asm volatile("ld.global.L2::cache_hint.f32 %0, [%1], %2;" : "=f"(o) : "l"(p), "l"(pol) : "memory"); return o; }
+#else
+TESSERA_FN float2 delta_ld_state_f2(const float* p) { return *reinterpret_cast<const float2*>(p); }
+TESSERA_FN float delta_ld_state_f(const float* p) { return *p; }
+#endif
+TESSERA_FN float delta_sum4(float v, u32 lane0) { return (__shfl_sync(0xFFFFFFFFu, v, lane0) + __shfl_sync(0xFFFFFFFFu, v, lane0 + 8u)) + __shfl_sync(0xFFFFFFFFu, v, lane0 + 16u) + __shfl_sync(0xFFFFFFFFu, v, lane0 + 24u); }
 template <u32 VEC> TESSERA_FN void delta_zero_col(float col[32][VEC]) {
-    #pragma unroll
+#pragma unroll
     for (u32 i = 0u; i < 32u; i++) for (u32 c = 0u; c < VEC; c++) col[i][c] = 0.0f;
 }
 TESSERA_FN void delta_load_buf(const float* src, u16 s_buf[32][128], u32 tid) {
     const uint4* in = reinterpret_cast<const uint4*>(src); uint4* out = reinterpret_cast<uint4*>(s_buf);
-    #pragma unroll
+#pragma unroll
     for (u32 i = 0u; i < 4u; i++) out[tid + i * 128u] = __ldg(in + tid + i * 128u);
 }
-TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][REC_RED_ROWS][REC_V], u32 warp, u32 rg, u32 vc) {
-    for (u32 off = 4u; off < 32u; off <<= 1u) { d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off); d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off); }
-    if (rg == 0u) { s_red[warp][0][vc] += d0; s_red[warp][0][vc + 1u] += d1; }
-}
+TESSERA_FN void delta_warp_red(float d0, float d1, float s_red[4][REC_RED_ROWS][REC_V], u32 warp, u32 rg, u32 vc) { for (u32 off = 4u; off < 32u; off <<= 1u) { d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, off); d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, off); } if (rg == 0u) { s_red[warp][0][vc] += d0; s_red[warp][0][vc + 1u] += d1; } }
 TESSERA_FN void delta_emit_row(
     void* out, float s_last_out[REC_V], u32 r0, u32 t, u32 c_len, u32 heads, u32 h, u32 width,
     u32 v_off, u32 lv, float a0, float a1, float scale, u32 o_bf16, bool o_f2) {
@@ -105,12 +106,12 @@ TESSERA_FN void delta_init_sreg(
         for (u32 nc = 0u; nc < REC_NC; nc++) {
             u32 vc0 = v_off + nc * 8u + col, vc1 = vc0 + 1u;
             if (st_f2 && vc1 < width) {
-                float2 f0 = (kr0 < key_width) ? __ldcs(reinterpret_cast<const float2*>(state + r0 + vc0)) : make_float2(0.0f, 0.0f);
-                float2 f8 = (kr8 < key_width) ? __ldcs(reinterpret_cast<const float2*>(state + r8 + vc0)) : make_float2(0.0f, 0.0f);
+                float2 f0 = (kr0 < key_width) ? delta_ld_state_f2(state + r0 + vc0) : make_float2(0.0f, 0.0f);
+                float2 f8 = (kr8 < key_width) ? delta_ld_state_f2(state + r8 + vc0) : make_float2(0.0f, 0.0f);
                 s_reg[mr][nc][0] = f0.x; s_reg[mr][nc][1] = f0.y; s_reg[mr][nc][2] = f8.x; s_reg[mr][nc][3] = f8.y;
             } else {
-                s_reg[mr][nc][0] = (kr0 < key_width && vc0 < width) ? state[r0 + vc0] : 0.0f; s_reg[mr][nc][1] = (kr0 < key_width && vc1 < width) ? state[r0 + vc1] : 0.0f;
-                s_reg[mr][nc][2] = (kr8 < key_width && vc0 < width) ? state[r8 + vc0] : 0.0f; s_reg[mr][nc][3] = (kr8 < key_width && vc1 < width) ? state[r8 + vc1] : 0.0f;
+                s_reg[mr][nc][0] = (kr0 < key_width && vc0 < width) ? delta_ld_state_f(state + r0 + vc0) : 0.0f; s_reg[mr][nc][1] = (kr0 < key_width && vc1 < width) ? delta_ld_state_f(state + r0 + vc1) : 0.0f;
+                s_reg[mr][nc][2] = (kr8 < key_width && vc0 < width) ? delta_ld_state_f(state + r8 + vc0) : 0.0f; s_reg[mr][nc][3] = (kr8 < key_width && vc1 < width) ? delta_ld_state_f(state + r8 + vc1) : 0.0f;
             }
         }
     }
@@ -283,13 +284,13 @@ static __device__ __forceinline__ void fast_delta_rows_impl(
             else if (st_f2) {
                 #pragma unroll
                 for (u32 i = 0u; i < 32u; i++) {
-                    float2 f2 = (i < k_len) ? __ldcs(reinterpret_cast<const float2*>(state + base + u64(k_off + i) * u64(width))) : make_float2(0.0f, 0.0f);
+                    float2 f2 = (i < k_len) ? delta_ld_state_f2(state + base + u64(k_off + i) * u64(width)) : make_float2(0.0f, 0.0f);
                     col[i][0] = f2.x; col[i][VEC - 1u] = f2.y;
                 }
             } else {
                 #pragma unroll
                 for (u32 i = 0u; i < 32u; i++) for (u32 c = 0u; c < VEC; c++)
-                    col[i][c] = (i < k_len && (j0 + c) < v_end) ? __ldcs(state + base + u64(k_off + i) * u64(width) + c) : 0.0f;
+                    col[i][c] = (i < k_len && (j0 + c) < v_end) ? delta_ld_state_f(state + base + u64(k_off + i) * u64(width) + c) : 0.0f;
             }
         } else if (pos == 0u && prev != 0u) delta_zero_col<VEC>(col);
         u64 row_h = u64(r) * u64(heads) + h, o_base = row_h * u64(width);

@@ -12,6 +12,7 @@ cuda = ["tessera-run/cuda"]
 rocm = ["tessera-run/rocm"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }

@@ -8,8 +8,8 @@ use tessera_speculate_tree::{
     DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_GUMBEL_MIX, DEFAULT_GUMBEL_TAU, DEFAULT_WIDTH,
     MAX_TREE_NODES, MarkovStep, ROOT_PARENT, ResidualTree, SampledVerify, SpecTree, TreeConfig,
     TreeError, TreeVerify, build_gumbel, build_logits, build_markov, build_markov_at,
-    build_markov_gumbel, verify_direct, verify_greedy, verify_gumbel, verify_residual,
-    verify_sampled,
+    build_markov_gumbel, parents_from_meta, verify_direct, verify_greedy, verify_gumbel,
+    verify_residual, verify_sampled,
 };
 
 fn step(candidates: Vec<(u32, f32)>) -> MarkovStep {
@@ -126,6 +126,9 @@ fn mla_mask_compact() {
     let deep = SpecTree::linear(0, &(1..35u32).collect::<Vec<_>>()).unwrap();
     let meta = deep.meta_u32(7);
     assert!(meta.len() == deep.len() * 3 && meta[34 * 3..35 * 3] == [7, u32::MAX, 0b111]);
+    for t in [&deep, &tr] {
+        assert_eq!(parents_from_meta(&t.meta_u32(0), t.len()), t.parent_u32());
+    }
 }
 
 #[test]

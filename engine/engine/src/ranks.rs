@@ -4,19 +4,18 @@ use crate::kept::Kept;
 use crate::{Asks, Engine, Error, Head, Hooks, Place, Row, VisualPrompt};
 use tessera_engine_comm::{Backed, HostPool, Transport};
 use tessera_engine_hooks as hooks;
-use tessera_graph::{Bf16, DType, DimName, Graph, Op, PathSeg, Size, Stage};
+use tessera_graph::{Bf16, Graph};
 use tessera_kv::{DiskKv, DiskMsg, KvConfig, StoreStats, decode_msg};
 use tessera_lower::{Recipe, Settings, Wants};
 use tessera_run::{Profile, Ranks, Run};
 
 use tessera_engine_forward::variants;
 
-use crate::kv_pool::{decode_visual, encode_visual};
+use hooks::rank_wire::{decode_visual, encode_visual, exchange_or_abort};
 pub use variants::ParkedProfile;
 pub(crate) use variants::{
-    Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, build_owned, build_split,
-    graph_row_cap, has_owned_causal, order_free, pick_graph, pool_aligned, row_bucket_capped,
-    zigzag_order, zigzag_pool_ratio,
+    Buckets, ProfileCarry, ProfileMode, Variant, bucket_ranks, graph_row_cap, has_owned_causal,
+    order_free, pick_graph, pool_aligned, zigzag_order, zigzag_pool_ratio,
 };
 use variants::{decode_profile_mode, encode_periodic_on, merge_ranks, single_rank};
 
@@ -72,7 +71,7 @@ impl Engine {
         crate::trim_heap();
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
-            let fp = guard_fingerprint(&self.graph);
+            let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
             let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
             if parts.iter().any(|p| p.as_slice() != fp) {
                 return Err(tessera_run::Error::fatal(
@@ -247,7 +246,10 @@ impl Engine {
                     *x = f32::from(Bf16::from(*x));
                 }
             }
-            if self.round(&encode_visual(slot, visual.as_ref())).is_err() {
+            if self
+                .round(&encode_visual(SET_VISUAL, slot, visual.as_ref()))
+                .is_err()
+            {
                 return;
             }
         }
@@ -315,8 +317,8 @@ impl Engine {
         let Some(control) = &mut self.control else {
             return Ok(Vec::new());
         };
-        let mut parts = crate::owned::exchange_or_abort(&mut **control, mine)
-            .inspect_err(|_| self.control_broken = true)?;
+        let mut parts =
+            exchange_or_abort(&mut **control, mine).inspect_err(|_| self.control_broken = true)?;
         if control.rank() == 0 {
             self.gather(parts[1..].iter().map(|p| Profile::from_bytes(p)));
         }
@@ -329,22 +331,23 @@ impl Engine {
             return;
         };
         let profiles = std::iter::once(Some(own)).chain(others).collect();
-        let now = Ranks { launches, profiles };
+        self.carry_or_hand(Some(Ranks { launches, profiles }));
+    }
+
+    /// Merges `now` into the carry, then holds or hands on.
+    fn carry_or_hand(&mut self, now: Option<Ranks>) {
         let carry = if self.asks.is_some() {
             &mut self.carry.dynamic
         } else {
             &mut self.carry.periodic
         };
-        let ranks = merge_ranks(carry.take(), Some(now)).expect("some");
-        if self.carry.carrying {
-            *carry = Some(ranks);
-            return;
+        if let Some(ranks) = merge_ranks(carry.take(), now) {
+            if self.carry.carrying {
+                *carry = Some(ranks);
+            } else {
+                self.hand_ranks(ranks);
+            }
         }
-        match &mut self.profiled {
-            Some(sink) => sink(ranks.clone()),
-            None => eprintln!("profile of {} launches:\n{ranks}", ranks.launches),
-        }
-        self.ranks = Some(ranks);
     }
 
     /// Profiles while `asks` hold, and hands each profile to `sink`.
@@ -435,18 +438,7 @@ impl Engine {
         if self.control.is_none() {
             if !on {
                 let now = self.held.take().map(|(l, p)| single_rank(l, p));
-                let carry = if self.asks.is_some() {
-                    &mut self.carry.dynamic
-                } else {
-                    &mut self.carry.periodic
-                };
-                if let Some(ranks) = merge_ranks(carry.take(), now) {
-                    if self.carry.carrying {
-                        *carry = Some(ranks);
-                    } else {
-                        self.hand_ranks(ranks);
-                    }
-                }
+                self.carry_or_hand(now);
             }
             return Ok(());
         }
@@ -912,49 +904,4 @@ enum Heard {
     Launch(Vec<u8>),
     /// The ask of a recipe change.
     Tune(Vec<u8>),
-}
-
-/// Fingerprints router-guard table digest, weights, and BOS shifts.
-fn guard_fingerprint(g: &Graph) -> [u8; 8] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    let tag = DimName::named("Ds41GuardHash");
-    for d in &g.dims {
-        if d.name == tag
-            && let Size::Fixed(v) = d.size
-        {
-            mix(&[2]);
-            mix(&v.to_le_bytes());
-        }
-    }
-    let mut has_guard = false;
-    for w in &g.weights {
-        if matches!(w.path.last(), Some(PathSeg::Field(f)) if f == "router_guard") {
-            has_guard = true;
-            mix(PathSeg::dotted(&w.path).as_bytes());
-            mix(&[0xff]);
-        }
-    }
-    if has_guard {
-        mix(&[1]);
-        for n in &g.nodes {
-            if let Op::Row(r) = &n.op
-                && let [Stage::Shift(s)] = r.0.as_slice()
-                && let Some(&a) = n.args.first()
-                && g.node(a).op == Op::Cast(DType::F32)
-                && g.node(a)
-                    .args
-                    .first()
-                    .is_some_and(|&src| !g.node(src).ty.dtype.is_float())
-            {
-                mix(&s.to_bits().to_le_bytes());
-            }
-        }
-    }
-    h.to_le_bytes()
 }

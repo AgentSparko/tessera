@@ -127,6 +127,11 @@ pub trait Device: Clone + Send + Sync + 'static {
         0
     }
 
+    /// Count of failed stream drains observed on this context.
+    fn drain_failures(&self) -> u64 {
+        0
+    }
+
     /// True when `finish()` only drains the calling thread's queue.
     fn thread_local_queue(&self) -> bool {
         false

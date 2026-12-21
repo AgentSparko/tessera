@@ -73,7 +73,7 @@ impl VisualPrompt {
 }
 
 /// Whether the engine fills input ports of `role`.
-pub fn fillable(role: Role) -> bool {
+pub(crate) fn fillable(role: Role) -> bool {
     matches!(
         role,
         Role::Tokens

@@ -23,8 +23,6 @@ const INDEX_DIM: DimName = DimName::named("IndexDim");
 const INDEX_KEEP: DimName = DimName::named("IndexKeep");
 const WINDOW: DimName = DimName::named("Window");
 const KDA_HIST: DimName = DimName::named("KdaHist");
-/// The `f_a` projection with both KDA gates.
-const KDA_AB: &str = "kda_ab";
 const L2_EPS: f32 = 1e-6;
 
 /// Token mixer kind per layer.
@@ -459,24 +457,15 @@ impl Pass<'_> {
 
     /// The decay and rate gates of one KDA layer.
     fn kda_gates(&self, w: &Kda, h: &Tensor) -> [Tensor; 2] {
-        let (m, c) = (self.m, self.c);
-        let (f_b, dt_bias, a_log) = (w.f_b.stored(), w.dt_bias.stored(), w.a_log.stored());
-        let ports = [
-            ("x", h),
-            ("f_a", w.f_a.stored()),
-            ("f_b", f_b),
-            ("dt_bias", dt_bias),
-            ("a_log", a_log),
-            ("b", w.b.stored()),
-        ];
-        m.named(KDA_AB, &ports, ["decay", "rate"], || {
-            let low = h.matmul(&w.f_a);
-            let parts = (&w.f_b, &w.dt_bias, [f_b, dt_bias, a_log]);
-            let scaled = kda::decay(m, &low, parts, c.gate_lower_bound, [Heads, HeadDim]);
-            let decay = scaled.reshape(self.lead([Heads.into(), HeadDim.into()]));
-            let rate = h.matmul(&w.b).act(Act::Sigmoid);
-            ([decay, rate], vec![])
-        })
+        let lead = self.lead([]);
+        kda::gates(
+            self.m,
+            h,
+            (&w.f_a, &w.f_b, &w.dt_bias, &w.a_log, &w.b),
+            &lead,
+            self.c.gate_lower_bound,
+            [Heads, HeadDim],
+        )
     }
 
     fn kda(&self, l: usize, w: &Kda, h: &Tensor) -> Tensor {

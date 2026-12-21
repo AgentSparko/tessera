@@ -1,6 +1,6 @@
 //! Dynamic zero-skipping MXFP4 down+mix kernels over repacked `mxfp4_kn`.
 
-use super::{GRP_BM, Pmx4Group, Pmx4Tune, group_sizes, mx4_ops, pmx4_source};
+use super::{GRP_BM, Pmx4Group, Pmx4Tune, mx4_ops, pmx4_source, tile_layout};
 use tessera_cuda_int8::{MixMatch, PickSite};
 use tessera_device::{Backend, form_bf16, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
@@ -175,7 +175,7 @@ pub(super) fn propose(
         && tune.dmix_max_rpe() > 0
         && site.rows >= tune.dmix_min_rows()
         && site.rows < dmix_lim)
-        .then(|| group_sizes(site.rows, count, GRP_BM))
+        .then(|| tile_layout(site.rows, count, GRP_BM))
         .flatten()
         .filter(|&(mt, mlen)| u16::try_from(mt).is_ok() && u32::try_from(mlen).is_ok());
     if grp.is_none() && (m.x_rows > tune.down_mix_max_rows() || u16::try_from(site.rows).is_err()) {

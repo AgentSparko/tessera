@@ -62,7 +62,7 @@ TESSERA_FN void kd_ld_mx8_8(const u8* q, bool safe_word, float sc, float4& w0, f
         q0 = u32(__ldg(q)) | (u32(__ldg(q + 1u)) << 8u) | (u32(__ldg(q + 2u)) << 16u) | (u32(__ldg(q + 3u)) << 24u);
         q1 = u32(__ldg(q + 4u)) | (u32(__ldg(q + 5u)) << 8u) | (u32(__ldg(q + 6u)) << 16u) | (u32(__ldg(q + 7u)) << 24u);
     }
-    w0 = prim::from_e4m3x4(q0); w1 = prim::from_e4m3x4(q1);
+    w0 = prim::from_w8x4(q0); w1 = prim::from_w8x4(q1);
     w0.x *= sc; w0.y *= sc; w0.z *= sc; w0.w *= sc;
     w1.x *= sc; w1.y *= sc; w1.z *= sc; w1.w *= sc;
 }

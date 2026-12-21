@@ -1,42 +1,8 @@
 //! `tesserax [--recipe <src>] [--model <dir | hf:<owner>/<name>[@<revision>]>] <verb>`.
 
-mod check;
-#[cfg(test)]
-mod check_test;
-mod compact;
-#[cfg(test)]
-mod compact_test;
-mod fetch;
+tessera_automod::dir!("src", private, skip = ["lib_test"]);
 #[cfg(all(test, feature = "tern"))]
 mod lib_test;
-mod machine;
-mod mcp;
-#[cfg(test)]
-mod mcp_test;
-mod models;
-#[cfg(test)]
-mod models_test;
-mod progress;
-mod recipe;
-#[cfg(test)]
-mod recipe_test;
-mod serve;
-#[cfg(test)]
-mod serve_test;
-mod size;
-mod source;
-#[cfg(test)]
-mod source_test;
-mod surface;
-#[cfg(test)]
-mod surface_test;
-mod task;
-mod teleport;
-#[cfg(test)]
-mod teleport_test;
-mod transcribe;
-mod tune;
-mod version;
 
 use source::Stop;
 use std::process::ExitCode;

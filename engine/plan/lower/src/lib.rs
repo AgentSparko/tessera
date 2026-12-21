@@ -5,19 +5,16 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-mod assign;
-mod cache;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["cache_test", "kernels", "rule", "sites"]
+);
 #[cfg(any(test, feature = "testing"))]
 pub mod cache_test;
-mod cost;
-mod error;
 pub mod kernels;
-mod recipe;
 pub mod rule;
-mod schedule;
-mod select;
 pub mod sites;
-mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side};
 pub use cache::{Cache, CacheKey};
@@ -39,7 +36,11 @@ pub use tessera_kernel_registry::{
     kernel_base, kernel_header, knob_table, metal_source, module, names,
 };
 pub use tessera_mem::{Buffer, DType, Reader, Tensor, View, Writer};
-pub use tessera_platform::{Limits, LowerPlatform, Platform, chips::metal_native_bf16};
+pub use tessera_platform::{
+    chips::metal_native_bf16,
+    limits::Limits,
+    platform::{LowerPlatform, Platform},
+};
 pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,

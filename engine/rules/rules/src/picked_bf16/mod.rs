@@ -17,7 +17,7 @@ tessera_device::device_module!(
     picked_bf16_source_with = Cuda(
         "picked_bf16_dec.kernel",
         SRC,
-        &[tessera_cuda_linear::picked_group::HEADER]
+        &[tessera_cuda_relu2::picked_group::HEADER]
     )
 );
 

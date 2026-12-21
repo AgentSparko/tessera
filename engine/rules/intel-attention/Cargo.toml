@@ -10,7 +10,7 @@ description = "Intel Xe2 OpenCL C attention lowering rules"
 testutil = [
     "dep:tessera-interp",
     "dep:tessera-kernels",
-    "dep:tessera-run",
+    "dep:tessera-run-device",
     "dep:tessera-testkit",
     "dep:tessera-trace",
 ]
@@ -21,7 +21,7 @@ tessera-graph = { workspace = true }
 tessera-interp = { workspace = true, optional = true }
 tessera-kernels = { workspace = true, optional = true }
 tessera-lower = { workspace = true }
-tessera-run = { workspace = true, optional = true }
+tessera-run-device = { workspace = true, optional = true }
 tessera-testkit = { workspace = true, optional = true }
 tessera-trace = { workspace = true, optional = true }
 

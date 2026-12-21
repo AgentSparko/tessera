@@ -22,6 +22,7 @@ intel = ["tessera-engine/intel", "tessera-tasks/intel"]
 guided = ["tessera-tasks/guided"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-frontend-registry = { workspace = true }
 tessera-bundle = { workspace = true }

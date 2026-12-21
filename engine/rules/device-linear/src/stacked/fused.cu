@@ -27,6 +27,11 @@
 #ifndef SF_MMA16_T_BLK
 #define SF_MMA16_T_BLK 4
 #endif
+#define SF_ENTRY_PARAMS \
+    const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 w_step, \
+    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16 SF_GATE_PARAMS
+#define SF_ENTRY_ARGS \
+    x, w, out, rows, n, k, block, first, w_step, x_bstep, x_rstep, x_off, out_bstep, out_rstep, x_bf16, out_bf16
 
 struct alignas(16) sf_p64_smem { u32 x[64][36]; u32 w[64][36]; };
 template <u32 BN> struct alignas(16) sf_p16_smem { u32 x[16][36]; u32 w[BN][36]; };
@@ -86,12 +91,47 @@ static __device__ __forceinline__ uint2 sf_ld_xb4(const u8* xb, u64 off, u32 x_b
 #endif
 }
 
-static __device__ __forceinline__ void sf_st_out1(u8* ob, u64 off, u32 out_bf16, float v) {
+#if defined(SF_GATE) && SF_GATE != 0
+#define SF_GATE_PARAMS , const u8* gate, u32 gate_bf16
+#define SF_GATE_ARGS , gate, gate_bf16
+#define SF_GATE_ADV(OFF) gate += ((OFF) << (gate_bf16 ? 1ull : 2ull));
+static __device__ __forceinline__ float sf_bf16_round(float v) {
+    return __uint_as_float(u32(mma::f32_to_bf16(v)) << 16u);
+}
+static __device__ __forceinline__ float sf_gate_mul(float v, float gx) {
+    float s = 1.0f / (1.0f + expf(-gx));
+#if defined(SF_GATE_ROUND_M) && SF_GATE_ROUND_M != 0
+    v = sf_bf16_round(v);
+#endif
+#if defined(SF_GATE_ROUND_S) && SF_GATE_ROUND_S != 0
+    s = sf_bf16_round(s);
+#endif
+    return v * s;
+}
+static __device__ __forceinline__ float2 sf_ld_xf2(const u8* xb, u64 off, u32 bf) {
+    if (!bf) return *reinterpret_cast<const float2*>(reinterpret_cast<const float*>(xb) + off);
+    u32 h = *reinterpret_cast<const u32*>(reinterpret_cast<const u16*>(xb) + off);
+    return make_float2(sf_bf16_lo(h), sf_bf16_hi(h));
+}
+#else
+#define SF_GATE_PARAMS
+#define SF_GATE_ARGS
+#define SF_GATE_ADV(OFF)
+#endif
+
+static __device__ __forceinline__ void sf_st_out1(u8* ob, u64 off, u32 out_bf16, float v SF_GATE_PARAMS) {
+#if defined(SF_GATE) && SF_GATE != 0
+    v = sf_gate_mul(v, sf_ld_x1(gate, off, gate_bf16));
+#endif
     if (out_bf16 != 0u) reinterpret_cast<u16*>(ob)[off] = mma::f32_to_bf16(v);
     else reinterpret_cast<float*>(ob)[off] = v;
 }
 
-static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16, float a, float b) {
+static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16, float a, float b SF_GATE_PARAMS) {
+#if defined(SF_GATE) && SF_GATE != 0
+    float2 g = sf_ld_xf2(gate, off, gate_bf16);
+    a = sf_gate_mul(a, g.x); b = sf_gate_mul(b, g.y);
+#endif
     if (out_bf16 != 0u) {
         *reinterpret_cast<u32*>(reinterpret_cast<u16*>(ob) + off) = mma::f32x2_to_bf16x2(a, b);
     } else {
@@ -100,7 +140,12 @@ static __device__ __forceinline__ void sf_st_out2(u8* ob, u64 off, u32 out_bf16,
     }
 }
 
-static __device__ __forceinline__ void sf_st_out4(u8* ob, u64 off, u32 out_bf16, float4 s) {
+static __device__ __forceinline__ void sf_st_out4(u8* ob, u64 off, u32 out_bf16, float4 s SF_GATE_PARAMS) {
+#if defined(SF_GATE) && SF_GATE != 0
+    float4 g = sf_ld_xf4(gate, off, gate_bf16);
+    s.x = sf_gate_mul(s.x, g.x); s.y = sf_gate_mul(s.y, g.y);
+    s.z = sf_gate_mul(s.z, g.z); s.w = sf_gate_mul(s.w, g.w);
+#endif
     if (out_bf16 != 0u) {
         *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(ob) + off) =
             make_uint2(mma::f32x2_to_bf16x2(s.x, s.y), mma::f32x2_to_bf16x2(s.z, s.w));
@@ -110,13 +155,13 @@ static __device__ __forceinline__ void sf_st_out4(u8* ob, u64 off, u32 out_bf16,
 }
 
 static __device__ __forceinline__ void sf_put_mma(u8* ob, u32 row0, u32 col, u32 rows, u32 n,
-                                                  u32 out_rstep, const float a[4], u32 out_bf16) {
+                                                  u32 out_rstep, const float a[4], u32 out_bf16 SF_GATE_PARAMS) {
     if (col >= n) return;
     if (row0 < rows) {
-        sf_st_out2(ob, u64(row0) * out_rstep + col, out_bf16, a[0], a[1]);
+        sf_st_out2(ob, u64(row0) * out_rstep + col, out_bf16, a[0], a[1] SF_GATE_ARGS);
     }
     if (row0 + 8u < rows) {
-        sf_st_out2(ob, u64(row0 + 8u) * out_rstep + col, out_bf16, a[2], a[3]);
+        sf_st_out2(ob, u64(row0 + 8u) * out_rstep + col, out_bf16, a[2], a[3] SF_GATE_ARGS);
     }
 }
 
@@ -124,7 +169,7 @@ template <bool TRANSPOSED>
 static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_base, u8* ob,
                                                    u32 r0, u32 n0, u32 rows, u32 n, u32 k,
                                                    u32 w_stride, u32 x_rstep, u32 out_rstep,
-                                                   u32 x_bf16, u32 out_bf16, sf_p64_smem& sm) {
+                                                   u32 x_bf16, u32 out_bf16, sf_p64_smem& sm SF_GATE_PARAMS) {
     u32 tid = threadIdx.x;
     u32 warp = tid >> 5u;
     u32 lane = tid & 31u;
@@ -214,7 +259,7 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
 #pragma unroll
         for (u32 ni = 0u; ni < 2u; ni++) {
             sf_put_mma(ob, row0, n0 + wn + (ni << 3u) + (t << 1u), rows, n, out_rstep, acc[mi][ni],
-                       out_bf16);
+                       out_bf16 SF_GATE_ARGS);
         }
     }
 }
@@ -223,7 +268,7 @@ static __device__ __forceinline__ void sf_p64_exec(const u8* xb, const u16* w_ba
 extern "C" __global__ __launch_bounds__(SF_THREADS, SF_LANES_BLK) void tessera_sf_lanes(
     const u8* x, const u16* w, u8* out, u32 len, u32 rows, u32 n, u32 k, u32 block, u32 first,
     u32 col_step, u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16,
-    u32 out_bf16) {
+    u32 out_bf16 SF_GATE_PARAMS) {
     u32 idx = blockIdx.x * SF_WARPS + (threadIdx.x >> 5u);
     if (idx >= len) return;
     u32 lane = threadIdx.x & 31u;
@@ -256,14 +301,14 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_LANES_BLK) void tessera_s
     u64 ob = u64(batch) * out_bstep + u64(r0) * out_rstep + col;
     for (u32 r = 0u; r < nr; r++) {
         float tot = matmul::warp_sum(sum[r]);
-        if (lane == 0u) sf_st_out1(out, ob + u64(r) * out_rstep, out_bf16, tot);
+        if (lane == 0u) sf_st_out1(out, ob + u64(r) * out_rstep, out_bf16, tot SF_GATE_ARGS);
     }
 }
 
 // Pipelined single-barrier transposed BF16 stacked matmul with fused strides.
 extern "C" __global__ __launch_bounds__(SF_THREADS, SF_WIDE_BLK) void tessera_sf_wide(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
-    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
+    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16 SF_GATE_PARAMS) {
     (void)n;
     __shared__ __align__(16) float4 part[4][SF_WARPS][32];
     u32 rtiles = (rows + 3u) >> 2u;
@@ -310,7 +355,7 @@ extern "C" __global__ __launch_bounds__(SF_THREADS, SF_WIDE_BLK) void tessera_sf
         }
         u64 dst = u64(batch) * out_bstep + u64(r0 + grp) * out_rstep + (blockIdx.x << 7u)
                   + (tid << 2u);
-        sf_st_out4(out, dst, out_bf16, s);
+        sf_st_out4(out, dst, out_bf16, s SF_GATE_ARGS);
     }
 }
 
@@ -318,36 +363,26 @@ template <bool TRANSPOSED>
 static __device__ __forceinline__ void sf_mma_entry(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first,
     u32 w_stride, u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16,
-    u32 out_bf16, sf_p64_smem& sm) {
+    u32 out_bf16, sf_p64_smem& sm SF_GATE_PARAMS) {
     u32 rtiles = (rows + 63u) >> 6u;
     u32 batch = blockIdx.y / rtiles;
     u32 r0 = (blockIdx.y - batch * rtiles) << 6u;
     u32 n0 = blockIdx.x << 6u;
     u64 x_sh = x_bf16 ? 1ull : 2ull;
     u64 o_sh = out_bf16 ? 1ull : 2ull;
+    SF_GATE_ADV(u64(batch) * out_bstep)
     sf_p64_exec<TRANSPOSED>(x + ((u64(batch) * x_bstep + x_off) << x_sh),
                             w + u64(batch) * block + first,
                             out + ((u64(batch) * out_bstep) << o_sh), r0, n0, rows, n, k, w_stride,
-                            x_rstep, out_rstep, x_bf16, out_bf16, sm);
+                            x_rstep, out_rstep, x_bf16, out_bf16, sm SF_GATE_ARGS);
 }
 
-// Cooperative 64x64x64 BF16 Tensor-Core stacked matmul with fused strides.
-extern "C" __global__ __launch_bounds__(SF_THREADS, SF_MMA_BLK) void tessera_sf_mma(
-    const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 col_step,
-    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
-    __shared__ sf_p64_smem sm;
-    sf_mma_entry<false>(x, w, out, rows, n, k, block, first, col_step, x_bstep, x_rstep, x_off,
-                        out_bstep, out_rstep, x_bf16, out_bf16, sm);
-}
-
-// Cooperative 64x64x64 transposed BF16 Tensor-Core stacked matmul with fused strides.
-extern "C" __global__ __launch_bounds__(SF_THREADS, SF_MMA_T_BLK) void tessera_sf_mma_t(
-    const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
-    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
-    __shared__ sf_p64_smem sm;
-    sf_mma_entry<true>(x, w, out, rows, n, k, block, first, k_step, x_bstep, x_rstep, x_off,
-                       out_bstep, out_rstep, x_bf16, out_bf16, sm);
-}
+#define SF_MMA_DEF(NAME, BLK, TR) \
+    extern "C" __global__ __launch_bounds__(SF_THREADS, BLK) void NAME(SF_ENTRY_PARAMS) { \
+        __shared__ sf_p64_smem sm; sf_mma_entry<TR>(SF_ENTRY_ARGS, sm SF_GATE_ARGS); \
+    }
+SF_MMA_DEF(tessera_sf_mma, SF_MMA_BLK, false)
+SF_MMA_DEF(tessera_sf_mma_t, SF_MMA_T_BLK, true)
 
 static __device__ __forceinline__ void sf_p16_ld_x(const u8* xb, u32 r, u32 rows, u32 x_rstep,
                                                    u32 k0, u32 x8, u32 x_bf16, uint2& v0,
@@ -366,7 +401,7 @@ template <bool TRANSPOSED>
 static __device__ __forceinline__ void sf_p16_exec(
     const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first,
     u32 w_stride, u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16,
-    u32 out_bf16, sf_p16_smem<TRANSPOSED ? 64u : 32u>& sm) {
+    u32 out_bf16, sf_p16_smem<TRANSPOSED ? 64u : 32u>& sm SF_GATE_PARAMS) {
     constexpr u32 BN = TRANSPOSED ? 64u : 32u;
     constexpr u32 NT = TRANSPOSED ? 2u : 1u;
     u32 rtiles = (rows + 15u) >> 4u;
@@ -378,6 +413,7 @@ static __device__ __forceinline__ void sf_p16_exec(
     const u8* xb = x + ((u64(batch) * x_bstep + x_off) << x_sh);
     const u16* wb = w + u64(batch) * block + first;
     u8* ob = out + ((u64(batch) * out_bstep) << o_sh);
+    SF_GATE_ADV(u64(batch) * out_bstep)
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
     u32 xr = tid >> 3u, x8 = tid & 7u, kp = tid >> 4u, xl = tid & 15u;
     u32 wn = warp * (NT << 3u);
@@ -446,26 +482,15 @@ static __device__ __forceinline__ void sf_p16_exec(
 #pragma unroll
     for (u32 ni = 0u; ni < NT; ni++) {
         sf_put_mma(ob, r0 + (lane >> 2u), n0 + wn + (ni << 3u) + ((lane & 3u) << 1u), rows, n,
-                   out_rstep, acc[ni], out_bf16);
+                   out_rstep, acc[ni], out_bf16 SF_GATE_ARGS);
     }
 }
 
-// Cooperative 16x32x64 BF16 Tensor-Core stacked decode matmul.
-extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, SF_MMA16_BLK) void tessera_sf_mma16(
-    const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 col_step,
-    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
-    __shared__ sf_p16_smem<32u> sm;
-    sf_p16_exec<false>(x, w, out, rows, n, k, block, first, col_step, x_bstep, x_rstep, x_off,
-                       out_bstep, out_rstep, x_bf16, out_bf16, sm);
-}
-
-// Cooperative 16x64x64 transposed BF16 Tensor-Core stacked decode matmul.
-extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, SF_MMA16_T_BLK) void tessera_sf_mma16_t(
-    const u8* x, const u16* w, u8* out, u32 rows, u32 n, u32 k, u32 block, u32 first, u32 k_step,
-    u32 x_bstep, u32 x_rstep, u32 x_off, u32 out_bstep, u32 out_rstep, u32 x_bf16, u32 out_bf16) {
-    __shared__ sf_p16_smem<64u> sm;
-    sf_p16_exec<true>(x, w, out, rows, n, k, block, first, k_step, x_bstep, x_rstep, x_off,
-                      out_bstep, out_rstep, x_bf16, out_bf16, sm);
-}
+#define SF_MMA16_DEF(NAME, BLK, TR, BN) \
+    extern "C" __global__ __launch_bounds__(SF_MMA16_THREADS, BLK) void NAME(SF_ENTRY_PARAMS) { \
+        __shared__ sf_p16_smem<BN> sm; sf_p16_exec<TR>(SF_ENTRY_ARGS, sm SF_GATE_ARGS); \
+    }
+SF_MMA16_DEF(tessera_sf_mma16, SF_MMA16_BLK, false, 32u)
+SF_MMA16_DEF(tessera_sf_mma16_t, SF_MMA16_T_BLK, true, 64u)
 
 #endif

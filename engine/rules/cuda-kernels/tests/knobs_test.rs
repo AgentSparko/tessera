@@ -305,37 +305,47 @@ fn situ_selection() {
         (576, 33, 4.0, 0.0, true, 3),
         (96, 17, 4.0, 25.0, false, 5),
     ];
-    for name in ["mxfp8", "bf16", "int4_g32"] {
-        let form = named(name).unwrap();
-        let want = format!("shared_situ_cuda_{name}");
+    let mut keys = Vec::new();
+    for name in ["mxfp8", "mxint8", "bf16", "int4_g32"] {
+        let (form, want) = (named(name).unwrap(), format!("shared_situ_cuda_{name}"));
         for bf16 in [false, true] {
             let (dt, pins) = pins_for(form, bf16);
             let dev = Device::default().on(gb10.clone()).pinned(pins);
+            let mut ks = None;
             for (k, n, beta, lb, split, rows) in wide.into_iter().chain(cases) {
                 let g = situ_graph(k, n, beta, lb, split, false, dt);
                 let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
                 assert_eq!(names(&p), [want.as_str()]);
-                if name == "mxfp8" && k % 512 == 0 {
+                let txt = step_text(&p.steps[0]);
+                if matches!(name, "mxfp8" | "mxint8") && k % 512 == 0 {
                     assert_eq!(step_entry(&p.steps[0]).contains("_b_m"), bf16);
-                    assert!(step_text(&p.steps[0]).starts_with("#define SMLP_EVICT 1\n"));
+                    assert!(txt.starts_with("#define SMLP_EVICT 1\n"));
                 }
+                assert_eq!(txt.contains("#define W_I8 1\n"), name == "mxint8");
+                ks = p.steps[0].kernel.load_key();
             }
             let g_exp = situ_graph(512, 64, 4.0, 25.0, false, true, dt);
             let p_exp = lower(&g_exp, 0, &[(Rows, 1)], &dev).unwrap();
             assert!(p_exp.steps.iter().all(|s| s.kernel.name() != want));
-            if name == "mxfp8" {
+            if matches!(name, "mxfp8" | "mxint8") {
+                let wn = format!("shared_down_add_cuda_{name}");
                 let g_dn = down_add_graph(512, 128, dt);
-                let p_dn = lower(&g_dn, 0, &[(Rows, 1)], &dev).unwrap();
-                assert_eq!(names(&p_dn)[1..], ["shared_down_add_cuda_mxfp8"]);
-                assert_eq!(step_entry(&p_dn.steps[1]).ends_with("_b"), bf16);
+                for rows in [1, 2, 4, 8] {
+                    let p_dn = lower(&g_dn, 0, &[(Rows, rows)], &dev).unwrap();
+                    let s1 = &p_dn.steps[1];
+                    assert_eq!(names(&p_dn)[1..], [wn.as_str()]);
+                    assert_eq!(step_entry(s1).ends_with("_b"), bf16);
+                    assert_eq!(step_text(s1).contains("#define W_I8 1\n"), name == "mxint8");
+                    (bf16 && rows == 8).then(|| keys.push((ks, s1.kernel.load_key())));
+                }
             }
         }
     }
+    assert!(keys[0].0 != keys[1].0 && keys[0].1 != keys[1].1);
     let g = situ_graph(7168, 1024, 4.0, 25.0, false, false, DType::F32);
     let mx = Pins::all(named("mxfp8").unwrap());
     for (cap, rows) in [(0, 1u64), (4, 8)] {
         let mut dev = Device::default().on(gb10.clone()).pinned(mx.clone());
-        dev.knobs = Knobs::default();
         dev.knobs.set("shared_situ_cuda:max_rows", cap).unwrap();
         let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         assert!(names(&p).iter().all(|s| !s.starts_with("shared_situ")));
@@ -354,7 +364,13 @@ fn situ_parity() {
         (3, 33, 576, 4.0, 0.0, true),
         (8, 33, 512, 4.0, 25.0, false),
     ];
-    for name in ["mxfp8", "bf16", "int4_g32"] {
+    let mk_i8 = |n, k, dt, o| {
+        let v: Vec<_> = (0..n * k)
+            .map(|i| [127.0, -128.0, -1.0, 1.0][(i + o) % 4])
+            .collect();
+        typed(vec![n, k], dt, named("mxint8").unwrap().roundtrip(&v))
+    };
+    for name in ["mxfp8", "mxint8", "bf16", "int4_g32"] {
         let form = named(name).unwrap();
         for bf16 in [false, true] {
             let (dt, pins) = pins_for(form, bf16);
@@ -362,8 +378,12 @@ fn situ_parity() {
             let off = tuned(&dev, &["shared_situ_cuda:max_rows=0"]);
             for (m, n, k, beta, lb, split) in cases {
                 let g = situ_graph(k, n, beta, lb, split, false, dt);
-                let ws = rt_weights(&g, &mut rng, form, dt);
-                let mut xv: Vec<f32> = (0..(m * k) as usize)
+                let mut ws = rt_weights(&g, &mut rng, form, dt);
+                if name == "mxint8" && (m == 8 || k == 576) {
+                    let (nu, ku) = (n as usize, k as usize);
+                    ws = vec![mk_i8(nu, ku, dt, 0), mk_i8(nu, ku, dt, 1)];
+                }
+                let mut xv: Vec<_> = (0..(m * k) as usize)
                     .map(|i| ((i % 29) as f32 - 14.0) * 0.25)
                     .collect();
                 if m == 1 && k == 32 {
@@ -372,11 +392,11 @@ fn situ_parity() {
                 let x = typed(vec![m as usize, k as usize], dt, xv);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
                 assert!(matches!(names(&plan)[..], [k] if k.starts_with("shared_situ_cuda_")));
-                let got = exec(plan, &ws, std::slice::from_ref(&x), &s);
-                let ref_p = lower(&g, 0, &[(Rows, m)], &off).unwrap();
-                let want = exec(ref_p, &ws, &[x], &s);
-                let tol = if bf16 { 2e-2 } else { 2e-4 };
-                assert_close(&to_f32(&got[0]), &to_f32(&want[0]), tol, name);
+                let got = to_f32(&exec(plan, &ws, std::slice::from_ref(&x), &s)[0]);
+                let want =
+                    to_f32(&exec(lower(&g, 0, &[(Rows, m)], &off).unwrap(), &ws, &[x], &s)[0]);
+                assert!(got.iter().all(|v| v.is_finite()));
+                assert_close(&got, &want, if bf16 { 2e-2 } else { 2e-4 }, name);
             }
         }
     }
@@ -406,48 +426,42 @@ fn situ_parity() {
 fn down_add_parity() {
     let Some(s) = cuda() else { return };
     let mut rng = Noise(0x00D0_A031_u64);
-    let form = named("mxfp8").unwrap();
-    let widen = |xs: &[Tensor]| -> Vec<Tensor> {
-        xs.iter()
-            .map(|t| Tensor::f32(t.shape.to_vec(), to_f32(t)))
-            .collect()
-    };
-    for bf16 in [false, true] {
-        let (dt, pins) = pins_for(form, bf16);
-        let dev = Device::guess(&s).pinned(pins);
-        for (n, k) in [(1, 32), (17, 96), (33, 512), (128, 1024), (7168, 1024)] {
-            let g = down_add_graph(k, n, dt);
-            let ws = rt_weights(&g, &mut rng, form, dt);
-            let hv = (0..32).map(|i| (i as f32 * 0.29).cos()).collect();
-            let rv = (0..n as usize).map(|i| (i as f32 * 0.53).sin()).collect();
-            let ins = [
-                typed(vec![1, 32], dt, hv),
-                typed(vec![1, n as usize], dt, rv),
-            ];
-            let g_ref = down_add_graph(k, n, DType::F32);
-            let want = run(&g_ref, &widen(&ws), 0, &widen(&ins)).unwrap();
-            let plan = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-            assert_eq!(names(&plan)[1..], ["shared_down_add_cuda_mxfp8"]);
-            if k % 512 == 0 {
-                assert_eq!(step_entry(&plan.steps[1]).ends_with("_b"), bf16);
+    let w1 = |t: &Tensor| Tensor::f32(t.shape.to_vec(), to_f32(t));
+    let widen = |xs: &[Tensor]| xs.iter().map(w1).collect::<Vec<_>>();
+    for name in ["mxfp8", "mxint8"] {
+        let (form, wn) = (named(name).unwrap(), format!("shared_down_add_cuda_{name}"));
+        for bf16 in [false, true] {
+            let (dt, pins) = pins_for(form, bf16);
+            let dev = Device::guess(&s).pinned(pins);
+            for (m, n, k) in [(1, 17, 96), (2, 64, 512), (4, 33, 576), (8, 128, 1024)] {
+                let g = down_add_graph(k, n, dt);
+                let ws = rt_weights(&g, &mut rng, form, dt);
+                let (mu, nu) = (m as usize, n as usize);
+                let hv = (0..mu * 32).map(|i| (i as f32 * 0.29).cos()).collect();
+                let rv = (0..mu * nu).map(|i| (i as f32 * 0.53).sin()).collect();
+                let ins = [typed(vec![mu, 32], dt, hv), typed(vec![mu, nu], dt, rv)];
+                let g_ref = down_add_graph(k, n, DType::F32);
+                let want = run(&g_ref, &widen(&ws), 0, &widen(&ins)).unwrap();
+                let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+                assert_eq!(names(&plan)[1..], [wn.as_str()]);
+                assert!(k % 512 != 0 || step_entry(&plan.steps[1]).ends_with("_b") == bf16);
+                let (got, tol) = (exec(plan, &ws, &ins, &s), if bf16 { 5e-2 } else { 2e-4 });
+                assert_close(&to_f32(&got[0]), &to_f32(&want[0]), tol, "down_add");
             }
-            let got = exec(plan, &ws, &ins, &s);
-            let tol = if bf16 { 5e-2 } else { 2e-4 };
-            assert_close(&to_f32(&got[0]), &to_f32(&want[0]), tol, "down_add");
         }
     }
     // Check BF16 matmul-boundary rounding: round_bf16(1 + 2^-8) + (-1) == 0.
-    let (dt, pins) = pins_for(form, true);
-    let dev = Device::guess(&s).pinned(pins);
-    let g = down_add_graph(32, 1, dt);
-    let (mut wg, mut wu) = (vec![0.0; 1024], vec![0.0; 1024]);
+    let (form, dt) = (named("mxfp8").unwrap(), DType::Bf16);
+    let dev = Device::guess(&s).pinned(pins_for(form, true).1);
+    let (g, mut wg, mut wu) = (down_add_graph(32, 1, dt), vec![0.0; 1024], vec![0.0; 1024]);
     let (mut wd, mut hv) = (vec![0.0; 32], vec![0.0; 32]);
     (wg[0], wg[32], wu[1], wu[33]) = (1.0, 1.0, 1.0, 2f32.powi(-8));
     (wd[0], wd[1], hv[0], hv[1]) = (1.0, 1.0, 20.0, 1.0);
+    let t = |sh, v: &[f32]| typed(sh, dt, form.roundtrip(v));
     let ws = [
-        typed(vec![32, 32], dt, form.roundtrip(&wg)),
-        typed(vec![32, 32], dt, form.roundtrip(&wu)),
-        typed(vec![1, 32], dt, form.roundtrip(&wd)),
+        t(vec![32, 32], &wg),
+        t(vec![32, 32], &wu),
+        t(vec![1, 32], &wd),
     ];
     let ins = [
         typed(vec![1, 32], dt, hv),

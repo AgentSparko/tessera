@@ -18,7 +18,7 @@ impl Run<Source> for Fetch {
             paths.push(("recipe".into(), recipe.dir.clone()));
             let (cache, token) = (source.cache.as_deref(), source.token.as_deref());
             let progress = &source.progress;
-            let weights = match source.override_weights() {
+            let weights = match source.resolve_weights(Some(recipe), &[])? {
                 Some(dir) => dir,
                 None => recipe.weights(cache, token, progress)?,
             };

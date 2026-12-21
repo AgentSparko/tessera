@@ -7,6 +7,7 @@ publish.workspace = true
 description = "The CPU reference for every plan: runs a graph op by op"
 
 [dependencies]
+tessera-automod = { workspace = true }
 thiserror = "2"
 tessera-graph = { workspace = true }
 tessera-mem = { workspace = true }

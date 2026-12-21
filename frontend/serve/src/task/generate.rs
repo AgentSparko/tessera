@@ -4,7 +4,7 @@ use super::intake::{Arrival, Feed, Wake, Waker};
 use super::priority::Gates;
 pub(super) use super::repack_target;
 use super::tune::{Asked, Tuner, prepare, reopen};
-use super::{Flag, Load, phase};
+use super::{Flag, Load, phase, warm_rows_with};
 use crate::ranks::Links;
 use crate::start::Options;
 use std::sync::{Arc, Mutex, mpsc};
@@ -218,59 +218,27 @@ pub(crate) fn warm_prefill_rows(chunk: usize) -> Vec<usize> {
     }
     rows
 }
-/// Distinct decode row buckets to warm at boot.
-#[cfg(test)]
-pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
-    warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
-}
 
-fn warm_rows_with(slots: usize, extra: Option<usize>, f: impl Fn(usize) -> usize) -> Vec<usize> {
-    let mut rows = vec![1];
-    let mut push = |b| {
-        if !rows.contains(&b) {
-            rows.push(b);
-        }
-    };
-    let mut n = 2usize;
-    while n < slots {
-        push(f(n));
-        n = n.saturating_mul(2);
-    }
-    if slots > 1 {
-        push(f(slots));
-    }
-    if let Some(cap) = extra.filter(|&r| r > 1).map(&f) {
-        let mut r = 2usize;
-        while r <= cap {
-            let b = f(r);
-            push(b);
-            r = b.saturating_add(1);
-        }
-    }
-    rows
-}
-
-/// Propagates warm errors during offline checks, else warns.
-fn warm_bucket(
-    (checking, show): (bool, bool),
+/// Fails offline checks and mandatory OOM buckets, else warns.
+pub(super) fn warm_bucket(
+    (checking, show, mandatory): (bool, bool, bool),
     (phase, rows, context): (&str, usize, usize),
     res: Result<(), tessera_engine::Error>,
 ) -> Result<(), String> {
-    let Err(e) = res else {
-        return Ok(());
-    };
-    if checking {
-        return Err(format!(
-            "offline warm failed (phase={phase}, rows={rows}, context={context}): {e}"
-        ));
-    }
-    if show {
-        match phase {
-            "prefill" => eprintln!("warning: prefill warm failed: {e}"),
-            _ => eprintln!("warning: decode warm ({rows}) failed: {e}"),
+    let (tag, e) = match res {
+        Ok(()) => return Ok(()),
+        Err(e) if checking => ("offline", e),
+        Err(e) if mandatory && e.is_oom() => ("startup", e),
+        Err(e) => {
+            if show {
+                eprintln!("warning: {phase} warm ({rows}) failed: {e}");
+            }
+            return Ok(());
         }
-    }
-    Ok(())
+    };
+    Err(format!(
+        "{tag} warm failed (phase={phase}, rows={rows}, context={context}): {e}"
+    ))
 }
 
 /// Waits for every rank to finish loading, if ranked.
@@ -361,16 +329,12 @@ pub(crate) fn spec_warm_rows(
 /// Speculative decode warm cap accounting for `spec.suffix_max`.
 pub(super) fn warm_spec_cap(o: &Options, engine: &Engine, draft_k: usize, own: usize) -> usize {
     let knob = engine.knob_reader();
-    let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-        knob("spec", "suffix_max").unwrap_or(15)
-    } else {
-        0
-    };
-    let suffix_cap = engine
+    let suf = usize::from(knob("spec", "suffix_min").unwrap_or(4) > 0)
+        * knob("spec", "suffix_max").unwrap_or(15);
+    let cap = engine
         .chunk(o.max_batch_rows)
-        .min(engine.context())
-        .min(256);
-    spec_warm_rows(o.slots, draft_k, own, suf_max, suffix_cap)
+        .min(engine.context().min(256));
+    spec_warm_rows(o.slots, draft_k, own, suf, cap)
 }
 
 /// Reports lowering on rank 0 and warms plans.
@@ -386,8 +350,8 @@ pub(super) fn check_lowering(
     }
     let chunk = engine.chunk(o.max_batch_rows);
     engine.set_prefill_chunk(o.max_batch_rows);
-    if show {
-        let fell = phase(&o.progress, "check lowering", |_| {
+    let lowered = if show {
+        let res = phase(&o.progress, "check lowering", |_| {
             let mut fell = false;
             let mut check = |name, rows, res: Result<tessera_engine::Report, Error>| match res {
                 Ok(report) => {
@@ -419,9 +383,27 @@ pub(super) fn check_lowering(
                 res => check("prefill", chunk, res)?,
             }
             Ok(fell)
-        })?;
-        if fell && o.require_fast_path {
-            return Err("lowering fell off fast path and --require-fast-path is set".into());
+        });
+        match res {
+            Ok(true) if o.require_fast_path => {
+                Err("lowering fell off fast path and --require-fast-path is set".into())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(())
+    };
+    agree_verdict(engine, &lowered)?;
+    if !checking {
+        let mut minimal = vec![("decode", 1, false, 1)];
+        if chunk >= 2 {
+            minimal.push(("prefill", 2, true, 2));
+        }
+        for (kind, rows, prefill, context) in minimal {
+            let w = engine.warm_minimal(rows, prefill);
+            let r = warm_bucket((false, show, true), (kind, rows, context), w);
+            agree_verdict(engine, &r)?;
         }
     }
     let decode = warm_rows_with(o.slots, extra_rows, |r| engine.launch_bucket(r));
@@ -440,18 +422,30 @@ pub(super) fn check_lowering(
     let warming = (o.progress).step("warm plans", Unit::Items, Some(buckets.len() as u64));
     let inner = warming.progress();
     engine.building(inner.clone());
-    match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
-        Err(e) if checking => return Err(format!("offline kernel build failed: {e}")),
-        Err(e) if show => note!(o.progress, "warning: kernel build failed: {e}"),
-        _ => {}
+    let built = match engine.prebuild(buckets.iter().map(|&(_, r, p, c)| (r, p, c))) {
+        Err(e) if checking => Err(format!("offline kernel build failed: {e}")),
+        Err(e) => {
+            if show {
+                note!(o.progress, "warning: kernel build failed: {e}");
+            }
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    };
+    if checking && let Err(e) = agree_verdict(engine, &built) {
+        engine.building(o.progress.root());
+        return Err(e);
     }
     for (kind, rows, prefill, context) in buckets {
-        let label = format!("warm {kind} {rows}");
-        phase(&inner, label, |at| {
+        let r = phase(&inner, format!("warm {kind} {rows}"), |at| {
             engine.building(at.clone());
-            let res = engine.warm_at(rows, prefill, context);
-            warm_bucket((checking, show), (kind, rows, context), res)
-        })?;
+            let w = engine.warm_at(rows, prefill, context);
+            warm_bucket((checking, show, false), (kind, rows, context), w)
+        });
+        if checking && let Err(e) = agree_verdict(engine, &r) {
+            engine.building(o.progress.root());
+            return Err(e);
+        }
         warming.advance(1);
     }
     warming.finish();

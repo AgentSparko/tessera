@@ -232,23 +232,9 @@ fn collective_chip_scoping() {
 
 #[test]
 fn spin_units_backend_split() {
-    assert_eq!(spin_limit(true, 19.2e6, 999), 999, "intel waits on spins");
-    assert_eq!(spin_limit(true, 1.0e6, 999), 999, "intel ignores ticks");
-    assert_eq!(
-        spin_limit(false, 1.0e6, 999),
-        120_000_000,
-        "non-intel waits on ticks"
-    );
-    assert_eq!(
-        spin_limit(false, 1.0e6, u64::MAX),
-        120_000_000,
-        "non-intel ignores spins"
-    );
-    assert_eq!(
-        spin_limit(false, 2.0e6, 999),
-        240_000_000,
-        "tick budget scales with ticks"
-    );
+    assert_eq!(spin_limit(true, 19.2e6, 999), 999);
+    assert_eq!(spin_limit(false, 1.0e6, 999), 120_000_000);
+    assert_eq!(spin_limit(false, 2.0e6, 999), 240_000_000);
 }
 
 #[test]

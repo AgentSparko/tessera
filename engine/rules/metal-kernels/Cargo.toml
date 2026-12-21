@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-composites = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }

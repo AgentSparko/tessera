@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Helpers that tests share: noise, comparisons and scratch files"
 
 [dependencies]
+tessera-automod = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 tessera-graph = { workspace = true }
 tessera-mem = { workspace = true }

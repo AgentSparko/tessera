@@ -1,5 +1,8 @@
 //! Verifies canonical crossing-op ordering and defensive rank guards.
 
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
@@ -434,74 +437,79 @@ fn unpack_scratch_bounded() {
     }
 }
 
-struct FailRun {
-    inner: Box<dyn Run>,
-    flags: [bool; 4],
-    split_at: Option<usize>,
-}
+type Log = Arc<Mutex<Vec<(bool, bool)>>>;
+struct FailRun(Box<dyn Run>, [bool; 4], Option<usize>, Option<Log>);
 
 macro_rules! fwd_fail {
     (mut $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&mut self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+        fn $f(&mut self, $($a: $t),*) -> $r { self.0.$f($($a),*) }
     };
     (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
-        fn $f(&self, $($a: $t),*) -> $r { self.inner.$f($($a),*) }
+        fn $f(&self, $($a: $t),*) -> $r { self.0.$f($($a),*) }
     };
 }
 
 impl Run for FailRun {
     fwd_fail!(ref base() -> &Base);
     fwd_fail!(mut base_mut() -> &mut Base);
+    fwd_fail!(ref validate_plan(p: &Plan) -> Result<(), RunError>);
     fwd_fail!(mut replan(p: &Plan) -> Result<(), RunError>);
     fwd_fail!(mut repeat(s: usize, t: usize) -> Result<f64, RunError>);
     fwd_fail!(ref device() -> String);
     fwd_fail!(ref platform() -> tessera_gpukit::Platform);
     fwd_fail!(ref precision() -> tessera_lower::Precision);
     fn submit(&mut self, s: std::ops::Range<usize>) -> Result<(), RunError> {
-        if self.flags[0] {
+        if self.1[0] {
             return Err(RunError::NoGrids);
         }
-        self.inner.submit(s)
+        self.0.submit(s)
     }
     fn read(&self, s: Slot) -> Result<Tensor, RunError> {
-        if self.flags[1] {
+        if self.1[1] {
             return Err(RunError::NoGrids);
         }
-        self.inner.read(s)
+        self.0.read(s)
     }
     fn address(&self, s: Slot) -> Option<u64> {
-        self.flags[3].then(|| 0x1000 + u64::from(s.buffer) * 256)
+        self.1[3].then(|| 0x1000 + u64::from(s.buffer) * 256)
     }
-}
-
-impl RankRun for FailRun {
-    fn can_graph(&self, _: std::ops::Range<usize>) -> bool {
-        self.flags[2]
-    }
-    fn refresh_with(&mut self, _: Option<&mut (dyn Sum + 'static)>) -> Result<(), RunError> {
+    fn settle_forward(&mut self, m: bool, r: bool, g: Option<&mut Grid>) -> Result<(), RunError> {
+        if let Some(log) = &self.3 {
+            if m && let Some(g) = g {
+                g.pause()?;
+            }
+            log.lock().unwrap().push((m, r));
+        }
         Ok(())
     }
-    fn replan_with(
-        &mut self,
-        p: &Plan,
-        _: Option<&mut (dyn Sum + 'static)>,
-    ) -> Result<(), RunError> {
-        self.inner.replan(p)
+}
+type Grid = dyn Sum + 'static;
+type StepRes = Result<Option<usize>, RunError>;
+type Rng = Range<usize>;
+
+impl RankRun for FailRun {
+    fn can_graph(&self, _: Rng) -> bool {
+        self.1[2]
     }
-    fn run_with(
-        &mut self,
-        s: std::ops::Range<usize>,
-        _: bool,
-        _: bool,
-        _: &mut (dyn Sum + 'static),
-    ) -> Result<Option<usize>, RunError> {
-        if self.flags[0] {
+    fn has_pager(&self) -> bool {
+        self.3.is_some()
+    }
+    fn refresh_with(&mut self, _: Option<&mut Grid>) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn replan_with(&mut self, p: &Plan, _: Option<&mut Grid>) -> Result<(), RunError> {
+        self.0.replan(p)
+    }
+    fn run_with(&mut self, s: Rng, w: bool, c: bool, g: &mut Grid) -> StepRes {
+        self.run_span_with(s, (w, w), c, Some(g))
+    }
+    fn run_span_with(&mut self, s: Rng, _: (bool, bool), _: bool, _: Option<&mut Grid>) -> StepRes {
+        if self.1[0] {
             return Err(RunError::NoGrids);
         }
-        if let Some(at) = self.split_at.take() {
-            return Ok(Some(at));
-        }
-        self.inner.submit(s).map(|()| None)
+        self.2
+            .take()
+            .map_or_else(|| self.0.submit(s).map(|()| None), |at| Ok(Some(at)))
     }
     fn finish_device(&self) -> Result<(), RunError> {
         Ok(())
@@ -509,7 +517,7 @@ impl RankRun for FailRun {
     fn retain(&mut self) {}
 }
 
-struct DeclineGrid(bool);
+struct DeclineGrid(bool, Option<(Arc<AtomicUsize>, Arc<AtomicBool>)>);
 impl Sum for DeclineGrid {
     fn sum(&mut self, _: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
         Ok(())
@@ -519,6 +527,13 @@ impl Sum for DeclineGrid {
     }
     fn capturable(&self) -> bool {
         self.0
+    }
+    fn pause(&mut self) -> Result<(), RunError> {
+        if let Some((n, f)) = &self.1 {
+            n.fetch_add(1, Relaxed);
+            return (!f.load(Relaxed)).then_some(()).ok_or(RunError::NoGrids);
+        }
+        Ok(())
     }
 }
 
@@ -532,18 +547,11 @@ fn two_step_cross(rank: u32, in_n: usize, out_n: usize, cross: KernelRef) -> Pla
 }
 
 fn fail_rank(p: Plan, l: Pair, flags: [bool; 4], split_at: Option<usize>) -> Rank<Pair> {
-    let inner = tessera_run::open(p, &host()).unwrap();
-    let fail = FailRun {
-        inner,
-        flags,
-        split_at,
-    };
+    let run = tessera_run::open(p, &host()).unwrap();
+    let fail = FailRun(run, flags, split_at, None);
     let r = Rank::with_runner(Box::new(fail), l).unwrap();
-    if flags[3] {
-        r.with_grid(Some(Box::new(DeclineGrid(flags[2])))).unwrap()
-    } else {
-        r
-    }
+    let g = flags[3].then(|| Box::new(DeclineGrid(flags[2], None)) as Box<Grid>);
+    r.with_grid(g).unwrap()
 }
 
 fn check_abort(steps: usize, r: &mut Rank<Pair>, want_order: bool) {
@@ -687,4 +695,40 @@ fn tp_rank_fit_u32() {
         r0.agree_prep(Ok(())).unwrap();
         h.join().unwrap();
     }
+}
+
+#[test]
+fn rank_pager_settles() {
+    let (ps, fl): (Arc<AtomicUsize>, Arc<AtomicBool>) = Default::default();
+    let mk = |cm, cg, sp, cap: Option<bool>| {
+        let (mut p, log) = (two_step_cross(0, 8, 8, all_reduce(8)), Log::default());
+        p.commits = cm;
+        let run = tessera_run::open(p, &host()).unwrap();
+        let spy = FailRun(run, [false, false, cg, true], sp, Some(Arc::clone(&log)));
+        let g = cap.map(|c| Box::new(DeclineGrid(c, Some((ps.clone(), fl.clone())))) as Box<Grid>);
+        let mut sc = Scripted::quiet(2);
+        sc.packets[1].resize(32, 0);
+        let rk = Rank::with_runner(Box::new(spy), sc).unwrap();
+        (rk.with_grid(g).unwrap(), log)
+    };
+    let (mut r, log) = mk(0, false, None, Some(false));
+    let ev = |l: &Log| l.lock().unwrap().clone();
+    assert!(r.submit(0..2).is_ok() && ps.load(Relaxed) == 1 && ev(&log) == [(true, true)]);
+    fl.store(true, Relaxed);
+    let ng = |res: Result<(), RunError>| matches!(res, Err(RunError::NoGrids));
+    assert!(ng(r.submit(0..2)) && ng(r.repeat(0, 1).map(|_| ())));
+    assert!(ng(r.clocked(0..1).map(|_| ())) && ng(r.marks(0).map(|_| ())));
+    (assert_eq!(ps.load(Relaxed), 5), fl.store(false, Relaxed));
+    let (s, z) = (Slot::floats(0, 4), &[0; 16]);
+    let _ = (r.repeat(0, 1), r.clocked(0..1), r.marks(0));
+    let _ = r.upload_weight(0, s, z);
+    let _ = r.upload_held_weight(0, None, s, 16, z);
+    assert_eq!(ps.load(Relaxed), 10);
+    let (mut r, log) = mk(0, true, Some(1), Some(true));
+    assert!(r.submit(0..2).is_ok() && r.submit(0..2).is_ok() && r.queue(0..2).is_ok());
+    assert!(*log.lock().unwrap() == [(true, true), (true, true), (false, true)]);
+    let (mut r, log) = mk(0, false, None, None);
+    assert!(r.queue(0..2).is_ok() && *log.lock().unwrap() == [(false, true)]);
+    let (mut r, log) = mk(1, false, None, Some(false));
+    assert!(r.submit(0..2).is_ok() && *log.lock().unwrap() == [(true, false)]);
 }

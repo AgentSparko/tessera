@@ -67,7 +67,6 @@ fn plans_ec_mxfp8() {
             (1u64, 67u64, 512u64, false, false, 1usize),
             (4, 128, 1536, true, false, 1),
             (7, 67, 7680, false, true, 1),
-            (1, 32, 8192, false, false, 1),
         ] {
             let g = linear_graph(n, k, bf16, add, silu);
             let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();

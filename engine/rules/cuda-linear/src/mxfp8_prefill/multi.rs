@@ -28,7 +28,7 @@ pub(super) const MULTI_COUNTS: std::ops::RangeInclusive<usize> = 2..=3;
     emits_at = if self.ks > 1 { f32_only(self, form) } else { x_accepts(self.y_bf16, form) },
     needs = Needs { mxfp8_tile: true, ..needs(Backend::Cuda, if self.flat != 0 { SMEM_128_FLAT } else { smem_128(self.k) }, 256) },
     order = Order::PerConfig,
-    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p", self.flat == 2], self.min_blocks, None),
+    source = mm128_source(self.entry(), self.k, [false, self.y_bf16, false, self.form.name() == "mxfp8p", self.flat == 2, false], self.min_blocks, None),
     launches = multi_launches,
     shape = self.grid_shape(),
     load = multi_load,
@@ -266,7 +266,7 @@ fn propose_128_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let (first, group, y_bf16) = find_mxfp8_siblings(tree, at, 16, 32)?;
     let tune = prefill_knobs(tree, first.m);
-    let planar = first.form.name() == "mxfp8p" && first.k.is_multiple_of(512);
+    let planar = first.form.name() == "mxfp8p" && first.k.is_multiple_of(256);
     if !(planar || first.form.name() == "mxfp8") || first.m < tune.min_rows_128 {
         return None;
     }

@@ -1,15 +1,7 @@
 //! CUDA fused DFlash bridge, refine, and selector kernels.
 
-#[cfg(test)]
-mod bounds_test;
-mod dflash_bridge;
-mod dflash_markov;
-mod dflash_shortlist;
-mod kimi_attn_res;
-mod kit;
-mod markov_match;
+tessera_automod::dir!("src", private, skip = ["mxfp8_verify"]);
 pub mod mxfp8_verify;
-mod shortlist_match;
 
 /// Lowering rule name registered by this crate.
 pub const RULE: &str = "cuda_dflash_bridge";

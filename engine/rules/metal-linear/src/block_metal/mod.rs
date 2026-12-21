@@ -30,10 +30,16 @@ tessera_lower::knob_table! {
     splits, knob 1..=32, unset;
     split_min_k = SPLIT_K_MIN_K, knob 256..=16384;
     min_kblocks = SPLIT_K_MIN_BLOCKS, knob 1..=64;
-    max_ntiles = SPLIT_K_MAX_TILES, knob 1..=512;
-    lo_max_ntiles = 16, knob 1..=512;
-    goal_tgs = SPLIT_K_GOAL_TGS, knob 1..=2048;
+    max_ntiles = SPLIT_K_MAX_TILES, knob 1..=2048;
+    max_ntiles = 512, chip "applegpu_g17d";
+    lo_max_ntiles = 16, knob 1..=2048;
+    lo_max_ntiles = 512, chip "applegpu_g17d";
+    goal_tgs = SPLIT_K_GOAL_TGS, knob 1..=4096;
+    goal_tgs = 1024, chip "applegpu_g17d";
     max_splits = SPLIT_K_MAX, knob 1..=32;
+    mx_small_n = 16384, knob 128..=65536;
+    mx_cols = 4, knob 0..=4;
+    mx_cols = 0, chip "applegpu_g17d";
 }
 
 macro_rules! bm_entries {
@@ -42,8 +48,36 @@ macro_rules! bm_entries {
     };
 }
 
+macro_rules! mx_table {
+    ($p:literal) => {
+        MxEntries {
+            lo_c1: names!([$p] "_m1_c1" "_m2_c1" "_m3_c1" "_m4_c1"),
+            lo_c2: names!([$p] "_m1_c2" "_m2_c2" "_m3_c2" "_m4_c2"),
+            lo_c4: names!([$p] "_m1" "_m2" "_m3" "_m4"),
+            sk_c1: names!([$p] "_m1_c1_sk" "_m2_c1_sk" "_m3_c1_sk" "_m4_c1_sk"),
+            sk_c2: names!([$p] "_m1_c2_sk" "_m2_c2_sk" "_m3_c2_sk" "_m4_c2_sk"),
+            sk_c4: names!([$p] "_m1_sk" "_m2_sk" "_m3_sk" "_m4_sk"),
+            hi_c2: names!([$p] "_m5" "_m6" "_m7" "_m8"),
+            hi_c4: names!([$p] "_m5_c4" "_m6_c4" "_m7_c4" "_m8_c4"),
+        }
+    };
+}
+
+struct MxEntries {
+    lo_c1: [&'static str; 4],
+    lo_c2: [&'static str; 4],
+    lo_c4: [&'static str; 4],
+    sk_c1: [&'static str; 4],
+    sk_c2: [&'static str; 4],
+    sk_c4: [&'static str; 4],
+    hi_c2: [&'static str; 4],
+    hi_c4: [&'static str; 4],
+}
+
+const MXFP8: MxEntries = mx_table!("bm_mxfp8");
+const MXINT8: MxEntries = mx_table!("bm_mxint8");
+
 const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
-    ("mxfp8", bm_entries!("bm_mxfp8"), None),
     ("mxfp4", bm_entries!("bm_mxfp4"), None),
     ("q8_0", bm_entries!("bm_q8_0"), None),
     (
@@ -58,6 +92,10 @@ const ENTRIES: &[(&str, [&str; 8], Option<&str>)] = &[
     ("fp8_g128", bm_entries!("bm_fp8_g128"), None),
 ];
 
+fn is_mx8(form: &str) -> bool {
+    matches!(form, "mxfp8" | "mxint8")
+}
+
 fn block_elems(form: &str) -> usize {
     if form == "fp8_g128" { 128 } else { 32 }
 }
@@ -71,16 +109,39 @@ fn uses_split_k(m: usize) -> bool {
 }
 
 fn uses_mma(form: &str, m: usize) -> bool {
-    form != "mxfp8" && uses_split_k(m)
+    uses_split_k(m) && !is_mx8(form)
 }
-
-const MX_LO_SK: [&str; 4] = names!(["bm_mxfp8_m"] "1_sk" "2_sk" "3_sk" "4_sk");
 
 fn is_mx_lo(form: &str, m: usize) -> bool {
-    form == "mxfp8" && (1..=4).contains(&m)
+    is_mx8(form) && (1..=4).contains(&m)
 }
 
-fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usize {
+fn mx_nc(m: usize, n: usize, cfg: BlockKnobs<'_>) -> Option<usize> {
+    let forced = cfg.mx_cols();
+    if !matches!(forced, 0 | 1 | 2 | 4) {
+        return None;
+    }
+    if m > 8 {
+        return (forced == 0 || forced == 4).then_some(4);
+    }
+    if (5..=8).contains(&m) {
+        return match forced {
+            0 => Some(2),
+            2 | 4 => Some(forced),
+            _ => None,
+        };
+    }
+    if forced != 0 {
+        return Some(forced);
+    }
+    Some(if n <= cfg.mx_small_n() {
+        if m == 1 { 1 } else { 2 }
+    } else {
+        4
+    })
+}
+
+fn split_k(form: &str, m: usize, n: usize, k: usize, cols: usize, cfg: BlockKnobs<'_>) -> usize {
     let mx_lo = is_mx_lo(form, m);
     if !uses_split_k(m) && !mx_lo {
         return 1;
@@ -90,7 +151,7 @@ fn split_k(form: &str, m: usize, n: usize, k: usize, cfg: BlockKnobs<'_>) -> usi
         return forced;
     }
     let blocks = (k / block_elems(form)).max(1);
-    let n_tiles = n.div_ceil(if form == "mxfp8" { 16 } else { 32 });
+    let n_tiles = n.div_ceil(if is_mx8(form) { cols } else { 32 });
     let max_ntiles = if mx_lo {
         cfg.lo_max_ntiles()
     } else {
@@ -126,6 +187,26 @@ fn row_tiles(m: usize) -> usize {
     }
 }
 
+fn mx_entry(form: &str, m: usize, nc: usize, splits: usize) -> &'static str {
+    let tbl = if form == "mxfp8" { &MXFP8 } else { &MXINT8 };
+    if m > 8 {
+        return tbl.lo_c4[3];
+    }
+    if m >= 5 {
+        let i = m - 5;
+        return if nc == 4 { tbl.hi_c4[i] } else { tbl.hi_c2[i] };
+    }
+    let i = m - 1;
+    match (splits > 1, nc) {
+        (true, 1) => tbl.sk_c1[i],
+        (true, 2) => tbl.sk_c2[i],
+        (true, _) => tbl.sk_c4[i],
+        (false, 1) => tbl.lo_c1[i],
+        (false, 2) => tbl.lo_c2[i],
+        (false, _) => tbl.lo_c4[i],
+    }
+}
+
 fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str> {
     let (_, names, small_m1) = ENTRIES.iter().find(|(name, _, _)| *name == form)?;
     if m == 1
@@ -151,6 +232,7 @@ fn entry(form: &str, m: usize, n: usize, small_n: usize) -> Option<&'static str>
     source = tessera_lower::Source::metal(SOURCE, self.entry),
     launches = launches,
     load = load,
+    load_key = tessera_lower::load_key((self.m, self.n, self.k, self.splits, self.cols, self.entry)),
 )]
 struct BlockMetal {
     m: usize,
@@ -244,6 +326,8 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
     let rtiles = row_tiles(b.m);
     let down = if b.splits > 1 { b.splits } else { rtiles };
     let groups = b.n.div_ceil(b.cols) * down;
+    let mma = uses_mma(b.form.name(), b.m);
+    let smem = if mma { MMA_SMEM } else { 0 } + lut_smem(b.form.name());
     let mut l = Load {
         threads: groups * THREADS,
         group: THREADS,
@@ -255,16 +339,19 @@ fn load(b: &BlockMetal, _: usize) -> Option<Load> {
         ],
         written: (4 * b.splits * b.m * b.n) as f64,
         flight: 512.0,
+        group_bytes: smem as f64,
         ..Load::default()
     };
     // Thirty-two lanes read contiguous 256-element stretches.
     l.trip.fresh = 1.0;
-    if b.m > 8 && matches!(b.form.name(), "mxfp8" | "mxfp4") {
+    if b.m > 8 && matches!(b.form.name(), "mxfp8" | "mxint8" | "mxfp4") {
         let blks = 256 / block_elems(b.form.name());
         l.reads[1] *= b.n.div_ceil(b.cols) as f64;
         l.trip.float = (2 * TILE_ROWS * b.cols * 256 / THREADS) as f64;
         l.trip.decode = (4 * b.cols * 256 / THREADS) as f64;
-        l.trip.shared = (b.cols * 256 / THREADS) as f64;
+        if b.form.name() != "mxint8" {
+            l.trip.shared = (b.cols * 256 / THREADS) as f64;
+        }
         l.trip.loads = (blks * (TILE_ROWS + b.cols / 4)) as f64;
         l.trip.held = 16.0;
     }
@@ -308,15 +395,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let m = tree.elements(x) / k;
+    if m == 0 {
+        return None;
+    }
     let cfg = BlockKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-    let small_n = cfg.small_n();
-    let splits = split_k(form.name(), m, n, k, cfg);
-    let ent = if is_mx_lo(form.name(), m) && splits > 1 {
-        MX_LO_SK[m - 1]
+    let (cols, splits, ent) = if is_mx8(form.name()) {
+        let nc = mx_nc(m, n, cfg)?;
+        let cols = 4 * nc;
+        let splits = split_k(form.name(), m, n, k, cols, cfg);
+        (cols, splits, mx_entry(form.name(), m, nc, splits))
     } else {
-        entry(form.name(), m, n, small_n)?
+        let cols = cols_per_tg(form.name(), m, n, cfg.small_n());
+        let splits = split_k(form.name(), m, n, k, cols, cfg);
+        (cols, splits, entry(form.name(), m, n, cfg.small_n())?)
     };
-    let cols = cols_per_tg(form.name(), m, n, small_n);
     let kernel = BlockMetal {
         m,
         n,

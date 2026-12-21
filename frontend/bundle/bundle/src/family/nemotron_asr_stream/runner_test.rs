@@ -10,19 +10,17 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tessera_bundle_core::Overrides;
+use tessera_bundle_core::testing::{ScaledOffer, slice};
 use tessera_engine::Settings;
 use tessera_engine::metrics::CounterWindow;
 use tessera_testkit::{Noise, Scratch, max_abs_diff};
-
 const TINY_CFG: &str = r#"{"architectures":["Nemotron3_5AsrForRNNT"],"model_type":"nemotron3_5_asr","hidden_act":"relu","vocab_size":16,"blank_token_id":15,"decoder_hidden_size":16,"num_decoder_layers":2,"num_prompts":4,"default_prompt_id":1,"prompt_intermediate_size":32,"max_symbols_per_step":3,"encoder_config":{"hidden_size":32,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"intermediate_size":64,"num_mel_bins":128,"subsampling_factor":8,"subsampling_conv_channels":16,"subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,"conv_kernel_size":9,"sliding_window":9,"max_position_embeddings":128,"scale_input":false,"hidden_act":"silu","default_num_lookahead_tokens":3,"supported_num_lookahead_tokens":[3,0]}}"#;
 /// Serializes tests that read the global `ASR_STREAM` counters.
 static COUNTERS: Mutex<()> = Mutex::new(());
 const NORMS: &str =
     "norm_feed_forward1 norm_self_att norm_conv conv.norm norm_feed_forward2 norm_out";
 const ATTN: &str = "q_proj k_proj v_proj o_proj relative_k_proj";
-
 struct Builder(Noise, BTreeMap<String, serde_json::Value>, Vec<u8>);
-
 impl Builder {
     fn one(&mut self, name: String, sh: &[usize], sc: f32) {
         let s = self.2.len();
@@ -39,7 +37,6 @@ impl Builder {
         self.one(format!("{stem}.bias"), &[sh[0]], 0.05);
     }
 }
-
 pub(super) fn write_tiny_model(dir: &Path) {
     fs::write(dir.join("config.json"), TINY_CFG).unwrap();
     let pdict = r#"{"prompt_dictionary":{"en":0,"auto":1,"de":2,"es":3}}"#;
@@ -93,7 +90,6 @@ pub(super) fn write_tiny_model(dir: &Path) {
     out.extend_from_slice(&b.2);
     fs::write(dir.join("model.safetensors"), out).unwrap();
 }
-
 #[test]
 fn runner_parity() {
     let _counters = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -184,7 +180,6 @@ fn runner_parity() {
     assert!(text.contains("# TYPE tessera:asr_stream_chunk_deadline_misses_total counter"));
     assert!(text.contains("tessera:asr_stream_chunk_seconds_bucket{le=\"0.08\"}"));
 }
-
 fn open(r: &NemotronAsrStreamRunner, lang: &str, lookahead: usize) -> NemotronAsrSession {
     let cfg = AsrSessionConfig {
         language: Some(lang.into()),
@@ -197,7 +192,6 @@ fn tone(seed: usize, len: usize) -> Vec<f32> {
     let f = 0.021 + 0.007 * seed as f32;
     (0..len).map(|i| (i as f32 * f).sin() * 0.25).collect()
 }
-
 #[test]
 fn batched_sessions_match() {
     let _counters = COUNTERS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -263,4 +257,21 @@ fn batched_sessions_match() {
     w.run_chunks(vec![r0, r1]);
     assert!(both[0].finish_chunk(f0).is_ok() && both[1].finish_chunk(f1).is_err());
     assert!(both[1].push_pcm_16k(&tone(1, 8_000)).is_ok());
+}
+#[test]
+fn stream_offer_scales() {
+    use tessera_checkpoint::{Offer, Stored};
+    let dw = "encoder.subsampling.layers.0.depthwise_conv.weight";
+    let (w, b) = ("decoder.lstm.weight_ih_l0", "decoder.lstm.bias_ih_l0");
+    let (x, y) = ("decoder.lstm.bias_l0", "foo.weight");
+    let sl = |n: &str, s: &[usize]| slice(n, s, Stored::F32);
+    let mut v = vec![sl(dw, &[4, 1, 3, 3]), sl(w, &[8, 4]), sl(b, &[8])];
+    v.push(sl(y, &[4, 4]));
+    let sc = [(dw, 0.5), (w, 0.75), (b, 0.4), (x, 0.9), (y, 0.25)];
+    let s = ScaledOffer::named(v, &sc);
+    let o = super::offer::AsrStreamOffer::wrap(&s);
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!([g(dw), g(x), g("missing")], [None; 3]);
+    assert_eq!(g("decoder.lstm.ih_l0.weight"), Some(0.75));
+    assert_eq!([g(b), g(y)], [Some(0.4), Some(0.25)]);
 }

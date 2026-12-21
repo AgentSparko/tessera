@@ -172,18 +172,16 @@ fn conversation_card() {
         json(&slot, "/v1/models/m", None).1
     };
     let both = card(|m| m.stream_asr = Some(Arc::new(AsrOnly)));
-    assert_eq!(
-        (&both["realtime"], &both["conversation"]),
-        (&json!(true), &json!(true))
-    );
+    assert!(both["realtime"] == true && both["conversation"] == true && both["transcribe"] == true);
     let asr_only = card(|m| {
         m.generator = None;
         m.stream_asr = Some(Arc::new(AsrOnly));
     });
-    assert_eq!(asr_only["realtime"], true);
+    assert!(asr_only["realtime"] == true && asr_only["transcribe"] == true);
     assert!(asr_only.get("conversation").is_none());
     let text = card(|_| {});
     assert!(text.get("conversation").is_none() && text.get("realtime").is_none());
+    assert!(text.get("transcribe").is_none());
 }
 #[test]
 fn retrieve_model() {

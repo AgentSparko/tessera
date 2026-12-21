@@ -14,6 +14,9 @@
 #ifndef G512_VER_MIN_BLOCKS
 #define G512_VER_MIN_BLOCKS 4
 #endif
+#ifndef G512_DEC16_MIN_BLOCKS
+#define G512_DEC16_MIN_BLOCKS 2
+#endif
 #ifndef G512_MERGE_MIN_BLOCKS
 #define G512_MERGE_MIN_BLOCKS 4
 #endif
@@ -44,6 +47,7 @@ constexpr u32 G512_STRIDE = 516u;
 constexpr u32 G512_DEC4_THREADS = 128u;
 constexpr u32 G512_DEC8_THREADS = 256u;
 constexpr u32 G512_VER_THREADS = 128u;
+constexpr u32 G512_DEC16_THREADS = 256u;
 constexpr u32 G512_MERGE_THREADS = 256u;
 constexpr float G512_LOG2E = 1.4426950408889634f;
 
@@ -590,6 +594,79 @@ TESSERA_FN void g512_verify(const G512Args& a) {
     }
 }
 
+// Single-pass 16-head GQA decode/verify sharing 4 KV tokens in SMEM.
+template <u32 KV_FMT>
+TESSERA_FN void g512_dec16(const G512Args& a) {
+    constexpr u32 CW = (KV_FMT == 0u) ? 4u : ((KV_FMT == 1u) ? 8u : 16u);
+    constexpr u32 NC = 16u / CW;
+    __shared__ float sm_k[4][G512_D];
+    __shared__ float sm_v[4][G512_D];
+
+    u32 sp = blockIdx.x % a.splits, rk = blockIdx.x / a.splits;
+    u32 kvh = rk % a.kv_heads, row = rk / a.kv_heads;
+    if (row >= a.rows) return;
+    u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
+    u32 gqa = a.heads / a.kv_heads, slot = a.slots[row], pos = a.positions[row];
+    u32 from, to, ks, ke;
+    g512_win(a, pos, from, to);
+    g512_span(from, to, a.splits, sp, ks, ke);
+    float qs = a.scale * G512_LOG2E;
+
+    for (u32 g0 = 0u; g0 < gqa; g0 += 16u) {
+        u32 wg0 = g0 + (warp << 1u);
+        u32 gn = (wg0 < gqa) ? ((gqa - wg0 < 2u) ? (gqa - wg0) : 2u) : 0u;
+        float qv[2][16], acc[2][16], m_g[2], l_g[2];
+#pragma unroll
+        for (u32 g = 0u; g < 2u; g++) {
+            m_g[g] = attn_neg_inf(); l_g[g] = 0.0f;
+#pragma unroll
+            for (u32 k = 0u; k < 16u; k++) { qv[g][k] = 0.0f; acc[g][k] = 0.0f; }
+            if (g < gn) {
+                u64 qb = (u64(row) * a.heads + u64(kvh * gqa + wg0 + g)) * u64(G512_D);
+                float tmp[CW];
+#pragma unroll
+                for (u32 c = 0u; c < NC; c++) {
+                    g512_ldq<CW>(a.q, qb + u64(c * (32u * CW) + lane * CW), qs, tmp);
+#pragma unroll
+                    for (u32 i = 0u; i < CW; i++) qv[g][c * CW + i] = tmp[i];
+                }
+            }
+        }
+        for (u32 t0 = ks; t0 < ke; t0 += 4u) {
+            u32 tk = t0 + (warp & 3u);
+            if (tk < ke) {
+                bool is_host = false;
+                u64 kr = kv_row_tier(a.page_table, slot, tk, a.context, a.page_shift, is_host);
+                const u8* buf = (warp < 4u) ? (is_host ? a.k_host : a.k_buf)
+                                            : (is_host ? a.v_host : a.v_buf);
+                float* dst_sm = (warp < 4u) ? sm_k[warp] : sm_v[warp - 4u];
+                u64 kb = (kr * a.kv_heads + kvh) * u64(G512_D);
+                float tmp[CW];
+#pragma unroll
+                for (u32 c = 0u; c < NC; c++) {
+                    u32 d0 = c * (32u * CW) + lane * CW;
+                    g512_ldkv<KV_FMT, CW>(buf, kb + u64(d0), tmp);
+#pragma unroll
+                    for (u32 i = 0u; i < CW; i++) dst_sm[d0 + i] = tmp[i];
+                }
+            }
+            __syncthreads();
+            if (gn > 0u) {
+                u32 tn = (ke - t0 < 4u) ? (ke - t0) : 4u;
+                for (u32 j = 0u; j < tn; j++) {
+                    g512_ver_step<KV_FMT, CW, NC, true>(
+                        gn, lane, qv, sm_k[j], sm_v[j], nullptr, nullptr, 0ull, m_g, l_g, acc);
+                }
+            }
+            __syncthreads();
+        }
+        if (gn > 0u) {
+            g512_wwrite<CW, NC>(a, row, kvh * gqa + wg0, sp, lane, m_g[0], l_g[0], acc[0]);
+            if (gn > 1u) g512_wwrite<CW, NC>(a, row, kvh * gqa + wg0 + 1u, sp, lane, m_g[1], l_g[1], acc[1]);
+        }
+    }
+}
+
 }  // namespace
 
 #define G512_ENTRY(BASE, BODY, FMT, TH, MB)                                                  \
@@ -617,6 +694,10 @@ G512_ENTRY(tessera_gqa512_verify_f32, g512_verify, 0u, G512_VER_THREADS, G512_VE
 G512_ENTRY(tessera_gqa512_verify_bf16, g512_verify, 1u, G512_VER_THREADS, G512_VER_MIN_BLOCKS)
 G512_ENTRY(tessera_gqa512_verify_fp8, g512_verify, 2u, G512_VER_THREADS, G512_VER_MIN_BLOCKS)
 G512_ENTRY(tessera_gqa512_verify_nvfp4, g512_verify, 4u, G512_VER_THREADS, G512_VER_MIN_BLOCKS)
+G512_ENTRY(tessera_gqa512_dec16_f32, g512_dec16, 0u, G512_DEC16_THREADS, G512_DEC16_MIN_BLOCKS)
+G512_ENTRY(tessera_gqa512_dec16_bf16, g512_dec16, 1u, G512_DEC16_THREADS, G512_DEC16_MIN_BLOCKS)
+G512_ENTRY(tessera_gqa512_dec16_fp8, g512_dec16, 2u, G512_DEC16_THREADS, G512_DEC16_MIN_BLOCKS)
+G512_ENTRY(tessera_gqa512_dec16_nvfp4, g512_dec16, 4u, G512_DEC16_THREADS, G512_DEC16_MIN_BLOCKS)
 
 // Merges split-K partials and folds optional sinks.
 extern "C" __global__ __launch_bounds__(G512_MERGE_THREADS, G512_MERGE_MIN_BLOCKS) void G512_MERGE_NAME(

@@ -70,73 +70,28 @@ fn batched_lowering_and_knobs() {
     }
 }
 
-struct Case {
-    dims: [usize; 5],
-    bf16: bool,
-    knobs: &'static [&'static str],
-}
-
 #[test]
 fn batched_cuda_parity() {
     let Some(s) = cuda_settings_strict() else {
         return;
     };
-    let cases = [
-        Case {
-            dims: [15, 15, 16, 16, 6144],
-            bf16: false,
-            knobs: &[],
-        },
-        Case {
-            dims: [15, 15, 16, 16, 6144],
-            bf16: true,
-            knobs: &[],
-        },
-        Case {
-            dims: [3, 3, 5, 11, 131],
-            bf16: false,
-            knobs: &[],
-        },
-        Case {
-            dims: [1, 3, 2, 9, 256],
-            bf16: true,
-            knobs: &["warps=2", "cols=2"],
-        },
-        Case {
-            dims: [2, 2, 1, 13, 260],
-            bf16: false,
-            knobs: &["max_mt=1"],
-        },
-        Case {
-            dims: [16, 16, 4, 512, 128],
-            bf16: true,
-            knobs: &[],
-        },
-        Case {
-            dims: [16, 16, 8, 128, 512],
-            bf16: true,
-            knobs: &[],
-        },
-        Case {
-            dims: [2, 2, 3, 13, 128],
-            bf16: true,
-            knobs: &["cols=2"],
-        },
+    let cases: [([usize; 5], bool, &[&str]); 8] = [
+        ([15, 15, 16, 16, 6144], false, &[]),
+        ([15, 15, 16, 16, 6144], true, &[]),
+        ([3, 3, 5, 11, 131], false, &[]),
+        ([1, 3, 2, 9, 256], true, &["warps=2", "cols=2"]),
+        ([2, 2, 1, 13, 260], false, &["max_mt=1"]),
+        ([16, 16, 4, 512, 128], true, &[]),
+        ([16, 16, 8, 128, 512], true, &[]),
+        ([2, 2, 3, 13, 128], true, &["cols=2"]),
     ];
     let mut rng = Noise(0xBA7C_1001);
-    for c in cases {
-        let [xb, wb, m, n, k] = c.dims;
-        let dt = if c.bf16 { DType::Bf16 } else { DType::F32 };
+    for ([xb, wb, m, n, k], bf16, knobs) in cases {
+        let dt = if bf16 { DType::Bf16 } else { DType::F32 };
         let g = batched_graph(xb as u64, wb as u64, m as u64, n as u64, k as u64, dt);
-        let pins = if c.bf16 {
-            Pins::all(BF16_FORM)
-                .activations(BF16_FORM)
-                .outputs(BF16_FORM)
-        } else {
-            Pins::all(F32_FORM)
-        };
-        let base_dev = Device::guess(&s).pinned(pins);
-        let fast_dev = with_knobs(base_dev.clone(), "cuda_batched", c.knobs);
+        let form = if bf16 { BF16_FORM } else { F32_FORM };
+        let base_dev = Device::guess(&s).pinned(Pins::all(form).activations(form).outputs(form));
+        let fast_dev = with_knobs(base_dev.clone(), "cuda_batched", knobs);
         let ref_dev = base_dev.without("cuda_batched");
         let rows = (wb * m) as u64;
         let p_fast = lower(&g, 0, &[(Rows, rows)], &fast_dev).unwrap();
@@ -145,17 +100,13 @@ fn batched_cuda_parity() {
         let xv: Vec<f32> = (0..xb * m * k).map(|_| rng.draw() * 0.25).collect();
         let wv: Vec<f32> = (0..wb * n * k).map(|_| rng.draw() * 0.25).collect();
         let ins = [
-            act_in(vec![xb, m, k], &xv, c.bf16),
-            act_in(vec![wb, n, k], &wv, c.bf16),
+            act_in(vec![xb, m, k], &xv, bf16),
+            act_in(vec![wb, n, k], &wv, bf16),
         ];
         let got = gpu_out(p_fast, &s, &[], &ins);
         let want = gpu_out(p_ref, &s, &[], &ins);
-        let (cos, tol) = if c.bf16 {
-            (0.999, 0.05)
-        } else {
-            (0.99999, 1e-3)
-        };
-        let tag = format!("{xb}/{wb}x{m}x{n}x{k} bf16={}", c.bf16);
+        let (cos, tol) = if bf16 { (0.999, 0.05) } else { (0.99999, 1e-3) };
+        let tag = format!("{xb}/{wb}x{m}x{n}x{k} bf16={bf16}");
         assert_close(&want, &got, cos, tol, &tag);
     }
 }

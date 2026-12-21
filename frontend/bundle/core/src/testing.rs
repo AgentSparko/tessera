@@ -1,6 +1,6 @@
 //! Helpers that the tests of the bundle crates share.
 
-use crate::names::Rule;
+use crate::names::{Claim, Rule};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -101,6 +101,16 @@ pub fn rule_slices(
     out
 }
 
+/// Claims for `attach_mixed`, one per parts list.
+pub fn claims(name: &str, paths: &[&[&str]]) -> Vec<Claim> {
+    let one = |p: &&[&str]| Claim {
+        name: name.into(),
+        rows: None,
+        parts: p.iter().map(|s| s.to_string()).collect(),
+    };
+    paths.iter().map(one).collect()
+}
+
 /// The pinned form's name for the weight at `dot`.
 pub fn pin_form(g: &Graph, pins: &Pins, dot: &str) -> Option<&'static str> {
     let w = g.weights.iter().find(|w| PathSeg::dotted(&w.path) == dot)?;
@@ -124,6 +134,37 @@ impl Offer for FloatOffer {
     fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
         let vals = self.floats(name)?;
         Ok(vals.into_iter().flat_map(f32::to_le_bytes).collect())
+    }
+}
+
+/// An `Offer` with fixed slices and input scales.
+pub struct ScaledOffer {
+    pub slices: Vec<Slice>,
+    pub scales: HashMap<String, f32>,
+}
+
+impl ScaledOffer {
+    /// Slices with scales by name.
+    pub fn named(slices: Vec<Slice>, scales: &[(&str, f32)]) -> Self {
+        Self {
+            slices,
+            scales: scales.iter().map(|(n, v)| ((*n).into(), *v)).collect(),
+        }
+    }
+}
+
+impl Offer for ScaledOffer {
+    fn slices(&self) -> Vec<Slice> {
+        self.slices.clone()
+    }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        self.scales.get(name).copied()
+    }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, Error> {
+        Err(Error::Missing(name.into()))
+    }
+    fn packed(&self, name: &str) -> Result<Vec<u8>, Error> {
+        Err(Error::Missing(name.into()))
     }
 }
 

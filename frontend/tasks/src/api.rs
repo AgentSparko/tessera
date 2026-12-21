@@ -694,6 +694,8 @@ pub struct Model {
     pub tune: Option<Arc<dyn Tune>>,
     /// Disk-backed episodic recall, under `--recall-store`.
     pub recall: Option<Arc<dyn Recall>>,
+    /// Recipe shape knobs for host-side work like audio decode.
+    pub knobs: tessera_engine::Knobs,
 }
 
 impl Model {
@@ -720,6 +722,7 @@ impl Model {
             asks: None,
             tune: None,
             recall: None,
+            knobs: tessera_engine::Knobs::default(),
         }
     }
 }

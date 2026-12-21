@@ -31,6 +31,12 @@ constexpr u32 MK_MM_THREADS = 256u;
 #endif
 
 #define MK_M4_MIN ((MK_STR_MIN) > 6 ? 6 : (MK_STR_MIN))
+// Blackwell mm m4 spills at six blocks.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define MK_MM_M4_MIN ((MK_STR_MIN) > 5 ? 5 : (MK_STR_MIN))
+#else
+#define MK_MM_M4_MIN ((MK_STR_MIN) > 6 ? 6 : (MK_STR_MIN))
+#endif
 #define MK_M8_MIN ((MK_STR_MIN) > 4 ? 4 : (MK_STR_MIN))
 
 #if defined(TESSERA_MX_NATIVE)
@@ -476,9 +482,9 @@ TESSERA_FN u32 mk_bf16_pair(float a, float b) {
     return mma::f32x2_to_bf16x2(a, b);
 }
 
-// Widens an E4M3 pair to BF16 exactly.
-TESSERA_FN u32 mk_e4m3x2_bf16(u16 q) {
-    u32 h = mma::e4m3x2_to_f16x2(q);
+// Widens two weight codes to BF16 exactly.
+TESSERA_FN u32 mk_w8x2_bf16(u16 q) {
+    u32 h = mma::w8x2_to_f16x2(q);
     return mk_bf16_pair(mma::f16_to_f32(h & 0xFFFFu), mma::f16_to_f32(h >> 16u));
 }
 
@@ -490,8 +496,8 @@ TESSERA_FN void mk_load_w_k32(
     const u8* swb = reinterpret_cast<const u8*>(sw[rn]);
     u32 qb = u32(w_ph[rn]) + bk * 33u + 1u + (t << 1u);
     auto cvt = [](u16 q) -> u32 {
-        if constexpr (BF16) return mk_e4m3x2_bf16(q);
-        else return mma::e4m3x2_to_f16x2(q);
+        if constexpr (BF16) return mk_w8x2_bf16(q);
+        else return mma::w8x2_to_f16x2(q);
     };
     b0[0] = cvt(mk_smem_u16(swb, qb));
     b0[1] = cvt(mk_smem_u16(swb, qb + 8u));
@@ -575,7 +581,7 @@ TESSERA_FN void mk_cp_w_vec(u32* sw_row, u8& w_ph, const u8* w, u32 gr, bool ok,
     }
 }
 
-// BF16 activations with exact widened E4M3 weights.
+// BF16 activations with exact widened 8-bit weights.
 union alignas(16) MkBf16Smem {
     struct {
         u32 sx[32][36];

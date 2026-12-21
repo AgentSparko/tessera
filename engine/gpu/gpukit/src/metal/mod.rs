@@ -1,13 +1,6 @@
 //! Metal backend: a device on the shared traits.
 
-mod context;
-#[cfg(test)]
-mod context_test;
-mod expand;
-#[cfg(test)]
-mod expand_test;
-mod graph;
-mod pipeline_cache;
+tessera_automod::dir!("src/metal", private);
 
 pub use context::Context;
 pub use graph::Graph;
@@ -146,6 +139,30 @@ pub(crate) fn fail_ticket(id: u64, target: u64) {
 
 pub(crate) fn read_ticket(id: u64) -> u64 {
     TICKETS.with(|t| t.borrow().get(&id).map_or(0, |v| v.1))
+}
+
+static DRAIN_FAILURES: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<u64, std::sync::Weak<std::sync::atomic::AtomicU64>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+
+pub(crate) fn register_drain_failures(
+    owner: u64,
+    counter: std::sync::Weak<std::sync::atomic::AtomicU64>,
+) {
+    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    map.insert(owner, counter);
+}
+
+pub(crate) fn forget_drain_failures(owner: u64) {
+    let mut map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    map.remove(&owner);
+}
+
+pub(crate) fn note_drain_failure(owner: u64) {
+    let map = DRAIN_FAILURES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(c) = map.get(&owner).and_then(std::sync::Weak::upgrade) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub(super) fn check_cmd(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), Error> {

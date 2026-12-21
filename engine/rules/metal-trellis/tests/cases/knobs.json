@@ -128,6 +128,38 @@
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
+    "name": "pick_dec_sk_apple9",
+    "graph": {"trellis_pick": {"experts": 16, "top_k": 10, "k": 1024, "n": 2048, "max_rows": 64, "turned": true, "post": "plain"}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "metal", "arch": "apple9", "name": "Apple apple9", "units": 20, "bandwidth": 273000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2_pmul1x_f16"]]},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "picked_trellis_metal",
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"pick": {"kernel": "picked_metal_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_pmul1xf16_k2_t"}},
+    "tol": {"abs": 0.001, "peak": 0.02}
+  },
+  {
+    "name": "pick_dec_sk_g17d",
+    "graph": {"trellis_pick": {"experts": 16, "top_k": 10, "k": 1024, "n": 2048, "max_rows": 64, "turned": true, "post": "plain"}},
+    "sizes": {"Rows": 1},
+    "platform": {"mock": {"backend": "metal", "arch": "applegpu_g17d", "name": "Apple M5 Ultra", "units": 80, "bandwidth": 1228000000000.0}},
+    "pins": {"weights": "f32", "activations": null, "outputs": "f32", "kept": "f32", "named": [["codes", "trellis_k2_pmul1x_f16"]]},
+    "compute": "exact",
+    "knobs": [],
+    "favor": "picked_trellis_metal",
+    "layout": "dense",
+    "calls": [],
+    "gain": {"inputs": 0.5, "weights": 0.5},
+    "spread": [],
+    "want": {"all": [{"pick": {"kernel": "picked_metal_sk_t_trellis_k2_pmul1x_f16", "entry": "tm_pick_sk_pmul1xf16_k2_t"}}, {"pick": {"kernel": "picked_metal_reduce", "entry": "tm_pick_reduce"}}]},
+    "tol": {"abs": 0.001, "peak": 0.02}
+  },
+  {
     "name": "pick_knob_bm32",
     "graph": {"picked_trellis": {"experts": 8, "top_k": 2, "k": 256, "n": 128, "turned": true, "repeat": false, "post": 0}},
     "sizes": {"Rows": 100},

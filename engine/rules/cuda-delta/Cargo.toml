@@ -7,12 +7,13 @@ publish.workspace = true
 description = "CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as lowering rules"
 
 [dependencies]
-tessera-attention = { workspace = true }
+tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-attention = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
@@ -22,3 +23,4 @@ tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }
+tessera-tree-kda = { workspace = true }

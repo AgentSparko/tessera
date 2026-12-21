@@ -1,12 +1,6 @@
 //! Intel Xe2 linear matmul and GEMV lowering rules.
 
-mod attend;
-mod conv;
-mod delta;
-mod gemv;
-mod mm;
-mod mm_bf16_narrow;
-mod picked_mxfp8;
+tessera_automod::dir!("src", private, skip = ["testutil"]);
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

@@ -1,30 +1,19 @@
 //! Attention rules for the CPU and GPU. Linking registers them.
 
-mod attend;
-pub mod conv;
-mod cpu;
-mod delta;
-mod dflash_conv;
-pub mod flash;
-mod flash_rows;
-pub mod group_index;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["group_plan", "hand", "listed", "qsa"]
+);
 pub mod group_plan;
 pub mod hand;
-#[cfg(test)]
-mod hand_test;
-pub mod indexer;
-mod join_rope;
-mod kv_prep;
 pub mod listed;
-mod packed;
 pub mod qsa;
-mod slots;
 
-use tessera_graph::DimName;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::kernels::Map;
-use tessera_lower::module::Target;
+pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Arg, Draft, T, Tree, sites};
 
 /// The scalars of `kept` over `seqs` and `context`, as counts.
@@ -35,14 +24,6 @@ pub(crate) fn kept_args(
 ) -> impl Iterator<Item = Arg> {
     let values = kept.values(seqs, context);
     values.into_iter().map(|v| Arg::count(v as usize))
-}
-
-/// Knob target resolved against plan `Rows`, falling back to `fallback`.
-pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
 }
 
 /// Checks a two-float-input kernel's accepted input forms.

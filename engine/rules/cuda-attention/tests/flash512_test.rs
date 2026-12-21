@@ -250,6 +250,11 @@ fn gqa512_selection_and_bounds() {
         (32, 4, 1, BF16_FORM, false, "tessera_gqa512_dec8_bf16"),
         (8, 1, 1, F32_FORM, true, "tessera_gqa512_dec8_f32"),
         (8, 2, 8, BF16_FORM, false, "tessera_gqa512_verify_bf16"),
+        (16, 1, 1, BF16_FORM, false, "tessera_gqa512_dec16_bf16"),
+        (16, 1, 15, BF16_FORM, true, "tessera_gqa512_dec16_bf16"),
+        (12, 1, 1, FP8_FORM, true, "tessera_gqa512_dec16_fp8"),
+        (16, 1, 1, NVFP4_FORM, false, "tessera_gqa512_dec16_nvfp4"),
+        (16, 1, 1, F32_FORM, false, "tessera_gqa512_dec16_f32"),
     ] {
         let g = graph([2, 4096, 64, h, kvh], Mask::Causal, 0, false);
         let p = lower(
@@ -293,6 +298,16 @@ fn gqa512_selection_and_bounds() {
     )
     .unwrap();
     assert!(p_pre.steps.iter().all(|s| s.rule != "fast_gqa512_decode"));
+    let g16 = graph([2, 4096, 64, 16, 1], Mask::Causal, 0, false);
+    let mut off = mock_dev(GB10, BF16_FORM, false, false, false);
+    off.knobs.set("fast_gqa512_decode:dec16", 0).unwrap();
+    for (rows, want) in [
+        (1, "tessera_gqa512_dec8_bf16"),
+        (15, "tessera_gqa512_verify_bf16"),
+    ] {
+        let p = lower(&g16, 0, &[(Context, 4096), (Rows, rows)], &off).unwrap();
+        assert_eq!(step_entry(find_step(&p, "fast_gqa512_decode")), want);
+    }
 }
 
 #[test]
@@ -414,6 +429,11 @@ fn gqa512_cuda_parity() {
     run([8, 1, 1, 256], Mask::Causal, f3, 0, EXACT, 2e-4);
     run([8, 2, 1, 256], Mask::Causal, n4, 0, 0, 1.5e-1);
     run([8, 2, 6, 512], Mask::Causal, bf, 1, PAGED | BF_IO, 1.5e-2);
+    run([16, 1, 1, 512], Mask::Causal, bf, 0, PAGED | BF_IO, 1.5e-2);
+    run([16, 1, 15, 512], Mask::Causal, bf, 1, PAGED | BF_IO, 1.5e-2);
+    run([16, 1, 6, 256], Mask::Causal, f3, 0, EXACT, 2e-4);
+    run([11, 1, 4, 128], Mask::Causal, fp, 2, PAGED, 4e-2);
+    run([16, 1, 1, 128], Mask::Causal, n4, 0, 0, 1.5e-1);
 }
 
 #[derive(tessera_trace::Weights)]

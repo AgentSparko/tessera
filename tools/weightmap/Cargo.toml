@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Measures weight name rules over a header-only checkpoint corpus"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-bundle = { workspace = true }
 tessera-bundle-core = { workspace = true }
 tessera-http = { workspace = true }

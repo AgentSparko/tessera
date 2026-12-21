@@ -14,11 +14,12 @@ use tessera_trace::{Model, Norm, Port, Tensor as TrTensor, Vector, Weights};
 
 use DimName::{Hidden, Rows};
 const STREAMS: DimName = DimName::named("Streams");
-const KS: [&str; 4] = [
+const KS: [&str; 5] = [
     "metal_wide_read",
     "metal_wide_read_norm",
     "metal_wide_write",
     "metal_wide_write_read_norm",
+    "metal_wide_write_read_norm2",
 ];
 
 #[derive(Weights)]
@@ -31,6 +32,8 @@ struct MetalWideW {
     ret: Vector,
     #[shape(Hidden)]
     norm: Norm,
+    #[shape(Hidden)]
+    norm2: Norm,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +44,8 @@ enum Pattern {
     FusedDropStreams,
     FusedKeepStreams,
     FusedWithShortcut,
+    FusedDualRead,
+    FusedDualDrop,
 }
 
 fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
@@ -107,6 +112,27 @@ fn build_graph(rows: u64, streams: u64, dim: u64, pat: Pattern) -> Graph {
             (Role::Logits, &read_op(&next, &w.rd).rms_norm(&w.norm, 1e-5)),
             (Role::Logits, &next.scale(1.0)),
         ]),
+        Pattern::FusedDualRead => m.finish([
+            (
+                Role::Logits,
+                &read_op(&next, &w.ret).rms_norm(&w.norm, 1e-5),
+            ),
+            (
+                Role::Logits,
+                &read_op(&next, &w.rd).rms_norm(&w.norm2, 1e-5),
+            ),
+            (Role::Logits, &next.scale(1.0)),
+        ]),
+        Pattern::FusedDualDrop => m.finish([
+            (
+                Role::Logits,
+                &read_op(&next, &w.ret).rms_norm(&w.norm, 1e-5),
+            ),
+            (
+                Role::Logits,
+                &read_op(&next, &w.rd).rms_norm(&w.norm2, 1e-5),
+            ),
+        ]),
         _ => unreachable!(),
     }
 }
@@ -156,6 +182,7 @@ fn check_parity(
         fill(rng, &[streams], 0.8),
         fill(rng, &[streams], 0.8),
         fill(rng, &[dim], 0.5),
+        fill(rng, &[dim], 0.5),
     ];
     let s_in = fill(rng, &[rows, streams, dim], 0.5);
     let ins = match pat {
@@ -191,12 +218,19 @@ fn wide_plans() {
             (Pattern::FusedKeepStreams, 2048, 3072, KS[3]),
             (Pattern::FusedKeepStreams, 4, 5632, KS[3]),
             (Pattern::FusedKeepStreams, 2, 8192, KS[3]),
+            (Pattern::FusedDualRead, 1, 3072, KS[4]),
+            (Pattern::FusedDualRead, 4, 3072, KS[4]),
+            (Pattern::FusedDualRead, 2, 5632, KS[4]),
+            (Pattern::FusedDualRead, 2, 8192, KS[4]),
+            (Pattern::FusedDualDrop, 1, 3072, KS[4]),
+            (Pattern::FusedDualDrop, 4, 3072, KS[4]),
         ] {
             let names = step_names(&build_graph(rows, 3, dim, pat), &dev);
             assert!(names.contains(&want), "dim={dim} want={want} got={names:?}");
         }
         let fan = step_names(&build_graph(512, 3, 3072, Pattern::FusedWithShortcut), &dev);
         assert!(fan.contains(&KS[1]) && fan.contains(&KS[3]) && !fan.contains(&KS[2]));
+        assert!(!fan.contains(&KS[4]));
     }
 }
 
@@ -228,6 +262,14 @@ fn wide_parity() {
             (Pattern::FusedKeepStreams, 2, 3, 5632, KS[3]),
             (Pattern::FusedKeepStreams, 2, 3, 8192, KS[3]),
             (Pattern::FusedWithShortcut, 8, 3, 3072, KS[3]),
+            (Pattern::FusedDualRead, 1, 3, 3072, KS[4]),
+            (Pattern::FusedDualRead, 4, 3, 3072, KS[4]),
+            (Pattern::FusedDualRead, 2, 3, 5632, KS[4]),
+            (Pattern::FusedDualRead, 2, 3, 8192, KS[4]),
+            (Pattern::FusedDualDrop, 1, 3, 3072, KS[4]),
+            (Pattern::FusedDualDrop, 4, 3, 3072, KS[4]),
+            (Pattern::FusedDualDrop, 2, 3, 5632, KS[4]),
+            (Pattern::FusedDualDrop, 2, 3, 8192, KS[4]),
         ] {
             check_parity(&mut rng, &s, &dev, case, tol);
         }
@@ -241,6 +283,7 @@ fn wide_parity() {
             Tensor::f32(vec![2], vec![0.0; 2]),
             Tensor::f32(vec![2], vec![0.0; 2]),
             Tensor::f32(vec![2], vec![100.0; 2]),
+            Tensor::f32(vec![dim], vec![1.0; dim]),
             Tensor::f32(vec![dim], vec![1.0; dim]),
         ];
         let mut sv = vec![1.0f32; dim];
@@ -262,6 +305,7 @@ fn wide_parity() {
         fill(&mut rng, &[3], 0.5),
         fill(&mut rng, &[3], 0.5),
         fill(&mut rng, &[128], 1.0),
+        fill(&mut rng, &[128], 1.0),
     ];
     let ins_hi = [
         fill(&mut rng, &[2, 3, 128], 1e20),
@@ -276,6 +320,11 @@ fn wide_parity() {
             .iter()
             .all(|v| v.is_finite())
     );
+    let g_hi2 = build_graph(2, 3, 128, Pattern::FusedDualRead);
+    let got_hi2 = exec_metal(&g_hi2, &f32d, &s, &wt_hi, &ins_hi, KS[4]);
+    for out in &got_hi2 {
+        assert!(out.view().to_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
     let g1 = build_graph(1, 3, 3072, Pattern::FusedKeepStreams);
     let g8 = build_graph(8, 3, 3072, Pattern::FusedKeepStreams);
     let wt_b = [
@@ -283,13 +332,14 @@ fn wide_parity() {
         fill(&mut rng, &[3], 0.8),
         fill(&mut rng, &[3], 0.8),
         fill(&mut rng, &[3072], 0.5),
+        fill(&mut rng, &[3072], 0.5),
     ];
     let s8 = fill(&mut rng, &[8, 3, 3072], 0.5);
     let u8 = fill(&mut rng, &[8, 3072], 0.5);
     let s1 = Tensor::f32(vec![1, 3, 3072], s8.floats().unwrap()[..3 * 3072].to_vec());
     let u1 = Tensor::f32(vec![1, 3072], u8.floats().unwrap()[..3072].to_vec());
-    let o1 = exec_metal(&g1, &bf, &s, &wt_b, &[s1, u1], KS[3]);
-    let o8 = exec_metal(&g8, &bf, &s, &wt_b, &[s8, u8], KS[3]);
+    let o1 = exec_metal(&g1, &bf, &s, &wt_b, &[s1.clone(), u1.clone()], KS[3]);
+    let o8 = exec_metal(&g8, &bf, &s, &wt_b, &[s8.clone(), u8.clone()], KS[3]);
     assert_eq!(
         max_abs_diff(
             &o1[0].view().to_f32().unwrap(),
@@ -297,4 +347,13 @@ fn wide_parity() {
         ),
         0.0
     );
+    let gd1 = build_graph(1, 3, 3072, Pattern::FusedDualRead);
+    let gd8 = build_graph(8, 3, 3072, Pattern::FusedDualRead);
+    let d1 = exec_metal(&gd1, &bf, &s, &wt_b, &[s1, u1], KS[4]);
+    let d8 = exec_metal(&gd8, &bf, &s, &wt_b, &[s8, u8], KS[4]);
+    for (a, b) in d1.iter().zip(&d8) {
+        let av = a.view().to_f32().unwrap();
+        let bv = b.view().to_f32().unwrap();
+        assert_eq!(max_abs_diff(&av, &bv[..av.len()]), 0.0);
+    }
 }

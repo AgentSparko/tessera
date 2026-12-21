@@ -76,7 +76,14 @@ pub fn draft_recipe(
     } else if base.pins.weights.name() == "f32" && base.pins.named.is_empty() {
         pins.override_floats(base.pins)
     } else {
-        base.pins
+        let mut out = base.pins;
+        if out.input_scales.is_empty() {
+            out.input_scales = pins.input_scales;
+        }
+        if out.share_align.is_empty() {
+            out.share_align = pins.share_align;
+        }
+        out
     };
     base.pins = match kv_dtype {
         Some("fp8" | "int4" | "nvfp4") if src.kept.name() == "bf16" => src,
@@ -117,6 +124,12 @@ pub fn lower_recipe(
             if pat.contains("overlay") {
                 recipe.pins = recipe.pins.pin(&pat, form);
             }
+        }
+        if recipe.pins.input_scales.is_empty() {
+            recipe.pins.input_scales = base.input_scales;
+        }
+        if recipe.pins.share_align.is_empty() {
+            recipe.pins.share_align = base.share_align;
         }
     }
     if let Some(form) = lower_kept {
@@ -183,7 +196,7 @@ pub fn graph_stateful(graph: &Graph) -> bool {
 }
 
 /// Restores BF16 KV when rules downgraded it to FP8/INT4/NVFP4.
-pub fn keep_bf16_kept(recipe: &mut Recipe) {
+pub(crate) fn keep_bf16_kept(recipe: &mut Recipe) {
     let bf16 = BF16_FORM;
     if matches!(recipe.pins.kept.name(), "fp8" | "int4" | "nvfp4") {
         recipe.pins = std::mem::take(&mut recipe.pins).kept(bf16);
@@ -211,4 +224,59 @@ pub fn ring_chunk(graph: &Graph, knobs: &Knobs) -> usize {
         .iter()
         .find(|d| d.name == tessera_graph::DimName::Rows)
         .map_or(cap, |d| (d.size.max() as usize).min(cap))
+}
+
+/// Context checkpoints to warm for `rows`, up to `max` keys.
+pub fn warm_contexts(
+    rows: usize,
+    prefill: bool,
+    context: usize,
+    max: usize,
+    (wide, period_b): (bool, bool),
+) -> Vec<usize> {
+    let mut out = vec![context];
+    let expand = if prefill {
+        (rows >= 1024 || wide) && context <= rows
+    } else {
+        context <= 2048
+    };
+    if expand {
+        let cur = context.max(tessera_engine_hooks::context_bucket(context, max) as usize);
+        let full = if prefill {
+            rows >= 4096 || wide
+        } else {
+            rows == 1 || period_b
+        };
+        if full {
+            let mut deep = 4096usize;
+            while deep <= max {
+                if deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+                let Some(next) = deep.checked_mul(2) else {
+                    break;
+                };
+                deep = next;
+            }
+            if max > cur.max(2048) && !out.contains(&max) {
+                out.push(max);
+            }
+        } else if prefill {
+            for deep in [4096, 8192, 16384, 32768, 65536, 131072, 262144] {
+                if deep <= max && deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+            }
+            if max <= 262_144 && max > cur.max(2048) && !out.contains(&max) {
+                out.push(max);
+            }
+        } else {
+            for deep in [8192, 32768, 65536] {
+                if deep <= max && deep > cur && !out.contains(&deep) {
+                    out.push(deep);
+                }
+            }
+        }
+    }
+    out
 }

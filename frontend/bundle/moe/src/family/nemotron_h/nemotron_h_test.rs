@@ -6,12 +6,14 @@ use tessera_bundle_core::names::resolve;
 use tessera_checkpoint::{Error as CpError, Offer, Slice, Stored};
 use tessera_engine::nemotron_h::{Config, program, program_rotated};
 use tessera_engine::trellis::{self, Codebook};
-
 pub(super) struct Mem(pub(super) Vec<Slice>, pub(super) HashMap<String, Vec<f32>>);
-
 impl Offer for Mem {
     fn slices(&self) -> Vec<Slice> {
         self.0.clone()
+    }
+    fn input_scale(&self, n: &str) -> Option<f32> {
+        let i = self.0.iter().position(|s| s.name == n)?;
+        Some((i + 1) as f32 * 0.125)
     }
     fn floats(&self, n: &str) -> Result<Vec<f32>, CpError> {
         self.1
@@ -23,7 +25,6 @@ impl Offer for Mem {
         Err(CpError::DType("mem".into()))
     }
 }
-
 #[test]
 fn bf16_and_exlr8_resolve() {
     let mut c = Config::small();
@@ -79,7 +80,11 @@ fn bf16_and_exlr8_resolve() {
     let r = rules(&c, &offer.slices());
     assert!(resolve(&program(&c), &offer.slices(), &[&r]).is_ok());
     assert_eq!(offer.floats(&key).unwrap()[1], ffn as f32);
-
+    let q = "llm.model.layers.2.mixer.q_proj.weight";
+    let g = |n: &str| offer.input_scale(n);
+    let i = raw.iter().position(|s| s.name == q).unwrap();
+    let want = Some((i + 1) as f32 * 0.125);
+    assert_eq!([g(&key), g(q), g("missing")], [None, want, None]);
     let (mut c_rot, pad) = (c.clone(), 128usize);
     let tf = Stored::Form(trellis::form_for_half(6, Codebook::Mul1).unwrap());
     let sf = Stored::Form(trellis::turned_for_half(8, Codebook::Mul1).unwrap());

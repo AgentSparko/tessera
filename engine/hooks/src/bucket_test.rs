@@ -110,3 +110,12 @@ fn own_unshard_opt_in() {
     let hd = own_rows_attn_with(&head, usize::MAX).unwrap();
     assert_eq!(hd.weights[2].ty.placement, Placement::split(0));
 }
+
+#[test]
+#[rustfmt::skip]
+fn yoco_split_buckets() {
+    let f = |n, p, c| super::yoco_tail_split(n, 0, p, c);
+    let c = (16384, 2413, 64);
+    for (n, p, w) in [(1420,0,64),(4972,0,2924),(4972,2048,64),(7997,0,3901),(7997,4096,64),(8700,0,2556),(8700,6144,64),(16384,0,4096),(16384,12288,64),(33129,16384,2413),(43238,32768,2413),(43238,40825,64),(48700,32768,3644),(48700,45056,64)] { assert_eq!(f(n, p, c), w); }
+    assert_eq!(f(43238, 32768, (16384, 0, 64)), 64);
+}

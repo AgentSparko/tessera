@@ -1,15 +1,6 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
-pub mod check;
-pub mod kernels;
-pub mod marks;
-#[cfg(test)]
-mod marks_test;
-pub mod overrides;
-#[cfg(test)]
-mod overrides_test;
-#[cfg(test)]
-mod profile_test;
+tessera_automod::dir!("src", skip = ["watch"]);
 mod watch;
 
 use std::collections::BTreeMap;

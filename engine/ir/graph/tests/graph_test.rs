@@ -535,3 +535,69 @@ fn own_moe_router_local() {
         !exact || n.numerics.and_then(|u| u.wire) == Some(DType::F32)
     }));
 }
+
+#[test]
+fn weight_align_beyond_256() {
+    use std::sync::Mutex;
+    use tessera_graph::DimName::Ffn;
+    use tessera_graph::{Placement, shard_aligned};
+    let ty = |shape: [tessera_graph::DimName; 2]| TensorType::new(shape, DType::F32);
+    for (ffn, align) in [(2560usize, 512usize), (5120, 1024)] {
+        let mut g = Graph::new(vec![
+            Dim::bounded(Rows, 8),
+            Dim::fixed(Hidden, 512),
+            Dim::fixed(Ffn, ffn as u64),
+        ]);
+        g.weights.push(Weight {
+            path: vec![PathSeg::Index(0)],
+            ty: ty([Ffn, Hidden]),
+        });
+        g.weights.push(Weight {
+            path: vec![PathSeg::Index(1)],
+            ty: ty([Hidden, Ffn]),
+        });
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![Port {
+                role: Role::Tokens,
+                ty: ty([Rows, Hidden]),
+            }],
+            outputs: vec![],
+        });
+        let x = push(&mut g, Op::Input { entry: 0, port: 0 }, &[]);
+        let w1 = push(&mut g, Op::Weight(0), &[]);
+        let w2 = push(&mut g, Op::Weight(1), &[]);
+        let up = push(&mut g, Op::Matmul, &[x, w1]);
+        let inner = push(&mut g, Op::Row(Row(vec![Stage::Act(Act::Silu)])), &[up]);
+        let down = push(&mut g, Op::Matmul, &[inner, w2]);
+        let out = push(&mut g, Op::Row(Row(vec![Stage::Add])), &[x, down]);
+        g.entries[0].outputs.push(Output {
+            role: Role::Logits,
+            node: out,
+        });
+        let seen = Mutex::new(Vec::new());
+        let shares = |_: u32, _: &[usize], _: usize, c: usize| {
+            seen.lock().unwrap().push(c);
+            c.is_multiple_of(align)
+        };
+        let parts = Parts::even(2);
+        let s = shard_aligned(&g, &parts, &shares).unwrap();
+        let want = [
+            Placement::Split { axis: 0, groups: 5 },
+            Placement::Split { axis: 1, groups: 5 },
+        ];
+        let got: Vec<_> = s.graph.weights.iter().map(|w| w.ty.placement).collect();
+        assert_eq!(got, want, "ffn {ffn}");
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.contains(&align), "ffn {ffn} probes {seen:?}");
+        for bad in [5, 10, 20, 40, 80, 160, 320, 640] {
+            assert!(!seen.contains(&bad), "fallback count {bad} seen");
+        }
+        let mut per_rank: Vec<usize> = (0..2)
+            .map(|r| parts.split_part(ffn, 5, r).unwrap().1)
+            .collect();
+        per_rank.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(per_rank, [3 * align, 2 * align], "ffn {ffn}");
+        assert!(per_rank.iter().all(|c| c.is_multiple_of(align)));
+    }
+}

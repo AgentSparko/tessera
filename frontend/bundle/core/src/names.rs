@@ -679,6 +679,65 @@ pub fn pins(graph: &Graph, forms: &[&'static dyn Load], layers: u64) -> Pins {
     pins
 }
 
+/// Combines two `[out, in]` alignments with checked lcm.
+pub(crate) fn combine_align(a: [usize; 2], b: [usize; 2]) -> [usize; 2] {
+    let one = |x: usize, y: usize| {
+        if x == 0 || y == 0 {
+            return 0;
+        }
+        let mut g = (x, y);
+        while g.1 != 0 {
+            g = (g.1, g.0 % g.1);
+        }
+        (x / g.0).checked_mul(y).unwrap_or(0)
+    };
+    [one(a[0], b[0]), one(a[1], b[1])]
+}
+
+/// Adds scales, widths, and share alignment to `pins`.
+pub(crate) fn attach_mixed(
+    mut pins: Pins,
+    graph: &Graph,
+    offer: &dyn Offer,
+    claims: &[Claim],
+) -> Pins {
+    for (at, c) in claims.iter().enumerate() {
+        let key = || PathSeg::dotted(&graph.weights[at].path);
+        let scale = if c.parts.is_empty() {
+            offer.input_scale(&c.name)
+        } else {
+            let mut it = c.parts.iter().map(|p| offer.input_scale(p));
+            match it.next() {
+                Some(Some(v)) if it.all(|x| x.is_some_and(|y| y.to_bits() == v.to_bits())) => {
+                    Some(v)
+                }
+                _ => None,
+            }
+        };
+        if let Some(v) = scale {
+            std::sync::Arc::make_mut(&mut pins.input_scales).insert(key(), v);
+        }
+        if let Some(widths) = offer.mixed_widths(&c.name) {
+            pins.mixed.insert(key(), widths);
+        }
+        let align = if c.parts.is_empty() {
+            offer.share_align(&c.name)
+        } else {
+            let mut out = [1usize; 2];
+            for p in &c.parts {
+                if let Some(a) = offer.share_align(p) {
+                    out = combine_align(out, a);
+                }
+            }
+            (out != [1, 1]).then_some(out)
+        };
+        if let Some(a) = align.filter(|&a| a != [1, 1]) {
+            std::sync::Arc::make_mut(&mut pins.share_align).insert(key(), a);
+        }
+    }
+    pins
+}
+
 /// Graph weights decoded from quantized checkpoint slices.
 pub fn decoded_float(graph: &Graph, offer: &dyn Offer, rules: &[&[Rule]]) -> Vec<bool> {
     let slices = offer.slices();

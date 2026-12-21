@@ -60,7 +60,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -76,7 +76,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx16_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05},
     "reason": "32 rows: the last row count on 16-row tensor tiles"
   },
@@ -93,7 +93,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -109,7 +109,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx32_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -157,7 +157,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx_pmul1xf16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k3_pmul1x_f16", "entry": "tm_densetx_pmul1xf16_k3"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {
@@ -205,7 +205,7 @@
     "calls": [],
     "gain": {"inputs": 0.5, "weights": 0.5},
     "spread": [],
-    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx_mul1f16"}}]},
+    "want": {"all": [{"pick": {"kernel": "trellis_turn_in", "entry": "tm_turn_in_pf"}}, {"pick": {"kernel": "trellis_turned_tx_trellis_k6_mul1_f16", "entry": "tm_densetx_mul1f16_k6"}}]},
     "tol": {"abs": 0.001, "peak": 0.05}
   },
   {

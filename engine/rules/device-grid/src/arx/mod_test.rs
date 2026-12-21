@@ -17,16 +17,18 @@ fn arx_kernel_flattens() {
         "split.cuh" => Some(SPLIT.to_string()),
         _ => None,
     };
-    let text = tessera_device::flatten("arx.cu", KERNEL, &inc, &options)
-        .unwrap()
-        .text;
-    let split_text = tessera_device::flatten("arx_split.cu", SPLIT_KERNEL, &inc, &options)
-        .unwrap()
-        .text;
+    let flat = |n, k| tessera_device::flatten(n, k, &inc, &options).unwrap().text;
+    let (text, split_text) = (flat("arx.cu", KERNEL), flat("arx_split.cu", SPLIT_KERNEL));
+    let d = "(norm_flags & NORM_PLUS_ONE) != 0u";
+    let f = "fmaf(rx, w.x, plus_one ? rx : -0.0f)";
     assert!(
         split_text.contains("tessera_arx_one_send_bf16io_bf16")
             && split_text.contains("tessera_arx_one_wait_bf16io_bf16")
             && split_text.contains("tessera_arx_one_wait_norm_bf16io_bf16")
+            && split_text.contains(d)
+            && split_text.contains(f)
+            && text.matches(d).count() == 3
+            && text.contains(f)
     );
     assert!(
         text.contains("copy_self_one")

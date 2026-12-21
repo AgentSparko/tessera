@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
+use tessera_engine::Knobs;
 use tessera_engine::metrics::{RunningGuard, enter_request};
 use tessera_http::base64_decode_any;
 use tessera_http::{Body, Request, Response, decode_pct};
@@ -215,6 +216,7 @@ fn parse_codes(v: &Value, codebooks: usize, param: &'static str) -> Result<Vec<i
 
 fn encode_ref(
     speech: &dyn Speech,
+    knobs: &Knobs,
     audio_b64: &str,
     param: &'static str,
 ) -> Result<(Vec<i32>, Option<Vec<f32>>), Response> {
@@ -234,7 +236,8 @@ fn encode_ref(
     let wav_bytes = base64_decode_any(trimmed)
         .map_err(|e| bad(format!("invalid base64 in `{param}`: {e}"), param))?;
     let info = speech.info();
-    let pcm = wav::decode_wav_rate(&wav_bytes, info.sample_rate).map_err(|e| bad(e, param))?;
+    let pcm =
+        wav::decode_wav_rate(&wav_bytes, info.sample_rate, knobs).map_err(|e| bad(e, param))?;
     let codes = speech
         .encode_audio(&pcm)
         .map_err(|e| fail(500, e.to_string(), None))?;
@@ -327,6 +330,7 @@ type ParsedRefs = (Vec<ReferenceItem>, Option<Vec<f32>>, Drama3History);
 fn parse_refs(
     body: &Map<String, Value>,
     speech: &dyn Speech,
+    knobs: &Knobs,
     voices_dir: &Path,
 ) -> Result<ParsedRefs, Response> {
     let info = speech.info();
@@ -388,7 +392,7 @@ fn parse_refs(
                 .get("audio")
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("reference missing base64 WAV `audio`", "references"))?;
-            let (codes, spk) = encode_ref(speech, audio, "references")?;
+            let (codes, spk) = encode_ref(speech, knobs, audio, "references")?;
             if speaker_embed.is_none() {
                 speaker_embed = spk;
             }
@@ -465,7 +469,7 @@ fn parse_refs(
             let codes = if let Some(cval) = obj.get("codes") {
                 parse_codes(cval, codebooks, "previous_takes")?
             } else if let Some(ab64) = obj.get("audio").and_then(Value::as_str) {
-                encode_ref(speech, ab64, "previous_takes")?.0
+                encode_ref(speech, knobs, ab64, "previous_takes")?.0
             } else {
                 return Err(bad(
                     "previous take needs `codes` or base64 WAV `audio`",
@@ -585,7 +589,8 @@ fn prepare_speech(model: &Model, bytes: &[u8], voices_dir: &Path) -> Result<Prep
         ),
     };
 
-    let (refs, speaker_embed, history) = parse_refs(&body, speech.as_ref(), voices_dir)?;
+    let (refs, speaker_embed, history) =
+        parse_refs(&body, speech.as_ref(), &model.knobs, voices_dir)?;
     if q3 {
         let params = SpeechParams {
             max_frames,
@@ -858,7 +863,7 @@ fn voices_create(model: &Model, bytes: &[u8], voices_dir: &Path) -> Response {
             .get("audio")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("`audio` must be base64-encoded WAV data", "audio"))?;
-        let (codes, speaker_embed) = encode_ref(speech.as_ref(), audio, "audio")?;
+        let (codes, speaker_embed) = encode_ref(speech.as_ref(), &model.knobs, audio, "audio")?;
         let frames = codes.len() / info.codebooks.max(1);
         let rec = VoiceRecord {
             name: name.to_string(),

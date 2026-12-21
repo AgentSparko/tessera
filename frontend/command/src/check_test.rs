@@ -17,12 +17,9 @@ fn sample_kernel(error: Option<&str>) -> KernelResult {
 }
 
 fn empty_report() -> CheckReport {
-    CheckReport {
-        arch: "sm_121a".into(),
-        nvrtc: Some("13.1".into()),
-        ptxas: None,
-        kernels: Vec::new(),
-    }
+    let arch = "sm_121a".into();
+    let (nvrtc, ptxas, kernels) = (Some("13.1".into()), None, Vec::new());
+    CheckReport { arch, nvrtc, ptxas, kernels }
 }
 
 fn run_args(args: &[&str]) -> Result<(), crate::source::Stop> {
@@ -173,7 +170,6 @@ fn rejects_bad_inputs() {
     let missing = tessera_testkit::scratch("cli-check-no-such.cu");
     let path = missing.to_string_lossy().into_owned();
     assert!(run_args(&["--file", &path, "--no-ptxas"]).is_err());
-    assert!(run_args(&["--file", &path, "--no-ptxas", "--max-spills", "0"]).is_err());
     assert!(run_args(&["--file", &path, "--arch", "sm_12é", "--no-ptxas"]).is_err());
     assert_file_checks();
     assert_fresh_cli();

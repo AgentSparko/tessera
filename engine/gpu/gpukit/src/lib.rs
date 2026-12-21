@@ -1,7 +1,12 @@
 //! GPU compute mechanism. Callers supply all kernel and cache policy.
 
 mod error;
-pub use ::tessera_platform::{Limits, LowerPlatform, Platform, heap, platform, pressure};
+pub use ::tessera_platform::{
+    heap,
+    limits::Limits,
+    platform::{self, LowerPlatform, Platform},
+    pressure,
+};
 pub use error::{Error, is_oom_message};
 
 pub mod attic;

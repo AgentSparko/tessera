@@ -2,11 +2,13 @@
 
 use crate::{Engine, Error, Row, launch_of, row_bucket};
 use std::time::Instant;
+use tessera_engine_hooks::entries::conf_k;
 use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
-use tessera_graph::{EntryKind, Graph, Role};
+use tessera_graph::Role;
 use tessera_interp::Tensor;
 use tessera_lower::{PEEK, Slot, Wants};
+use tessera_speculate::{MAX_TREE_NODES, parents_from_meta};
 
 /// Prepared unembed plan and slot bindings awaiting input upload.
 pub(crate) struct UnembedPlan {
@@ -19,106 +21,12 @@ pub(crate) struct UnembedPlan {
     pub(crate) top_k: Option<usize>,
 }
 
-/// Top-k confidence width for unembed `Candidates` and `Picks`.
-fn unembed_conf_k(graph: &Graph, entry: usize) -> Option<usize> {
-    let outs = &graph.entries.get(entry)?.outputs;
-    let cands = outs.iter().find(|o| o.role == Role::Candidates)?;
-    let _picks = outs.iter().find(|o| o.role == Role::Picks)?;
-    let k = graph
-        .node(cands.node)
-        .ty
-        .shape
-        .0
-        .get(1)?
-        .value(&graph.dims, &|_| None)? as usize;
-    (k > 0).then_some(k)
-}
-
-/// Discovered step entries: full, sparse, tree-verify, and KV compact.
-#[derive(Default)]
-pub(crate) struct StepEntries {
-    pub(crate) full: Option<usize>,
-    pub(crate) sparse: Option<usize>,
-    pub(crate) tree: Option<usize>,
-    pub(crate) compact: Option<usize>,
-}
-
-fn tree_fillable(role: Role) -> bool {
-    (visual::fillable(role) && role != Role::Candidates)
-        || matches!(
-            role,
-            Role::RopePositions | Role::TreeMeta | Role::TreeParents
-        )
-}
-
-fn compact_fillable(role: Role) -> bool {
-    matches!(role, Role::Slots | Role::CompactSrc | Role::CompactDst)
-}
-
-/// Finds plain, candidate-scored, tree-verify, and compact step entries.
-pub(crate) fn entries(g: &Graph) -> Result<StepEntries, Error> {
-    let mut out = StepEntries::default();
-    for (at, e) in g.entries.iter().enumerate() {
-        if e.kind != EntryKind::Step {
-            continue;
-        }
-        let has = |role| e.inputs.iter().any(|p| p.role == role);
-        let (slot, ok): (&mut Option<usize>, fn(Role) -> bool) = if has(Role::CompactSrc) {
-            (&mut out.compact, compact_fillable)
-        } else if has(Role::TreeMeta) {
-            (&mut out.tree, tree_fillable)
-        } else if has(Role::Candidates) {
-            (&mut out.sparse, visual::fillable)
-        } else {
-            (&mut out.full, visual::fillable)
-        };
-        if slot.is_some() {
-            continue;
-        }
-        if let Some(p) = e.inputs.iter().find(|p| !ok(p.role)) {
-            return Err(Error::Port {
-                entry: at,
-                role: p.role,
-            });
-        }
-        *slot = Some(at);
-    }
-    Ok(out)
-}
-
-fn pad_u32(src: &[u32], filled: usize) -> Vec<u32> {
-    let last = *src.last().unwrap_or(&0);
-    let mut out = Vec::with_capacity(filled);
-    out.extend_from_slice(src);
-    out.resize(filled, last);
-    out
-}
-
-fn pad_meta(src: &[u32], rows: usize, filled: usize) -> Vec<u32> {
-    let tail = &src[(rows - 1) * 3..rows * 3];
-    let mut out = Vec::with_capacity(filled * 3);
-    out.extend_from_slice(src);
-    for _ in rows..filled {
-        out.extend_from_slice(tail);
-    }
-    out
-}
-
-/// Ancestor bitmask width in `TreeMeta` (`lo | (hi << 32)`).
-const TREE_MASK_BITS: usize = u64::BITS as usize;
-
-fn parents_from_meta(meta: &[u32], rows: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let lo = u64::from(meta[r * 3 + 1]);
-        let hi = u64::from(meta[r * 3 + 2]);
-        let anc = lo | (hi << 32);
-        let strict = if r == 0 { 0 } else { anc & ((1u64 << r) - 1) };
-        out.push(if strict == 0 {
-            u32::MAX
-        } else {
-            63 - strict.leading_zeros()
-        });
+/// Repeats the last `width` words of `src` to `filled` rows.
+fn pad_rows(src: &[u32], width: usize, filled: usize) -> Vec<u32> {
+    let mut out = src.to_vec();
+    let tail = &src[src.len().saturating_sub(width)..];
+    while out.len() < filled * width {
+        out.extend_from_slice(if tail.is_empty() { &[0] } else { tail });
     }
     out
 }
@@ -154,7 +62,7 @@ impl Engine {
                 sizes.push((DimName::named("DraftVocab"), v as u64));
             }
             let top_k = want_lp
-                .then(|| unembed_conf_k(&self.graph, entry))
+                .then(|| conf_k(&self.graph, entry))
                 .flatten()
                 .filter(|&k| active_vocab.is_none_or(|v| v >= k));
             let want_logits = want_lp
@@ -197,19 +105,18 @@ impl Engine {
                     want_logits.then(|| slot_of(Role::Logits)).flatten(),
                 )
             };
-            Ok((
-                plan,
-                bound,
+            let up = UnembedPlan {
+                replan: Ok(()),
                 width,
                 filled,
                 in_slot,
                 out_slot,
                 logits_slot,
                 top_k,
-            ))
+            };
+            Ok((plan, bound, up))
         })();
-        let (plan, bound, width, filled, in_slot, out_slot, logits_slot, top_k) =
-            self.agree_prep(prep_plan)?;
+        let (plan, bound, mut up) = self.agree_prep(prep_plan)?;
         let cur = self.runner.plan();
         let had_commit = !cur.commit().is_empty();
         let same = self.kept_plan.as_ref().is_some_and(|k| {
@@ -218,7 +125,7 @@ impl Engine {
         if !cur.kept.is_empty() && !same {
             self.kept_plan = Some(cur.clone());
         }
-        let replan = (|| -> Result<(), Error> {
+        up.replan = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
             if had_commit && let Some(v) = &mut self.verified {
                 v.stale = true;
@@ -226,15 +133,7 @@ impl Engine {
             self.runner.bind_all(&bound);
             Ok(())
         })();
-        Ok(UnembedPlan {
-            replan,
-            width,
-            filled,
-            in_slot,
-            out_slot,
-            logits_slot,
-            top_k,
-        })
+        Ok(up)
     }
 
     /// Whether this engine supports tree-mask verification and KV compaction.
@@ -359,26 +258,7 @@ impl Engine {
                     self.read_floats(log_slot.ok_or(Error::Scores)?, rows.len() * vocab)?;
                 VerifyOut::Logits(logits, vocab)
             } else {
-                let mut ids = match tok_slot {
-                    Some(s) => self.runner.ids(s)?,
-                    None => Vec::new(),
-                };
-                if tok_slot.is_some() && ids.len() < rows.len() {
-                    return Err(Error::Rows);
-                }
-                ids.truncate(rows.len());
-                let slot = log_slot.ok_or(Error::Scores)?;
-                if rows.len().checked_mul(vocab).is_none_or(|n| slot.len < n) {
-                    return Err(Error::Scores);
-                }
-                if any_top {
-                    let top = |r: usize| picks[r] == Pick::Top;
-                    crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
-                }
-                let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
-                let span = Pick::span(picks, drawn.is_some());
-                let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
-                VerifyOut::mixed((ids, logits), (vocab, span.start), picks, drawn)
+                self.read_mixed((tok_slot, log_slot), rows.len(), picks, vocab)?
             };
             Ok((verify_out, taps_buf))
         })();
@@ -399,12 +279,12 @@ impl Engine {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
-        if rows.len() > TREE_MASK_BITS {
+        if rows.len() > MAX_TREE_NODES {
             return Err(Error::Rows);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
         let mut b = self.row_bucket_ctx();
-        b.cap = b.cap.min(TREE_MASK_BITS);
+        b.cap = b.cap.min(MAX_TREE_NODES);
         let (mut sizes, [filled, wanted]) = launch_of(rows, &all, self.slots, self.context, b);
         let peek = self.stateful;
         let ins = &self.graph.entries[entry].inputs;
@@ -429,11 +309,9 @@ impl Engine {
                     Role::Tokens => column(|r| r.token),
                     Role::Positions => column(|r| r.position),
                     Role::Slots => column(|r| r.slot),
-                    Role::RopePositions => Tensor::u32(vec![filled], pad_u32(rope_pos, filled)),
-                    Role::TreeMeta => {
-                        Tensor::u32(vec![filled, 3], pad_meta(tree_meta, rows.len(), filled))
-                    }
-                    Role::TreeParents => Tensor::u32(vec![filled], pad_u32(&parents, filled)),
+                    Role::RopePositions => Tensor::u32(vec![filled], pad_rows(rope_pos, 1, filled)),
+                    Role::TreeMeta => Tensor::u32(vec![filled, 3], pad_rows(tree_meta, 3, filled)),
+                    Role::TreeParents => Tensor::u32(vec![filled], pad_rows(&parents, 1, filled)),
                     Role::Picks => {
                         let tail = (rows.len() - 1) as u32;
                         let picked = all.iter().copied().chain(std::iter::repeat(tail));

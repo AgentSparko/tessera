@@ -49,9 +49,8 @@ fn trellis_multi_evict_knobs() {
     let p = Pins::default().pin("*.w", named("trellis_k4").unwrap());
     let dev = Device::default().on(Platform::preset("cuda", "sm_121").unwrap());
     let base = dev.with_compute(Exact).pinned(p.activations(BF16_FORM));
-    let (mut sc, spec) = (base.clone(), "cuda_trellis_multi:evict=0,rows=4..8");
+    let mut sc = base.clone();
     assert!(sc.knobs.set("cuda_trellis_multi:evict", 2).is_err());
-    sc.knobs.parse(spec).unwrap();
     let probe = |g: &Graph, r: u64, d: &Device, w: &str| {
         let p = lower(g, 0, &[(Rows, r)], d).unwrap();
         let s = p.steps.iter().find(|s| s.rule == RULE).unwrap();
@@ -78,8 +77,6 @@ fn trellis_multi_evict_knobs() {
             assert!(p0.contains("#define TM_EVICT 0") && p1.contains("#define TM_EVICT 1"));
             assert!(k0 != ku && k1 != ku && k1 != k0);
         }
-        assert!(!probe(&g, 1, &sc, w).0.contains("TM_EVICT"));
-        assert!(probe(&g, 4, &sc, w).0.contains("#define TM_EVICT 0"));
     }
 }
 

@@ -381,6 +381,8 @@ struct Inner<A: Api> {
     queued: AtomicU64,
     /// Highest queued ticket known complete after `synchronize()`.
     finished: AtomicU64,
+    /// Failed stream drains observed on this context.
+    drain_failures: AtomicU64,
 }
 
 // The driver is thread-safe. Calls set the device first.
@@ -437,6 +439,7 @@ impl<A: Api> Context<A> {
             gate: Mutex::new(None),
             queued: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            drain_failures: AtomicU64::new(0),
         }))
     }
 
@@ -496,24 +499,6 @@ impl<A: Api> Context<A> {
         if A::capturing().with(Cell::get).is_null() && api.has_retired_pins(&self.0.own) {
             api.drain_pins(&self.0.own, &self.lane_handles());
         }
-    }
-
-    /// Waits for the default stream and active lane streams.
-    pub fn synchronize(&self) -> Result<(), Error> {
-        let target = self.0.queued.load(Ordering::Acquire).min(u64::MAX - 1);
-        self.locked(|a| {
-            a.synchronize()?;
-            let extra = self.lane_handles();
-            for &s in &extra {
-                a.wait(s as Handle)?;
-            }
-            if A::capturing().with(Cell::get).is_null() && a.has_retired_pins(&self.0.own) {
-                a.drain_pins(&self.0.own, &extra);
-            }
-            Ok(())
-        })?;
-        self.0.finished.fetch_max(target, Ordering::Release);
-        Ok(())
     }
 
     fn stream_of(&self, api: &A, lane: u8) -> Result<Handle, Error> {

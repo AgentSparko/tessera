@@ -157,10 +157,10 @@ TESSERA_FN void mv_hc_di_run(const mma::x_t* __restrict__ x, const u8* __restric
 }  // namespace
 #define MV_HCDI_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w_dn, const u16* __restrict__ w_inj, void* __restrict__ down_out, void* __restrict__ inj_out, u32 m, u32 n_dn, u32 n_inj, u32 k, float s1_dn, float s1_inj, float s2_inj) { MV_BODY((mv_hc_di_run<NT, false>(x, w_dn, w_inj, down_out, inj_out, nullptr, nullptr, m, n_dn, n_inj, k, s1_dn, s1_inj, s2_inj, 1u)), ((void)x, (void)w_dn, (void)w_inj, (void)down_out, (void)inj_out, (void)m, (void)n_dn, (void)n_inj, (void)k, (void)s1_dn, (void)s1_inj, (void)s2_inj)); }
 #define MV_HCDI_SK_DEF(NAME, NT, BLK) extern "C" __global__ __launch_bounds__(MV_THREADS, BLK) void NAME(const mma::x_t* __restrict__ x, const u8* __restrict__ w_dn, const u16* __restrict__ w_inj, void* __restrict__ down_out, void* __restrict__ inj_out, u32 m, u32 n_dn, u32 n_inj, u32 k, float s1_dn, float s1_inj, float s2_inj, u32 ks, float* __restrict__ part, u32* __restrict__ cnt) { MV_BODY((mv_hc_di_run<NT, true>(x, w_dn, w_inj, down_out, inj_out, part, cnt, m, n_dn, n_inj, k, s1_dn, s1_inj, s2_inj, ks)), ((void)x, (void)w_dn, (void)w_inj, (void)down_out, (void)inj_out, (void)m, (void)n_dn, (void)n_inj, (void)k, (void)s1_dn, (void)s1_inj, (void)s2_inj, (void)ks, (void)part, (void)cnt)); }
-MV_HCDI_DEF(cuda_hc_down_inject_mxfp8_m8, 1u, MV_M8_BLK)
-MV_HCDI_DEF(cuda_hc_down_inject_mxfp8_m16, 2u, MV_M16_BLK)
-MV_HCDI_SK_DEF(cuda_hc_down_inject_mxfp8_m8_sk, 1u, MV_SK_M8_BLK)
-MV_HCDI_SK_DEF(cuda_hc_down_inject_mxfp8_m16_sk, 2u, MV_SK_M16_BLK)
+MV_HCDI_DEF(MV_HCDI_NAME(m8), 1u, MV_M8_BLK)
+MV_HCDI_DEF(MV_HCDI_NAME(m16), 2u, MV_M16_BLK)
+MV_HCDI_SK_DEF(MV_HCDI_NAME(m8_sk), 1u, MV_SK_M8_BLK)
+MV_HCDI_SK_DEF(MV_HCDI_NAME(m16_sk), 2u, MV_SK_M16_BLK)
 #undef MV_HCDI_DEF
 #undef MV_HCDI_SK_DEF
 #undef MV_BODY

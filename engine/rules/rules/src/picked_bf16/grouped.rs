@@ -3,8 +3,8 @@
 use super::{
     DecSourceSpec, PickKind, PickedBf16Tune, picked_bf16_source_with, picked_dec_source, plain_bf16,
 };
-pub(crate) use tessera_cuda_linear::picked_group::{GRP_BM, tile_layout};
-use tessera_cuda_linear::picked_group::{SORT_SMEM, SORT_THREADS};
+pub(crate) use tessera_cuda_relu2::picked_group::{GRP_BM, tile_layout};
+use tessera_cuda_relu2::picked_group::{SORT_SMEM, SORT_THREADS};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};

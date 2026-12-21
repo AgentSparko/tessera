@@ -13,9 +13,11 @@ use tessera_lower::{
 
 const IDX_SRC: &str = include_str!("index.cu");
 const IDX_MX8_CUH: &str = include_str!("index_mx8.cuh");
+const IDX_SEL11_CUH: &str = include_str!("index_sel11.cuh");
 const IDX_LOCAL: &[(&str, &str)] = &[
     ("mla_common.cuh", tessera_cuda_attention::MLA_COMMON_CUH),
     ("index_mx8.cuh", IDX_MX8_CUH),
+    ("index_sel11.cuh", IDX_SEL11_CUH),
 ];
 const SCORE_THREADS: usize = 128;
 const MX8_THREADS: usize = 256;

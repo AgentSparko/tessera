@@ -1,7 +1,7 @@
 # Rules that stickler checks in CI and in the pre-commit hook.
 
 # The stickler release that checks this repository.
-stickler.version = "0.4.32"
+stickler.version = "0.4.38"
 stickler.releases = "https://github.com/kindlingai/tessera-stickler/releases/download"
 
 # Words in one comment block. Adjacent comment lines are one block.
@@ -57,11 +57,11 @@ crate_test_limits = [
     { path = "engine/codecs/nemotron-parse/", max = 25, reason = "Measured 25 with tests moved from frontend/tasks. Target 15." },
     { path = "engine/codecs/qwen35/", max = 17, reason = "Measured 17 with tests moved from frontend/tasks. Target 15." },
     { path = "engine/engine/", max = 39, reason = "Measured 39 after removing dominated tests. Target 15." },
-    { path = "engine/gpu/gpukit/", max = 15, reason = "Frozen at measured 15. Target 15." },
+    { path = "engine/gpu/gpukit/", max = 16, reason = "Measured 16 after automod removed mod lines. Target 15." },
     { path = "engine/gpu/platform/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/hooks/", max = 21, reason = "Measured 21 after moving PLE store and tests from engine/engine. Target 15." },
     { path = "engine/ir/graph/", max = 23, reason = "Measured 23. Target 15." },
-    { path = "engine/ir/interp/", max = 34, reason = "Measured 34. Target 15." },
+    { path = "engine/ir/interp/", max = 35, reason = "Measured 35 after automod removed mod lines. Target 15." },
     { path = "engine/ir/kv/", max = 20, reason = "Measured 20. Target 15." },
     { path = "engine/ir/mem/", max = 23, reason = "Measured 23. Target 15." },
     { path = "engine/ir/testkit/", max = 3, reason = "Frozen at measured 3. Target 15." },
@@ -71,12 +71,12 @@ crate_test_limits = [
     { path = "engine/models/encoders/", max = 28, reason = "Measured 28. Target 15." },
     { path = "engine/models/moe/", max = 21, reason = "Measured 21. Target 15." },
     { path = "engine/plan/codegen/", max = 13, reason = "Frozen at measured 13. Target 15." },
-    { path = "engine/plan/comm/", max = 14, reason = "Frozen at measured 14. Target 15." },
+    { path = "engine/plan/comm/", max = 15, reason = "Measured 15 after automod removed mod lines. Target 15." },
     { path = "engine/plan/host/", max = 28, reason = "Measured 28. Target 15." },
     { path = "engine/plan/jit/", max = 7, reason = "Frozen at measured 7. Target 15." },
     { path = "engine/plan/lower/", max = 12, reason = "Measured 12. Target 15." },
     { path = "engine/plan/profile/", max = 26, reason = "Measured 26. Target 15." },
-    { path = "engine/plan/run-device/", max = 30, reason = "Measured 30. Target 15." },
+    { path = "engine/plan/run-device/", max = 31, reason = "Measured 31 after automod removed mod lines. Target 15." },
     { path = "engine/plan/run/", max = 29, reason = "Measured 29. Target 15." },
     { path = "engine/plan/sim/", max = 24, reason = "Measured 24. Target 15." },
     { path = "engine/plan/steps/", max = 8, reason = "Frozen at measured 8. Target 15." },
@@ -109,16 +109,16 @@ crate_test_limits = [
     { path = "engine/rules/rocm-kernels/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rocm-linear/", max = 23, reason = "Measured 23. Target 10." },
     { path = "engine/rules/rules/", max = 21, reason = "Measured 21. Target 10." },
-    { path = "engine/rules/wasm/", max = 38, reason = "Measured 38. Target 10." },
+    { path = "engine/rules/wasm/", max = 39, reason = "Measured 39 after automod removed mod lines. Target 10." },
     { path = "engine/settings/", max = 10, reason = "Frozen at measured 10. Target 15." },
     { path = "engine/speculate/", max = 21, reason = "Measured 21. Target 15." },
     { path = "engine/speculate/draft/", max = 21, reason = "Measured 21. Target 15." },
     { path = "examples/recipes/glm53-moe/model/", max = 15, reason = "Frozen at measured 15. Target 15." },
     { path = "frontend/bundle/bundle/", max = 10, reason = "Frozen at measured 10. Target 15." },
-    { path = "frontend/bundle/core/", max = 12, reason = "Frozen at measured 12. Target 15." },
+    { path = "frontend/bundle/core/", max = 13, reason = "Measured 13 after automod removed mod lines. Target 15." },
     { path = "frontend/bundle/dense/", max = 37, reason = "Measured 37. Target 15." },
     { path = "frontend/bundle/draft/", max = 32, reason = "Measured 32. Target 15." },
-    { path = "frontend/bundle/moe/", max = 28, reason = "Measured 28. Target 15." },
+    { path = "frontend/bundle/moe/", max = 29, reason = "Measured 29 after automod removed mod lines. Target 15." },
     { path = "frontend/chat/chat/", max = 17, reason = "Measured 17. Target 15." },
     { path = "frontend/chat/kimi/", max = 28, reason = "Measured 28 with tests moved from frontend/chat. Target 15." },
     { path = "frontend/checkpoint/", max = 19, reason = "Measured 19. Target 15." },
@@ -131,8 +131,8 @@ crate_test_limits = [
     { path = "frontend/loopguard/", max = 24, reason = "Measured 24. Target 15." },
     { path = "frontend/overlay/", max = 22, reason = "Measured 22. Target 15." },
     { path = "frontend/realtime/", max = 16, reason = "Measured 16 after sharing the segment merge with the codec. Target 15." },
-    { path = "frontend/recipe/", max = 30, reason = "Measured 30. Target 15." },
-    { path = "frontend/routes/", max = 24, reason = "Measured 24 with tests moved from frontend/serve. Target 15." },
+    { path = "frontend/recipe/", max = 31, reason = "Measured 31 after automod removed mod lines. Target 15." },
+    { path = "frontend/routes/", max = 25, reason = "Measured 25 after automod removed mod lines. Target 15." },
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/serve/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/settings/", max = 19, reason = "Measured 19. Target 15." },
@@ -179,6 +179,7 @@ style.skip = ["CHANGELOG.md"]
 
 # Task maps: their folder and limits. Ids also use max_name_segments.
 maps_dir = "maps/"
+mod_dir_macros = ["tessera_automod::dir"]
 max_map_id_chars = 24
 max_map_steps = 12
 # Words a task id may begin with.
@@ -220,11 +221,12 @@ Tern takes a program's style as CSS text, so this sheet cannot be Rust.""" },
 ]
 
 # Rules that report in the findings and do not fail the run.
-warn_rules = ["thin-edge", "placement", "type-copy"]
+warn_rules = ["thin-edge", "placement"]
 
 # Types with the same members in two crates that are not one concept.
 allowed_type_copies = [
     ["engine/settings/src/lib.rs::Pick", "engine/plan/sim/src/zone.rs::ZoneKind"],
+    ["engine/plan/steps/src/kernel.rs::Resident", "engine/rules/guest/src/site.rs::Resident"],
 ]
 
 # Statements in a function body before a copy elsewhere counts.
@@ -260,7 +262,7 @@ timing_exempt = ["tools/calibrate/"]
 # Crate directories by layer, lowest first. A crate may depend on its own
 # layer or a lower one, dev-dependencies included.
 layers = [
-    ["engine/ir/", "engine/registry/"],
+    ["engine/automod/", "engine/ir/", "engine/registry/"],
     ["engine/gpu/", "engine/settings/"],
     ["engine/plan/sim/", "engine/plan/kernel-macro/"],
     ["engine/plan/codegen/"],
@@ -278,7 +280,7 @@ layers = [
 
 
 # Crates in `dir` may name only `crates` and each other in normal dependencies.
-facade = { dir = "frontend/", crates = ["tessera-engine"] }
+facade = { dir = "frontend/", crates = ["tessera-engine", "tessera-automod"] }
 
 # A note for a crate whose dependencies all sit this many layers
 # below it. The `engine/plan/` crates fill five layers, so 2 is too few.

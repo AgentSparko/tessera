@@ -7,12 +7,14 @@ publish.workspace = true
 description = "Embedding, document and tagging model descriptions"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-models-core = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-trace = { workspace = true }
 serde_json = "1"
 
 [dev-dependencies]
+tessera-engine-hooks = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }

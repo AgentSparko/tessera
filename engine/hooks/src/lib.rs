@@ -8,31 +8,14 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
-pub mod coalesce;
-pub mod guide;
-#[cfg(test)]
-mod guide_test;
-pub mod gumbel;
-pub mod kept;
-#[cfg(test)]
-mod kept_test;
-pub mod lanes;
-pub mod marks;
+tessera_automod::dir!(
+    "src",
+    skip = ["place", "slot_snaps", "taps", "wire_test", "yoco"]
+);
 mod place;
-pub mod ple;
-#[cfg(test)]
-mod ple_test;
-pub mod recipe_key;
-pub mod sample;
-#[cfg(test)]
-mod sample_test;
 mod slot_snaps;
-#[cfg(test)]
-mod slot_snaps_test;
 mod taps;
-#[cfg(test)]
-mod taps_test;
-pub mod visual;
+mod yoco;
 
 pub use coalesce::{
     CoalesceCfg, CoalesceCuts, CoalesceLeader, coalesce_len, pick_waiting, take_cut, trim_slot_rows,
@@ -56,6 +39,7 @@ pub use taps::{
     split_taps,
 };
 pub use visual::{VisualPrompt, VisualSpan, match_key};
+pub use yoco::yoco_tail_split;
 
 /// Shared flag set when the caller cancels an answer.
 #[derive(Clone, Debug, Default)]
@@ -434,6 +418,16 @@ pub enum Error {
     Wire,
     #[error("live sequence: {0}")]
     Live(&'static str),
+}
+
+impl Error {
+    /// Whether this error is a memory budget or OOM.
+    pub fn is_oom(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(r) if r.is_oom() || matches!(r, tessera_run::Error::Streaming { .. })
+        )
+    }
 }
 
 /// A token at a position, in a slot's sequence.
@@ -962,7 +956,5 @@ pub struct DraftProbe<'a> {
     pub name: String,
 }
 
-#[cfg(test)]
-mod bucket_test;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod wire_test;

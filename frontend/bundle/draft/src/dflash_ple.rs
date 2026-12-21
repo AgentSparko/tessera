@@ -79,6 +79,11 @@ impl<'a> D2tHead<'a> {
         self.name == name
     }
 
+    pub(crate) fn share_align(&self, src: &dyn Offer) -> Option<[usize; 2]> {
+        src.share_align(&self.name)
+            .and_then(|[_, in_a]| (in_a != 1).then_some([1, in_a]))
+    }
+
     pub(crate) fn floats(&self, src: &dyn Offer) -> std::result::Result<Vec<f32>, CheckpointError> {
         gather_d2t_rows(
             &src.floats(&self.name)?,

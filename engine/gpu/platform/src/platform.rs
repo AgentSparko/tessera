@@ -1,6 +1,6 @@
 //! The hardware as asked, plus a table for the rest.
 
-use crate::Limits;
+use crate::limits::Limits;
 use include_dir::{Dir, include_dir};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;

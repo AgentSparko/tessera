@@ -1,5 +1,6 @@
 //! Knobs the front end sets once and the engine reads.
 
+pub mod ledger;
 #[cfg(test)]
 mod lib_test;
 pub mod metrics;
@@ -8,6 +9,8 @@ mod metrics_test;
 pub mod progress;
 #[cfg(test)]
 mod progress_test;
+
+pub use ledger::{Lease, Ledger};
 
 use std::fmt;
 use std::path::PathBuf;
@@ -222,6 +225,8 @@ pub struct Settings {
     pub verbs: Option<String>,
     /// The plan size the runners refuse past.
     pub memory: Memory,
+    /// Live-byte ledger shared across runners under these settings.
+    pub ledger: Ledger,
     /// Weights may page from the host or load by stage.
     pub weight_streaming: bool,
     /// Paged weights copy to VRAM ahead of their reader.
@@ -298,6 +303,7 @@ impl Default for Settings {
             emulate: None,
             verbs: None,
             memory: Memory::Device,
+            ledger: Ledger::default(),
             weight_streaming: false,
             weight_staging: false,
             reads: Reads::Cached,

@@ -125,14 +125,8 @@ fn coalesces_concurrent_requests() {
 
 #[test]
 fn run_panic_fails_jobs() {
-    let limits = Limits {
-        seqs: 1,
-        rows: 1,
-        merged: 0,
-    };
-    let open = move || Ok(((), (), limits));
+    let open = move || Ok(((), (), Limits { seqs: 1, rows: 1, merged: 0 }));
     let (worker, ()) = BatchWorker::<u8, u8>::spawn(open, |_, _| panic!("run failed")).unwrap();
-    assert!(worker.submit(1, 1, 0, 0).is_err());
     assert!(worker.submit(1, 1, 0, 0).is_err());
 }
 

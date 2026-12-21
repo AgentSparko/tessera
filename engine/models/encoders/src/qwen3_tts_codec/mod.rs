@@ -1,11 +1,6 @@
 //! Qwen3-TTS 12Hz speech tokenizer and ECAPA-TDNN speaker encoder graphs.
 
-mod blocks;
-mod decode;
-mod dsp;
-mod encode;
-mod rvq;
-mod speaker;
+tessera_automod::dir!("src/qwen3_tts_codec", private);
 
 pub use crate::audio_codec::{
     BATCH, FRAMES, STRIDE, causal_conv_ids as causal_ids, f32_to_s16, slot_axes,

@@ -7,5 +7,6 @@ publish.workspace = true
 description = "Runs kernel bodies on the host, each group in lockstep"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-codegen = { workspace = true }
 tessera-graph = { workspace = true }

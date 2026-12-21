@@ -138,6 +138,12 @@ impl Offer for Ds41Offer {
             .flatten()
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        (!self.is_virtual(name))
+            .then(|| self.inner.share_align(name))
+            .flatten()
+    }
+
     fn packed_rows(&self, name: &str, rows: (usize, usize)) -> Read<Vec<u8>> {
         if let Some((shape, v)) = self.synthetic.get(name) {
             let cols = shape.get(1).copied().unwrap_or(1);
@@ -173,6 +179,12 @@ impl Offer for Ds41Offer {
 
     fn mixed_widths(&self, name: &str) -> Option<Vec<u32>> {
         self.inner.mixed_widths(name)
+    }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        (!self.is_virtual(name))
+            .then(|| self.inner.input_scale(name))
+            .flatten()
     }
 }
 

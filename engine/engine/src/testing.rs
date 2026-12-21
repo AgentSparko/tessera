@@ -18,6 +18,35 @@ pub fn row(slot: u32, token: u32, position: u32) -> Row {
     }
 }
 
+pub fn push_rows(out: &mut Vec<Row>, slot: u32, seq: &[u32], range: std::ops::Range<usize>) {
+    for (t, &token) in seq[range.clone()].iter().enumerate() {
+        out.push(row(slot, token, (range.start + t) as u32));
+    }
+}
+
+pub fn check_chunked(engine: &mut Engine, [seq0, seq1]: [&[u32]; 2], logits: &[f32], vocab: usize) {
+    let ctx = seq0.len();
+    let want = argmax_rows(logits, vocab);
+    let mut chunk1 = Vec::new();
+    push_rows(&mut chunk1, 0, seq0, 0..5);
+    push_rows(&mut chunk1, 1, seq1, 0..3);
+    let want1 = [&want[..5], &want[ctx..ctx + 3]].concat();
+    assert_eq!(engine.step(&chunk1).unwrap(), want1, "chunk1");
+    let mut chunk2 = Vec::new();
+    push_rows(&mut chunk2, 0, seq0, 5..9);
+    push_rows(&mut chunk2, 1, seq1, 3..ctx);
+    let want2 = [&want[5..9], &want[ctx + 3..]].concat();
+    assert_eq!(engine.step(&chunk2).unwrap(), want2, "chunk2");
+    for (t, &token) in seq0.iter().enumerate().skip(9) {
+        let got = engine.step(&[row(0, token, t as u32)]).unwrap();
+        assert_eq!(got[0], want[t], "slot 0 decode pos {t}");
+    }
+    let mut reset_rows = Vec::new();
+    push_rows(&mut reset_rows, 0, seq0, 0..ctx);
+    let got_reset = engine.last(&reset_rows).unwrap();
+    assert_eq!(got_reset[0], want[ctx - 1], "slot 0 reset parity");
+}
+
 pub fn step_feeds(rows: &[Row]) -> Vec<Tensor> {
     let col = |of: fn(&Row) -> u32| Tensor::u32(vec![rows.len()], rows.iter().map(of).collect());
     vec![col(|r| r.token), col(|r| r.position), col(|r| r.slot)]
@@ -98,6 +127,30 @@ pub fn loopback_links() -> [[Sockets; 2]; 2] {
     })
 }
 
+/// A float-weight engine, a rank over `links` if any.
+pub fn open_on(
+    g: Graph,
+    links: Option<[Sockets; 2]>,
+    (ctx, recipe, settings): (usize, &Recipe, &Settings),
+    (seed, moe_tp): (u64, bool),
+) -> Engine {
+    let stored = float_weights(&g, seed);
+    let mut eng = match links {
+        Some([sums, ctrl]) => Engine::open_ranked(
+            g,
+            ctx,
+            (recipe, settings),
+            two_place(moe_tp),
+            sums,
+            Box::new(ctrl) as Box<dyn Transport>,
+        ),
+        None => Engine::open(g, ctx, recipe, settings),
+    }
+    .unwrap();
+    eng.load(&stored).unwrap();
+    eng
+}
+
 pub fn open_ranked_target<C: Transport + 'static>(
     g: Graph,
     ctx: usize,
@@ -135,27 +188,10 @@ pub fn run_reuse(
     prompt: &[u32],
     max_tokens: usize,
 ) -> (Vec<u32>, Option<usize>) {
-    let (tx, rx) = std::sync::mpsc::channel();
     let mut batch = Batch::new(engine, Box::new(Fair));
     batch.reuse();
-    batch.submit(
-        req(prompt, max_tokens),
-        Box::new(move |ev| {
-            let _ = tx.send(ev);
-            true
-        }),
-    );
-    while batch.step().unwrap() {}
-    drop(batch);
-    let (mut toks, mut kept) = (Vec::new(), None);
-    for ev in rx {
-        match ev {
-            Event::Token(id) => toks.push(id),
-            Event::Kept(n) if kept.is_none() => kept = Some(n),
-            _ => {}
-        }
-    }
-    (toks, kept)
+    let events = batch_events(&mut batch, prompt, max_tokens);
+    (collect_ids(&events), kept_k(&events))
 }
 
 /// Submits `request` to `batch` and collects all events.
@@ -200,18 +236,10 @@ pub fn kept_k(events: &[Event]) -> Option<usize> {
 pub fn argmax_rows(logits: &[f32], vocab: usize) -> Vec<u32> {
     logits
         .chunks_exact(vocab)
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32
-        })
+        .map(|row| tessera_testkit::argmax(row) as u32)
         .collect()
 }
 
-#[doc(hidden)]
-pub use crate::ple::{pack_f32_bytes, scatter_head_shards};
 pub use tessera_engine_hooks::ple::engram_tables;
 
 /// A small single-table PLE file and its config.
@@ -242,9 +270,24 @@ pub fn grow_kept(
     engine.grow_kept(kept, rows)
 }
 
-pub use crate::kv_pool::{decode_kv_moves, encode_kv_moves};
+pub use tessera_engine_hooks::rank_wire::{decode_kv_moves, encode_kv_moves};
 
 /// Whether `engine` has no queued COW page copies.
 pub fn copies_empty(engine: &Engine) -> bool {
     engine.pending_copies.is_empty()
+}
+
+/// Merge-mode bounded KV with 64-row bands.
+pub fn small_band() -> crate::BoundedKvConfig {
+    crate::BoundedKvConfig {
+        merged: 64,
+        window: 64,
+        slack: 64,
+        ..crate::BoundedKvConfig::default()
+    }
+}
+
+/// Lowers `engine`'s memory budget after open for OOM tests.
+pub fn set_budget(engine: &mut Engine, bytes: u64) {
+    engine.runner.base_mut().budget = Some(bytes);
 }

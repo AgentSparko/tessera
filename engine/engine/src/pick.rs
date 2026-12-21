@@ -1,7 +1,7 @@
 //! Banned greedy picks on graphs without a mask port.
 
 use crate::{
-    Allowed, Edit, Engine, Error, FEW, Head, Row, Tensor, ends, launch_of, pack, ranks, target,
+    Allowed, Edit, Engine, Error, FEW, Head, Row, Tensor, ends, guide, launch_of, ranks, target,
     visual,
 };
 use std::borrow::Cow;
@@ -415,35 +415,51 @@ impl Engine {
             &[Role::Logits]
         };
         let (out, taps) = self.tapped(rows, &all, head, roles, (true, false), on_taps)?;
-        let read = (|| -> Result<VerifyOut, Error> {
-            let (mut ids, slot) = match any_top {
-                true => (self.runner.ids(out[0])?, out[1]),
-                false => (Vec::new(), out[0]),
-            };
-            if any_top && ids.len() < rows.len() {
-                return Err(Error::Rows);
-            }
-            if rows.len().checked_mul(vocab).is_none_or(|n| slot.len < n) {
-                return Err(Error::Scores);
-            }
-            ids.truncate(rows.len());
-            if any_top {
-                let top = |r: usize| picks[r] == Pick::Top;
-                crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
-            }
-            let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
-            let span = Pick::span(picks, drawn.is_some());
-            let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
-            Ok(VerifyOut::mixed(
-                (ids, logits),
-                (vocab, span.start),
-                picks,
-                drawn,
-            ))
-        })();
+        let tok = any_top.then(|| out[0]);
+        let read = self.read_mixed(
+            (tok, Some(out[usize::from(any_top)])),
+            rows.len(),
+            picks,
+            vocab,
+        );
         let out = self.agree_prep(read)?;
         self.report();
         Ok((out, taps.expect("taps were asked for")))
+    }
+
+    /// Reads verify ids and picked logits for `n` rows.
+    pub(crate) fn read_mixed(
+        &mut self,
+        (tok, slot): (Option<Slot>, Option<Slot>),
+        n: usize,
+        picks: &[Pick],
+        vocab: usize,
+    ) -> Result<VerifyOut, Error> {
+        let mut ids = match tok {
+            Some(s) => self.runner.ids(s)?,
+            None => Vec::new(),
+        };
+        if tok.is_some() && ids.len() < n {
+            return Err(Error::Rows);
+        }
+        let slot = slot.ok_or(Error::Scores)?;
+        if n.checked_mul(vocab).is_none_or(|need| slot.len < need) {
+            return Err(Error::Scores);
+        }
+        ids.truncate(n);
+        if picks.contains(&Pick::Top) {
+            let top = |r: usize| picks[r] == Pick::Top;
+            crate::sample::check_top(&mut ids, top, vocab, |at| self.read_span(slot, at))?;
+        }
+        let drawn = self.runner.verify_rows(slot, vocab, &Pick::draws(picks))?;
+        let span = Pick::span(picks, drawn.is_some());
+        let logits = self.read_span(slot, span.start * vocab..span.end * vocab)?;
+        Ok(VerifyOut::mixed(
+            (ids, logits),
+            (vocab, span.start),
+            picks,
+            drawn,
+        ))
     }
 
     /// Runs `rows` locally: the `first` outputs, and taps if asked.
@@ -602,7 +618,7 @@ impl Engine {
                         row.extend_from_slice(&bits[p * words..(p + 1) * words]);
                         match packed.get(p * 3 * k..(p + 1) * 3 * k) {
                             Some(mine) => row.extend_from_slice(mine),
-                            None => pack(&[], k, &mut row),
+                            None => guide::pack(&[], k, &mut row),
                         }
                     }
                     sizes.retain(|(name, _)| *name != EditWords);

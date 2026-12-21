@@ -106,6 +106,7 @@ macro_rules! fwd_spy {
 impl Run for SpyRun {
     fwd_spy!(ref base() -> &Base);
     fwd_spy!(mut base_mut() -> &mut Base);
+    fwd_spy!(ref validate_plan(plan: &Plan) -> Result<(), RunError>);
     fwd_spy!(mut replan(plan: &Plan) -> Result<(), RunError>);
     fwd_spy!(mut replan_shared(plan: Arc<Plan>) -> Result<(), RunError>);
     fwd_spy!(mut gather(plan: &Plan, jobs: &mut Vec<tessera_run::kernels::Pending>) -> ());
@@ -546,7 +547,7 @@ fn tp_host_kv_wire() {
         (Move::Depart, vec![(3, 4)]),
         (Move::Settle, vec![]),
     ] {
-        let frame = encode_kv_moves(kind, &pairs);
+        let frame = encode_kv_moves(KV_MOVES_TAG, kind, &pairs);
         assert_eq!(
             u32::from_le_bytes(frame[..4].try_into().unwrap()),
             KV_MOVES_TAG

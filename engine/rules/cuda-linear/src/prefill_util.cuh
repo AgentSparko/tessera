@@ -29,18 +29,6 @@ TESSERA_FN void prefill_mma_bf16(float d[4], const u32 a[4], const u32 b[2]) {
     mma::mma_staged_m16n8k16(d, a, b);
 }
 
-#if __CUDA_ARCH__ >= 1200
-template <u16 BB>
-TESSERA_FN void prefill_mma_mx8(
-    float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {
-    const u16 z = 0u, bb = BB;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bb), "h"(z));
-}
-#endif
 TESSERA_FN void prefill_st_l2_4(mma::y_t* p, float4 v) {
 #if defined(Y_BF16)
     u32 lo = mma::f32x2_to_bf16x2(v.x, v.y);

@@ -3,7 +3,7 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use tessera_engine::testing::{
-    collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
+    answer, collect_ids as ids, gen_events as events, open_engine, open_target, req, row,
     step_feeds as feeds,
 };
 use tessera_engine::{
@@ -813,17 +813,7 @@ fn cancel_prefill() {
     assert!(batch.step().unwrap() && batch.busy());
     cs.iter().for_each(tessera_engine::Cancel::set);
     assert!(!batch.step().unwrap() && !batch.busy());
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let got = out.clone();
-    batch.submit(
-        req(&prompt[..8], 2),
-        Box::new(move |e| {
-            got.lock().unwrap().push(e);
-            true
-        }),
-    );
-    while batch.step().unwrap() {}
-    assert_eq!(ids(&out.lock().unwrap()).len(), 2);
+    assert_eq!(ids(&answer(&mut batch, req(&prompt[..8], 2))).len(), 2);
 }
 
 #[test]
@@ -834,14 +824,9 @@ fn over_budget_recovers() {
     });
     let peer_msg = tessera_engine::over_budget_msg(&peer).unwrap();
     assert!(peer_msg.contains("peer") && !peer_msg.contains("0 bytes"));
+    let open = |s: &Settings| open_sized(19, [2, 64], Steps::Plain, Recipe::default(), s).2;
     let measure = |prompt: &[u32], chunk: Option<usize>| {
-        let (_, _, mut eng) = open_sized(
-            19,
-            [2, 64],
-            Steps::Plain,
-            Recipe::default(),
-            &Settings::default(),
-        );
+        let mut eng = open(&Settings::default());
         let mut b = Batch::new(&mut eng, Box::new(Fair));
         if let Some(c) = chunk {
             b.budget(c);
@@ -859,23 +844,11 @@ fn over_budget_recovers() {
         memory: tessera_engine::Memory::Bytes(small_b),
         ..Settings::default()
     };
-    let (_, _, mut eng) = open_sized(19, [2, 64], Steps::Plain, Recipe::default(), &cfg);
+    let mut eng = open(&cfg);
     let mut batch = Batch::new(&mut eng, Box::new(Fair));
     batch.reuse();
     batch.budget(8);
-    let collect = |b: &mut Batch<'_>, prompt: &[u32]| {
-        let ev = Arc::new(Mutex::new(Vec::new()));
-        let sink = ev.clone();
-        b.submit(
-            req(prompt, 2),
-            Box::new(move |e| {
-                sink.lock().unwrap().push(e);
-                true
-            }),
-        );
-        while b.step().unwrap() {}
-        ev.lock().unwrap().clone()
-    };
+    let collect = |b: &mut Batch<'_>, prompt: &[u32]| answer(b, req(prompt, 2));
     // Seed cached prefix, reject multi-chunk over-budget prompt, confirm prefix kept.
     let first = collect(&mut batch, &short);
     assert_eq!(ids(&first).len(), 2);
@@ -900,39 +873,17 @@ fn over_budget_recovers() {
     // Runtime contention fails the heavier request while survivor matches greedy.
     let mid: Vec<u32> = (1..=16).map(|i| i % 15 + 1).collect();
     let mid_b = measure(&mid, None);
-    let (_, _, mut eng2) = open_sized(
-        19,
-        [2, 64],
-        Steps::Plain,
-        Recipe::default(),
-        &Settings {
-            memory: tessera_engine::Memory::Bytes(mid_b),
-            ..Settings::default()
-        },
-    );
+    let mut eng2 = open(&Settings {
+        memory: tessera_engine::Memory::Bytes(mid_b),
+        ..Settings::default()
+    });
     let mut b2 = Batch::new(&mut eng2, Box::new(Fair));
-    let (ev_s, ev_m) = (
-        Arc::new(Mutex::new(Vec::new())),
-        Arc::new(Mutex::new(Vec::new())),
-    );
-    let (ss, sm) = (ev_s.clone(), ev_m.clone());
-    b2.submit(
-        req(&short, 2),
-        Box::new(move |e| {
-            ss.lock().unwrap().push(e);
-            true
-        }),
-    );
-    b2.submit(
-        req(&mid, 2),
-        Box::new(move |e| {
-            sm.lock().unwrap().push(e);
-            true
-        }),
-    );
+    let ((ts, rs), (tm, rm)) = (channel(), channel());
+    b2.submit(req(&short, 2), Box::new(move |e| ts.send(e).is_ok()));
+    b2.submit(req(&mid, 2), Box::new(move |e| tm.send(e).is_ok()));
     while b2.step().unwrap() {}
-    assert_eq!(ids(&ev_s.lock().unwrap()), ids(&first));
-    let m_evs = ev_m.lock().unwrap();
+    assert_eq!(ids(&rs.try_iter().collect::<Vec<_>>()), ids(&first));
+    let m_evs: Vec<Event> = rm.try_iter().collect();
     assert!(
         matches!(
             m_evs.as_slice(),

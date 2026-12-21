@@ -2,7 +2,7 @@ use super::kimi_k31::{KimiOffer, host_embed, parse_config, ple, rules_with};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use tessera_bundle_core::arch::{Ask, mlp_shared_layers, spot};
-use tessera_bundle_core::testing::{FloatOffer, St, shape_of, slice, stem_name};
+use tessera_bundle_core::testing::{FloatOffer, ScaledOffer, St, shape_of, slice, stem_name};
 use tessera_bundle_core::{Overrides, Weights};
 use tessera_checkpoint::{Offer, Stored};
 use tessera_engine::form::BF16_FORM;
@@ -10,7 +10,6 @@ use tessera_engine::kimi_k31::{Config, Mixing, Moe, RotatedMoe, stepper, stepper
 use tessera_engine::{PathSeg, PleStore};
 
 const SAMPLE_VLM: &str = r#"{"architectures":["KimiK31ForConditionalGeneration"],"model_type":"kimi_k31","text_config":{"architectures":["KimiLinearForCausalLM"],"model_type":"kimi_linear","vocab_size":163840,"hidden_size":7168,"num_hidden_layers":93,"num_attention_heads":96,"v_head_dim":128,"intermediate_size":33792,"moe_intermediate_size":3072,"first_k_dense_replace":1,"num_shared_experts":2,"routed_expert_hidden_size":3584,"num_experts":896,"num_experts_per_token":16,"routed_scaling_factor":1.0,"q_lora_rank":1536,"kv_lora_rank":512,"qk_nope_head_dim":128,"qk_rope_head_dim":64,"attn_res_block_size":12,"activation_situ_beta":4.0,"activation_situ_linear_beta":25.0,"rms_norm_eps":1e-5,"dsa_config":{"index_num_heads":32,"index_head_dim":128,"index_topk":2048},"linear_attn_config":{"full_attn_layers":[4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,68,72,76,80,84,88,92,93],"short_conv_kernel_size":4,"gate_lower_bound":-5.0}}}"#;
-
 #[test]
 fn spot_and_parse() {
     assert_eq!(spot(SAMPLE_VLM).unwrap().name, "kimi_k31");
@@ -35,7 +34,6 @@ fn spot_and_parse() {
         (k(&w), &w.layers, Mixing::Mla, Mixing::Mla)
     );
 }
-
 #[test]
 fn rules_cover_graphs() {
     let c = Config::kimi_k31_small();
@@ -76,7 +74,6 @@ fn rules_cover_graphs() {
         assert_eq!((e.inputs.len(), has_e, e.outputs.len(), w), want);
     }
 }
-
 fn mock_offer(
     c: &Config,
     g: &tessera_engine::Graph,
@@ -115,7 +112,6 @@ fn mock_offer(
     }
     KimiOffer::new(Box::new(FloatOffer { slices, floats }), heads)
 }
-
 #[test]
 fn resolve_padded_mixed() {
     let c = Config::kimi_k31_small();
@@ -156,10 +152,16 @@ fn resolve_padded_mixed() {
         .collect();
     assert_eq!(by_path["layers.0.kda.a_log"], padded_a[..heads]);
     assert_eq!(by_path["layers.1.kda.a_log"], unpadded_a);
+    let (p, q) = ("x.0.self_attn.A_log", "x.1.self_attn.A_log");
+    let sl = |n: &str, s: &[usize]| slice(n, s, Stored::F32);
+    let v = vec![sl(p, &[heads * 2]), sl(q, &[heads]), sl("w", &[1])];
+    let sc = [(p, 0.9), (q, 0.25), ("w", 0.5)];
+    let o = KimiOffer::new(Box::new(ScaledOffer::named(v, &sc)), heads);
+    let g = |n: &str| o.input_scale(n);
+    let want = [None, Some(0.25), Some(0.5), None];
+    assert_eq!([g(p), g(q), g("w"), g("missing")], want);
 }
-
 const FLAT_1L: &str = r#"{"architectures":["KimiLinearForCausalLM"],"model_type":"kimi_linear","vocab_size":4,"hidden_size":8,"num_hidden_layers":1,"num_attention_heads":2,"v_head_dim":4,"intermediate_size":8,"moe_intermediate_size":8,"first_k_dense_replace":1,"routed_expert_hidden_size":8,"num_experts":2,"num_experts_per_token":1,"q_lora_rank":4,"kv_lora_rank":4,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"linear_attn_config":{"full_attn_layers":[],"short_conv_kernel_size":4,"gate_lower_bound":-5.0}}"#;
-
 fn write_exlr8_flat(dir: &std::path::Path, vals: &[f32]) {
     let c = parse_config(FLAT_1L, [1, 8]).unwrap();
     let g = stepper::<Moe>(&c);

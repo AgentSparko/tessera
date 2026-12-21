@@ -179,6 +179,19 @@ TESSERA_FN void multi_run(const mma::x_t* x, const u8* w, mma::y_t* out, u32 row
 #pragma unroll
             for (u32 s = 0u; s < 4u; s++) acc = mxfp8_dot4(acc, te[s], tq[s], *reinterpret_cast<const float4*>(x_f + (s << 7u) + (lane << 2u)));
         }
+        if constexpr (WARPS > 1u) {
+            if ((k & 256u) != 0u) prim::block_sync();
+        }
+    }
+    if ((k & 256u) != 0u) {
+        u32 off = (chunks << 10u) + (k & 512u);
+        stage_x<WARPS>(x_h, x, off, 64u);
+        if (live) {
+            u32 tq[2], te[2];
+            pw.load<2u>(off, pol, tq, te);
+#pragma unroll
+            for (u32 s = 0u; s < 2u; s++) acc = mxfp8_dot4(acc, te[s], tq[s], *reinterpret_cast<const float4*>(x_f + (s << 7u) + (lane << 2u)));
+        }
     }
 #endif
 #else
@@ -247,6 +260,12 @@ TESSERA_FN float narrow_row_dot(u32* sm_u32, const mma::x_t* x, const u8* w, u32
         pw.load<4u>(chunks << 10u, pol, tq, te);
 #pragma unroll
         for (u32 s = 0u; s < 4u; s++) acc = mxfp8_dot4(acc, te[s], tq[s], mma::load_x4(x + (chunks << 10u) + (s << 7u) + (lane << 2u)));
+    }
+    if ((k & 256u) != 0u && warp == ((chunks + ((k >> 9u) & 1u)) % MN_WARPS)) {
+        u32 tq[2], te[2], off = (chunks << 10u) + (k & 512u);
+        pw.load<2u>(off, pol, tq, te);
+#pragma unroll
+        for (u32 s = 0u; s < 2u; s++) acc = mxfp8_dot4(acc, te[s], tq[s], mma::load_x4(x + off + (s << 7u) + (lane << 2u)));
     }
 #endif
 #else

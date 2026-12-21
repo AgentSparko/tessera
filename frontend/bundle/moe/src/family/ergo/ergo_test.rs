@@ -22,6 +22,10 @@ impl Offer for MemOffer {
     fn slices(&self) -> Vec<Slice> {
         self.slices.clone()
     }
+    fn input_scale(&self, n: &str) -> Option<f32> {
+        let k = ["wqkv", "wo.", "gate"].iter().position(|s| n.contains(s))?;
+        Some([0.25, 0.5, 0.75][k])
+    }
     fn floats(&self, name: &str) -> Result<Vec<f32>, CpError> {
         self.floats
             .get(name)
@@ -35,7 +39,6 @@ impl Offer for MemOffer {
             .ok_or_else(|| CpError::Missing(name.into()))
     }
 }
-
 fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
     let [v, h, q, kv] = [
         c.stack.vocab,
@@ -135,7 +138,6 @@ fn mock_official(c: &Config, expert_stored: Stored) -> MemOffer {
         packed,
     }
 }
-
 fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
     let g = program_rotated(c);
     let prefix = if hf { "model.layers." } else { "layers." };
@@ -193,7 +195,6 @@ fn mock_exlr8(c: &Config, hf: bool) -> MemOffer {
         packed: HashMap::new(),
     }
 }
-
 #[test]
 fn release_config_parses() {
     let json = r#"{"architectures":["ErgoForCausalLM"],"first_dense_intermediate_size":32768,"global_attention_every_n_layers":4,"global_attention_scale":null,"head_dim":128,"hidden_size":8192,"intermediate_size":4096,"local_attention_window":512,"model_type":"ergo","moe_expert_output_rms_norm":true,"moe_intermediate_size":4096,"moe_latent_size":0,"moe_load_balance_strategy":"deepseek","moe_routed_scaling_factor":2.8284271247461903,"moe_routing_method":"sigmoid_topk","num_attention_heads":64,"num_dense_blocks":1,"num_experts":256,"num_experts_per_tok":8,"num_hidden_layers":64,"num_key_value_heads":8,"rms_norm_eps":1e-12,"rope_theta":1000000.0,"shared_intermediate_size":8192,"tie_word_embeddings":false,"vocab_size":262144}"#;
@@ -202,7 +203,6 @@ fn release_config_parses() {
     assert_eq!(c.full_layers.iter().filter(|&&f| f).count(), 16);
     assert!(c.full_layers[3] && !c.full_layers[0] && c.full_layers[63]);
 }
-
 #[test]
 fn offer_resolves_transforms() {
     let mut c = Config::ergo_small();
@@ -244,6 +244,10 @@ fn offer_resolves_transforms() {
                 .packed_rows("layers.1.feed_forward.up_proj.weight", (1, 1))
                 .unwrap();
             assert_eq!(row1.len(), ef * h * 2);
+            let g = |x: &str| offer.input_scale(&format!("layers.0.attention.{x}.weight"));
+            assert_eq!(["wq", "wk", "wv"].map(g), [Some(0.25); 3]);
+            assert_eq!(offer.input_scale("layers.1.feed_forward.gate_kernel"), None);
+            assert_eq!(offer.input_scale("layers.1.attention.wo.weight"), Some(0.5));
         }
     }
     (c.stack.hidden, c.stack.ffn, c.shared_ffn) = (128, 128, 128);

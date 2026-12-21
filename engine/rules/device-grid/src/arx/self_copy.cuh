@@ -40,6 +40,7 @@ constexpr u32 NORM_OUT_BF16 = 1u << 2;
 constexpr u32 NORM_SAVE_BF16 = 1u << 3;
 constexpr u32 NORM_MIXED = 1u << 4;
 constexpr u32 NORM_AR_BF16 = 1u << 5;
+constexpr u32 NORM_PLUS_ONE = 1u << 6;
 constexpr u64 TAIL_TAG = 0x7FF5D1A900000000ull;
 
 constexpr u64 DIRECT_OFF = 2ull * SEND_BYTES;

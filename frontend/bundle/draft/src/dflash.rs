@@ -252,6 +252,21 @@ impl Offer for Overlay<'_> {
             None => self.source(name).packed_axes(name, axis0, inner),
         }
     }
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.stacked.contains_key(name) {
+            return None;
+        }
+        match self.d2t(name) {
+            Some(h) => h.share_align(self.fallback),
+            None => self.source(name).share_align(name),
+        }
+    }
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.stacked.contains_key(name) || self.d2t(name).is_some() {
+            return None;
+        }
+        self.source(name).input_scale(name)
+    }
     fn raw_span(
         &self,
         name: &str,

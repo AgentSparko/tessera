@@ -16,7 +16,7 @@ use tessera_lower::{Cluster, Compute, Device, Pins, Plan, Site, Source, Weight, 
 use tessera_mem::trellis;
 use tessera_rule_cases::testing::{
     cuda::cuda_asked, cuda::cuda_runner, cuda::opt_bf16_x, cuda::push_f32_weight, cuda::rule_steps,
-    cuda::step_entry, cuda::without_prefix, names,
+    cuda::step_entry, cuda::step_text, cuda::without_prefix, grid, names,
 };
 use tessera_run::open;
 use tessera_testkit::graphs::{linear, moe_routed, push_node, push_relu2};
@@ -189,35 +189,23 @@ fn defs_and_needs() {
         let ks = rule_steps(&p, "trellis_shared_relu2");
         let entry = step_entry(ks[1]);
         let l = &ks[1].launches()[0];
-        assert_eq!(
-            (ks.len(), entry, l.args.len()),
-            (
-                3,
-                format!("dtr_sr2_pre_mul1_{tag}").as_str(),
-                if uks > 1 { 11 } else { 8 }
-            )
-        );
+        let want = format!("dtr_sr2_pre_mul1_{tag}");
+        let n = if uks > 1 { 11 } else { 8 };
+        assert_eq!((ks.len(), entry, l.args.len()), (3, want.as_str(), n));
         if uks > 1 {
             assert_eq!(l.args[8], tessera_lower::Arg::count(uks), "m={m}");
         }
         let dentry = step_entry(ks[2]);
         let dl = &ks[2].launches()[0];
-        assert_eq!(
-            (dentry, dl.args.len()),
-            (
-                format!("dtr_sr2_pre_mul1_{dtag}").as_str(),
-                if dks > 1 { 11 } else { 8 }
-            ),
-            "dn m={m}"
-        );
+        let dwant = format!("dtr_sr2_pre_mul1_{dtag}");
+        let dn = if dks > 1 { 11 } else { 8 };
+        assert_eq!((dentry, dl.args.len()), (dwant.as_str(), dn), "dn m={m}");
         if dks > 1 {
             assert_eq!(dl.args[8], tessera_lower::Arg::count(dks), "dn m={m}");
         }
     }
-    let (g_up, d121_f) = (
-        r2_graph(8192, 2048, false),
-        d121.clone().favoring("trellis_shared_relu2"),
-    );
+    let g_up = r2_graph(8192, 2048, false);
+    let d121_f = d121.clone().favoring("trellis_shared_relu2");
     for (knob, val, m, tag) in [
         ("trellis_pre_sk:splits", 1u64, 32u64, "t4"),
         ("trellis_turned:splits", 1, 32, "t4"),
@@ -230,22 +218,40 @@ fn defs_and_needs() {
             d.knobs.set(knob, val).unwrap();
             let p = lower(if dn { &g_gb10 } else { &g_up }, 0, &[(Rows, m)], &d).unwrap();
             let s = rule_steps(&p, "trellis_shared_relu2")[1];
-            let entry = step_entry(s);
             let want = format!("dtr_sr2_pre_mul1_{tag}{}", if dn { "r" } else { "u" });
-            assert_eq!(
-                (entry, s.launches()[0].args.len()),
-                (want.as_str(), 8),
-                "{knob} {dn}"
-            );
+            let got = (step_entry(s), s.launches()[0].args.len());
+            assert_eq!(got, (want.as_str(), 8), "{knob} {dn}");
         }
     }
+    let mut kd = d121_f.clone().on(plat("sm_121", 96 * 1024));
+    let p = lower(&r2_graph(4096, 4096, true), 0, &[(Rows, 256)], &kd).unwrap();
+    let ks = rule_steps(&p, "trellis_shared_relu2");
+    let (e1, e2) = (step_entry(ks[1]), step_entry(ks[2]));
+    assert_eq!((e1, e2), ("dtr_sr2_pre_mul1_t12r", "dtr_sr2_pre_mul1_t12"));
+    let (gb, blk) = (ks[1].kernel.needs().group_bytes, grid(ks[1]).1);
+    assert_eq!((gb, blk), (26_112, 3));
+    kd.knobs.set("trellis_turned:prefill_tile", 96).unwrap();
+    let p = lower(&r2_graph(1024, 1024, true), 0, &[(Rows, 128)], &kd).unwrap();
+    let ks = rule_steps(&p, "trellis_shared_relu2");
+    let want = ("dtr_sr2_pre_mul1_t12rs", "dtr_sr2_pre_mul1_t12s");
+    assert_eq!((step_entry(ks[1]), step_entry(ks[2])), want);
+    for s in [ks[1], ks[2]] {
+        let l = &s.launches()[0];
+        assert_eq!(l.args.len(), 11);
+        assert_eq!(l.args[8], tessera_lower::Arg::count(3));
+    }
+    assert_eq!((grid(ks[1]).0, grid(ks[1]).1), (24, 2));
+    kd.knobs.set("trellis_turned:min_blocks", 6).unwrap();
+    let p = lower(&g_gb10, 0, &[(Rows, 512)], &kd).unwrap();
+    let s = rule_steps(&p, "trellis_shared_relu2")[1];
+    let got = (step_entry(s), grid(s).1, s.kernel.needs().group_bytes);
+    assert_eq!(got, ("dtr_sr2_pre_mul1_t12r", 6, 26_112));
+    let t = step_text(s);
+    assert!(t.contains("#define SR2_ONLY_NT 12") && t.contains("#define SR2_PRE_T12_BLK 3"));
     // Up projection with base >= 48 (M=32, K=2048, N=8192) stays unsplit.
-    for (dn, want) in [
-        (false, "dtr_sr2_pre_mul1_t4u"),
-        (true, "dtr_sr2_pre_mul1_t4r"),
-    ] {
-        let g = r2_graph(2048, 8192, dn);
-        let p = lower(&g, 0, &[(Rows, 32)], &d121_f).unwrap();
+    for dn in [false, true] {
+        let want = ["dtr_sr2_pre_mul1_t4u", "dtr_sr2_pre_mul1_t4r"][usize::from(dn)];
+        let p = lower(&r2_graph(2048, 8192, dn), 0, &[(Rows, 32)], &d121_f).unwrap();
         let s = rule_steps(&p, "trellis_shared_relu2")[1];
         let entry = step_entry(s);
         assert_eq!((entry, s.launches()[0].args.len()), (want, 8), "up dn={dn}");
@@ -395,7 +401,8 @@ fn source_entries() {
     let src = include_str!("../src/shared_relu2.cu");
     let want = "SR2_DEC_PAIR(dtr_sr2_up_mul1_t1, SR2_DEC_PAIR(dtr_sr2_r2_mul1_t1, \
                 SR2_DEC_PAIR(dtr_sr2_dn_mul1_t1, SR2_PRE_SET(dtr_sr2_pre_mul1_t4, \
-                SR2_PRE_SET(dtr_sr2_pre_mul1_t8, SR2_PRE_SET(dtr_sr2_pre_mul1_t16,";
+                SR2_PRE_SET(dtr_sr2_pre_mul1_t8, SR2_PRE_SET(dtr_sr2_pre_mul1_t16, \
+                SR2_PRE_SET(dtr_sr2_pre_mul1_t12,";
     for sym in want.split_whitespace() {
         assert!(src.contains(sym), "missing {sym}");
     }
@@ -450,6 +457,32 @@ fn cuda_parity() {
                 (0.9999, 0.999)
             };
             assert!(cu >= u_min && cr >= r_min, "{dn} {m} {bf}: cu={cu} cr={cr}");
+        }
+    }
+    if gpu.mxfp8_tile().is_some() {
+        let pins = Pins::all(named("trellis_k4_mul1_rot").unwrap());
+        let mut dev = Device::default().on(gpu.clone()).pinned(pins);
+        dev = dev.with_compute(Compute::Bf16);
+        dev = dev.favoring("trellis_shared_relu2");
+        dev.knobs.set("trellis_turned:prefill_tile", 96).unwrap();
+        for (dn, m) in [(false, 211u64), (false, 130), (true, 211), (true, 130)] {
+            let plan = lower(&r2_graph(512, 256, dn), 0, &[(Rows, m)], &dev).unwrap();
+            let ks = rule_steps(&plan, "trellis_shared_relu2");
+            let want = ["dtr_sr2_pre_mul1_t12u", "dtr_sr2_pre_mul1_t12r"][usize::from(dn)];
+            assert_eq!(step_entry(ks[1]), want);
+            let dn_e = ks.get(2).map(|s| step_entry(s));
+            assert_eq!(dn_e, dn.then_some("dtr_sr2_pre_mul1_t12"));
+            let (ws, pk) = mul1_weights(512, 256, dn, &mut Noise(0x5A2E_1296));
+            let (xr, xg) = x_pair(m as usize, 512, false, &mut Noise(0x5A2E_1297));
+            let mut out = run(&r2_graph(512, 256, dn), &ws, 0, &[xr]).unwrap();
+            let ry = out.remove(0);
+            let got = eval_packed(plan, &set, &pk, &xg);
+            let (gf, rf) = (got.floats().unwrap(), ry.floats().unwrap());
+            let scale = rf.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            let diffs = gf.iter().zip(rf);
+            let err = diffs.fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+            assert!(gf.iter().all(|v| v.is_finite()) && cosine_f32(gf, rf) > 0.995);
+            assert!(scale > 0.0 && err <= 0.1 * scale, "dn={dn} m={m} err={err}");
         }
     }
 }
@@ -604,9 +637,14 @@ fn sr2_pmul1x_f16() {
         .with_compute(Compute::Bf16)
         .favoring("trellis_shared_relu2");
     dev.knobs.set("trellis_turned:mx8_f16", 1).unwrap();
-    for m in [32u64, 64, 128] {
+    for m in [32u64, 64, 128, 211, 130] {
+        if m == 211 {
+            dev.knobs.set("trellis_turned:prefill_tile", 96).unwrap();
+        }
         let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+        let ks = rule_steps(&plan, "trellis_shared_relu2");
         assert!(plan.steps.iter().any(|s| s.rule == "trellis_shared_relu2"));
+        assert!(!matches!(m, 211 | 130) || step_entry(ks[1]) == "dtr_sr2_pre_mul1_t12r");
         let (xr, xg) = x_pair(m as usize, 256, true, &mut rng);
         let ry = run(&r2_graph(256, 256, true), &ws, 0, &[xr])
             .unwrap()

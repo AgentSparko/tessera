@@ -4,13 +4,14 @@ use crate::kept::Kept;
 use crate::lanes::Lanes;
 use crate::sample::Sampler;
 use crate::{Allowed, Edit, Engine, Error, Head, Hooks, Row, launch_of};
-use tessera_engine_comm::Transport;
+pub(crate) use tessera_engine_forward::probe::{can_queue_commit, tap_fits};
+use tessera_engine_hooks::rank_wire::{FAST_OFF, FAST_ON, NEED_BOTH, byte_votes, decide_plan};
 pub(crate) use tessera_engine_hooks::unembed_meta;
 use tessera_engine_hooks::{Pick, TapsBuf, TapsSlice, VerifyOut, copy_pad_rows, top1_lp};
 use tessera_graph::{DimName, Role};
 use tessera_interp::Tensor;
-use tessera_lower::{COMMIT, Slot, Step, Wants};
-use tessera_run::{Error as RunError, Held, Profile, Run};
+use tessera_lower::{COMMIT, Slot, Wants};
+use tessera_run::{Error as RunError, Profile, Run};
 
 /// State recorded from a stateful verify awaiting commit.
 pub(crate) struct Verified {
@@ -20,75 +21,6 @@ pub(crate) struct Verified {
     pub(crate) stale: bool,
     pub(crate) slots_port: Option<usize>,
     pub(crate) slots: Vec<u32>,
-}
-
-/// Plan availability and preference bits exchanged across ranks.
-const CAN_OFF: u8 = 1;
-const CAN_ON: u8 = 2;
-const PREF_ON: u8 = 4;
-
-/// Fast-path consensus votes when cached preference avoids double lowering.
-const FAST_OFF: u8 = 1;
-const FAST_ON: u8 = 2;
-const NEED_BOTH: u8 = 3;
-
-/// Coordinates `(headless, with_head)` plan selection across ranks before launch.
-pub(crate) fn decide_plan(
-    control: Option<&mut (dyn Transport + '_)>,
-    off: Result<usize, Error>,
-    on: Result<usize, Error>,
-) -> Result<bool, Error> {
-    let (vote, err) = match (off, on) {
-        (Ok(h), Ok(w)) => (CAN_OFF | CAN_ON | if h > w { PREF_ON } else { 0 }, None),
-        (Ok(_), Err(e @ Error::Lower(_))) => (CAN_OFF, Some(e)),
-        (Err(e @ Error::Lower(_)), Ok(_)) => (CAN_ON, Some(e)),
-        (Err(Error::Lower(_)), Err(e)) | (Err(e), _) | (_, Err(e)) => (0, Some(e)),
-    };
-    let votes = match control {
-        Some(c) => byte_votes(c, vote)?,
-        None => vec![vote],
-    };
-    let all = |bit| !votes.is_empty() && votes.iter().all(|v| v & bit != 0);
-    match (all(CAN_OFF), all(CAN_ON)) {
-        (true, true) => Ok(votes.iter().any(|v| v & PREF_ON != 0)),
-        (false, true) => Ok(true),
-        (true, false) => Ok(false),
-        (false, false) => Err(err.unwrap_or_else(|| RunError::OutputsDisagree.into())),
-    }
-}
-
-/// Each rank's one-byte vote, empty when any rank sent more.
-fn byte_votes(c: &mut (dyn Transport + '_), vote: u8) -> Result<Vec<u8>, Error> {
-    let parts = c.exchange(&[vote]).map_err(RunError::from)?;
-    let one = |p: &Vec<u8>| (p.len() == 1).then(|| p[0]);
-    Ok(parts
-        .iter()
-        .map(one)
-        .collect::<Option<_>>()
-        .unwrap_or_default())
-}
-
-/// True when every buffer touched by `steps` is queue-safe.
-pub(crate) fn can_queue_commit(steps: &[Step], held: &Held) -> bool {
-    !steps.iter().any(|s| {
-        s.kernel.crosses()
-            || s.reads
-                .iter()
-                .chain(std::iter::once(&s.write))
-                .chain(s.also.iter())
-                .chain(s.table.iter())
-                .chain(s.index_table.iter())
-                .any(|&slot| !held.get(slot).backing().queue_safe())
-    })
-}
-
-/// Checks tap slot size and device f32 fit.
-pub(crate) fn tap_fits(slot: Slot, rows: usize, width: usize) -> Result<(usize, bool), Error> {
-    let need = rows.checked_mul(width).ok_or(Error::Rows)?;
-    let bytes = need.checked_mul(4).ok_or(Error::Rows)?;
-    (slot.len >= need)
-        .then_some((need, slot.form.name() == "f32" && slot.bytes() >= bytes))
-        .ok_or(Error::Rows)
 }
 
 impl Engine {

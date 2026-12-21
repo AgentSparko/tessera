@@ -2,10 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use tessera_engine_hooks::{Error, Place};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op, Pairs, Port,
-    Role, Shape, Stage, TensorType, TypeError, VerifyError, View, infer, verify,
+    DType, Dim, DimExpr, DimName, EntryKind, ErrorKind, Graph, Mask, Node, NodeId, Op, Pairs,
+    Placement, Port, Role, Shape, Stage, TensorType, TypeError, VerifyError, View, infer, verify,
 };
+use tessera_lower::Recipe;
 
 /// Bounded-frame context dimension name for global KV caches.
 pub(crate) const FRAME_CONTEXT: DimName = DimName::named("FrameContext");
@@ -500,7 +502,7 @@ fn bias_ty(heads: usize) -> TensorType {
 }
 
 /// Rewrites `graph` in place for bounded global KV caching.
-pub fn apply_bounded_kv(
+pub(crate) fn apply_bounded_kv(
     graph: &mut Graph,
     cfg: &BoundedKvConfig,
 ) -> Result<BoundedKvPlan, VerifyError> {
@@ -765,4 +767,67 @@ pub(crate) fn global_kept_indices(graph: &Graph) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Rewrites `graph` for `cfg`. None without global attention.
+pub fn rewrite(
+    graph: &mut Graph,
+    cfg: Option<&BoundedKvConfig>,
+) -> Result<Option<BoundedKvPlan>, Error> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
+    let plan = apply_bounded_kv(graph, cfg)?;
+    Ok(plan.active().then_some(plan))
+}
+
+/// Narrows layers to this rank's key heads.
+pub fn localize(plan: &mut BoundedKvPlan, graph: &Graph, place: Option<&Place>) {
+    let Some(place) = place else {
+        return;
+    };
+    for l in &mut plan.layers {
+        let Some(k) = graph.nodes.iter().find(|n| n.op == Op::Append(l.k_kept)) else {
+            continue;
+        };
+        if let Placement::Split { groups, .. } = k.ty.placement
+            && let Some((first, count)) =
+                place
+                    .parts
+                    .split_part(l.kv_heads, groups, place.rank as usize)
+        {
+            l.bias_offset += first;
+            l.kv_heads = count;
+        }
+    }
+}
+
+/// A placement error with `message`.
+pub fn placement(message: String) -> Error {
+    let error = TypeError {
+        kind: ErrorKind::Placement,
+        message,
+    };
+    Error::Graph(VerifyError { node: None, error })
+}
+
+/// Fails when `form` is not a float dtype.
+pub fn check_float_kept(form: &str) -> Result<(), Error> {
+    if tessera_graph::DType::float_named(form).is_some() {
+        return Ok(());
+    }
+    Err(placement(format!(
+        "bounded kv requires float kept cache (f32, bf16, fp8), not {form}"
+    )))
+}
+
+/// Fails when `recipe` pins a non-float kept cache form.
+pub fn check_recipe(recipe: &Recipe) -> Result<(), Error> {
+    check_float_kept(recipe.pins.kept.name())?;
+    for spot in &recipe.pins.spots {
+        if let Some(form) = spot.kept {
+            check_float_kept(form.name())?;
+        }
+    }
+    Ok(())
 }

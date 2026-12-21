@@ -9,7 +9,7 @@ use tessera_graph::{Act, Dim, Graph, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Plan, Shape, Source, lower};
-use tessera_run::open;
+use tessera_run_device::open;
 use tessera_testkit::graphs::{gqa_attend_rows, linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
 
@@ -661,7 +661,7 @@ uint host_shuf_xor(uint v, uint mask) {
     g_shuf_tog[g_tid] = b ^ 1;
     g_sg_u[s][b][l] = v;
     g_state[g_tid] = 1;
-    swapcontext(&g_ctx[g_tid], &g_sched);
+    host_yield();
     return g_sg_u[s][b][l ^ mask];
 }
 void host_dpas_bf16(const ushort *a, const uint *b, const float *c, float *out) {
@@ -670,7 +670,7 @@ void host_dpas_bf16(const ushort *a, const uint *b, const float *c, float *out) 
     g_dpas_tog[g_tid] = bk ^ 1;
     for (int r = 0; r < 8; r++) g_sg_a[s][bk][l][r] = a[r];
     g_state[g_tid] = 1;
-    swapcontext(&g_ctx[g_tid], &g_sched);
+    host_yield();
     for (int r = 0; r < 8; r++) {
         float acc = c[r];
         for (int p = 0; p < 8; p++) {

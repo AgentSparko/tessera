@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA and ROCm QSA, Lightning Indexer and Gated DeltaNet lowering rules"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-cuda-attention = { workspace = true }
 tessera-device = { workspace = true }

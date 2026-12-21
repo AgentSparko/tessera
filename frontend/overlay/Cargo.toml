@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Weight overlays for LoRA, spectral edits, deltas and replacements"
 
 [dependencies]
+tessera-automod = { workspace = true }
 serde_json = "1"
 tessera-checkpoint = { workspace = true }
 tessera-engine = { workspace = true }
@@ -15,5 +16,6 @@ tessera-frontend-settings = { workspace = true }
 
 [dev-dependencies]
 tessera-bundle = { workspace = true }
+tessera-bundle-core = { workspace = true, features = ["testing"] }
 tessera-testkit = { workspace = true }
 tessera-tokenize = { workspace = true }

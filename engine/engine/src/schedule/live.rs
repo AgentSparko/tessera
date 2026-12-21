@@ -2,9 +2,8 @@
 
 use super::{Batch, Seq};
 use crate::kept::{ExactAdopt, SnapTrack};
-use crate::sample::{Sampler, Target};
-use crate::{Allowed, Error, Event, Hooks, Reason, Request, Row, Sink};
-use std::collections::VecDeque;
+use crate::sample::Target;
+use crate::{Error, Event, Hooks, Reason, Request, Row, Sink};
 use tessera_engine_forward::{Live, LiveMark};
 
 /// A live sequence: its slot, and which one held it.
@@ -148,27 +147,8 @@ impl Batch<'_> {
             let mut request = request;
             request.tokens = live.tokens().to_vec();
             let n = request.tokens.len();
-            let sampler = Sampler::of(&request);
-            let mut seq = Seq {
-                slot: id.0,
-                sink,
-                fed: n,
-                start_pos: n,
-                prompt_len: n,
-                refeed: n,
-                waited: 0,
-                snaps: SnapTrack::default(),
-                history: request.tokens.clone(),
-                pending: VecDeque::new(),
-                made: 0,
-                next: Allowed::Any,
-                edits: Vec::new(),
-                sampler,
-                marks: Vec::new(),
-                prompt_lp_sent: 0,
-                live: Some(id),
-                request,
-            };
+            let mut seq = Seq::new(id.0, request, sink, n, SnapTrack::default());
+            seq.live = Some(id);
             let first = match seq.request.max_tokens {
                 0 => Some(Reason::Length),
                 _ => seq.settle(),

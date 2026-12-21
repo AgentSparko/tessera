@@ -8,9 +8,9 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
 use tessera_lower::{Device, Pins, Tree, kept};
 use tessera_rule_cases::testing::indexer::indexer_parity;
 
-type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
+pub(super) type Check = fn(&Tree, T) -> Option<Result<Vec<Draft>, String>>;
 
-fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
+pub(super) fn push(g: &mut Graph, op: Op, args: Vec<NodeId>, ty: TensorType) -> NodeId {
     let id = NodeId(g.nodes.len() as u32);
     g.nodes.push(Node {
         op,
@@ -26,7 +26,7 @@ fn f32_ty(s: &[tessera_graph::DimName]) -> TensorType {
     TensorType::new(dims, DType::F32)
 }
 
-fn kept_dev(f: &'static dyn Load) -> Device {
+pub(super) fn kept_dev(f: &'static dyn Load) -> Device {
     Device::default().pinned(Pins::default().kept(f))
 }
 
@@ -35,11 +35,11 @@ fn with_knob(mut dev: Device, spec: &str) -> Device {
     dev
 }
 
-fn draft_out(t: &Tree, f: Check) -> Vec<Draft> {
+pub(super) fn draft_out(t: &Tree, f: Check) -> Vec<Draft> {
     f(t, t.outputs[0].0).unwrap().unwrap()
 }
 
-fn draft_cuda_text(d: &Draft) -> &'static str {
+pub(super) fn draft_cuda_text(d: &Draft) -> &'static str {
     match d.kernel.source() {
         Source::Fixed { text, .. } => text[Backend::Cuda],
         Source::Made(_) => "",
@@ -50,7 +50,7 @@ fn entry_of(t: &Tree, f: Check) -> String {
     draft_out(t, f)[0].kernel.source().entry().to_owned()
 }
 
-fn base_graph(rows: u64, h: u64, kvh: u64, d: u64) -> Graph {
+pub(super) fn base_graph(rows: u64, h: u64, kvh: u64, d: u64) -> Graph {
     let (b, f) = (Dim::bounded, Dim::fixed);
     Graph::new(vec![
         b(Seqs, 2),
@@ -62,7 +62,7 @@ fn base_graph(rows: u64, h: u64, kvh: u64, d: u64) -> Graph {
     ])
 }
 
-fn add_inputs(g: &mut Graph, specs: &[(Role, TensorType)]) -> Vec<NodeId> {
+pub(super) fn add_inputs(g: &mut Graph, specs: &[(Role, TensorType)]) -> Vec<NodeId> {
     let (mut ids, mut inputs) = (vec![], vec![]);
     for (p, (role, ty)) in specs.iter().enumerate() {
         let op = Op::Input {
@@ -83,7 +83,7 @@ fn add_inputs(g: &mut Graph, specs: &[(Role, TensorType)]) -> Vec<NodeId> {
     ids
 }
 
-fn set_out(g: &mut Graph, node: NodeId) {
+pub(super) fn set_out(g: &mut Graph, node: NodeId) {
     g.entries[0].outputs.push(Output {
         role: Role::Logits,
         node,
@@ -145,17 +145,17 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
     g
 }
 
-fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
+pub(super) fn ring_graph(heads: u64, kv_heads: u64, width: u64, mla: bool) -> Graph {
     ring_graph_sinks(heads, kv_heads, width, mla, false)
 }
 
-fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
+pub(super) fn ring_tree<'a>(g: &'a Graph, dev: &Device, rows: u64) -> Tree<'a> {
     let mut tree = super::stage_test::paged_tree(g, dev, rows);
     tree.chip.clone_from(&dev.platform.arch);
     tree
 }
 
-fn slice_latent(g: &mut Graph) {
+pub(super) fn slice_latent(g: &mut Graph) {
     use tessera_graph::DimName::Ffn;
     g.dims.push(Dim::fixed(Ffn, MLA_LATENT as u64));
     let att = g.entries[0].outputs[0].node;
@@ -168,15 +168,16 @@ fn slice_latent(g: &mut Graph) {
     g.entries[0].outputs[0].node = node;
 }
 
-/// A GQA step of `draft` over six float reads.
-fn gqa_step(draft: &Draft) -> tessera_lower::Step {
-    let reads = (0..6).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
+/// A GQA/MLA step of `draft` over its reads.
+pub(super) fn gqa_step(draft: &Draft) -> tessera_lower::Step {
+    let n = draft.reads.len().max(6) as u32;
+    let reads = (0..n).map(|i| tessera_lower::Slot::floats(i, 16)).collect();
     tessera_lower::Step {
         kernel: draft.kernel.clone(),
         rule: "fast_gqa_attend",
         site: None,
         reads,
-        write: tessera_lower::Slot::floats(6, 16),
+        write: tessera_lower::Slot::floats(n, 16),
         also: vec![],
         covers: vec![],
         zone: 0,
@@ -327,7 +328,7 @@ fn mla_fp8_opt() {
     }
 }
 
-fn indexer_graph() -> Graph {
+pub(super) fn indexer_graph() -> Graph {
     indexer_graph_for(32, 128)
 }
 
@@ -432,6 +433,8 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     }
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512,"));
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
+    assert!(flat.contains("void tessera_mla_attend_32_512_int4("));
+    assert!(super::indexer_topk::idxtk_source().contains("void tessera_indexer_topk_mx8("));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
 

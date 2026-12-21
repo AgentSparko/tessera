@@ -3,6 +3,7 @@
 mod cpu;
 mod cuda_conv;
 mod cuda_kda;
+pub mod lazy_commit;
 
 use tessera_graph::{DType, Math, Op, Order};
 use tessera_lower::form::{Load as Stored, writable};

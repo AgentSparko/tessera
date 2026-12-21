@@ -151,7 +151,7 @@ impl DenseScorer {
         let handle = thread::Builder::new()
             .name("recall-scorer".into())
             .spawn(move || {
-                let model = match Model::open(g, &Recipe::default(), &settings) {
+                let model = match Model::open_lazy(g, &Recipe::default(), &settings) {
                     Ok(m) => m.bucketed(&[DOCS]),
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));

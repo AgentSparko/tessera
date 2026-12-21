@@ -369,29 +369,28 @@ impl KdaAttn {
         lead: &[DimExpr],
         step: kda::Step,
     ) -> Tensor {
-        let pair = [KDA_HEADS.into(), KDA_DIM.into()];
         let heads = (lead, [KDA_HEADS, KDA_DIM]);
         let width = c.kda.head_dim as f32;
         let proj = [&self.q_proj, &self.k_proj, &self.v_proj];
         let taps = [&self.conv_q, &self.conv_k, &self.conv_v];
         let [q, k, v] = kda::qkv(h, proj, taps, heads, width, step);
 
-        let fg = h
-            .matmul(&self.f_a)
-            .matmul(&self.f_b)
-            .add_vector(&self.dt_bias)
-            .reshape(cat(lead, pair));
-        let a_exp = self
-            .a_log
-            .stored()
-            .act(Act::Exp)
-            .reshape(vec![KDA_HEADS.into(), DimExpr::Const(1)])
-            .expand(1, KDA_DIM);
-        let decay = fg
-            .mul(&a_exp)
-            .act(Act::Sigmoid)
-            .scale(c.kda.gate_lower_bound);
-        let rate = h.matmul(&self.b_proj).act(Act::Sigmoid);
+        // Trace z before gates so bf16_multi leaves kda_ab intact.
+        let z = h.matmul(&self.g_a).matmul(&self.g_b);
+        let [decay, rate] = kda::gates(
+            m,
+            h,
+            (
+                &self.f_a,
+                &self.f_b,
+                &self.dt_bias,
+                &self.a_log,
+                &self.b_proj,
+            ),
+            lead,
+            c.kda.gate_lower_bound,
+            [KDA_HEADS, KDA_DIM],
+        );
 
         let by = NormGate {
             norm: &self.o_norm,
@@ -399,7 +398,6 @@ impl KdaAttn {
             act: Act::Sigmoid,
             gate_first: true,
         };
-        let z = h.matmul(&self.g_a).matmul(&self.g_b);
         let gates = [&decay, &rate];
         kda::mix(
             m,

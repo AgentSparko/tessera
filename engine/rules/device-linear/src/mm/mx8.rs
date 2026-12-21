@@ -159,30 +159,7 @@ fn mx8_prep_launches(p: &Mxfp8Prep, step: &Step) -> Vec<Launch> {
     emits = self.y_io.matches(form),
     needs = mx8_mm_needs(self),
     order = Order::PerConfig,
-    source = mx8_source_with(
-        match (self.r64, self.ks > 1, r64_is_k512(self.k, self.ks)) {
-            (true, true, true) => "tessera_mm_mxfp8_r64_mx8_sk",
-            (true, false, true) => "tessera_mm_mxfp8_r64_mx8",
-            (true, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_sk",
-            (true, false, false) => "tessera_mm_mxfp8_r64_mx8_k256",
-            (false, true, _) => "tessera_mm_mxfp8_mx8_sk",
-            (false, false, _) => "tessera_mm_mxfp8_mx8",
-        },
-        mx8_defs(
-            self.min_blocks.map(|v| {
-                let def = match (self.r64, self.ks > 1) {
-                    (true, _) => "MM_MX8_R64_BLK",
-                    (false, true) => "MM_MX8_SK_BLK",
-                    (false, false) => "MM_MX8_BLK",
-                };
-                (def, v)
-            }),
-            self.evict,
-            MxIo::from_flags(false, self.x_mx8),
-            self.y_io,
-            self.o_io,
-        ),
-    ),
+    source = mx8_mm_source(self),
     launches = mx8_mm_launches,
     shape = Shape::grid(
         (
@@ -212,6 +189,42 @@ struct Mxfp8Mx8 {
     y_io: MxIo,
     o_io: MxIo,
     form: &'static dyn Stored,
+}
+
+fn mx8_mm_source(k: &Mxfp8Mx8) -> tessera_lower::Source {
+    let planar = k.form.name() == "mxfp8p";
+    let entry = match (planar, k.r64, k.ks > 1, r64_is_k512(k.k, k.ks)) {
+        (false, true, true, true) => "tessera_mm_mxfp8_r64_mx8_sk",
+        (false, true, false, true) => "tessera_mm_mxfp8_r64_mx8",
+        (false, true, true, false) => "tessera_mm_mxfp8_r64_mx8_k256_sk",
+        (false, true, false, false) => "tessera_mm_mxfp8_r64_mx8_k256",
+        (false, false, true, _) => "tessera_mm_mxfp8_mx8_sk",
+        (false, false, false, _) => "tessera_mm_mxfp8_mx8",
+        (true, true, true, true) => "tessera_mm_mxfp8p_r64_mx8_sk",
+        (true, true, false, true) => "tessera_mm_mxfp8p_r64_mx8",
+        (true, true, true, false) => "tessera_mm_mxfp8p_r64_mx8_k256_sk",
+        (true, true, false, false) => "tessera_mm_mxfp8p_r64_mx8_k256",
+        (true, false, true, _) => "tessera_mm_mxfp8p_mx8_sk",
+        (true, false, false, _) => "tessera_mm_mxfp8p_mx8",
+    };
+    let mut defs = mx8_defs(
+        k.min_blocks.map(|v| {
+            let def = match (k.r64, k.ks > 1) {
+                (true, _) => "MM_MX8_R64_BLK",
+                (false, true) => "MM_MX8_SK_BLK",
+                (false, false) => "MM_MX8_BLK",
+            };
+            (def, v)
+        }),
+        k.evict,
+        MxIo::from_flags(false, k.x_mx8),
+        k.y_io,
+        k.o_io,
+    );
+    if planar {
+        defs.push(("MM_MX8_PLANAR", 1));
+    }
+    mx8_source_with(entry, defs)
 }
 
 fn mx8_mm_accepts(k: &Mxfp8Mx8, input: usize, form: &dyn Stored) -> bool {
@@ -246,7 +259,7 @@ fn mx8_mm_load(k: &Mxfp8Mx8, _: usize) -> Option<Load> {
         (4 * mxfp8_pre_len(k.m, k.k)) as f64,
     ];
     push_epi_reads_sized(&mut reads, k.mode, o_elem, k.m, k.n);
-    let k512 = k.r64 && r64_is_k512(k.k, k.ks);
+    let k512 = k.r64 && (r64_is_k512(k.k, k.ks) || (k.form.name() == "mxfp8p" && k.ks == 1));
     let step = if k512 { 512.0 } else { 128.0 };
     let mut load = Load {
         threads: groups * 256,
@@ -423,12 +436,55 @@ fn draft_mx8(site: MmSite, epi: Epi, r64: bool) -> Vec<Draft> {
     drafts
 }
 
+fn mx8_planar_site(tree: &Tree, mat: T) -> Option<MmSite> {
+    let MatmulBase {
+        x,
+        w,
+        m,
+        n,
+        k,
+        x_bf16,
+        x_f16,
+        x_mx8,
+        form,
+    } = check_mm_base_f16(tree, mat, false, 1)?.ok()?;
+    if m < 2 || x_f16 || form.name() != "mxfp8p" || !n.is_multiple_of(16) || !k.is_multiple_of(256)
+    {
+        return None;
+    }
+    Some(MmSite {
+        x,
+        w,
+        m,
+        n,
+        k,
+        ks: 1,
+        kind: MmKind::Mxfp8,
+        min_blocks: None,
+        prep_min_blocks: None,
+        reduce_min_blocks: None,
+        evict: None,
+        rms_eps: None,
+        x_bf16,
+        x_f16,
+        x_mx8,
+        w8a16: false,
+        form,
+        x_pairs: false,
+        sliced_exact: tree.node(mat).args[1] != w && tree.compute_at(mat) == Compute::Exact,
+    })
+}
+
 fn mx8_site(tree: &Tree, mat: T) -> Option<MmSite> {
     let mut site = mm_site_mx8(tree, mat)?;
+    // Sliced weights must not bypass Exact with prep.
+    if site.sliced_exact && !site.x_mx8 {
+        return None;
+    }
     let target = crate::plan_target(tree, site.m);
     let mx_tune = Mx8Tune::at(&tree.knobs, target);
     let sk_tune = Mx8SkTune::at(&tree.knobs, target);
-    if site.form.name() != "mxfp8" || site.m < mx_tune.min_rows() {
+    if !matches!(site.form.name(), "mxfp8" | "mxfp8p") || site.m < mx_tune.min_rows() {
         return None;
     }
     let chunks = site.k / 256;
@@ -519,8 +575,8 @@ pub(crate) fn propose_mm_mx8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 fn mx8_r64_site<const WIDE: bool>(tree: &Tree, mat: T) -> Option<MmSite> {
-    let mut site = mm_site(tree, mat)?;
-    if site.form.name() != "mxfp8"
+    let mut site = mm_site(tree, mat).or_else(|| mx8_planar_site(tree, mat))?;
+    if !matches!(site.form.name(), "mxfp8" | "mxfp8p")
         || site.x_mx8
         || tree.compute_at(mat) != Compute::Bf16
         || !(17..=64).contains(&site.m)
@@ -703,11 +759,12 @@ fn mxfp8_wide_site(tree: &Tree, mat: T) -> Option<MmSite> {
     Some(site)
 }
 
-fn wide_draft(site: MmSite, epi: Epi) -> Option<Vec<Draft>> {
+fn wide_draft(tree: &Tree, site: MmSite, epi: Epi) -> Option<Vec<Draft>> {
     let code = epilogue::code(epi.mode);
-    if !site.kind.is_split()
-        && !site.kind.takes_bias2()
-        && (code == EPI_BIAS_ADD || has_bias2(epi.mode))
+    if site.is_lossy_on_exact(&tree.chip)
+        || (!site.kind.is_split()
+            && !site.kind.takes_bias2()
+            && (code == EPI_BIAS_ADD || has_bias2(epi.mode)))
     {
         return None;
     }
@@ -727,7 +784,7 @@ pub(crate) fn propose_mm_mxfp8_wide(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    wide_draft(site, epi)
+    wide_draft(tree, site, epi)
 }
 
 pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -736,7 +793,7 @@ pub(crate) fn propose_mxfp8_wide_fallback(tree: &Tree, at: T) -> Option<Vec<Draf
         return None;
     }
     site.kind = site.kind.fallback_r64()?;
-    wide_draft(site, epi)
+    wide_draft(tree, site, epi)
 }
 
 crate::cuda_rule!("fast_mm_mxfp8_wide", propose_mm_mxfp8_wide);

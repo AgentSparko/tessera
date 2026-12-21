@@ -1,5 +1,6 @@
 use super::*;
 use tessera_bundle_core::testing::{St, slice};
+use tessera_checkpoint::Error as E;
 
 const TEXT: &str = concat!(
     r#"{"model_type":"inkling2_loop","architectures":["Inkling2LoopForConditionalGeneration"],"text_config":{"#,
@@ -22,7 +23,6 @@ fn parses_inkling2_config() {
     assert_eq!((cfg.loop_start, cfg.loop_end, cfg.gate_rank), (6, 18, 64));
     assert!(tessera_bundle_core::arch::find("inkling2").is_some());
 }
-
 #[test]
 fn turns_lag_layouts() {
     let x: Vec<f32> = (0..6).map(|i| i as f32).collect();
@@ -143,7 +143,6 @@ fn small_slices(cfg: &Config, rotated: bool) -> Vec<Slice> {
     assert_eq!(turned.len(), 8 + 4 * 4);
     turn_slices(out, &turned)
 }
-
 #[test]
 fn parses_inkling2_small() {
     let mut v: serde_json::Value = serde_json::from_str(TEXT).unwrap();
@@ -192,7 +191,6 @@ fn parses_inkling2_small() {
         assert_eq!(cfg.global[l], l % 6 == 5, "layer {l}");
     }
 }
-
 #[test]
 fn small_rules_resolve() {
     let mut looped = Config::small();
@@ -283,14 +281,12 @@ fn small_pins() -> [Pins; 3] {
         .unwrap();
     [part.pins.unwrap(), loaded, served]
 }
-
 #[test]
 fn keeps_bf16_kv() {
     for pins in small_pins() {
         assert_eq!(pins.kept.name(), "bf16");
     }
 }
-
 #[test]
 fn turned_bf16_rows() {
     let dir = tessera_testkit::Scratch::new("inkling2-rows");
@@ -307,4 +303,25 @@ fn turned_bf16_rows() {
     assert_eq!(offer.packed_axis(name, 0, (1, 2)).unwrap(), full[2..6]);
     assert!(offer.packed_axis(name, 0, (3, 2)).is_err());
     assert!(offer.packed_axis(name, 1, (0, 1)).is_err());
+}
+
+struct AlignMock;
+
+#[rustfmt::skip]
+impl Offer for AlignMock {
+    fn slices(&self) -> Vec<Slice> { vec![slice("_sconv..static_w", [4, 4], Stored::F32), slice("plain.weight", [4, 4], Stored::F32)] }
+    fn input_scale(&self, name: &str) -> Option<f32> { match name { "_sconv..static_w" => Some(0.25), "plain.weight" => Some(0.5), _ => None } }
+    fn share_align(&self, _name: &str) -> Option<[usize; 2]> { Some([64, 128]) }
+    fn floats(&self, n: &str) -> Read<Vec<f32>> { Err(E::Missing(n.into())) }
+    fn packed(&self, n: &str) -> Read<Vec<u8>> { Err(E::Missing(n.into())) }
+}
+
+#[test]
+fn turned_share_align() {
+    let o = Inkling2Offer::new(Box::new(AlignMock));
+    assert_eq!(o.share_align("_sconv..static_w"), None);
+    assert_eq!(o.share_align("plain.weight"), Some([64, 128]));
+    let g = |n: &str| o.input_scale(n);
+    assert_eq!(g("_sconv..static_w"), None);
+    assert_eq!([g("plain.weight"), g("missing")], [Some(0.5), None]);
 }

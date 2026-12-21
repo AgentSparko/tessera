@@ -75,7 +75,7 @@ pub(crate) fn meets_min(g: &Graph, claimed: &[usize], parts: &Parts, min_part: u
 /// Smallest power-of-two block count `shares` accepts for weight `w`.
 fn weight_align(w: u32, sizes: &[usize], axis: usize, shares: &Shares) -> usize {
     let whole = sizes[axis];
-    for shift in 0..=8 {
+    for shift in 0..usize::BITS - whole.leading_zeros() {
         let a = 1usize << shift;
         if whole.is_multiple_of(a) && shares(w, sizes, axis, a) {
             return a;

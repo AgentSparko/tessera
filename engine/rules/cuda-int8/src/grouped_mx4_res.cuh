@@ -104,24 +104,6 @@ static __device__ __forceinline__ void mx4_scan_expert_blocks(
     }
 }
 
-// Emits expert prefix offsets and M-tile schedule into `tile_meta`.
-static __device__ __forceinline__ void mx4_schedule_tiles(
-    const u32* ec, u32* offsets, u32* tile_meta, u32 experts, u32 tile_m) {
-    u32 cur = 0u, tiles = 0u;
-    for (u32 e = 0u; e < experts; e++) {
-        offsets[e] = cur;
-        u32 n = ec[e];
-        cur += n;
-        for (u32 m0 = 0u; m0 < n; m0 += tile_m) {
-            tile_meta[1u + 2u * tiles] = e;
-            tile_meta[2u + 2u * tiles] = m0;
-            tiles++;
-        }
-    }
-    offsets[experts] = cur;
-    tile_meta[0] = tiles;
-}
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
 struct Mx4Epi {

@@ -1,11 +1,10 @@
 //! CUDA warp-cooperative direct and expert-grouped MXFP4 picked matmul rules.
 
-use crate::gemv_mxfp8::match_clamped_relu2;
-use crate::picked_group::{GRP_BM, SORT_SMEM, SORT_THREADS, tile_layout};
-use crate::plain_bf16;
-use tessera_device::{Backend, cuda_rule, io_defs, needs};
+use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
+use tessera_cuda_linear::{LINEAR_UTIL, match_clamped_relu2};
+use tessera_device::io::x_accepts;
+use tessera_device::{Backend, cuda_rule, form_bf16 as plain_bf16, io_defs, needs};
 use tessera_graph::Order;
-use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites;
 use tessera_lower::{
@@ -18,7 +17,12 @@ const SMEM_U32_PER_WARP: usize = 140;
 const WIDE_SMEM: usize = WIDE_WARPS * SMEM_U32_PER_WARP * 4;
 const K768_COLS_PER_CTA: usize = WIDE_WARPS * 8;
 const K768_WIDE_SMEM: usize = WIDE_WARPS * 208 * 4;
-const K768_GRP_SMEM: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
+const K768_X_ELEMS: usize = 4 * 768;
+const K768_GRP_SMEM_BASE: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
+
+fn k768_grp_smem(x_bf16: bool) -> usize {
+    K768_GRP_SMEM_BASE + K768_X_ELEMS * if x_bf16 { 2 } else { 4 }
+}
 const GRP_MAX_BLK: u32 = 4;
 
 pub(crate) const MAX_ROWS: usize = (u32::MAX as usize) - 256;
@@ -27,10 +31,10 @@ pub(crate) const MAX_K: usize = (u32::MAX as usize) - 1024;
 
 tessera_device::device_module!(
     picked_mxfp4_source,
-    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, crate::PICKED_UTIL)
+    picked_mxfp4_source_with = Cuda("picked_mxfp4.kernel", SRC, &[LINEAR_UTIL[0], HEADER])
 );
 
-tessera_kernel_registry::knob_table! {
+tessera_lower::knob_table! {
     kernel "cuda_picked_mxfp4" as PickedMx4Tune;
     group_min_rows = 16, knob 1..=4096;
     narrow_max_n = 256, knob 0..=1024;
@@ -38,7 +42,7 @@ tessera_kernel_registry::knob_table! {
     bf16_narrow_n = 1024, chip "sm_121";
     evict = 1, knob 0..=2;
     evict = 2, chip "sm_121";
-    min_blocks, knob 1..=6, unset;
+    min_blocks, knob 1..=8, unset;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -218,6 +222,14 @@ impl CudaPickedMxfp4 {
             && self.stride.is_multiple_of(2)
     }
 
+    fn max_blk(&self) -> u32 {
+        if self.kind == PickKind::Grp && self.is_k768() && self.x_bf16 {
+            8
+        } else {
+            self.kind.meta().3
+        }
+    }
+
     fn across(&self) -> usize {
         if self.is_k768() {
             self.n.div_ceil(K768_COLS_PER_CTA)
@@ -229,7 +241,7 @@ impl CudaPickedMxfp4 {
     fn smem(&self) -> usize {
         if self.is_k768() {
             if self.kind == PickKind::Grp {
-                K768_GRP_SMEM
+                k768_grp_smem(self.x_bf16)
             } else {
                 K768_WIDE_SMEM
             }
@@ -393,24 +405,28 @@ fn propose_picked_mxfp4(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tune = PickedMx4Tune::at(&tree.knobs, target);
     let evict = tune.evict() as u32;
     let min_blocks = tune.min_blocks().map(|v| v as u32);
-    let make = |kind: PickKind, aux: usize| CudaPickedMxfp4 {
-        kind,
-        rows: site.m,
-        n: site.n,
-        k: site.k,
-        count: pick.count,
-        stride: pick.stride,
-        offset: pick.offset,
-        repeat: pick.repeat,
-        aux,
-        x_bf16,
-        y_bf16,
-        relu2,
-        mid_bf16,
-        clamp_bits,
-        evict,
-        min_blocks: min_blocks.map(|v| v.min(kind.meta().3)),
-        form: site.form,
+    let make = |kind: PickKind, aux: usize| {
+        let mut kern = CudaPickedMxfp4 {
+            kind,
+            rows: site.m,
+            n: site.n,
+            k: site.k,
+            count: pick.count,
+            stride: pick.stride,
+            offset: pick.offset,
+            repeat: pick.repeat,
+            aux,
+            x_bf16,
+            y_bf16,
+            relu2,
+            mid_bf16,
+            clamp_bits,
+            evict,
+            min_blocks: None,
+            form: site.form,
+        };
+        kern.min_blocks = min_blocks.map(|v| v.min(kern.max_blk()));
+        kern
     };
     let use_grouped = site.m >= tune.group_min_rows();
     if use_grouped

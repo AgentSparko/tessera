@@ -14,6 +14,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         self.can_record(&steps)
     }
 
+    fn has_pager(&self) -> bool {
+        self.pager.is_some()
+    }
+
     fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
         self.reread_with(sum)
     }
@@ -41,7 +45,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         cross: bool,
         sum: &mut (dyn Sum + 'static),
     ) -> Result<Option<usize>, Error> {
-        self.run(steps, false, wait, cross, Some(sum))
+        self.run(steps, false, (wait, wait), cross, Some(sum))
+            .map(|(_, split)| split)
+    }
+
+    fn run_span_with(
+        &mut self,
+        steps: Range<usize>,
+        (wait, maintain): (bool, bool),
+        cross: bool,
+        sum: Option<&mut (dyn Sum + 'static)>,
+    ) -> Result<Option<usize>, Error> {
+        self.run(steps, false, (wait, maintain), cross, sum)
             .map(|(_, split)| split)
     }
 

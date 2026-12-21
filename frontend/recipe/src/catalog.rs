@@ -161,3 +161,18 @@ pub(crate) fn fetch(url: &str) -> Result<String, Error> {
         .into_string()
         .map_err(|e| Error::Http(url.into(), e.to_string()))
 }
+
+/// The body at `url`, or `None` on HTTP 404.
+pub(crate) fn fetch_optional(url: &str) -> Result<Option<String>, Error> {
+    let agent = tessera_http::client::builder()
+        .timeout(Duration::from_secs(5))
+        .build();
+    match agent.get(url).call() {
+        Ok(reply) => reply
+            .into_string()
+            .map(Some)
+            .map_err(|e| Error::Http(url.into(), e.to_string())),
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(Error::Http(url.into(), e.to_string())),
+    }
+}

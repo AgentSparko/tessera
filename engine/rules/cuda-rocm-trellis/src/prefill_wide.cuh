@@ -29,6 +29,23 @@ union alignas(16) dtr_pre_smem {
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
 
+template <u32 K2, u32 BOOK, u32 NT, bool HALF, bool CHECK>
+static __device__ __forceinline__ void dtr_mma_loop(
+    const u32* wtiles, const u32* xb, u32 j, u32 active_ti, const trellis::word_map& wm,
+    float acc[NT][4]) {
+    constexpr u32 TW = trellis::tile_words_b<K2, BOOK>, U_MAX = HALF ? 4u : 8u, XTS = HALF ? 256u : 512u;
+#pragma unroll
+    for (u32 u = 0u; u < U_MAX; u++) {
+        u32 fa[4];
+        trellis::decode_tile_b<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) if (!CHECK || ti < active_ti) {
+            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * XTS + u * 64u);
+            u32 fb[2] = {b2.x, b2.y}; trellis::mma_m16n8k16(acc[ti], fa, fb);
+        }
+    }
+}
+
 template <u32 K, u32 S>
 static __device__ __forceinline__ u32 dtr_wide_st(u32 hi, u32 lo) {
     if constexpr (K * S <= 32u) return trellis::word_at<16u>(hi, lo, K * S);

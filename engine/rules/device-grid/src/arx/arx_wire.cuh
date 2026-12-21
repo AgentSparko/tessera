@@ -335,19 +335,22 @@ template <bool DIRECT = false, bool LOCAL_BF16 = false>
 TESSERA_FN float4 sum_f32x4(const u8* mine, const u8* recv, u64 par, u32 idx, u32 me, u32 nr,
                             const void* own = nullptr) {
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if constexpr (DIRECT) {
-        if constexpr (LOCAL_BF16) {
-            acc = unpack_bf16x4(reinterpret_cast<const uint2*>(own)[idx]);
-        } else {
-            acc = reinterpret_cast<const float4*>(own)[idx];
-        }
-    }
     for (u32 r0 = 0u; r0 < nr; r0 += 4u) {
         float4 v[4];
 #pragma unroll
         for (u32 k = 0u; k < 4u; k++) {
             u32 r = r0 + k;
-            if (r < nr && (!DIRECT || r != me)) {
+            if (r < nr) {
+                if constexpr (DIRECT) {
+                    if (r == me) {
+                        if constexpr (LOCAL_BF16) {
+                            v[k] = unpack_bf16x4(reinterpret_cast<const uint2*>(own)[idx]);
+                        } else {
+                            v[k] = reinterpret_cast<const float4*>(own)[idx];
+                        }
+                        continue;
+                    }
+                }
                 bool is_me = !DIRECT && r == me;
                 const float* p = reinterpret_cast<const float*>(
                     is_me ? mine : recv + recv_off(par, r, nr));
@@ -358,7 +361,7 @@ TESSERA_FN float4 sum_f32x4(const u8* mine, const u8* recv, u64 par, u32 idx, u3
 #pragma unroll
         for (u32 k = 0u; k < 4u; k++) {
             u32 r = r0 + k;
-            if (r < nr && (!DIRECT || r != me)) acc = prim::add4(acc, v[k]);
+            if (r < nr) acc = prim::add4(acc, v[k]);
         }
     }
     return acc;
@@ -543,8 +546,12 @@ TESSERA_FN float dot4_sq(float4 v) {
     return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
 }
 
-TESSERA_FN float4 norm4(float4 s, float4 w, float inv) {
-    return make_float4(s.x * inv * w.x, s.y * inv * w.y, s.z * inv * w.z, s.w * inv * w.w);
+TESSERA_FN float4 norm4(float4 s, float4 w, float inv, bool plus_one) {
+    float rx = s.x * inv, ry = s.y * inv, rz = s.z * inv, rv = s.w * inv;
+    return make_float4(fmaf(rx, w.x, plus_one ? rx : -0.0f),
+                       fmaf(ry, w.y, plus_one ? ry : -0.0f),
+                       fmaf(rz, w.z, plus_one ? rz : -0.0f),
+                       fmaf(rv, w.w, plus_one ? rv : -0.0f));
 }
 
 // Unpacks 16 elements from one gathered rank buffer.
@@ -603,11 +610,12 @@ TESSERA_FN void add_resid_16(const u8* mine, const u8* recv, u64 par, const u8* 
 
 // Norms 16 floats with `weight` and writes to `out`.
 TESSERA_FN void write_norm_16(const float4 s[4], const u8* weight, bool w_bf16, bool w_al,
-                              float inv, u8* out, bool o_bf16, bool o_al, u32 col) {
-    float4 o0 = norm4(s[0], load_w4(weight, col, w_bf16, w_al), inv);
-    float4 o1 = norm4(s[1], load_w4(weight, col + 4u, w_bf16, w_al), inv);
-    float4 o2 = norm4(s[2], load_w4(weight, col + 8u, w_bf16, w_al), inv);
-    float4 o3 = norm4(s[3], load_w4(weight, col + 12u, w_bf16, w_al), inv);
+                              float inv, bool plus_one, u8* out, bool o_bf16, bool o_al,
+                              u32 col) {
+    float4 o0 = norm4(s[0], load_w4(weight, col, w_bf16, w_al), inv, plus_one);
+    float4 o1 = norm4(s[1], load_w4(weight, col + 4u, w_bf16, w_al), inv, plus_one);
+    float4 o2 = norm4(s[2], load_w4(weight, col + 8u, w_bf16, w_al), inv, plus_one);
+    float4 o3 = norm4(s[3], load_w4(weight, col + 12u, w_bf16, w_al), inv, plus_one);
     store_any16(out, col >> 4, o_bf16, o_al, o0, o1, o2, o3);
 }
 

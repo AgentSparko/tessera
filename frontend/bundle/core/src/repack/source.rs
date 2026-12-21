@@ -30,7 +30,32 @@ fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
     }
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    /// Slices raw `mxfp8` blocks when the source is already `mxfp8`.
+    pub(super) fn slice_mxfp8(
+        &self,
+        stride: usize,
+        [r0, r_cnt, c0, c_cnt]: [usize; 4],
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let Source::Form(f, b) = *self else {
+            return None;
+        };
+        if f.name() != "mxfp8" || !c0.is_multiple_of(32) || !stride.is_multiple_of(32) {
+            return None;
+        }
+        let row_out = (c_cnt / 32) * 33;
+        if r0 == 0 && c0 == 0 && c_cnt == stride && b.len() == r_cnt * row_out {
+            return Some(std::borrow::Cow::Borrowed(b));
+        }
+        let (src_row, col_off) = ((stride / 32) * 33, (c0 / 32) * 33);
+        let mut raw = vec![0u8; r_cnt * row_out];
+        for r in 0..r_cnt {
+            let s = (r0 + r) * src_row + col_off;
+            raw[r * row_out..(r + 1) * row_out].copy_from_slice(&b[s..s + row_out]);
+        }
+        Some(std::borrow::Cow::Owned(raw))
+    }
+
     /// Copies `count` elements from `row` starting at `col` into `dst`.
     pub(super) fn row(&self, row: usize, col: usize, stride: usize, dst: &mut [f32]) {
         let first = row * stride + col;

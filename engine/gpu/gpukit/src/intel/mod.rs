@@ -6,6 +6,7 @@ mod ze;
 use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CacheKey};
@@ -130,6 +131,7 @@ struct State {
     timer_mask: u64,
     api: &'static Api,
     platform: Platform,
+    drain_failures: AtomicU64,
 }
 
 impl Drop for State {
@@ -315,7 +317,14 @@ impl Context {
             timer_mask,
             api,
             platform,
+            drain_failures: AtomicU64::new(0),
         })))
+    }
+
+    fn wait_queues(&self, queues: &mut Queues) -> Result<(), Error> {
+        queues.wait(self.0.api).inspect_err(|_| {
+            self.0.drain_failures.fetch_add(1, Ordering::AcqRel);
+        })
     }
 
     fn transfer(
@@ -331,7 +340,7 @@ impl Context {
         let api = self.0.api;
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         let list = if host {
-            queues.wait(api)?;
+            self.wait_queues(&mut queues)?;
             queues.list(true)?
         } else {
             active_list(&queues)?
@@ -488,7 +497,7 @@ impl Device for Context {
         exports.retain(|e| e.ptr != ptr);
         drop(exports);
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        if queues.wait(self.0.api).is_ok() {
+        if self.wait_queues(&mut queues).is_ok() {
             unsafe { (self.0.api.free)(self.0.context.raw(), ptr as *mut c_void) };
         }
     }
@@ -528,7 +537,7 @@ impl Device for Context {
                 "zeCommandListAppendMemoryCopy",
             )?;
         }
-        queues.wait(api)
+        self.wait_queues(&mut queues)
     }
 
     fn download_batch(&self, spans: &mut [(u64, &mut [u8])]) -> Result<(), Error> {
@@ -553,7 +562,7 @@ impl Device for Context {
                 "zeCommandListAppendMemoryCopy",
             )?;
         }
-        queues.wait(api)
+        self.wait_queues(&mut queues)
     }
 
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
@@ -614,20 +623,20 @@ impl Device for Context {
     }
 
     fn finish(&self) -> Result<Option<f64>, Error> {
-        self.0
-            .queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wait(self.0.api)?;
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_queues(&mut queues)?;
         Ok(None)
     }
 
+    fn drain_failures(&self) -> u64 {
+        self.0.drain_failures.load(Ordering::Acquire)
+    }
+
     fn close(&self) -> Result<(), Error> {
-        self.0
-            .queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .close(self.0.api)
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.close(self.0.api).inspect_err(|_| {
+            self.0.drain_failures.fetch_add(1, Ordering::AcqRel);
+        })
     }
 
     fn stamp(&self) -> Result<bool, Error> {
@@ -644,7 +653,7 @@ impl Device for Context {
     fn stamps(&self) -> Result<Vec<f64>, Error> {
         let state = &self.0;
         let mut queues = state.queues.lock().unwrap_or_else(|e| e.into_inner());
-        queues.wait(state.api)?;
+        self.wait_queues(&mut queues)?;
         let mut out = Vec::new();
         let mut prev: Option<u64> = None;
         for slab in &queues.stamps {
@@ -705,14 +714,14 @@ impl Device for Context {
 
     fn ipc_close(&self, ptr: u64) {
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = queues.wait(self.0.api);
+        let _ = self.wait_queues(&mut queues);
         unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
     }
 
     fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
         // At import time no store is in flight yet.
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        queues.wait(self.0.api)?;
+        self.wait_queues(&mut queues)?;
         check(
             unsafe {
                 (self.0.api.make_resident)(
@@ -728,7 +737,7 @@ impl Device for Context {
 
     fn evict(&self, ptr: u64, len: usize) {
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = queues.wait(self.0.api);
+        let _ = self.wait_queues(&mut queues);
         unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
     }
 
@@ -815,7 +824,7 @@ impl Device for Context {
         let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
         // Level Zero forbids concurrent re-submission of the same list.
         if queues.replayed.iter().any(|g| Arc::ptr_eq(g, &graph.0)) {
-            queues.wait(api)?;
+            self.wait_queues(&mut queues)?;
         }
         let work = queues.list(false)?;
         let handle = graph.0.list.raw();

@@ -74,8 +74,7 @@ fn size(plan: Plan, settings: &Settings) -> Opened<Box<dyn Run>> {
 
 fn host(plan: Plan, settings: &Settings) -> Opened<Box<dyn Run>> {
     let precision = settings.emulate.map_or(Precision::EXACT, Precision::of);
-    let runner =
-        crate::cpu::Runner::new(plan, settings.host_lanes, precision, settings.memory, true);
+    let runner = crate::cpu::Runner::new(plan, settings, precision, true);
     Ok(runner.map(|r| Box::new(r) as Box<dyn Run>))
 }
 

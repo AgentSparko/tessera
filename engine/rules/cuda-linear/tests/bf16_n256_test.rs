@@ -49,9 +49,7 @@ fn low_2048(epi: Epi, dt: DType, dev: &Device) -> Plan {
 
 fn check_selection() {
     let sk_cases = [
-        (2048u64, 256u64, 8192u64, 3usize),
-        (1536, 256, 8192, 4),
-        (512, 256, 8192, 12),
+        2048u64, 256, 8192, 3, 1536, 256, 8192, 4, 512, 256, 8192, 12,
     ];
     let configs = [
         (F32_FORM, DType::F32, Compute::Bf16, true),
@@ -65,7 +63,8 @@ fn check_selection() {
         } else {
             &[Epi::Plain]
         };
-        for &(m, n, k, want_ks) in &sk_cases {
+        for c in sk_cases.chunks(4) {
+            let (m, n, k, want_ks) = (c[0], c[1], c[2], c[3] as usize);
             for &epi in epis {
                 let g = bf_graph(n, k, epi, dt);
                 let plan = lower(&g, 0, &[(Rows, m)], &dev).expect("lower sk");
@@ -146,14 +145,11 @@ type ParitySpec = (usize, usize, usize, Epi, bool, &'static [&'static str]);
 fn run_parity_case(settings: &Settings, spec: ParitySpec) {
     let (m, n, k, epi, x_bf16, want_entries) = spec;
     let dt = if x_bf16 { DType::Bf16 } else { DType::F32 };
-    let compute = if x_bf16 {
-        Compute::Exact
-    } else {
-        Compute::Bf16
-    };
+    let compute = [Compute::Bf16, Compute::Exact][usize::from(x_bf16)];
     let x_form = if x_bf16 { BF16_FORM } else { F32_FORM };
+    let pins = pins_bf(x_form, F32_FORM);
     let dev = Device::guess(settings)
-        .pinned(pins_bf(x_form, F32_FORM))
+        .pinned(pins)
         .with_compute(compute)
         .favoring(N256);
     let g = bf_graph(n as u64, k as u64, epi, dt);
@@ -250,17 +246,13 @@ fn bf16_n256_cuda_parity() {
     let supports_n256 =
         platform.fp16_tile().is_some() && platform.limits.dynamic_group_bytes >= 73_728;
     if !supports_n256 {
+        let pins = pins_bf(F32_FORM, F32_FORM);
         let dev = Device::guess(&settings)
-            .pinned(pins_bf(F32_FORM, F32_FORM))
-            .with_compute(Compute::Bf16)
-            .favoring(N256);
-        let plan = lower(
-            &bf_graph(256, 96, Epi::Plain, DType::F32),
-            0,
-            &[(Rows, 260)],
-            &dev,
-        )
-        .expect("fallback lowers on unsupported CUDA GPU");
+            .pinned(pins)
+            .with_compute(Compute::Bf16);
+        let g = bf_graph(256, 96, Epi::Plain, DType::F32);
+        let plan = lower(&g, 0, &[(Rows, 260)], &dev.favoring(N256))
+            .expect("fallback lowers on unsupported CUDA GPU");
         assert!(
             plan.steps
                 .iter()

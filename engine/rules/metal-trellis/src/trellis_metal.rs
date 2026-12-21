@@ -46,6 +46,7 @@ tessera_lower::knob_table! {
     tx_bm64_per_expert = 32, knob 1..=1024;
     dec_splits, knob 1..=16, unset;
     dec_split_goal = 128, knob 1..=1024;
+    dec_split_goal = 320, chip "applegpu_g17d";
     dec_split_min_k = 1024, knob 256..=8192;
     dec_split_cap = 8, knob 1..=16;
 }
@@ -62,6 +63,7 @@ impl PickGroupBackend for MetalGroupBackend {
     const THREADS: usize = THREADS;
     const EMITS: &'static str = "f32";
     const GUESS: f64 = GUESS;
+    const SHARED: bool = true;
 
     fn needs() -> Needs {
         Needs::metal(THREADS, GROUP_SMEM)

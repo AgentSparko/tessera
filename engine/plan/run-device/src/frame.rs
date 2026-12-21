@@ -48,6 +48,14 @@ impl<D: Device> FrameStash<D> {
         self.buf.as_ref().map_or(0, |b| b.size() as u64)
     }
 
+    /// Allocated bytes held by a live stash token.
+    pub(crate) fn live_bytes(&self) -> u64 {
+        match self.token {
+            Some(_) => self.alloc_bytes(),
+            None => 0,
+        }
+    }
+
     fn ensure(&mut self, ctx: &D, need: usize, headroom: Option<usize>) -> Option<u64> {
         if need == 0 {
             if headroom.is_some_and(|h| self.alloc_bytes() > h as u64) {
@@ -104,12 +112,35 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let used = plan_bytes.max(base.held.total())
             + base.beside
             + base.stage
+            + self.mx4_kn.bytes()
             + self.tap_stage.alloc_bytes();
-        let headroom = base.budget.map(|l| l.saturating_sub(used) as usize);
-        let Some(dst) = self.stash.ensure(self.ctx, total, headroom) else {
-            self.stash.invalidate();
+        let cur = self.stash.alloc_bytes();
+        let target = if total == 0 {
+            if cur > 0 && self.base.try_reserve(used.saturating_add(cur)).is_err() {
+                self.stash.clear();
+            }
+            Some(0)
+        } else if cur >= total as u64 && self.base.try_reserve(used.saturating_add(cur)).is_ok() {
+            Some(cur as usize)
+        } else {
+            let align = if total < (1 << 20) { 4096 } else { 1 << 20 };
+            total.checked_next_multiple_of(align).filter(|&cap| {
+                self.base
+                    .try_reserve(used.saturating_add(cap as u64))
+                    .is_ok()
+            })
+        };
+        let Some(headroom) = target else {
+            self.stash.clear();
+            self.sync_ledger();
             return Ok(None);
         };
+        let Some(dst) = self.stash.ensure(self.ctx, total, Some(headroom)) else {
+            self.stash.invalidate();
+            self.sync_ledger();
+            return Ok(None);
+        };
+        self.sync_ledger();
         let mut cursor = 0usize;
         for &(buf, off, len) in spans {
             if len == 0 {
@@ -164,5 +195,16 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.stash.invalidate();
         Ok(())
+    }
+
+    pub(crate) fn extra_bytes(&self) -> u64 {
+        self.mx4_kn
+            .bytes()
+            .saturating_add(self.tap_stage.alloc_bytes())
+            .saturating_add(self.stash.alloc_bytes())
+    }
+
+    pub(crate) fn sync_ledger(&self) {
+        self.base.sync_ledger(self.extra_bytes());
     }
 }

@@ -92,13 +92,16 @@ fn sr2_entry(k: &SharedRelu2) -> &'static str {
         ["dtr_sr2_dn_mul1_t2", "dtr_sr2_dn_mul1_t2s"],
         ["dtr_sr2_dn_mul1_t4", "dtr_sr2_dn_mul1_t4s"],
     ];
-    const PRE: [[&str; 2]; 9] = [
+    const PRE: [[&str; 2]; 12] = [
         ["dtr_sr2_pre_mul1_t4r", "dtr_sr2_pre_mul1_t4rs"],
         ["dtr_sr2_pre_mul1_t4u", "dtr_sr2_pre_mul1_t4us"],
         ["dtr_sr2_pre_mul1_t4", "dtr_sr2_pre_mul1_t4s"],
         ["dtr_sr2_pre_mul1_t8r", "dtr_sr2_pre_mul1_t8rs"],
         ["dtr_sr2_pre_mul1_t8u", "dtr_sr2_pre_mul1_t8us"],
         ["dtr_sr2_pre_mul1_t8", "dtr_sr2_pre_mul1_t8s"],
+        ["dtr_sr2_pre_mul1_t12r", "dtr_sr2_pre_mul1_t12rs"],
+        ["dtr_sr2_pre_mul1_t12u", "dtr_sr2_pre_mul1_t12us"],
+        ["dtr_sr2_pre_mul1_t12", "dtr_sr2_pre_mul1_t12s"],
         ["dtr_sr2_pre_mul1_t16r", "dtr_sr2_pre_mul1_t16rs"],
         ["dtr_sr2_pre_mul1_t16u", "dtr_sr2_pre_mul1_t16us"],
         ["dtr_sr2_pre_mul1_t16", "dtr_sr2_pre_mul1_t16s"],
@@ -108,7 +111,13 @@ fn sr2_entry(k: &SharedRelu2) -> &'static str {
         let ti = usize::from(tile >= 16) + usize::from(tile >= 32);
         return DEC[k.0 as usize * 3 + ti][usize::from(ks > 1)];
     }
-    PRE[(tile / 64).min(2) * 3 + (k.0 - PRE_UP_ROT).min(2) as usize][usize::from(ks > 1)]
+    let ti = match tile {
+        32 => 0,
+        64 => 1,
+        96 => 2,
+        _ => 3,
+    };
+    PRE[ti * 3 + (k.0 - PRE_UP_ROT).min(2) as usize][usize::from(ks > 1)]
 }
 
 fn sr2_needs(k: &SharedRelu2) -> Needs {
@@ -120,6 +129,7 @@ fn sr2_needs(k: &SharedRelu2) -> Needs {
         (_, 32, false) => 16_896,
         (_, 64, true) => 21_248,
         (_, 64, false) => 17_408,
+        (_, 96, _) => 26_112,
         (_, _, true) => 42_496,
         (_, _, false) => 34_816,
     };
@@ -135,6 +145,7 @@ fn sr2_source(k: &SharedRelu2) -> Source {
         (true, 16) => (1, 0, "SR2_DEC_T2_BLK"),
         (true, _) => (1, 0, "SR2_DEC_T4_BLK"),
         (false, 128) => (2, 16, "SR2_PRE_T16_BLK"),
+        (false, 96) => (2, 12, "SR2_PRE_T12_BLK"),
         (false, 64) => (2, 8, "SR2_PRE_T8_BLK"),
         (false, _) => (2, 4, "SR2_PRE_T4_BLK"),
     };
@@ -265,6 +276,7 @@ fn sr2_draft(
 fn pre_blk(tune: DtrTune<'_>, tile: usize) -> Option<u32> {
     match tile {
         128 => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
+        96 => tune.min_blocks().map(|v| v.min(3)),
         64 => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
         _ => tune.min_blocks(),
     }

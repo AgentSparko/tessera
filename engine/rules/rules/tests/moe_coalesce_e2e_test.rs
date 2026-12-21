@@ -130,6 +130,93 @@ fn router_pin_loopback() {
 }
 
 #[test]
+fn output_role_preserved_loopback() {
+    let sh = [DimExpr::Dim(Rows), DimExpr::Dim(Hidden)];
+    let (part, rep) = (Placement::Partial, Placement::Replicated);
+    let num = Some(Numerics::default());
+    let nodes = vec![
+        node(Op::Input { entry: 0, port: 0 }, &[], &sh, part, None),
+        node(Op::Input { entry: 0, port: 1 }, &[], &sh, part, None),
+        node(Op::Row(Row(vec![Stage::AllReduce])), &[0], &sh, rep, num),
+        node(Op::Row(Row(vec![Stage::AllReduce])), &[1], &sh, rep, num),
+        node(
+            Op::View(View::Reshape(Shape(sh.to_vec()))),
+            &[3],
+            &sh,
+            rep,
+            None,
+        ),
+    ];
+    let inputs = (0..2)
+        .map(|_| Port {
+            role: Role::Logits,
+            ty: TensorType::new([Rows, Hidden], DType::F32).placed(part),
+        })
+        .collect();
+    let g = Graph {
+        version: tessera_graph::VERSION,
+        dims: vec![Dim::fixed(Rows, 2), Dim::fixed(Hidden, 4)],
+        weights: vec![],
+        kept: vec![],
+        nodes,
+        entries: vec![Entry {
+            kind: EntryKind::Forward,
+            inputs,
+            outputs: vec![
+                Output {
+                    role: Role::Logits,
+                    node: NodeId(2),
+                },
+                Output {
+                    role: Role::Logits,
+                    node: NodeId(4),
+                },
+            ],
+        }],
+        regions: vec![Region::new(
+            Composite::Moe,
+            [NodeId(2), NodeId(5)],
+            vec![NodeId(0), NodeId(1)],
+            vec![NodeId(2), NodeId(4)],
+        )],
+    };
+    let g = g.wired(DType::F32);
+    verify(&g).unwrap();
+    let ar = |gr: &Graph| {
+        gr.nodes
+            .iter()
+            .filter(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])))
+            .count()
+    };
+    let c = coalesce_moe_sums(&g, 2);
+    assert_eq!((ar(&g), ar(&c)), (2, 2));
+    verify(&c).unwrap();
+
+    let settings = host();
+    let pins = Pins::all(F32_FORM).activations(BF16_FORM).outputs(F32_FORM);
+    let dev = Device::guess(&settings)
+        .pinned(pins)
+        .zoned(Cluster::two("a", "b"))
+        .ranked(vec![0, 1]);
+    let x = Tensor::f32(vec![2, 4], vec![1.0 + 1.0 / 512.0; 8]);
+    let plans = [0, 1].map(|r| lower(&c, 0, &[], &dev.clone().as_rank(r)).unwrap());
+    let mut lb = Loopback::open(&plans, &settings).unwrap();
+    let outs = lb.run(&[x.view(), x.view()]).unwrap();
+    let want = (2.0_f32 + 2.0 / 512.0).to_bits();
+    assert_eq!(outs.len(), 2);
+    for out in outs {
+        let bits: Vec<u32> = out
+            .view()
+            .to_f32()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(bits, vec![want; 8]);
+    }
+}
+
+#[test]
 fn summed_k_loopback() {
     let sh_h = [DimExpr::Dim(Rows), DimExpr::Dim(Hidden)];
     let sh_f = [DimExpr::Dim(Rows), DimExpr::Dim(Ffn)];

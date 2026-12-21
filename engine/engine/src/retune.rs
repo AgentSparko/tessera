@@ -90,6 +90,7 @@ impl Engine {
             || (!ranked && !self.runner.base().extra_weights.is_empty());
         let pins_changed = self.device.pins.mixed != settled.pins.mixed
             || self.device.pins.input_scales != settled.pins.input_scales
+            || self.device.pins.share_align != settled.pins.share_align
             || self.graph.weights.iter().any(|w| {
                 self.device.pins.form(&w.path).name() != settled.pins.form(&w.path).name()
             });

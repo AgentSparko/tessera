@@ -13,6 +13,13 @@ const STOPWORDS: &[&str] = &[
     "who", "whom", "why", "will", "with", "would", "you", "your",
 ];
 
+const GENERIC_PROPER: &str = concat!(
+    "april article articles august chapter december document documents false ",
+    "february figure friday january july june march monday november october ",
+    "paper papers report reports saturday section september sunday table ",
+    "thursday true tuesday wednesday",
+);
+
 #[inline]
 fn is_stop(tok: &str) -> bool {
     tok.len() <= 7 && STOPWORDS.binary_search(&tok).is_ok()
@@ -28,30 +35,32 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn push_lower(raw: &str, dst: &mut Vec<String>) {
+    if raw.len() >= 2 {
+        let low = raw.to_ascii_lowercase();
+        if !is_stop(&low) {
+            dst.push(low);
+        }
+    }
+}
+
 fn push_camel_parts(raw: &str, dst: &mut Vec<String>) {
     let bytes = raw.as_bytes();
     let mut start = 0usize;
     for i in 1..bytes.len() {
-        let prev = bytes[i - 1];
-        let cur = bytes[i];
-        let next = bytes.get(i + 1).copied();
+        let (prev, cur, next) = (bytes[i - 1], bytes[i], bytes.get(i + 1).copied());
         let split = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
             || (prev.is_ascii_uppercase()
                 && cur.is_ascii_uppercase()
                 && next.is_some_and(|n| n.is_ascii_lowercase()));
         if split {
-            let part = raw[start..i].to_ascii_lowercase();
-            if part.len() >= 2 && !is_stop(&part) {
-                dst.push(part);
-            }
+            push_lower(&raw[start..i], dst);
             start = i;
         }
     }
     if start > 0 {
-        let tail = raw[start..].to_ascii_lowercase();
-        if tail.len() >= 2 && !is_stop(&tail) {
-            dst.push(tail);
-        }
+        push_lower(&raw[start..], dst);
     }
 }
 
@@ -74,20 +83,10 @@ fn emit_ascii_token(raw: &str, dst: &mut Vec<String>) {
     if trimmed.is_empty() {
         return;
     }
-    if trimmed.len() >= 2 {
-        let low = trimmed.to_ascii_lowercase();
-        if !is_stop(&low) {
-            dst.push(low);
-        }
-    }
+    push_lower(trimmed, dst);
     if trimmed.contains(['_', '-']) {
         for part in trimmed.split(['_', '-']) {
-            if part.len() >= 2 {
-                let low = part.to_ascii_lowercase();
-                if !is_stop(&low) {
-                    dst.push(low);
-                }
-            }
+            push_lower(part, dst);
             push_camel_parts(part, dst);
         }
     } else {
@@ -123,23 +122,12 @@ pub(super) fn tokenize(text: &str) -> Vec<String> {
     let mut cjk = Vec::new();
     let flush = |buf: &mut String, dst: &mut Vec<String>| {
         let trimmed = buf.trim_matches(|c| c == '_' || c == '-');
-        if !trimmed.is_empty() {
+        if trimmed.is_ascii() {
+            emit_ascii_token(trimmed, dst);
+        } else if !trimmed.is_empty() {
             let whole = trimmed.to_lowercase();
             if whole.chars().count() >= 2 && !is_stop(&whole) {
-                dst.push(whole.clone());
-            }
-            if trimmed.is_ascii() {
-                if trimmed.contains(['_', '-']) {
-                    for part in trimmed.split(['_', '-']) {
-                        let low = part.to_ascii_lowercase();
-                        if low.len() >= 2 && !is_stop(&low) {
-                            dst.push(low);
-                        }
-                        push_camel_parts(part, dst);
-                    }
-                } else {
-                    push_camel_parts(trimmed, dst);
-                }
+                dst.push(whole);
             }
         }
         buf.clear();
@@ -249,43 +237,20 @@ pub(super) fn split_sub_queries(query: &str) -> Vec<&str> {
 
 /// True for short conversational acknowledgements.
 pub(super) fn is_followup_only(query: &str) -> bool {
+    const CUES: &str =
+        "|ok|okay|yes|no|sure|thanks|thank you|got it|sounds good|continue|go on|keep going";
     let clean = query
         .trim()
         .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
         .to_ascii_lowercase();
-    matches!(
-        clean.as_str(),
-        "" | "ok"
-            | "okay"
-            | "yes"
-            | "no"
-            | "sure"
-            | "thanks"
-            | "thank you"
-            | "got it"
-            | "sounds good"
-            | "continue"
-            | "go on"
-            | "keep going"
-    )
+    CUES.split('|').any(|c| c == clean)
 }
 
 /// True when `query` asks about an earlier or superseded value.
 pub(super) fn asks_history(query: &str) -> bool {
+    const CUES: &str = "originally|previous|before|first |old |last year|used to|initial |earlier ";
     let low = query.to_ascii_lowercase();
-    [
-        "originally",
-        "previous",
-        "before",
-        "first ",
-        "old ",
-        "last year",
-        "used to",
-        "initial ",
-        "earlier ",
-    ]
-    .iter()
-    .any(|cue| low.contains(cue))
+    CUES.split('|').any(|cue| low.contains(cue))
 }
 
 fn subject_key(text: &str) -> Option<String> {
@@ -454,14 +419,9 @@ impl Bm25Index {
                 let Some(list) = self.postings.get(term) else {
                     continue;
                 };
-                let df = list
-                    .iter()
-                    .filter(|&&(doc, _)| self.owned(scope, doc as usize))
-                    .count();
+                let df = self.scoped_df(list, scope);
                 if (2..=12).contains(&df) {
-                    let df_f = df as f32;
-                    let idf = ((n - df_f + 0.5) / (df_f + 0.5) + 1.0).ln();
-                    cands.push((term.as_str(), idf));
+                    cands.push((term.as_str(), bm25_idf(n, df as f32)));
                 }
             }
         }
@@ -542,7 +502,104 @@ impl Bm25Index {
                     .or_insert(s);
             }
         }
-        self.apply_weights(best.into_iter().collect(), scope, history)
+        let mut scored = self.apply_weights(best.into_iter().collect(), scope, history);
+        self.lift_starved(query, scope, &mut scored);
+        scored
+    }
+
+    fn lift_starved(&self, query: &str, scope: Scope, scored: &mut Vec<(usize, f32)>) {
+        let (n_s, _) = self.owned_stats(scope);
+        let Some(&(_, top_score)) = scored.first().filter(|&&(_, s)| s > 0.0 && n_s >= 40) else {
+            return;
+        };
+        let Some(stem) = query.lines().find(|l| !l.trim().is_empty()) else {
+            return;
+        };
+        let proper = stem_proper(stem);
+        let stem_set: HashSet<String> = tokenize(stem).into_iter().collect();
+        let mut q_terms = tokenize(query);
+        q_terms.sort();
+        q_terms.dedup();
+        let n = n_s as f32;
+        let (mut proper_hits, mut has_rare_code) = (0usize, false);
+        let (mut prop_cands, mut stem_cands) = (Vec::new(), Vec::new());
+        for term in &q_terms {
+            let Some(list) = self.postings.get(term) else {
+                continue;
+            };
+            let df = self.scoped_df(list, scope) as f32;
+            if df == 0.0 {
+                continue;
+            }
+            let idf = bm25_idf(n, df);
+            let opaque = is_opaque_code(term);
+            let rare_code = opaque && df / n <= 0.08;
+            has_rare_code |= rare_code;
+            let is_prop = proper.contains(term.as_str());
+            proper_hits += usize::from(is_prop);
+            if is_prop && !rare_code && df / n <= 0.10 && idf >= 2.3 {
+                prop_cands.push((idf, list.as_slice()));
+            }
+            if !opaque
+                && term.len() >= 4
+                && term.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                && stem_set.contains(term.as_str())
+                && df / n <= 0.04
+                && idf >= 3.2
+            {
+                stem_cands.push((idf, list.as_slice()));
+            }
+        }
+        let mut pool = if proper_hits >= 2 {
+            prop_cands
+        } else {
+            Vec::new()
+        };
+        if has_rare_code {
+            pool.extend(stem_cands);
+        }
+        if pool.is_empty() {
+            return;
+        }
+        pool.sort_by(|a, b| b.0.total_cmp(&a.0));
+        pool.truncate(3);
+        let top8: Vec<usize> = scored.iter().take(8).map(|&(d, _)| d).collect();
+        let mut by_doc: HashMap<_, _> = scored
+            .iter()
+            .enumerate()
+            .map(|(i, &(d, _))| (d, i))
+            .collect();
+        let floor = scored.get(2).map_or(0.0, |&(_, s)| s * 1.001);
+        let (target, mut lifted) = ((top_score * 0.80).max(floor).min(top_score * 0.999), false);
+        'term: for (_, list) in pool {
+            let mut best: Option<(usize, f32)> = None;
+            for &(du, _) in list {
+                let d = du as usize;
+                if !self.allows(scope, d) {
+                    continue;
+                }
+                if top8.contains(&d) {
+                    continue 'term;
+                }
+                let s = by_doc.get(&d).map_or(0.0, |&i| scored[i].1);
+                if best.is_none_or(|(bd, bs)| s > bs || (s == bs && d > bd)) {
+                    best = Some((d, s));
+                }
+            }
+            if let Some((d, _)) = best {
+                let idx = *by_doc.entry(d).or_insert_with(|| {
+                    scored.push((d, 0.0));
+                    scored.len() - 1
+                });
+                if scored[idx].1 < target {
+                    scored[idx].1 = target;
+                    lifted = true;
+                }
+            }
+        }
+        if lifted {
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        }
     }
 
     fn apply_weights(
@@ -589,6 +646,16 @@ impl Bm25Index {
         scope.owns(self.doc_chain[doc], self.doc_turn[doc])
     }
 
+    fn allows(&self, scope: Scope, doc: usize) -> bool {
+        scope.allows(doc, self.doc_chain[doc], self.doc_turn[doc])
+    }
+
+    fn scoped_df(&self, list: &[(u32, u32)], scope: Scope) -> usize {
+        list.iter()
+            .filter(|&&(d, _)| self.owned(scope, d as usize))
+            .count()
+    }
+
     fn owned_stats(&self, scope: Scope) -> (usize, usize) {
         let (mut n_s, mut len_s) = (0usize, 0usize);
         for (doc, &dl) in self.doc_len.iter().enumerate() {
@@ -614,14 +681,11 @@ impl Bm25Index {
             let Some(list) = self.postings.get(term) else {
                 continue;
             };
-            let df = list
-                .iter()
-                .filter(|&&(d, _)| self.owned(scope, d as usize))
-                .count() as f32;
+            let df = self.scoped_df(list, scope) as f32;
             if df == 0.0 {
                 continue;
             }
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            let idf = bm25_idf(n, df);
             let rare_code = is_opaque_code(term) && df / n <= 0.08;
             let weight = if rare_code { idf * 2.0 } else { idf };
             for &(doc_u32, tf_u32) in list {
@@ -732,37 +796,27 @@ pub(super) fn fuse_gated_mmr(
         return Vec::new();
     }
     let pool = top_k.saturating_mul(4).max(16);
-    let bm_ok: Vec<usize> = bm25
-        .iter()
-        .filter(|&&(_, s)| s >= min_bm25)
-        .take(pool)
-        .map(|&(d, _)| d)
-        .collect();
-    let dn_ok: Vec<usize> = dense_raw
-        .iter()
-        .filter(|&&(_, s)| s >= min_cos)
-        .take(pool)
-        .map(|&(d, _)| d)
-        .collect();
-    let ctr_ok: Vec<usize> = dense_centered
-        .iter()
-        .filter(|&&(_, s)| s >= min_cos)
-        .take(pool)
-        .map(|&(d, _)| d)
-        .collect();
+    let gate = |xs: &[(usize, f32)], min: f32| -> Vec<usize> {
+        xs.iter()
+            .filter(|&&(_, s)| s >= min)
+            .take(pool)
+            .map(|&(d, _)| d)
+            .collect()
+    };
+    let (bm_ok, dn_ok, ctr_ok) = (
+        gate(bm25, min_bm25),
+        gate(dense_raw, min_cos),
+        gate(dense_centered, min_cos),
+    );
     if bm_ok.is_empty() && dn_ok.is_empty() && ctr_ok.is_empty() {
         return Vec::new();
     }
     let rrf_k = 24.0f32;
     let mut rrf: HashMap<usize, f32> = HashMap::new();
-    for (rank, &d) in bm_ok.iter().enumerate() {
-        *rrf.entry(d).or_insert(0.0) += 1.0 / (rrf_k + (rank + 1) as f32);
-    }
-    for (rank, &d) in dn_ok.iter().enumerate() {
-        *rrf.entry(d).or_insert(0.0) += 1.0 / (rrf_k + (rank + 1) as f32);
-    }
-    for (rank, &d) in ctr_ok.iter().enumerate() {
-        *rrf.entry(d).or_insert(0.0) += 0.75 / (rrf_k + (rank + 1) as f32);
+    for (list, w) in [(&bm_ok, 1.0), (&dn_ok, 1.0), (&ctr_ok, 0.75)] {
+        for (rank, &d) in list.iter().enumerate() {
+            *rrf.entry(d).or_insert(0.0) += w / (rrf_k + (rank + 1) as f32);
+        }
     }
     let mut ranked: Vec<(usize, f32)> = rrf.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -784,6 +838,19 @@ pub(super) fn fuse_gated_mmr(
     }
 
     let top_score = ranked[0].1.max(1e-6);
+    if vecs.len() >= 24 {
+        let (r1_id, floor, min_rel) = (ranked[0].0, top_score * 0.90, top_score * 0.78);
+        let mut lifted = false;
+        for (doc, score) in ranked.iter_mut().skip(1).take(9) {
+            if doc.abs_diff(r1_id) == 1 && *score >= min_rel && *score < floor {
+                *score = floor;
+                lifted = true;
+            }
+        }
+        if lifted {
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        }
+    }
     let lambda = if top_k >= 8 { 0.85f32 } else { 0.78f32 };
     let mmr_beta = 0.90f32;
     let cand_stats: Vec<Option<(&[f32], f32, f32)>> = ranked
@@ -871,8 +938,9 @@ pub(super) fn fuse_gated_mmr(
         let Some((pick, best_mmr)) = best else {
             break;
         };
-        // Prune low-gain tail distractors on large recall budgets.
-        if top_k >= 8 && out.len() >= 6 && best_mmr < 0.47 {
+        // Prune tail distractors with gentler slot 7-8 floor.
+        let min_gain = if out.len() < 8 { 0.38 } else { 0.47 };
+        if top_k >= 8 && out.len() >= 6 && best_mmr < min_gain {
             break;
         }
         used[pick] = true;
@@ -880,6 +948,45 @@ pub(super) fn fuse_gated_mmr(
         update_sim(pick, &used, &mut cand_max_sim);
     }
     out
+}
+
+fn stem_proper(stem: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let tokens: Vec<&str> = stem.split_whitespace().collect();
+    for (idx, raw) in tokens.iter().enumerate() {
+        let clean = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let b = clean.as_bytes();
+        let valid = b
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+        if !(3..=32).contains(&b.len()) || !valid {
+            continue;
+        }
+        let has_lo = b.iter().any(u8::is_ascii_lowercase);
+        let all_caps =
+            b.len() <= 24 && !has_lo && b.iter().filter(|c| c.is_ascii_uppercase()).count() >= 3;
+        let mixed = b.len() >= 4 && has_lo && b[1..].iter().any(u8::is_ascii_uppercase);
+        let breaks = idx == 0
+            || tokens[idx - 1].ends_with(['.', '!', '?', ':', ';'])
+            || raw.starts_with(['"', '\'', '(', '[', '\u{201C}', '\u{2018}']);
+        let mid_prop = !breaks
+            && b.len() >= 4
+            && b[0].is_ascii_uppercase()
+            && has_lo
+            && b.iter().all(|c| c.is_ascii_alphabetic() || *c == b'-');
+        if all_caps || mixed || mid_prop {
+            let low = clean.to_ascii_lowercase();
+            if !is_stop(&low) && !GENERIC_PROPER.split_ascii_whitespace().any(|w| w == low) {
+                out.insert(low);
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn bm25_idf(n: f32, df: f32) -> f32 {
+    ((n - df + 0.5) / (df + 0.5) + 1.0).ln()
 }
 
 fn is_opaque_code(term: &str) -> bool {

@@ -1,5 +1,7 @@
 //! Prose and code chunking for recall.
 
+use std::borrow::Cow;
+
 const KEYS: &[&str] = &[
     "fn",
     "struct",
@@ -466,4 +468,50 @@ pub(super) fn chunk_text(text: &str, max_words: usize) -> Vec<String> {
         }
     }
     out
+}
+
+/// Strips invisible PDF/HTML Unicode artifacts on recalled text.
+pub(super) fn sanitize_recalled_unicode(text: &str) -> Cow<'_, str> {
+    if !text.contains([
+        '\u{00A0}', '\u{00AD}', '\u{2007}', '\u{200B}', '\u{202F}', '\u{FEFF}',
+    ]) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut prev_alpha = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{00A0}' | '\u{202F}' | '\u{2007}' => {
+                out.push(' ');
+                prev_alpha = false;
+            }
+            '\u{200B}' | '\u{FEFF}' => {}
+            '\u{00AD}' => {
+                if prev_alpha {
+                    let mut probe = chars.clone();
+                    match probe.next() {
+                        Some(' ') | Some('\n') => {
+                            if probe.peek().is_some_and(|n| n.is_alphabetic()) {
+                                chars.next();
+                            }
+                        }
+                        Some('\r') if probe.peek() == Some(&'\n') => {
+                            probe.next();
+                            if probe.peek().is_some_and(|n| n.is_alphabetic()) {
+                                chars.next();
+                                chars.next();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                prev_alpha = c.is_alphabetic();
+            }
+        }
+    }
+    Cow::Owned(out)
 }

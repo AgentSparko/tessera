@@ -1,8 +1,7 @@
 //! Opens the ranks' connections and hands them to the engine.
 
 pub mod mentat;
-mod probe;
-mod roce;
+tessera_automod::dir!("src", private, skip = ["mentat"]);
 
 pub use probe::{LinkInfo, PeerCap, choose_sums, exchange_caps, resolve_link};
 pub use roce::{port, ports};
@@ -472,10 +471,3 @@ fn open(path: &Path, rank: u32, len: usize, room: u64) -> Result<File, Error> {
     let what = format!("rank 0 did not lay out {}", path.display());
     Err(Error::Fit(what))
 }
-
-#[cfg(test)]
-mod lib_test;
-#[cfg(test)]
-mod probe_test;
-#[cfg(test)]
-mod roce_test;

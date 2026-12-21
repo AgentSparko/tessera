@@ -144,6 +144,7 @@ fn release_subset_weights() {
     runner.drop_extra_weights(&base).unwrap();
     assert_eq!(runner.held().bytes(Slot::floats(0, 1024)).unwrap(), raw);
     assert_eq!(runner.held().total(), 4096 + 8192);
+    drop(runner);
 
     let tight = tessera_lower::Settings {
         memory: tessera_engine_settings::Memory::Bytes(12288),
@@ -260,4 +261,68 @@ fn sizer_tracks_ple() {
     drop((g0, g1));
     let _g2 = crate::sizer::track_ple(1536);
     assert_eq!(guard.sized().ple, 3072);
+}
+
+#[test]
+fn shared_budget_ledger() {
+    use crate::Error::OverBudget;
+    use tessera_engine_settings::{Memory, Pick, Settings};
+
+    // Cloned settings share live budget, rollback, and Drop release.
+    let plat = tessera_gpukit::Platform::default();
+    let shared = Settings {
+        memory: Memory::Bytes(12288),
+        ..Default::default()
+    };
+    let mut b1 = crate::run::Base::for_settings(&shared, &plat);
+    b1.adopt(&scratch_plan(8192));
+    b1.sync_ledger(0);
+    b1.try_reserve(12288).unwrap();
+    b1.sync_ledger(0);
+    assert_eq!(b1.reserved_bytes(), 8192);
+    let b2 = crate::run::Base::for_settings(&shared.clone(), &plat);
+    assert!(b2.try_reserve(4096).is_ok());
+    assert!(matches!(
+        b2.try_reserve(8192),
+        Err(OverBudget {
+            planned: 16384,
+            budget: 12288
+        })
+    ));
+    let dev1 = Settings {
+        device: Some(1),
+        ..shared.clone()
+    };
+    let fresh = Settings {
+        memory: Memory::Bytes(12288),
+        ..Default::default()
+    };
+    assert!(
+        crate::run::Base::for_settings(&dev1, &plat)
+            .try_reserve(8192)
+            .is_err()
+    );
+    assert!(
+        crate::run::Base::for_settings(&fresh, &plat)
+            .try_reserve(8192)
+            .is_ok()
+    );
+    drop(b1);
+    assert!(b2.try_reserve(8192).is_ok());
+    drop(b2);
+
+    // Passive sizer reserves zero live budget while alive.
+    let cfg = Settings {
+        backend: Pick::Cpu,
+        memory: Memory::Off,
+        ..Default::default()
+    };
+    let mut r1 = crate::open(scratch_plan(8192), &cfg).unwrap();
+    let _g = crate::sizer::sizing();
+    let passive = crate::open(scratch_plan(32768), &cfg).unwrap();
+    drop(_g);
+    r1.replan(&scratch_plan(4096)).unwrap();
+    assert_eq!(r1.base().reserved_bytes(), 8192);
+    assert_eq!(passive.base().reserved_bytes(), 0);
+    drop(passive);
 }

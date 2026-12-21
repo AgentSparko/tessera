@@ -104,7 +104,7 @@ fn release_ep_rows(rows: u64) {
     for r in [0, 5] {
         let p = lower(&rel, 0, &ds, &d6.clone().as_rank(r)).unwrap();
         let n = |k| p.steps.iter().filter(|s| s.kernel.name() == k).count();
-        let (a, b) = (usize::from(rows <= 8), usize::from(rows == 1));
+        let a = usize::from(rows <= 8);
         let ks = [
             "shared_situ_cuda_mxfp8",
             "shared_down_add_cuda_mxfp8",
@@ -113,7 +113,7 @@ fn release_ep_rows(rows: u64) {
             "kimi_attn_res_norm_cuda",
             "join",
         ];
-        assert_eq!(ks.map(n), [a * 93, b * 92, a * 69, 69, 186, 31]);
+        assert_eq!(ks.map(n), [a * 93, a * 92, a * 69, 69, 186, 31]);
     }
 }
 

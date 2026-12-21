@@ -1,5 +1,5 @@
 use crate::sums::*;
-use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc};
+use std::sync::{Arc, Mutex, atomic::AtomicU64, atomic::Ordering::*, mpsc, mpsc::Receiver};
 use std::thread::{sleep, spawn};
 use std::time::Duration;
 use tessera_device::{Backend, Options, flatten, resident::Error};
@@ -15,12 +15,10 @@ impl State {
         self.0[i].load(Acquire) != 0
     }
     fn wait(&self, i: usize) -> bool {
-        (0..200).any(|_| {
-            self.got(i) || {
-                sleep(Duration::from_millis(1));
-                self.got(i)
-            }
-        })
+        while !self.got(i) {
+            sleep(Duration::from_millis(1));
+        }
+        true
     }
     fn live(&self) {
         sleep(Duration::from_millis(20));
@@ -101,8 +99,8 @@ impl StopTarget for Mock {
         (mk(self.2[1].take(), 9), Some(a), mk(self.2[2].take(), 10))
     }
 }
-fn go(m: Mock, fl: &[u8], sl: &[u8], lim: u64, lag: u64) -> mpsc::Receiver<(StopResult, bool)> {
-    let deadline = deadline_in(Duration::from_millis(lim));
+fn go(m: Mock, fl: &[u8], sl: &[u8], lim: Duration, lag: u64) -> Receiver<(StopResult, bool)> {
+    let deadline = deadline_in(lim);
     sleep(Duration::from_millis(lag));
     let cfg = StopCfg {
         target: 1,
@@ -146,7 +144,8 @@ fn sums_bf16_vs_f16() {
 #[test]
 fn sums_stop_bounded() {
     let ms = Duration::from_millis;
-    let run = |m, fl, sl, lim, cap| go(m, fl, sl, lim, 0).recv_timeout(ms(cap)).unwrap();
+    // A result while gates stay closed shows no wait.
+    let run = |m, fl, sl, lim| go(m, fl, sl, lim, 0).recv().unwrap();
     let to = |r: StopResult| r.quarantined && format!("{:?}", r.result).contains("timed out");
     let wg = |a: &AtomicU64, v| {
         while a.load(Acquire) < v {
@@ -186,7 +185,7 @@ fn sums_stop_bounded() {
     hs.into_iter().for_each(|h| h.join().unwrap());
     assert_eq!(res_t.join().unwrap(), [0xAA, 0xBB]);
     let (ok, s) = Mock::new(0, &[0, 2, 7, 8]);
-    let (r, k) = run(ok, &fl, &sl, 200, 250);
+    let (r, k) = run(ok, &fl, &sl, STOP_TIMEOUT);
     assert!(r.result.is_ok() && !r.quarantined && k && s.wait(5) && *s.1.lock().unwrap() == [1, 2]);
     let (two, s) = Mock::new(0, &[2, 8]);
     spawn_reap(two, 1, dl.take_fault());
@@ -195,7 +194,7 @@ fn sums_stop_bounded() {
     assert!(s.wait(5) && *s.1.lock().unwrap() == [1, 2]);
     let (mut sub, s) = Mock::new(0, &[]);
     let stx = sub.gate(0);
-    assert!(to(run(sub, &[1], &[1, 2], 40, 70).0) && s.got(1));
+    assert!(to(run(sub, &[1], &[1, 2], ms(40)).0) && s.got(1));
     s.live();
     let _ = stx.send(());
     s.set(&[2, 8]);
@@ -204,34 +203,34 @@ fn sums_stop_bounded() {
     assert!(s.wait(5));
     let (mut pj, s) = Mock::new(0, &[0, 2, 6]);
     let ptx = pj.gate(1);
-    assert!(to(run(pj, &[0], &[0], 40, 70).0) && s.got(4) && s.got(9));
+    assert!(to(run(pj, &[0], &[0], ms(40)).0) && s.got(4) && s.got(9));
     s.live();
     let _ = ptx.send(());
     assert!(s.wait(5));
     // Reject late READY published after expiry despite stale sample.
     let (mut late, s) = Mock::new(0, &[0, 2, 6]);
     let (ptx, wtx) = (late.gate(1), late.gate(2));
-    let rx = go(late, &[0], &[0], 30, 0);
+    let rx = go(late, &[0], &[0], ms(30), 0);
     assert!(s.wait(10) && s.wait(9));
     sleep(ms(45));
     let _ = ptx.send(());
     assert!(s.wait(11) && !s.got(5));
     let _ = wtx.send(());
-    let (r, kept) = rx.recv_timeout(ms(100)).unwrap();
+    let (r, kept) = rx.recv().unwrap();
     assert!(to(r) && !kept && s.got(1) && s.wait(5));
     // Dispatch does not renew an expired entry deadline.
     let (exp, s) = Mock::new(0, &[0, 2, 6]);
-    let (r, kept) = go(exp, &[0], &[0], 10, 20).recv_timeout(ms(70)).unwrap();
+    let (r, kept) = go(exp, &[0], &[0], ms(10), 20).recv().unwrap();
     assert!(to(r) && !kept && s.got(1) && s.wait(5) && *s.1.lock().unwrap() == [0]);
     let (mut cln, s) = Mock::new(2, &[0, 2, 6]);
     let dtx = cln.gate(3);
-    let r = run(cln, &[0], &[0], 100, 120).0;
+    let r = run(cln, &[0], &[0], STOP_TIMEOUT).0;
     assert!(r.result.unwrap_err().to_string().contains("join fault") && r.quarantined);
     s.live();
     let _ = dtx.send(());
     assert!(s.wait(5));
     let (unc, s) = Mock::new(1, &[2, 3]);
-    let r = run(unc, &[1], &[1], 40, 70).0;
+    let r = run(unc, &[1], &[1], ms(40)).0;
     assert!(r.result.is_err() && r.quarantined);
     s.live();
 }

@@ -136,13 +136,9 @@ fn pair() -> Device {
 }
 
 #[test]
-fn rules_compete() {
+fn cost_picks_rule() {
     let picked = select(&chain(), 0, &SIZES, &pair()).unwrap();
     assert!(picked.contested.contains("cheap") && picked.contested.contains("dear"));
-}
-
-#[test]
-fn cost_picks_rule() {
     assert_eq!(names(&plan(&pair())), ["cheap"]);
     // Samples outrank the guesses.
     let (slow, quick) = (plan(&pair()), plan(&pair().favoring("dear")));

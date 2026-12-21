@@ -29,14 +29,67 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_HIST_BLK) voi
     mx4_sort_hist_body(sm, ids, block_hist, total_picks, experts, first, num_blocks);
 }
 
-// Pass 2: prefix sums and M-tile schedule.
+// Exclusive warp prefix sum in shared memory.
+static __device__ __forceinline__ u32 mx4_warp_scan_smem(u32* arr, u32 n, u32 lane) {
+    u32 carry = 0u;
+    for (u32 base = 0u; base < n; base += 32u) {
+        u32 idx = base + lane;
+        u32 v = (idx < n) ? arr[idx] : 0u;
+        u32 s = v;
+#pragma unroll
+        for (u32 d = 1u; d < 32u; d <<= 1u) {
+            u32 x = __shfl_up_sync(0xFFFFFFFFu, s, d);
+            if (lane >= d) s += x;
+        }
+        if (idx < n) arr[idx] = carry + s - v;
+        carry += __shfl_sync(0xFFFFFFFFu, s, 31);
+    }
+    return carry;
+}
+
+// Pass 2: parallel prefix sums and M-tile schedules.
 extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_PREFIX_BLK) void ds41_mx4_sort_prefix(
-    const u32* block_hist, u32* block_off, u32* offsets, u32* tile_meta, u32 experts,
-    u32 num_blocks, u32 tile_m) {
-    __shared__ u32 ec[DS41_MX4_MAX_EXP];
+    const u32* block_hist, u32* block_off, u32* offsets, u32* tile_meta, u32* tile_meta_cap,
+    u32 experts, u32 num_blocks, u32 tile_m) {
+    __shared__ u32 ec[DS41_MX4_MAX_EXP], off_s[DS41_MX4_MAX_EXP];
+    __shared__ u32 tm_s[DS41_MX4_MAX_EXP], tc_s[DS41_MX4_MAX_EXP];
     mx4_scan_expert_blocks(block_hist, block_off, ec, experts, num_blocks);
     prim::block_sync();
-    if (threadIdx.x == 0u) mx4_schedule_tiles(ec, offsets, tile_meta, experts, tile_m);
+    bool emit_cap = tile_meta_cap != tile_meta;
+    u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    for (u32 e = tid; e < experts; e += DS41_MX4_THREADS) {
+        u32 n = ec[e];
+        off_s[e] = n;
+        tm_s[e] = n ? ((n - 1u) / tile_m + 1u) : 0u;
+        if (emit_cap) tc_s[e] = n ? ((n - 1u) / DS41_MX4_DMR_CAP + 1u) : 0u;
+    }
+    prim::block_sync();
+    if (warp == 0u) {
+        u32 tot = mx4_warp_scan_smem(off_s, experts, lane);
+        if (lane == 0u) offsets[experts] = tot;
+    } else if (warp == 1u) {
+        u32 tot = mx4_warp_scan_smem(tm_s, experts, lane);
+        if (lane == 0u) tile_meta[0] = tot;
+    } else if (warp == 2u && emit_cap) {
+        u32 tot = mx4_warp_scan_smem(tc_s, experts, lane);
+        if (lane == 0u) tile_meta_cap[0] = tot;
+    }
+    prim::block_sync();
+    for (u32 e = tid; e < experts; e += DS41_MX4_THREADS) {
+        offsets[e] = off_s[e];
+        u32 n = ec[e], t = tm_s[e];
+        for (u32 m0 = 0u; m0 < n; m0 += tile_m, t++) {
+            tile_meta[1u + 2u * t] = e;
+            tile_meta[2u + 2u * t] = m0;
+        }
+        if (emit_cap) {
+            u32 c = tc_s[e];
+            for (u32 m0 = 0u; m0 < n; m0 += DS41_MX4_DMR_CAP, c++) {
+                tile_meta_cap[1u + 2u * c] = e;
+                tile_meta_cap[2u + 2u * c] = m0;
+            }
+        }
+    }
 }
 
 // Pass 3: stable per-block scatter into pick permutation.

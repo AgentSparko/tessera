@@ -7,13 +7,6 @@
 #ifndef GQA256_MIN_BLOCKS
 #define GQA256_MIN_BLOCKS 2
 #endif
-#ifndef GQA256_FP8_MIN_BLOCKS
-#if defined(__CUDA_ARCH__)
-#define GQA256_FP8_MIN_BLOCKS (__CUDA_ARCH__ < 750 ? 2 : (__CUDA_ARCH__ < 1000 ? 3 : 4))
-#else
-#define GQA256_FP8_MIN_BLOCKS 4
-#endif
-#endif
 #ifndef GQA256_NVFP4_MIN_BLOCKS
 #if defined(__CUDA_ARCH__)
 #define GQA256_NVFP4_MIN_BLOCKS (__CUDA_ARCH__ < 750 ? 2 : 3)
@@ -87,6 +80,17 @@ static __device__ __forceinline__ void gqa_unscale_acc(float acc[4][4]) {
 #define GQA_HAVE_FP8_MMA 1
 #else
 #define GQA_HAVE_FP8_MMA 0
+#endif
+#ifndef GQA256_FP8_MIN_BLOCKS
+#if defined(__CUDA_ARCH__)
+#if GQA_HAVE_FP8_MMA
+#define GQA256_FP8_MIN_BLOCKS (__CUDA_ARCH__ < 750 ? 2 : (__CUDA_ARCH__ < 1000 ? 3 : 4))
+#else
+#define GQA256_FP8_MIN_BLOCKS (__CUDA_ARCH__ < 750 ? 2 : 3)
+#endif
+#else
+#define GQA256_FP8_MIN_BLOCKS (GQA_HAVE_FP8_MMA ? 4 : 3)
+#endif
 #endif
 
 static __device__ __forceinline__ u16 gqa_e4m3x2(float lo, float hi) {

@@ -22,9 +22,30 @@ const MX4_LOCAL: &[(&str, &str)] = &[
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
 pub(crate) const THREADS_RES256: usize = 512;
-pub(crate) const SMEM_RES256: usize = 96_768;
-pub(crate) const SMEM_RES128: usize = 49_152;
+pub(crate) const BN_WIDE: usize = 256;
+pub(crate) const SMEM_RES256: usize = 97_024;
+pub(crate) const SMEM_RES128: usize = 49_408;
+pub(crate) const DMR_MAX_M: usize = 1024;
+pub(crate) const RES_MAX_K: usize = 576;
 pub(crate) const BN_WIDE384: usize = 384;
+pub(crate) fn use_dmix_res_raw(req: usize, out: &dyn Stored, n: usize, k: usize, tm: usize) -> u8 {
+    if req == 0 || k > RES_MAX_K || !n.is_multiple_of(TILE) {
+        return 0;
+    }
+    let bf = out.name() == "bf16" && k.is_multiple_of(64) && tm.is_multiple_of(64);
+    if req == 3 && bf {
+        3
+    } else if req >= 2 && bf && n.is_multiple_of(BN_WIDE) {
+        2
+    } else {
+        1
+    }
+}
+pub(crate) fn use_dmix_bn256_raw(on: usize, n: usize, tile_m: usize) -> bool {
+    on != 0
+        && n.is_multiple_of(BN_WIDE)
+        && ((n >= 2048 && tile_m == TILE) || (on >= 2 && matches!(tile_m, 64 | 128)))
+}
 const WIDE_MIN_X_ROWS: usize = 256;
 const SMEM_WIDE_M64_N256: usize = 66_368;
 const SMEM_WIDE_M128_N256: usize = 83_520;
@@ -200,9 +221,19 @@ fn sort_needs(bytes: usize, threads: usize) -> Needs {
 
 #[derive(Clone, Copy, Debug, Hash)]
 pub(crate) enum SortPass {
-    Hist { rows: usize, first: usize },
-    Prefix { max_tiles: usize, tile_m: usize },
-    Scatter { rows: usize, first: usize },
+    Hist {
+        rows: usize,
+        first: usize,
+    },
+    Prefix {
+        max_tiles: usize,
+        max_tiles_cap: usize,
+        tile_m: usize,
+    },
+    Scatter {
+        rows: usize,
+        first: usize,
+    },
 }
 
 impl SortPass {
@@ -220,6 +251,13 @@ impl SortPass {
             Self::Hist { .. } | Self::Prefix { .. } => THREADS,
         }
     }
+
+    fn smem(self) -> usize {
+        match self {
+            Self::Prefix { .. } => MAX_EXPERTS * 16,
+            Self::Hist { .. } | Self::Scatter { .. } => MAX_EXPERTS * 4,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -229,7 +267,7 @@ impl SortPass {
     work = self.work(),
     accepts = u32_accept,
     emits = u32_only,
-    needs = sort_needs(MAX_EXPERTS * 4, self.pass.threads()),
+    needs = sort_needs(self.pass.smem(), self.pass.threads()),
     order = Order::PerConfig,
     source = tessera_device::cuda_source_with(mx4_source(), self.pass.entry(), []),
     launches = sort_launches,
@@ -278,8 +316,17 @@ fn sort_load(k: &SortStep, _: usize) -> Option<Load> {
             hist_bytes,
             256.0,
         ),
-        SortPass::Prefix { max_tiles, .. } => {
-            let words = k.sort_blocks * k.count + k.count + 2 + 2 * max_tiles;
+        SortPass::Prefix {
+            max_tiles,
+            max_tiles_cap,
+            ..
+        } => {
+            let extra = if max_tiles_cap > 0 {
+                1 + 2 * max_tiles_cap
+            } else {
+                0
+            };
+            let words = k.sort_blocks * k.count + k.count + 2 + 2 * max_tiles + extra;
             (
                 1,
                 k.sort_blocks as f64,
@@ -321,12 +368,24 @@ fn sort_launches(k: &SortStep, step: &Step) -> Vec<Launch> {
             ],
             k.sort_blocks,
         ),
-        SortPass::Prefix { tile_m, .. } => (
+        SortPass::Prefix {
+            max_tiles,
+            max_tiles_cap,
+            tile_m,
+        } => (
             vec![
                 step.read(0),
                 step.out(),
                 Arg::at(step.write, off),
                 Arg::at(step.write, off + k.count + 1),
+                Arg::at(
+                    step.write,
+                    if max_tiles_cap > 0 {
+                        off + k.count + 2 + 2 * max_tiles
+                    } else {
+                        off + k.count + 1
+                    },
+                ),
                 Arg::count(k.count),
                 Arg::count(k.sort_blocks),
                 Arg::count(tile_m),
@@ -419,7 +478,7 @@ fn has_mx8_reader(tree: &Tree, x: T, k: usize) -> bool {
             && n.args.first() == Some(&x)
             && n.args.get(1).is_some_and(|&w| {
                 let name = tree.node(w).form.name();
-                name == "mxfp8" || (name == "mxfp8p" && k.is_multiple_of(512))
+                name == "mxfp8" || (name == "mxfp8p" && k.is_multiple_of(256))
             })
     })
 }
@@ -479,11 +538,17 @@ pub(crate) fn prep_drafts_raw(
     tree: &Tree,
     (x, ids): (T, T),
     (rows, in_rows, k, count, first, x_f32): (usize, usize, usize, usize, usize, bool),
-    (sort_blocks, tile_m, can_tile, can_flat_row): (usize, usize, bool, bool),
+    (sort_blocks, tile_m, can_tile, can_flat_row, need_cap): (usize, usize, bool, bool, bool),
 ) -> (Vec<Draft>, usize, u8) {
     let max_tiles = count + rows.div_ceil(tile_m);
+    let max_tiles_cap = if need_cap {
+        count + rows.div_ceil(DMR_MAX_M)
+    } else {
+        0
+    };
+    let extra = if need_cap { 1 + 2 * max_tiles_cap } else { 0 };
     let q_words = in_rows * (k / 4) + (in_rows * (k / BK)).div_ceil(4);
-    let prefix_len = sort_blocks * count + count + 1 + 1 + 2 * max_tiles;
+    let prefix_len = sort_blocks * count + count + 2 + 2 * max_tiles + extra;
     let sort = |pass| SortStep {
         count,
         sort_blocks,
@@ -514,7 +579,11 @@ pub(crate) fn prep_drafts_raw(
         sort_blocks * count,
     ));
     drafts.push(Draft::new(
-        sort(SortPass::Prefix { max_tiles, tile_m }),
+        sort(SortPass::Prefix {
+            max_tiles,
+            max_tiles_cap,
+            tile_m,
+        }),
         [Read::Draft(hist)],
         prefix_len,
     ));
@@ -758,5 +827,17 @@ pub(crate) fn peel_up_clamp(tree: &Tree, node: T, lim: f32) -> Option<T> {
             }
         }
         _ => None,
+    }
+}
+
+pub(crate) fn use_dmr_bm64(
+    bm: Option<usize>,
+    bm128_rpe: Option<usize>,
+    rows: usize,
+    count: usize,
+) -> bool {
+    match bm {
+        Some(v) => v < TILE,
+        None => rows < count.saturating_mul(bm128_rpe.unwrap_or(49)),
     }
 }

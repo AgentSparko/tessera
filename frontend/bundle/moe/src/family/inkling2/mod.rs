@@ -412,6 +412,20 @@ impl Offer for Inkling2Offer {
         self.inner.packed_axes(name, axis0, inner)
     }
 
+    fn share_align(&self, name: &str) -> Option<[usize; 2]> {
+        if self.turned.contains_key(name) {
+            return None;
+        }
+        self.inner.share_align(name)
+    }
+
+    fn input_scale(&self, name: &str) -> Option<f32> {
+        if self.turned.contains_key(name) {
+            return None;
+        }
+        self.inner.input_scale(name)
+    }
+
     tessera_checkpoint::forward_offer!(
         self.inner, name => name;
         origin, notes, mixed_widths, is_decoded_float, max_readers,

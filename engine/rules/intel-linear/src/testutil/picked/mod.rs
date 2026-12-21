@@ -798,7 +798,7 @@ impl PickedCase<'_> {
         let set = picked_slot(&g, 3);
         picked_view(&plan, gate, self.router);
         picked_fill(&plan, set, self.packed);
-        let mut runner = tessera_run::open(plan, self.settings).expect("open");
+        let mut runner = tessera_run_device::open(plan, self.settings).expect("open");
         runner.load(gate, self.router.view()).expect("load router");
         runner.load_packed(set, self.packed).expect("load packed");
         let out = runner.run(&[self.x.view()]).expect("run").remove(0);

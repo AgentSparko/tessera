@@ -81,9 +81,25 @@ pub(crate) struct Source<'a> {
     /// Each expert's VRAM slot, and slot 0's address.
     pub slots: &'a [Option<usize>],
     pub pool: u64,
+    /// Which paged weight this is.
+    pub weight: usize,
+    /// Its ready scratch-tail loans, and their buffer's address.
+    pub loans: &'a [Loan],
+    pub loan_base: u64,
 }
 
 impl Source<'_> {
+    /// The device address of expert `m`'s ready loan, if any.
+    fn loan_addr(&self, m: usize) -> Option<u64> {
+        if self.loan_base == 0 {
+            return None;
+        }
+        self.loans
+            .iter()
+            .find(|l| l.ready && l.weight == self.weight && l.expert == m)
+            .map(|l| self.loan_base + l.at as u64)
+    }
+
     /// Expert `m`'s staged and unstaged deltas.
     fn deltas(&self, m: usize, ring: u64) -> (u64, u64) {
         match self.slots[m] {
@@ -92,10 +108,17 @@ impl Source<'_> {
                 let hot = (self.pool + (slot * self.stride) as u64).wrapping_sub(self.desc);
                 (hot, hot)
             }
-            None => {
-                let cold = self.mapped + (m * self.stride) as u64;
-                (ring.wrapping_sub(self.desc), cold.wrapping_sub(self.desc))
-            }
+            // A lent expert keeps its scratch-tail slot either way.
+            None => match self.loan_addr(m) {
+                Some(addr) => {
+                    let loan = addr.wrapping_sub(self.desc);
+                    (loan, loan)
+                }
+                None => {
+                    let cold = self.mapped + (m * self.stride) as u64;
+                    (ring.wrapping_sub(self.desc), cold.wrapping_sub(self.desc))
+                }
+            },
         }
     }
 }
@@ -117,6 +140,14 @@ pub(crate) struct Staging<D: Device> {
     deltas: Vec<Option<Deltas<D>>>,
     /// Set while a plan stopped with experts still staged.
     open: bool,
+    /// Set when an external or skipped step deferred ring settlement.
+    pending_settle: bool,
+    /// Plan that opened the staging ring.
+    open_plan: u64,
+    /// Next contiguous step expected while the ring stays open.
+    cursor: Option<usize>,
+    /// Set when a gap skipped an interior step while open.
+    skipped: bool,
 }
 
 impl<D: Device> Staging<D> {
@@ -152,15 +183,102 @@ impl<D: Device> Staging<D> {
             batches: Batches::default(),
             deltas: Vec::new(),
             open: false,
+            pending_settle: false,
+            open_plan: 0,
+            cursor: None,
+            skipped: false,
         }
     }
 
     /// Makes the next run rewrite every batch's deltas.
     pub(crate) fn reaim(&mut self) {
-        self.open = false;
+        self.close();
+        self.invalidate();
+    }
+
+    /// Forces the next aim to rebuild every batch's deltas.
+    pub(crate) fn invalidate(&mut self) {
         for deltas in self.deltas.iter_mut().flatten() {
             deltas.desc = 0;
         }
+    }
+
+    /// Marks the ring settled after a full pass.
+    pub(crate) fn close(&mut self) {
+        (
+            self.open,
+            self.pending_settle,
+            self.open_plan,
+            self.cursor,
+            self.skipped,
+        ) = (false, false, 0, None, false);
+    }
+
+    /// Keeps an open ring pending settlement after an unwaited pass.
+    pub(crate) fn defer_settle(&mut self) {
+        if self.open {
+            self.pending_settle = true;
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open || self.pending_settle
+    }
+
+    pub(crate) fn pending_settle(&self) -> bool {
+        self.pending_settle
+    }
+
+    pub(crate) fn needs_settle_on_close(&self) -> bool {
+        self.skipped || self.pending_settle
+    }
+
+    pub(crate) fn note_ran(&mut self, steps: &std::ops::Range<usize>) {
+        if self.open && !steps.is_empty() {
+            if self.cursor != Some(steps.start) {
+                self.skipped = true;
+            }
+            self.cursor = Some(steps.end);
+        }
+    }
+
+    pub(crate) fn will_settle(&self, plan: u64, start: usize) -> bool {
+        !self.batches.list().is_empty()
+            && (self.pending_settle
+                || (self.open
+                    && (start == 0 || self.open_plan != plan || self.cursor != Some(start))))
+    }
+
+    /// Restores descriptors and closes the ring if open or pending.
+    pub(crate) fn settle_open<'a>(
+        &mut self,
+        ctx: &D,
+        source: impl Fn(usize) -> Source<'a>,
+    ) -> Result<bool, Error> {
+        if !(self.open || self.pending_settle) || self.batches.list().is_empty() {
+            self.close();
+            return Ok(false);
+        }
+        self.settle(ctx, &source)?;
+        self.close();
+        Ok(true)
+    }
+
+    /// Whether any batch's deltas are missing or stale.
+    pub(crate) fn pending_aim<'a>(&self, source: impl Fn(usize) -> Source<'a>) -> bool {
+        if self.pool.is_none() {
+            return false;
+        }
+        self.batches.list().iter().enumerate().any(|(i, batch)| {
+            let s = source(batch.weight);
+            !batch.experts.is_empty()
+                && s.desc != 0
+                && self
+                    .deltas
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_none_or(|d| d.desc != s.desc)
+        })
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -171,19 +289,30 @@ impl<D: Device> Staging<D> {
     pub(crate) fn enter<'a>(
         &mut self,
         ctx: &D,
+        plan: u64,
         start: usize,
-        ends: bool,
+        open: bool,
         source: impl Fn(usize) -> Source<'a>,
-    ) -> Result<(), Error> {
-        if self.batches.list().is_empty() {
-            return Ok(());
-        }
-        if start == 0 && self.open {
-            self.settle(ctx, &source)?;
+    ) -> Result<bool, Error> {
+        if self.batches.list().is_empty() || (!open && !self.is_open()) {
+            return Ok(false);
         }
         self.aim(ctx, &source)?;
-        self.open = !ends;
-        Ok(())
+        let mut settled = false;
+        if self.pending_settle
+            || (self.open && (start == 0 || self.open_plan != plan || self.cursor != Some(start)))
+        {
+            self.settle(ctx, &source)?;
+            self.close();
+            settled = true;
+        }
+        if !self.open && open {
+            (self.open, self.open_plan, self.cursor, self.skipped) =
+                (true, plan, Some(start), start > 0);
+        } else if self.open && self.cursor != Some(start) {
+            self.skipped = true;
+        }
+        Ok(settled)
     }
 
     /// Writes each batch's deltas for the current addresses.
@@ -236,33 +365,46 @@ impl<D: Device> Staging<D> {
         }
     }
 
-    /// Points every staged expert back at host memory, waiting.
+    /// Points every staged expert back at its unstaged destination, waiting.
     fn settle<'a>(&self, ctx: &D, source: &impl Fn(usize) -> Source<'a>) -> Result<(), Error> {
         ctx.finish()?;
-        for (batch, held) in self.batches.list().iter().zip(&self.deltas) {
-            let Some(deltas) = held else {
+        for (i, batch) in self.batches.list().iter().enumerate() {
+            let s = source(batch.weight);
+            if s.desc == 0 {
                 continue;
-            };
-            let (s, count) = (source(batch.weight), batch.experts.len());
-            let words = deltas
-                .pinned
-                .mapped()
-                .expect("pinned buffer is host-mapped");
-            for (i, &m) in batch.experts.iter().enumerate() {
+            }
+            let valid = self
+                .deltas
+                .get(i)
+                .and_then(Option::as_ref)
+                .filter(|d| d.desc == s.desc);
+            let count = batch.experts.len();
+            for (j, &m) in batch.experts.iter().enumerate() {
                 assert!(m < s.slots.len(), "aim expert past table");
-                bound("aim words", (count + i) * 8, 8, words.len());
-                let at = deltas.desc + (s.table + m * 8) as u64;
-                ctx.upload(at, &words[(count + i) * 8..][..8])?;
+                let at = s.desc + (s.table + m * 8) as u64;
+                if let Some(deltas) = valid {
+                    let words = deltas
+                        .pinned
+                        .mapped()
+                        .expect("pinned buffer is host-mapped");
+                    bound("aim words", (count + j) * 8, 8, words.len());
+                    ctx.upload(at, &words[(count + j) * 8..][..8])?;
+                } else {
+                    ctx.upload(at, &s.deltas(m, 0).1.to_le_bytes())?;
+                }
             }
         }
         Ok(())
     }
 
     /// Queues one batch's descriptor deltas on the active lane.
-    fn flip(&self, ctx: &D, id: usize, cold: bool, s: Source<'_>) -> Result<(), Error> {
+    fn flip(&self, ctx: &D, id: usize, cold: bool, s: Source<'_>) -> Result<bool, Error> {
         let Some(Some(deltas)) = self.deltas.get(id) else {
-            return Ok(());
+            return Ok(false);
         };
+        if deltas.desc == 0 || deltas.desc != s.desc {
+            return Ok(false);
+        }
         let experts = &self.batches.list()[id].experts;
         let words = deltas
             .pinned
@@ -275,7 +417,7 @@ impl<D: Device> Staging<D> {
             let at = deltas.desc + (s.table + m * 8) as u64;
             ctx.queue_upload(at, &words[(first + i) * 8..][..8])?;
         }
-        Ok(())
+        Ok(!experts.is_empty())
     }
 
     /// Queues batch `id`'s copies on the active lane.
@@ -285,27 +427,37 @@ impl<D: Device> Staging<D> {
         id: usize,
         plan: u64,
         source: impl Fn(usize) -> Source<'a>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        if !self.forecast.stages(plan) {
+            return Ok(false);
+        }
         let (Some(batch), Some(pool)) = (self.batches.list().get(id), &self.pool) else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut queued = false;
         if let Some(evicts) = batch.evicts {
             let weight = self.batches.list()[evicts].weight;
-            self.flip(ctx, evicts, true, source(weight))?;
+            queued |= self.flip(ctx, evicts, true, source(weight))?;
         }
         // Unaimed and unstaged experts stay cold, with the same bytes.
-        if !matches!(self.deltas.get(id), Some(Some(_))) || !self.forecast.stages(plan) {
-            return Ok(());
-        }
         let s = source(batch.weight);
+        let aimed = self
+            .deltas
+            .get(id)
+            .is_some_and(|d| d.as_ref().is_some_and(|d| d.desc != 0 && d.desc == s.desc));
+        if !aimed {
+            return Ok(queued);
+        }
         let ring = pool.device_ptr() + (batch.part * self.part_bytes) as u64;
         for (i, &m) in batch.experts.iter().enumerate() {
             bound("stage ring", i * s.stride, s.stride, self.part_bytes);
             bound("stage host", m * s.stride, s.stride, s.host.len());
             let at = ring + (i * s.stride) as u64;
             ctx.queue_upload(at, &s.host[m * s.stride..][..s.stride])?;
+            queued = true;
         }
-        self.flip(ctx, id, false, s)
+        queued |= self.flip(ctx, id, false, s)?;
+        Ok(queued)
     }
 }
 
@@ -335,6 +487,26 @@ impl Lending {
         self.lent.forget(gone);
     }
 
+    /// The scratch buffer's device address.
+    pub(crate) fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Every loan, highest slot first.
+    pub(crate) fn loans(&self) -> &[Loan] {
+        self.lent.loans()
+    }
+
+    /// Whether any loan's bytes still copy.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.lent.loans().iter().any(|loan| !loan.ready)
+    }
+
+    /// Marks queued loans ready. Returns them.
+    pub(crate) fn land(&mut self) -> Vec<Loan> {
+        self.lent.land()
+    }
+
     /// Marks lent experts as slotted in each weight's `views`.
     pub(crate) fn mark(&self, views: &mut [Vec<Option<usize>>]) {
         for loan in self.lent.loans() {
@@ -348,11 +520,18 @@ impl Lending {
         ctx: &D,
         gone: &[(usize, usize)],
         source: impl Fn(usize) -> Source<'a>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(usize, usize)>, Error> {
         let named = |loan: &Loan| gone.contains(&(loan.weight, loan.expert));
+        let pairs: Vec<_> = self
+            .lent
+            .loans()
+            .iter()
+            .filter(|l| named(l))
+            .map(|l| (l.weight, l.expert))
+            .collect();
         Self::point_host(ctx, self.lent.loans().iter().filter(|l| named(l)), source)?;
         self.lent.forget(named);
-        Ok(())
+        Ok(pairs)
     }
 
     /// Points each ready loan's expert back at host memory.
@@ -370,7 +549,12 @@ impl Lending {
     }
 
     /// Points one loan's expert at `addr`.
-    fn point<D: Device>(ctx: &D, loan: &Loan, s: Source<'_>, addr: u64) -> Result<(), Error> {
+    pub(crate) fn point<D: Device>(
+        ctx: &D,
+        loan: &Loan,
+        s: Source<'_>,
+        addr: u64,
+    ) -> Result<(), Error> {
         if s.desc == 0 || s.slots[loan.expert].is_some() {
             return Ok(());
         }
@@ -379,14 +563,14 @@ impl Lending {
         Ok(ctx.upload(at, &addr.wrapping_sub(s.desc).to_le_bytes())?)
     }
 
-    /// Frees the slots a plan will write.
+    /// Frees slots a plan writes. Returns evicted loans.
     pub(crate) fn fit<'a, D: Device>(
         &mut self,
         ctx: &D,
         // The scratch buffer's address and length, and the plan's bytes.
         tail: Option<(u64, usize, usize)>,
         source: impl Fn(usize) -> Source<'a>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(usize, usize)>, Error> {
         let (base, bytes, need) = tail.unwrap_or((0, 0, 0));
         let moved = base != self.base || bytes != self.lent.bytes();
         let out = match moved {
@@ -395,14 +579,16 @@ impl Lending {
         };
         (self.base, self.need) = (base, need);
         if out.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         // Queued copies and steps may still use these slots.
         ctx.finish()?;
-        Self::point_host(ctx, out.iter(), source)
+        let pairs: Vec<_> = out.iter().map(|l| (l.weight, l.expert)).collect();
+        Self::point_host(ctx, out.iter(), source)?;
+        Ok(pairs)
     }
 
-    /// Lands queued loans, then starts loans for `picks`.
+    /// Starts loans for `picks`. Landing happens before any new copies.
     pub(crate) fn fill<'a, D: Device>(
         &mut self,
         ctx: &D,
@@ -412,16 +598,6 @@ impl Lending {
         if self.base == 0 {
             return Ok(());
         }
-        let landed = self.lent.land();
-        if !landed.is_empty() {
-            ctx.finish()?;
-        }
-        for loan in &landed {
-            Self::point(ctx, loan, source(loan.weight), self.base + loan.at as u64)?;
-        }
-        // A pool slot ends the expert's loan.
-        self.lent
-            .forget(|loan| source(loan.weight).slots[loan.expert].is_some());
         let lane = ctx.active_lane();
         ctx.set_lane(COPY_LANE);
         let mut queued = Ok(());

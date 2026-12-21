@@ -633,40 +633,81 @@ DA_ENTRY(tessera_ds41_da_dec512, da_dec512, 1)
 DA_ENTRY(tessera_ds41_da_tc512, da_tc512, 2)
 DA_ENTRY(tessera_ds41_da_mx8n, da_tc512_mx8<4u>, 2)
 DA_ENTRY(tessera_ds41_da_mx8f, da_tc512_mx8<2u>, 2)
-DA_ENTRY_64(tessera_ds41_da_mx8n64, da_tc512_mx8_64, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64, da_tc512_mx8_64<false>, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_mx8, da_tc512_mx8_64<true>, DaMx8Smem64, DA64_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_w16, da_tc512_mx8_64_w16<false>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
+DA_ENTRY_64(tessera_ds41_da_mx8n64_w16_mx8, da_tc512_mx8_64_w16<true>, DaMx8Smem64W16, DA64_W16_THREADS, DA64_MIN_BLOCKS)
 DA_ENTRY(tessera_ds41_da_gen, da_gen, 1)
 
-extern "C" __global__ __launch_bounds__(DA_THREADS) void tessera_ds41_da_merge(
-    const float* partials, const float* sinks, void* out,
+constexpr u32 DA_MERGE_THREADS = 128u;
+constexpr u32 DA_MERGE_MAX_SP = 64u;
+
+extern "C" __global__ __launch_bounds__(DA_MERGE_THREADS) void tessera_ds41_da_merge(
+    const float* __restrict__ partials, const float* __restrict__ sinks, void* __restrict__ out,
     u32 lists, u32 heads, u32 splits, u32 out_fmt) {
     u32 list = blockIdx.x;
     if (list >= lists) return;
     u32 tid = threadIdx.x;
-    u32 qh = list % heads;
-    float sk2 = sinks[qh] * DA_LOG2E;
-    float best = sk2;
-    u64 base = u64(list) * u64(splits);
-    for (u32 s = 0u; s < splits; s++) {
-        u64 pb = (base + s) * u64(DA_STRIDE);
-        float ml = partials[pb + DA_D + 1u];
-        if (da_live(ml)) best = fmaxf(best, partials[pb + DA_D]);
-    }
-    float denom = da_exp2(sk2 - best);
-    for (u32 s = 0u; s < splits; s++) {
-        u64 pb = (base + s) * u64(DA_STRIDE);
-        float ml = partials[pb + DA_D + 1u];
-        if (da_live(ml)) denom = fmaf(ml, da_exp2(partials[pb + DA_D] - best), denom);
-    }
-    float inv = da_live(denom) ? (1.0f / denom) : 0.0f;
-    for (u32 d = tid; d < DA_D; d += DA_THREADS) {
-        float acc = 0.0f;
-        for (u32 s = 0u; s < splits; s++) {
-            u64 pb = (base + s) * u64(DA_STRIDE);
-            float ml = partials[pb + DA_D + 1u];
-            if (da_live(ml)) acc = fmaf(partials[pb + d], da_exp2(partials[pb + DA_D] - best), acc);
+    __shared__ float s_w[DA_MERGE_MAX_SP], s_inv, s_best;
+    const float* base = partials + u64(list) * u64(splits) * u64(DA_STRIDE);
+    if (tid < 32u) {
+        float sk2 = (tid == 0u) ? (sinks[list % heads] * DA_LOG2E) : attn_neg_inf();
+        float best = sk2;
+        float2 ml0 = (tid < splits)
+            ? __ldg(reinterpret_cast<const float2*>(base + u64(tid) * DA_STRIDE + DA_D))
+            : make_float2(attn_neg_inf(), 0.0f);
+        if (da_live(ml0.y)) best = fmaxf(best, ml0.x);
+        u32 s1 = tid + 32u;
+        float2 ml1 = (s1 < splits)
+            ? __ldg(reinterpret_cast<const float2*>(base + u64(s1) * DA_STRIDE + DA_D))
+            : make_float2(attn_neg_inf(), 0.0f);
+        if (da_live(ml1.y)) best = fmaxf(best, ml1.x);
+        for (u32 s = tid + DA_MERGE_MAX_SP; s < splits; s += 32u) {
+            float2 ml = __ldg(reinterpret_cast<const float2*>(base + u64(s) * DA_STRIDE + DA_D));
+            if (da_live(ml.y)) best = fmaxf(best, ml.x);
         }
-        da_st_f(out, u64(list) * DA_D + d, acc * inv, out_fmt);
+#pragma unroll
+        for (u32 o = 16u; o > 0u; o >>= 1u) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+        float denom = (tid == 0u) ? da_exp2(sk2 - best) : 0.0f;
+        if (tid < splits) {
+            float w0 = da_live(ml0.y) ? da_exp2(ml0.x - best) : 0.0f;
+            s_w[tid] = w0;
+            if (da_live(ml0.y)) denom = fmaf(ml0.y, w0, denom);
+        }
+        if (s1 < splits) {
+            float w1 = da_live(ml1.y) ? da_exp2(ml1.x - best) : 0.0f;
+            s_w[s1] = w1;
+            if (da_live(ml1.y)) denom = fmaf(ml1.y, w1, denom);
+        }
+        for (u32 s = tid + DA_MERGE_MAX_SP; s < splits; s += 32u) {
+            float2 ml = __ldg(reinterpret_cast<const float2*>(base + u64(s) * DA_STRIDE + DA_D));
+            if (da_live(ml.y)) denom = fmaf(ml.y, da_exp2(ml.x - best), denom);
+        }
+        denom = da_wsum(denom);
+        if (tid == 0u) {
+            s_best = best;
+            s_inv = da_live(denom) ? (1.0f / denom) : 0.0f;
+        }
     }
+    prim::block_sync();
+    float inv = s_inv;
+    u32 d4 = tid << 2u;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    u32 cached = min(splits, DA_MERGE_MAX_SP);
+    const float* p_col = base + d4;
+    for (u32 s = 0u; s < cached; s++, p_col += DA_STRIDE) {
+        float w = s_w[s];
+        if (w > 0.0f) attn_fma4(sum, p_col, w);
+    }
+    if (splits > DA_MERGE_MAX_SP) {
+        float best = s_best;
+        for (u32 s = DA_MERGE_MAX_SP; s < splits; s++, p_col += DA_STRIDE) {
+            float2 ml = __ldg(reinterpret_cast<const float2*>(base + u64(s) * DA_STRIDE + DA_D));
+            if (da_live(ml.y)) attn_fma4(sum, p_col, da_exp2(ml.x - best));
+        }
+    }
+    da_st4(out, u64(list) * DA_D + d4,
+           make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv), out_fmt);
 }
 
 #endif

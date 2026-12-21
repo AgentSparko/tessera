@@ -115,7 +115,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         &mut self,
         mut sum: Option<&mut (dyn Sum + 'static)>,
     ) -> Result<(), Error> {
-        if self.base.budget.is_some() && !self.mx4_kn.reqs.is_empty() {
+        if !self.mx4_kn.reqs.is_empty() {
             let keys = self.active_kn();
             let delta = keys
                 .iter()
@@ -123,20 +123,24 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .map(|k| k.1 as u64)
                 .sum();
             if delta > 0 {
-                if let Some(g) = sum.as_deref_mut() {
-                    g.pause()?;
+                if self.base.budget.is_some() {
+                    if let Some(g) = sum.as_deref_mut() {
+                        g.pause()?;
+                    }
+                    self.trim_mx4_kn()?;
                 }
-                self.trim_mx4_kn()?;
                 self.check_var_budget(delta)?;
             }
         }
         let h = &self.base.held;
-        self.mx4_kn.ensure(
+        let res = self.mx4_kn.ensure(
             self.ctx,
             |s| device_buf::<D>(h.get(s)).device_ptr() + s.start() as u64,
             |s| h.get(s).bytes().saturating_sub(s.start()),
             || sum.as_deref_mut().map_or(Ok(()), |g| g.pause()),
-        )?;
+        );
+        self.sync_ledger();
+        res?;
         Ok(())
     }
     fn active_kn(&self) -> HashSet<Key> {
@@ -169,6 +173,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.clear_graphs()?;
             self.finish_ctx()?;
             self.mx4_kn.entries.retain(|k, _| !remove(k));
+            self.sync_ledger();
         }
         Ok(())
     }

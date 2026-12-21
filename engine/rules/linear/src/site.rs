@@ -73,6 +73,62 @@ pub struct MatmulBase {
     pub form: &'static dyn Stored,
 }
 
+/// Row-prefix-safe weight forms. Planar forms excluded.
+const ROW_PREFIX_SAFE_FORMS: &[&str] = &[
+    "f32",
+    "bf16",
+    "f16",
+    "mxfp8",
+    "mxint8",
+    "int4_g32",
+    "q4_0",
+    "rocmfp4",
+    "rocmfp4_fast",
+    "rocmfp2",
+];
+
+/// Peel zero-offset axis-0 slice. Return base leaf if safe.
+pub fn peel_row_prefix_weight(tree: &Tree, w: T, n: usize, k: usize) -> Option<T> {
+    if tree.leaf(w) {
+        return Some(w);
+    }
+    let node = tree.node(w);
+    let Term::Op(Op::View(View::Slice {
+        axis: 0,
+        start,
+        len,
+    })) = &node.term
+    else {
+        return None;
+    };
+    // Constant zero start only. Runtime offsets shift prefix.
+    if start.value(&tree.g.dims, &|_| None) != Some(0) {
+        return None;
+    }
+    // Runtime width bakes bucket max in as launch n.
+    if node.extents.first().is_none_or(|e| e.runtime()) {
+        return None;
+    }
+    if node.args.len() != 1 || n == 0 || tree.eval(len) != Some(n as u64) {
+        return None;
+    }
+    let base = node.args[0];
+    if !tree.leaf(base) {
+        return None;
+    }
+    let base_node = tree.node(base);
+    let [base_n, base_k] = base_node.shape[..] else {
+        return None;
+    };
+    if base_k != k || n > base_n {
+        return None;
+    }
+    if !ROW_PREFIX_SAFE_FORMS.contains(&base_node.form.name()) {
+        return None;
+    }
+    Some(base)
+}
+
 /// Checks common 2D multi-row matmul preconditions.
 pub fn check_mm_base(
     tree: &Tree,
@@ -136,9 +192,11 @@ fn check_mm_base_io(
         let req = if io.bf16 { "f32 or bf16" } else { "f32" };
         return Some(Err(format!("output form {y_name} (requires {req})")));
     }
-    if !tree.leaf(w) {
-        return Some(Err("weight is not a direct leaf".into()));
-    }
+    let Some(w_leaf) = peel_row_prefix_weight(tree, w, n, k) else {
+        return Some(Err(
+            "weight is not a direct leaf or safe row-prefix slice".into()
+        ));
+    };
     let x_name = tree.node(x).form.name();
     let (x_bf16, x_f16, x_mx8) = match x_name {
         "f32" => (false, false, false),
@@ -152,14 +210,14 @@ fn check_mm_base_io(
     };
     Some(Ok(MatmulBase {
         x,
-        w,
+        w: w_leaf,
         m,
         n,
         k,
         x_bf16,
         x_f16,
         x_mx8,
-        form: tree.node(w).form,
+        form: tree.node(w_leaf).form,
     }))
 }
 
@@ -745,5 +803,57 @@ pub fn match_batched(tree: &Tree, at: T) -> Option<BatchedSite> {
         n: b.n,
         k: b.k,
         x_div,
+    })
+}
+
+/// A Mix over the top-k axis of down rows.
+pub struct MixSite {
+    pub down_at: T,
+    pub w_t: T,
+    pub rows: usize,
+    pub k_top: usize,
+    pub out_dim: usize,
+    pub w_bf16: bool,
+    pub out_bf16: bool,
+}
+
+pub fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
+    let node = tree.node(at);
+    let Term::Op(Op::Mix(axis)) = node.term else {
+        return None;
+    };
+    if !matches!(node.form.name(), "f32" | "bf16") {
+        return None;
+    }
+    let &[down_at, w_t] = node.args.as_slice() else {
+        return None;
+    };
+    if tree.root(down_at) || !matches!(tree.node(w_t).form.name(), "f32" | "bf16") {
+        return None;
+    }
+    let ax = axis as usize;
+    let xs = &tree.node(down_at).shape;
+    if xs.len() < 2 || ax + 2 != xs.len() {
+        return None;
+    }
+    let k_top = xs[ax];
+    let rows: usize = xs[..ax].iter().product();
+    let out_dim = xs[ax + 1];
+    if rows == 0
+        || k_top <= 1
+        || u16::try_from(k_top).is_err()
+        || tree.elements(w_t) != rows * k_top
+        || tree.elements(at) != rows * out_dim
+    {
+        return None;
+    }
+    Some(MixSite {
+        down_at,
+        w_t,
+        rows,
+        k_top,
+        out_dim,
+        w_bf16: tree.node(w_t).form.name() == "bf16",
+        out_bf16: node.form.name() == "bf16",
     })
 }

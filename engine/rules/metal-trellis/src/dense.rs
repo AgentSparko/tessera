@@ -216,7 +216,7 @@ fn dense_name(t: &TrellisMetal) -> &'static str {
     needs = metal_needs(self),
     order = Order::PerConfig,
     source = if self.tx > 0 {
-        dense_source(self.book, self.tx, self.a8)
+        dense_source(self.book, self.bits, self.tx, self.a8)
     } else {
         fixed(entry(self))
     },
@@ -736,6 +736,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     source = fixed(turn_in_label(self).1),
     launches = turn_in_launches,
     load = turn_in_load,
+    shared,
     load_key = tessera_lower::load_key((
         self.shape,
         self.turned,
