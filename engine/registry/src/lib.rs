@@ -37,17 +37,6 @@ impl Mode for Ordered {
     }
 }
 
-/// A mode with no rank.
-pub trait Unranked: Mode {}
-
-impl Unranked for ByName {}
-impl Unranked for Detect {}
-impl Unranked for All {}
-
-/// Compiles only for a mode with no rank.
-#[doc(hidden)]
-pub const fn unranked<M: Unranked>() {}
-
 /// A registered value. It dereferences to the value.
 pub struct Entry<M, T> {
     /// The key, then its aliases.
@@ -193,39 +182,6 @@ fn repeats<K: Ord>(sorted: &[K]) -> impl Iterator<Item = &K> {
     pairs.map(|w| &w[0]).collect::<BTreeSet<_>>().into_iter()
 }
 
-/// The keys `key` gives `values`, sorted.
-#[doc(hidden)]
-pub fn adopted_keys<T, K: Display>(
-    values: &'static [T],
-    key: Option<fn(&'static T) -> K>,
-) -> Vec<String> {
-    let mut all: Vec<_> = key.map_or_else(Vec::new, |key| {
-        values.iter().map(|v| key(v).to_string()).collect()
-    });
-    all.sort_unstable();
-    all
-}
-
-/// Repeated keys, and shared ranks named by key or rank.
-#[doc(hidden)]
-pub fn adopted_faults<T, K: Display, R: Ord + Debug>(
-    values: &'static [T],
-    key: Option<fn(&'static T) -> K>,
-    rank: Option<fn(&'static T) -> R>,
-) -> Vec<String> {
-    let name = |v, r: &R| key.map_or_else(|| format!("{r:?}"), |k| k(v).to_string());
-    let mut out = key_faults(adopted_keys(values, key));
-    if let Some(rank) = rank {
-        let ranked = values.iter().map(|v| {
-            let r = rank(v);
-            let named = name(v, &r);
-            (r, named)
-        });
-        out.extend(rank_faults(ranked));
-    }
-    out
-}
-
 /// A declared registry.
 pub struct Registry {
     /// The name of its static.
@@ -303,51 +259,6 @@ macro_rules! register {
     };
     (@symbols [$($key:expr),+] $name:ident) => {
         $($crate::symbol!(concat!(stringify!($name), "$", $key));)+
-    };
-}
-
-/// Declares a registry of plain values, with keys and ranks.
-#[macro_export]
-macro_rules! adopt {
-    (@some $ty:ty,) => {
-        None::<fn(&'static $ty) -> &'static str>
-    };
-    (@some $ty:ty, $f:expr) => {
-        Some::<fn(&'static $ty) -> _>($f)
-    };
-    (@mode $mode:ident) => {
-        const _: () = $crate::unranked::<$crate::$mode>();
-    };
-    (@mode $mode:ident $rank:expr) => {
-        const _: fn($crate::$mode) -> $crate::Ordered = |mode| mode;
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis static $name:ident: $mode:ident<$ty:ty> $(, key $key:expr)? $(, rank $rank:expr)?;
-    ) => {
-        $crate::gather! {
-            $(#[$meta])*
-            #[gather]
-            $vis static $name: $crate::ScatteredSlice<$ty>;
-        }
-        $crate::adopt!(@mode $mode $($rank)?);
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::REGISTRIES)]
-                static REGISTRY: $crate::Registry = $crate::Registry {
-                    name: stringify!($name),
-                    module: module_path!(),
-                    mode: stringify!($mode),
-                    keys: || $crate::adopted_keys(&$name, $crate::adopt!(@some $ty, $($key)?)),
-                    faults: || $crate::adopted_faults(
-                        &$name,
-                        $crate::adopt!(@some $ty, $($key)?),
-                        $crate::adopt!(@some $ty, $($rank)?),
-                    ),
-                };
-            }
-        };
-        $crate::symbol!(stringify!($name));
     };
 }
 
