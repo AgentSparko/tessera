@@ -13,6 +13,7 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("rocmfpx.metal"),
     include_str!("mxfp4.metal"),
+    include_str!("mma.metal"),
     include_str!("mm_metal.metal")
 );
 const TX_SOURCE: &str = concat!(
@@ -21,6 +22,7 @@ const TX_SOURCE: &str = concat!(
     "\n",
     include_str!("rocmfpx.metal"),
     include_str!("mxfp4.metal"),
+    include_str!("mma.metal"),
     include_str!("mm_metal.metal")
 );
 /// Low default guess so Metal prefers native prefill matmul.

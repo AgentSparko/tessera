@@ -141,10 +141,14 @@ fn metal_source(k: &MetalStacked) -> Source {
     let src = if k.tensor {
         tessera_lower::metal_source!(concat!(
             include_str!("metal4.metal"),
+            include_str!("mma.metal"),
             include_str!("stacked_metal.metal")
         ))
     } else {
-        tessera_lower::metal_source!(include_str!("stacked_metal.metal"))
+        tessera_lower::metal_source!(concat!(
+            include_str!("mma.metal"),
+            include_str!("stacked_metal.metal")
+        ))
     };
     Source::metal(src, e.name)
 }

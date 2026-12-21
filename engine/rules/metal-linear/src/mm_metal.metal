@@ -105,30 +105,7 @@ template <typename ST, typename MT, uint TM, uint TN, uint BK, uint STRIDE>
 static inline void mm_mma_step(
     threadgroup ST sa[][STRIDE], threadgroup ST sb[][STRIDE],
     uint wm, uint wn, thread simdgroup_float8x8 (&acc)[TM][TN]) {
-    #pragma unroll
-    for (uint kk = 0u; kk < BK; kk += 8u) {
-        if constexpr (TM >= TN) {
-            MT tb[TN];
-            #pragma unroll
-            for (uint j = 0u; j < TN; j++) simdgroup_load(tb[j], &sb[wn + j * 8u][kk], STRIDE, ulong2(0, 0), true);
-            #pragma unroll
-            for (uint i = 0u; i < TM; i++) {
-                MT ta; simdgroup_load(ta, &sa[wm + i * 8u][kk], STRIDE);
-                #pragma unroll
-                for (uint j = 0u; j < TN; j++) simdgroup_multiply_accumulate(acc[i][j], ta, tb[j], acc[i][j]);
-            }
-        } else {
-            MT ta[TM];
-            #pragma unroll
-            for (uint i = 0u; i < TM; i++) simdgroup_load(ta[i], &sa[wm + i * 8u][kk], STRIDE);
-            #pragma unroll
-            for (uint j = 0u; j < TN; j++) {
-                MT tb; simdgroup_load(tb, &sb[wn + j * 8u][kk], STRIDE, ulong2(0, 0), true);
-                #pragma unroll
-                for (uint i = 0u; i < TM; i++) simdgroup_multiply_accumulate(acc[i][j], ta[i], tb, acc[i][j]);
-            }
-        }
-    }
+    ml_mma_kblock<MT, TM, TN, BK, STRIDE, STRIDE, true>(&sa[wm][0], &sb[wn][0], acc);
 }
 
 // Writes interior tiles via simdgroup_store, or boundary tiles safely.

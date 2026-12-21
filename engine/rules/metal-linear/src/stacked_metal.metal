@@ -420,25 +420,9 @@ static inline void st_mma_body(
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint ks = 0u; ks < 32u; ks += 8u) {
-            simdgroup_float8x8 ma[RM];
-            for (uint mi = 0u; mi < RM; ++mi) {
-                simdgroup_load(ma[mi], &sm.tile.x[m_base + mi * 8u][ks], 36u, ulong2(0), false);
-            }
-            for (uint ni = 0u; ni < RN; ++ni) {
-                simdgroup_float8x8 mb;
-                if constexpr (!SWAPPED) {
-                    simdgroup_load(
-                        mb, &sm.tile.w[n_base + ni * 8u][ks], W_STRIDE, ulong2(0), true);
-                } else {
-                    simdgroup_load(
-                        mb, &sm.tile.w[ks][n_base + ni * 8u], W_STRIDE, ulong2(0), false);
-                }
-                for (uint mi = 0u; mi < RM; ++mi) {
-                    simdgroup_multiply_accumulate(acc[mi][ni], ma[mi], mb, acc[mi][ni]);
-                }
-            }
-        }
+        threadgroup float *wb = SWAPPED ? &sm.tile.w[0][n_base] : &sm.tile.w[n_base][0];
+        ml_mma_kblock<simdgroup_float8x8, RM, RN, 32u, 36u, W_STRIDE, !SWAPPED>(
+            &sm.tile.x[m_base][0], wb, acc);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

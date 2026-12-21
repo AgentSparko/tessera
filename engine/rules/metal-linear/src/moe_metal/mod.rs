@@ -18,6 +18,7 @@ const LACKS: &[Backend] = Backend::Metal.others();
 pub(crate) const SOURCE: &str = concat!(
     include_str!("../rocmfpx.metal"),
     include_str!("../mxfp4.metal"),
+    include_str!("../mma.metal"),
     include_str!("moe_metal.metal")
 );
 /// Low default guess so Metal prefers coalesced MoE matmul.

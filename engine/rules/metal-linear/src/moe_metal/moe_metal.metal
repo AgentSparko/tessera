@@ -391,21 +391,7 @@ static inline void pm_mxfp4_pf(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint kk = 0u; kk < BK; kk += 8u) {
-            simdgroup_float8x8 ta[TM];
-            #pragma unroll
-            for (uint i = 0u; i < TM; i++)
-                simdgroup_load(ta[i], &sa[wm + i * 8u][kk], STRIDE);
-            #pragma unroll
-            for (uint j = 0u; j < TN; j++) {
-                simdgroup_float8x8 tb;
-                simdgroup_load(tb, &sb[wn + j * 8u][kk], STRIDE, ulong2(0, 0), true);
-                #pragma unroll
-                for (uint i = 0u; i < TM; i++)
-                    simdgroup_multiply_accumulate(acc[i][j], ta[i], tb, acc[i][j]);
-            }
-        }
+        ml_mma_kblock<simdgroup_float8x8, TM, TN, BK, STRIDE, STRIDE, true>(&sa[wm][0], &sb[wn][0], acc);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 

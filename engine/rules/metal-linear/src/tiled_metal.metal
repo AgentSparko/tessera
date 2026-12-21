@@ -151,25 +151,8 @@ static inline void tl_mma_kblock(
     uint wm0,
     uint wn0,
     thread simdgroup_float8x8 (&acc)[WM_TILES][WN_TILES]) {
-    #pragma unroll
-    for (uint k8 = 0u; k8 < TL_BK; k8 += 8u) {
-        simdgroup_bfloat8x8 ta[WM_TILES], tb[WN_TILES];
-        #pragma unroll
-        for (uint i = 0u; i < WM_TILES; i++) {
-            simdgroup_load(ta[i], &a_s[wm0 + i * 8u][k8], TL_STRIDE);
-        }
-        #pragma unroll
-        for (uint j = 0u; j < WN_TILES; j++) {
-            simdgroup_load(tb[j], &b_s[wn0 + j * 8u][k8], TL_STRIDE, ulong2(0ul), true);
-        }
-        #pragma unroll
-        for (uint i = 0u; i < WM_TILES; i++) {
-            #pragma unroll
-            for (uint j = 0u; j < WN_TILES; j++) {
-                simdgroup_multiply_accumulate(acc[i][j], ta[i], tb[j], acc[i][j]);
-            }
-        }
-    }
+    ml_mma_kblock<simdgroup_bfloat8x8, WM_TILES, WN_TILES, TL_BK, TL_STRIDE, TL_STRIDE, true>(
+        &a_s[wm0][0], &b_s[wn0][0], acc);
 }
 
 // Stages one BK=32 tile pair and accumulates into `acc`.

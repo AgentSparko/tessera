@@ -56,6 +56,7 @@ tessera_lower::knob_table! {
 const SOURCE: &str = concat!(
     include_str!("dense.metal"),
     "\n",
+    include_str!("mma.metal"),
     include_str!("tiled_metal.metal")
 );
 const GATE2_SMALL_SOURCE: &str = include_str!("gate2_small.metal");
