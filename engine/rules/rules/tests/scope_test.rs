@@ -13,8 +13,8 @@ use tessera_graph::{
     View, Weight as GraphWeight,
 };
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, Weight};
-use tessera_lower::{Compute, Device, Pins, Shape, Source, lower};
-use tessera_testkit::graphs::{GdnAb, Swiglu, gdn_ab, linear, push_node, swiglu};
+use tessera_lower::{Compute, Device, Pins, Shape, Site, Source, lower};
+use tessera_testkit::graphs::{Epi::*, *};
 use tessera_testkit::{Noise, max_abs_diff};
 
 #[test]
@@ -75,6 +75,24 @@ fn rules_knob_scope() {
     );
     let sw = swiglu(&Swiglu { k: 6144, ..s });
     assert_eq!((chk(&sw, 8, &m1).0, chk(&sw, 8, &g1).0), (128, 256));
+    let p = |n, epi| Proj { n, epi };
+    let mg = multi(&Multi {
+        k: 520,
+        max_rows: 16,
+        outputs: vec![p(256, Plain), p(128, Silu(0.5)), p(192, Sig([0.25, 2.0]))],
+    });
+    let d = m1.favoring("cuda_bf16_multi");
+    let b = Pins::all(BF16_FORM).site(Site::Matmul, BF16_FORM);
+    let a = b.clone().activations(BF16_FORM).outputs(BF16_FORM);
+    let h = b.clone().site(Site::Matmul, F16_FORM);
+    let f = |gr: &Graph, p: &Pins, k, ix: &[usize]| -> Vec<_> {
+        let r = lower(gr, 0, &[(Rows, 1)], &d.clone().pinned(p.clone())).unwrap();
+        let s = r.steps.iter().find(|x| x.kernel.name().ends_with(k));
+        Vec::from_iter(ix.iter().filter_map(|&i| s?.launches()[0].args[i].u32()))
+    };
+    let g = |r: &Graph, k, i, w: [&[u32]; 3]| assert_eq!([&b, &a, &h].map(|p| f(r, p, k, i)), w);
+    g(&swiglu(&s), "swiglu", &[6], [&[6], &[15], &[]]);
+    g(&mg, "multi", &[20, 23, 26], [&[6, 5, 0], &[30, 13, 0], &[]]);
 }
 
 #[test]

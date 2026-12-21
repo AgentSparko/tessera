@@ -93,7 +93,7 @@ fn rocm_knobs_lower() {
     assert!(txt.starts_with("#define BM_WAVES 4\n"));
     assert_eq!(
         run_plan(&g, &["rocm_bf16_multi:coop_max_n=0"]).2,
-        "bm_wide_f32"
+        "bm_wide_f32_v2"
     );
     let ty = g.nodes[y1.0 as usize].ty.clone();
     let sig = push_node(
@@ -107,5 +107,5 @@ fn rocm_knobs_lower() {
         role: Role::Logits,
         node: sum2,
     }];
-    assert_eq!(run_plan(&g, &[]).2, "bm_coop_f32");
+    assert_eq!(run_plan(&g, &[]).2, "bm_coop_f32_v2");
 }
