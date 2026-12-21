@@ -640,6 +640,86 @@ TESSERA_FN void decode_tile_q7x_e4m3(const u32* tw, const word_map& wm, u32& r_l
     r_hi = pack_q7x_mx<E2M1>(swar3_counts((hi << K4) & 0xFFFFF000u));
 }
 
+// Packs four 6-bit popcounts into low-16-bit E2M1 nibbles.
+TESSERA_FN u32 pack_q7x_e2m1_n4(u32 c) {
+    u32 t = c | (c >> 4u);
+    u32 b = prmt(0x000A0C0Du, 0x00050402u, prmt(t, 0u, 0x4420u));
+    return (b & 0xFu) | ((b >> 4u) & 0xF0u) | ((b >> 8u) & 0xF00u) | ((b >> 12u) & 0xF000u);
+}
+
+// Decodes one q7x tile into low-16-bit E2M1 nibbles.
+template <u32 K4>
+TESSERA_FN void decode_tile_q7x_e2m1_n4(const u32* tw, const word_map& wm, u32& n_lo, u32& n_hi) {
+    u32 hi = shf_l(tw[wm.i1], tw[wm.i0], wm.sh);
+    n_lo = pack_q7x_e2m1_n4(swar3_counts(hi & 0xFFFFF000u));
+    n_hi = pack_q7x_e2m1_n4(swar3_counts((hi << K4) & 0xFFFFF000u));
+}
+
+// Decodes one q7x tile into two signed INT8 registers.
+template <u32 K4>
+TESSERA_FN void decode_tile_q7x_s8(const u32* tw, const word_map& wm, u32& r_lo, u32& r_hi) {
+    u32 hi = shf_l(tw[wm.i1], tw[wm.i0], wm.sh);
+    r_lo = (swar3_counts(hi & 0xFFFFF000u) + 0x7D7D7D7Du) ^ 0x80808080u;
+    r_hi = (swar3_counts((hi << K4) & 0xFFFFF000u) + 0x7D7D7D7Du) ^ 0x80808080u;
+}
+
+// Decodes one 64-tile q7x block with MXFP4 MMA.
+template <u32 K4, u32 NT, bool PARTIAL = false>
+TESSERA_FN void blk_mma_mx4_q7x(const u32* wtiles, const u32* btab, u32 j, u32 lane,
+                                const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
+    constexpr u32 TW = 2u * K4, NQ = (NT + 3u) >> 2u;
+    u32 sb4[NQ];
+    load_sb4_mx8<NT, PARTIAL>(btab, lane, sb4, active_ti);
+#pragma unroll
+    for (u32 p = 0u; p < 2u; p++) {
+        u32 u0 = p << 2u, l0, h0, l1, h1, l2, h2, l3, h3;
+        decode_tile_q7x_e2m1_n4<K4>(wtiles + ((u0 + 0u) * 8u + j) * TW, wm, l0, h0);
+        decode_tile_q7x_e2m1_n4<K4>(wtiles + ((u0 + 1u) * 8u + j) * TW, wm, l1, h1);
+        decode_tile_q7x_e2m1_n4<K4>(wtiles + ((u0 + 2u) * 8u + j) * TW, wm, l2, h2);
+        decode_tile_q7x_e2m1_n4<K4>(wtiles + ((u0 + 3u) * 8u + j) * TW, wm, l3, h3);
+        u32 fa[4] = { l0 | (l1 << 16u), h0 | (h1 << 16u), l2 | (l3 << 16u), h2 | (h3 << 16u) };
+#pragma unroll
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i;
+                if (ti >= NT || (PARTIAL && ti >= active_ti)) continue;
+                uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p), u16(t_i));
+            }
+        }
+    }
+}
+
+// Decodes one 64-tile q7x block with INT8 MMA.
+template <u32 K4, u32 NT, bool PARTIAL = false>
+TESSERA_FN void blk_mma_s8_q7x(const u32* wtiles, const u32* btab, u32 j, u32 lane,
+                               const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
+    constexpr u32 TW = 2u * K4;
+    u32 t = lane & 3u;
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) {
+        u32 u0 = p << 1u, fa[4];
+        decode_tile_q7x_s8<K4>(wtiles + (u0 * 8u + j) * TW, wm, fa[0], fa[1]);
+        decode_tile_q7x_s8<K4>(wtiles + ((u0 + 1u) * 8u + j) * TW, wm, fa[2], fa[3]);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT; ti++) {
+            if (PARTIAL && ti >= active_ti) continue;
+            const u32* tile = btab + ti * MX8_TILE;
+            uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+            u32 fb[2] = {b2.x, b2.y};
+            int id[4] = {0, 0, 0, 0};
+            mma_s8_k32(id, fa, fb);
+            u32 sp = (tile + 256u)[p * 4u + t];
+            float sc0 = __uint_as_float((sp & 0xFFFFu) << 16u);
+            float sc1 = __uint_as_float(sp & 0xFFFF0000u);
+            acc[ti][0] += float(id[0]) * sc0; acc[ti][1] += float(id[1]) * sc1;
+            acc[ti][2] += float(id[2]) * sc0; acc[ti][3] += float(id[3]) * sc1;
+        }
+    }
+}
+
 // Runs one interleaved q7x unpack stage during pipelined MMA.
 template <u32 K4, bool E2M1, u32 NT>
 TESSERA_FN void q7x_pipe_step(u32 step, const u32* tw0, const u32* tw1, const word_map& wm,
@@ -712,7 +792,13 @@ template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false, bool PIPE_W = false>
 TESSERA_FN void blk_mma_mx8_b(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                               const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
     if constexpr (BOOK == BOOK_Q7X) {
+#if defined(PF_Q7X_ACT) && PF_Q7X_ACT == 1
+        blk_mma_mx4_q7x<K, NT, PARTIAL>(wtiles, btab, j, lane, wm, acc, active_ti);
+#elif defined(PF_Q7X_ACT) && PF_Q7X_ACT == 2
+        blk_mma_s8_q7x<K, NT, PARTIAL>(wtiles, btab, j, lane, wm, acc, active_ti);
+#else
         blk_mma_mx8_q7x<K, NT, PARTIAL, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti);
+#endif
     } else if constexpr ((K % 2u) == 0u) {
         blk_mma_mx8<K / 2u, BOOK, NT, PARTIAL, false, PIPE_W>(wtiles, btab, j, lane, wm, acc,
                                                               active_ti);

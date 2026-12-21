@@ -125,6 +125,8 @@ pub struct Tree<'a> {
     pub index_rows: Option<(usize, usize)>,
     /// Operand precision for matrix-unit kernels.
     pub compute: Compute,
+    /// Quantized matmul activation preferences (`dense` and `moe`).
+    pub act_dtypes: tessera_kernel_registry::form::ActDtypes,
     /// Spot precision per graph node, when any spot sets one.
     pub(crate) computes: Vec<Option<Compute>>,
     /// Kernel shape values the recipe set.
@@ -390,6 +392,7 @@ impl<'a> Tree<'a> {
             sizes: sizes.to_vec(),
             kept,
             kept_form: pins.kept,
+            act_dtypes: pins.act_dtypes,
             kept_forms,
             kept_rows: None,
             kept_alloc_rows: None,

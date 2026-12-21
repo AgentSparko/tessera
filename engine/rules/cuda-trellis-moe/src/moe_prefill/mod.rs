@@ -127,6 +127,7 @@ struct PfBase {
     first: usize,
     bm: usize,
     mx8: bool,
+    q7x_act: u8,
     down_opts: u8,
     flags: u32,
     min_blocks: Option<u32>,
@@ -136,7 +137,7 @@ impl PfBase {
     fn key(self) -> ([usize; 4], u8, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            u8::from(self.mx8) | (self.down_opts << 1),
+            u8::from(self.mx8) | (self.down_opts << 1) | (self.q7x_act << 5),
             self.flags,
             self.min_blocks,
             self.evict,
@@ -262,6 +263,7 @@ fn pf_source(
         }
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
+    add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
     add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
     add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);

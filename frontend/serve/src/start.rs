@@ -61,6 +61,7 @@ pub(crate) const ENGINE_FLAGS: &[&str] = &[
 
 pub(crate) const GENERATE_FLAGS: &[&str] = &[
     "[--kv-dtype <f32|bf16|fp8|int4|nvfp4>]",
+    "[--act-dtype <auto|fp16|fp8|int8|fp4|moe=...,dense=...>]",
     "[--kv-cache-tokens <tokens>]",
     "[--kv-store <spec>]...",
     "[--kv-keep <system|sessions|all>]",
@@ -105,6 +106,8 @@ pub struct Options {
     pub max_batch_rows: Option<usize>,
     /// Optional KV cache form: f32, bf16, fp8, int4 or nvfp4.
     pub kv_dtype: Option<String>,
+    /// Optional quantized matmul activation dtype (global or moe=/dense=).
+    pub act_dtype: Option<tessera_engine::form::ActDtypes>,
     /// Optional lm_head weight form override (for example int4_g32, mxfp8, q8_0).
     pub head_dtype: Option<String>,
     /// Dtype overrides by spot, after the recipe's.
@@ -204,6 +207,7 @@ impl Default for Options {
             slots: 4,
             max_batch_rows: None,
             kv_dtype: None,
+            act_dtype: None,
             head_dtype: None,
             dtypes: Vec::new(),
             shapes: Default::default(),
@@ -331,6 +335,13 @@ impl Options {
         true
     }
 
+    pub(crate) fn apply_act(&self, mut r: tessera_engine::Recipe) -> tessera_engine::Recipe {
+        if let Some(act) = self.act_dtype {
+            r.pins = r.pins.with_act_dtypes(act);
+        }
+        r
+    }
+
     /// Takes `flag value`. `None` if either is bad.
     pub fn flag(&mut self, flag: &str, value: String) -> Option<()> {
         match flag {
@@ -344,6 +355,9 @@ impl Options {
             }
             "--kv-dtype" => {
                 self.kv_dtype = Some(form_name(&value, tessera_engine::form::kept_writable)?)
+            }
+            "--act-dtype" => {
+                self.act_dtype = Some(tessera_engine::form::ActDtypes::parse(&value).ok()?)
             }
             "--head-dtype" => self.head_dtype = Some(form_name(&value, head_form)?),
             "--draft-head-dtype" => {
