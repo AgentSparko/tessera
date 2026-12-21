@@ -849,14 +849,24 @@ pub(super) fn planar_ks(form: &dyn Stored, k: usize, ks: usize) -> usize {
     }
 }
 
-pub(super) fn mm_entry_blk(kind: MmKind, planar: bool) -> (&'static str, &'static str) {
+pub(super) fn mm_entry_blk(kind: MmKind, form: &str) -> (&'static str, &'static str) {
     use MmKind::*;
+    let (planar, i4g) = (form == "mxfp8p", form == "int4_g32");
     macro_rules! mx {
         ($s:literal) => {
             if planar {
                 concat!("tessera_mm_mxfp8p_", $s)
             } else {
                 concat!("tessera_mm_mxfp8_", $s)
+            }
+        };
+    }
+    macro_rules! i4 {
+        ($s:literal) => {
+            if i4g {
+                concat!("tessera_mm_int4_g32_", $s)
+            } else {
+                concat!("tessera_mm_int4_", $s)
             }
         };
     }
@@ -881,13 +891,56 @@ pub(super) fn mm_entry_blk(kind: MmKind, planar: bool) -> (&'static str, &'stati
         Mxfp8TallSplit => (mx!("r64_sk"), "MM_MX_R64_SK_BLK"),
         Mxfp8TallDbuf => (mx!("r64_dbuf"), "MM_MX_R64_DBUF_BLK"),
         Mxfp8TallDbufSplit => (mx!("r64_dbuf_sk"), "MM_MX_R64_DBUF_SK_BLK"),
-        Int4 => ("tessera_mm_int4_r8", "MM_I4_R8_BLK"),
-        Int4Split => ("tessera_mm_int4_r8_sk", "MM_I4_R8_SK_BLK"),
-        Int4Wide => ("tessera_mm_int4_r16", "MM_I4_R16_BLK"),
-        Int4WideSplit => ("tessera_mm_int4_r16_sk", "MM_I4_R16_SK_BLK"),
+        Int4 => (i4!("r8"), "MM_I4_R8_BLK"),
+        Int4Split => (i4!("r8_sk"), "MM_I4_R8_SK_BLK"),
+        Int4Wide => (i4!("r16"), "MM_I4_R16_BLK"),
+        Int4WideSplit => (i4!("r16_sk"), "MM_I4_R16_SK_BLK"),
         Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
         Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
         F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
         Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
+    }
+}
+
+pub(super) fn int4_small_load(t: &mut tessera_lower::Ops, kind: MmKind, m: usize, i4g: bool) {
+    use MmKind::*;
+    t.width = 16.0;
+    match (kind, i4g) {
+        (Int4 | Int4Split, true) => {
+            t.float = (16 * m.min(8) + 8) as f64;
+            t.loads = 4.5;
+        }
+        (Int4Wide | Int4WideSplit, true) => (t.bf16_flops, t.loads) = (512.0, 4.5),
+        (Int4 | Int4Split, false) => (t.bf16_flops, t.loads) = (1024.0, 9.0),
+        (Int4Wide | Int4WideSplit, false) => (t.bf16_flops, t.loads) = (2048.0, 9.0),
+        _ => unreachable!("non-small int4 kind"),
+    }
+}
+
+pub(super) fn int4_pick(
+    f: &str,
+    (m, n, k): (usize, usize, usize),
+    x_bf16: bool,
+    chip: &str,
+    (wide_rows, tall_rows): (usize, usize),
+    set: Option<usize>,
+) -> (MmKind, usize) {
+    let chunks = k / 256;
+    if m <= tall_rows {
+        let bf16_ok = x_bf16 && !tessera_device::sm_arch(chip).is_some_and(|v| v < 80);
+        let wide = m > wide_rows && (f != "int4_g32" || bf16_ok);
+        let nb = (n / 16) * m.div_ceil(if wide { 16 } else { 8 });
+        let ks = set.unwrap_or_else(|| SplitK::new(112, 32, [6, 12], 320).ks(chunks, nb));
+        let kind = match (wide, ks > 1) {
+            (false, true) => MmKind::Int4Split,
+            (false, false) => MmKind::Int4,
+            (true, true) => MmKind::Int4WideSplit,
+            (true, false) => MmKind::Int4Wide,
+        };
+        (kind, ks)
+    } else {
+        let base = n.div_ceil(128) * m.div_ceil(64);
+        let ks = set.unwrap_or_else(|| SplitK::new(96, 48, [4, 12], 144).ks(chunks, base));
+        (if ks > 1 { MmKind::Int4TallSplit } else { MmKind::Int4Tall }, ks)
     }
 }

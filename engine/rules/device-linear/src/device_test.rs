@@ -13,8 +13,8 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{
-    Backend, Compute, Device, Draft, Kernel, Knobs, Limits, Pins, Platform, Site, Source, Tree,
-    Wants, explain, lower,
+    Backend, Compute, Device, Draft, Kernel, Knobs, Limits, Pins, Platform, Shape, Site, Source,
+    Tree, Wants, explain, lower,
 };
 use tessera_run as _;
 use tessera_run_device as _;
@@ -108,7 +108,8 @@ fn linear_mm_entries() {
     has(linear_source(), lin);
     has(bf16_source(), bf);
     has(mx8_source(), mx);
-    has(int4_source(), "I4_PAIR(r16, I4_PAIR(r64,");
+    let i4 = "I4_PAIR(g32_r8, I4_PAIR(g32_r16, I4_PAIR(r8, I4_PAIR(r16, I4_PAIR(r64,";
+    has(int4_source(), i4);
 }
 #[test]
 fn fast_mm_selection() {
@@ -220,8 +221,8 @@ fn fast_mm_loads() {
         (6144, 576, 24, x, ms, "mxfp8_r32_sk", true);
         (2048, 4096, 256, x, mx, "mxfp8_r64_dbuf", true);
         (12288, 6144, 40, x, ms, "mxfp8_r64_dbuf_sk", true);
-        (4096, 6144, 4, q, i4, "int4_r8", false); (4096, 512, 8, q, i4s, "int4_r8_sk", false);
-        (4096, 6144, 12, q, i4, "int4_r16", false); (4096, 512, 16, q, i4s, "int4_r16_sk", false);
+        (4096, 6144, 4, q, i4, "int4_g32_r8", false); (4096, 512, 8, q, i4s, "int4_g32_r8_sk", false);
+        (4096, 6144, 12, q, i4, "int4_g32_r8", false); (4096, 512, 16, q, i4s, "int4_g32_r8_sk", false);
         (4096, 6144, 256, q, i4, "int4_r64", false); (4096, 2048, 32, q, i4s, "int4_r64_sk", false)
     ];
     for (k, n, m, form, want_kind, want_entry, want_e4m3) in cases {
@@ -230,9 +231,22 @@ fn fast_mm_loads() {
                 .expect("matched fast_mm");
         let want_entry = format!("tessera_mm_{want_entry}");
         assert_eq!((kind, entry, reads), (want_kind, want_entry.as_str(), 2));
-        assert!(load.trip.bf16_flops > 0.0, "{entry}");
-        assert!(load.trip.loads > 0.0 && load.trip.width > 0.0, "{entry}");
-        assert_eq!(load.trip.e4m3 > 0.0, want_e4m3, "{entry}");
+        let (t, g8) = (&load.trip, entry.contains("g32_r8"));
+        let ok = if g8 {
+            t.float > 0.0 && t.bf16_flops == 0.0
+        } else {
+            t.bf16_flops > 0.0
+        };
+        assert!(
+            ok && t.loads > 0.0 && t.width > 0.0 && (t.e4m3 > 0.0) == want_e4m3,
+            "{entry}"
+        );
+    }
+    for (n, m, wk, we) in cases![(6144, 12, i4, "g32_r16"); (512, 16, i4s, "g32_r16_sk")] {
+        let g = with_bf16_x(linear(&rows, 4096, n));
+        let (k, e, r, l) = mm_draft(&g, m, q, Knobs::default(), false).expect(we);
+        assert_eq!((k, e, r), (wk, format!("tessera_mm_int4_{we}").as_str(), 2));
+        assert_eq!((l.trip.bf16_flops, l.trip.float), (512.0, 0.0));
     }
     let sh_bf = |k, n, sp: &[&str]| mm_entry(&linear(&rows, k, n), 16, "bf16", sp);
     for (k, n, groups, e) in [(12288, 4096, 0, ""), (4096, 12288, 2048, "_ks2")] {
@@ -611,26 +625,97 @@ fn int4_knobs() {
     let bs = "evict=2 min_blocks=9 wide_min_blocks=7 tall_min_blocks=3 wide_rows=9 tall_rows=65";
     assert!(bare_bounds(int4_source(), Backend::Cuda) == 0 && bs.split(' ').all(|s| ng(i4, s)));
     let (h, s, q) = (linear(&rs, 6144, 38720), linear(&rs, 4096, 512), "int4_g32");
-    let e = |m, sp| mm_entry(&h, m, q, &[&format!("{i4}:{sp}")]).unwrap().1;
+    let (hb, sb) = (with_bf16_x(h.clone()), with_bf16_x(s.clone()));
+    let e = |m, sp| mm_entry(&hb, m, q, &[&format!("{i4}:{sp}")]).unwrap().1;
+    let (g8, g8s) = ("tessera_mm_int4_g32_r8", "tessera_mm_int4_g32_r8_sk");
+    let (g16, g16s) = ("tessera_mm_int4_g32_r16", "tessera_mm_int4_g32_r16_sk");
+    let (l8, l16, src) = ("tessera_mm_int4_r8", "tessera_mm_int4_r16", int4_source());
     assert!(ng(sk, "tall_min_blocks=3") && e(15, "tall_rows=8") == "tessera_mm_int4_r64");
-    assert!(e(6, "wide_rows=4") == "tessera_mm_int4_r16" && e(24, "tall_rows=32").ends_with("r16"));
+    assert!(e(6, "wide_rows=4") == g16 && e(24, "tall_rows=32") == g16);
     let run = |t: &Tree| propose_mm(t, t.outputs[0].0).unwrap();
     let rd = "fast_mm_int4_sk:reduce_min_blocks=4";
-    for (g, p, sf) in [(&h, i4, ""), (&s, sk, "_sk")] {
+    for (g, p, sf) in [(&hb, i4, ""), (&sb, sk, "_sk")] {
         for (m, w, k) in [(4, "r8", ""), (15, "r16", "wide_"), (60, "r64", "tall_")] {
             let b = run(&mm_tree(g, m, q, Knobs::default()));
             let (sp, we) = (format!("{p}:{k}min_blocks=1"), format!("{w}{sf}"));
             let ka = with_knobs(&[&sp, "fast_mm_int4:evict=1", rd]);
             let a = run(&mm_tree(g, m, q, ka));
             let ((be, bs), (_, s0)) = (fixed_src(&*b[0].kernel), fixed_src(&*a[0].kernel));
-            assert!(be.ends_with(&we) && bs == int4_source() && s0.contains("MM_I4_EVICT 1"));
+            assert!(be.ends_with(&we) && bs.ends_with(src) && s0.contains("MM_I4_EVICT 1"));
             assert!(s0.contains(&format!("#define MM_I4_{}_BLK 1", we.to_uppercase())));
             assert!((0..b.len()).all(|i| b[i].kernel.load_key() != a[i].kernel.load_key()));
             assert!(b.len() < 2 || fixed_src(&*a[1].kernel).1.contains("#define MM_RED_BLK 4"));
         }
     }
+    // Legacy 128-thread entry names stay isolated on rocmfp* forms.
+    let ent = |g, m, f| fixed_src(&*run(&mm_tree(g, m, f, Knobs::default()))[0].kernel);
     for (f, c) in [("rocmfp4", 1), ("rocmfp4_fast", 2), ("rocmfp2", 3)] {
-        let src = fixed_src(&*run(&mm_tree(&h, 60, f, Knobs::default()))[0].kernel).1;
-        assert!(src.contains(&format!("#define MM_I4_FORM {c}")));
+        let d8 = run(&mm_tree(&h, 4, f, Knobs::default()));
+        let (e8, n8) = (fixed_src(&*d8[0].kernel).0, d8[0].kernel.needs());
+        assert_eq!(
+            (e8, n8.group_threads, n8.group_bytes),
+            (l8, 128, 16 * 76 * 4)
+        );
+        assert_eq!(ent(&h, 12, f).0, l16);
+        let s60 = ent(&h, 60, f).1;
+        assert!(s60.contains(&format!("#define MM_I4_FORM {c}")));
+    }
+    // Versioned 256-thread int4_g32 entries, F32 Exact routing, and presets.
+    for (g, m, want, smem, bf) in cases![
+        (&h, 4u64, g8, 8 * 296 * 4, false); (&h, 12, g8, 8 * 296 * 4, false);
+        (&hb, 4, g8, (8 * 512 + 8 * 296) * 4, false); (&hb, 12, g16, 16 * 148 * 4, true)
+    ] {
+        let d = run(&mm_tree(g, m, q, Knobs::default()));
+        let (nd, (e0, s0)) = (d[0].kernel.needs(), fixed_src(&*d[0].kernel));
+        assert_eq!((e0, nd.group_threads, nd.group_bytes), (want, 256, smem));
+        assert_eq!((nd.fp16_tile, nd.bf16_tile), (false, bf));
+        assert_eq!(s0.contains("#define X_BF16 1"), std::ptr::eq(g, &hb));
+    }
+    let p = |a| Platform::preset("cuda", a).unwrap();
+    let (p121, p75) = (p("sm_121"), p("sm_75"));
+    let chk = |plat: &Platform, f, (k, n, m, xb, ks), fav, (we, gr, th): (&str, _, _)| {
+        let g = linear(&rs, k, n);
+        let g = if xb { with_bf16_x(g) } else { g };
+        let pins = Pins::all(named(f).unwrap());
+        let mut d = Device::default().on(plat.clone()).pinned(pins);
+        if fav {
+            d = d.favoring("fast_mm").requiring_favored(true);
+        }
+        if ks > 0 {
+            d.set_knobs(&with_knobs(&[&format!("{sk}:splits={ks}")]));
+        }
+        let st = &lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
+        let ln = st[0].kernel.launches(&st[0]).remove(0).bound(&|_| None);
+        let (ln, ns) = (ln.unwrap(), 1 + we.ends_with("_sk") as usize);
+        assert_eq!(fixed_src(&*st[0].kernel).0, we);
+        assert_eq!((st.len(), ln.shape), (ns, Shape::grid(gr, th)));
+        assert!(ks <= 1 || ln.args.last().and_then(|a| a.u32()) == Some(ks));
+    };
+    // Default selection and row-tiled M=9..16 grids.
+    for (plat, cfg, want) in cases![
+        (&p121, (3072u64, 32768u64, 4u64, true, 0u32), (g8, (2048, 1), 256)); (&p121, (3072, 32768, 12, true, 0), (g16, (2048, 1), 256));
+        (&p121, (256, 16, 9, false, 1), (g8, (1, 2), 256)); (&p121, (1024, 2048, 12, false, 1), (g8, (128, 2), 256));
+        (&p121, (3072, 512, 16, false, 4), (g8s, (128, 2), 256)); (&p75, (3072, 2048, 9, true, 0), (g8, (128, 2), 256));
+        (&p75, (3072, 512, 16, true, 4), (g8s, (128, 2), 256)); (&p121, (3072, 2_097_152, 12, true, 0), (g16, (131_072, 1), 256))
+    ] {
+        chk(plat, q, cfg, false, want);
+    }
+    // Reject dims above u32::MAX, keep N*K > u32::MAX valid.
+    let big = u32::MAX as u64 + 1;
+    for (k, n) in [(big, 16u64), (256u64, big)] {
+        let g = linear(&rs, k, n);
+        let t = mm_tree(&g, 4, q, Knobs::default());
+        assert!(propose_mm(&t, t.outputs[0].0).is_none());
+    }
+    // Parity shapes lower to intended entries and grids across presets.
+    let (r64, r64s) = ("tessera_mm_int4_r64", "tessera_mm_int4_r64_sk");
+    for (f, cfg, want) in cases![
+        (q, (768u64, 2048u64, 3u64, true, 0u32), (g8, (128, 1), 256)); (q, (3072, 512, 3, true, 4), (g8s, (128, 1), 256));
+        (q, (3072, 512, 12, true, 4), (g16s, (128, 1), 256)); (q, (2048, 1024, 64, true, 0), (r64s, (64, 1), 256));
+        (q, (1024, 1024, 40, false, 0), (r64s, (32, 1), 256)); (q, (1024, 2048, 128, true, 1), (r64, (16, 2), 256));
+        ("rocmfp4", (1024, 2048, 4, true, 0), (l8, (128, 1), 128)); ("rocmfp4", (1024, 2048, 12, false, 0), (l16, (128, 1), 128));
+        ("rocmfp2", (1024, 2048, 4, true, 0), (l8, (128, 1), 128))
+    ] {
+        chk(&p121, f, cfg, true, want);
     }
 }
