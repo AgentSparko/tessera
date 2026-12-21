@@ -609,7 +609,7 @@ pub(crate) fn finish_report(
         unused_favor,
         weight_widens,
         findings,
-        declined: scans.flat_map(|scan| scan(cover.tree, &runs)).collect(),
+        declined: scans.flat_map(|scan| (scan.value)(cover.tree, &runs)).collect(),
         offered: scan.offered,
         variants: scan.variants,
         knobs,

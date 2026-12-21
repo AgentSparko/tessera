@@ -4,7 +4,7 @@ pub mod dflash_bridge;
 
 use tessera_graph::{Graph, NodeId, Number, Region, body_hash, tap, value};
 use tessera_lower::form::Load;
-use tessera_lower::rule::{Declines, scatter};
+use tessera_lower::rule::Declines;
 use tessera_lower::{Compute, T, Tree};
 
 #[doc(hidden)]
@@ -308,7 +308,6 @@ fn compute_in(tree: &Tree, region: &Region) -> Option<Compute> {
     computes.all(|c| c == first).then_some(first)
 }
 
-scatter! {
-    #[scatter(tessera_lower::rule::DECLINES)]
-    static SCAN: Declines = declined;
-}
+tessera_registry::register!(
+    [tessera_lower::rule::DECLINES]: All<Declines>, "composites" => declined
+);
