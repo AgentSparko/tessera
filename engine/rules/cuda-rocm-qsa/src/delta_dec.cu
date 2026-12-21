@@ -19,6 +19,12 @@ using namespace tessera;
 #ifndef DDEC_V4_GROUPS
 #define DDEC_V4_GROUPS 3
 #endif
+#ifndef DDEC_FAST_EXP
+#define DDEC_FAST_EXP 0
+#endif
+#ifndef DDEC_EVICT
+#define DDEC_EVICT 0
+#endif
 
 #if defined(TESSERA_CUDA)
 
@@ -27,6 +33,42 @@ static_assert(DDEC_THREADS == 64 && DDEC_V4_THREADS == DDEC_V4_WARPS * 32 &&
               "DDEC thread count");
 
 namespace {
+
+TESSERA_FN float ddec_exp(float x) {
+#if DDEC_FAST_EXP
+    return __expf(x);
+#else
+    return expf(x);
+#endif
+}
+
+TESSERA_FN float4 ddec_ld_st4(const float* p, u64 pol) {
+#if DDEC_EVICT == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    u32 a, b, c, d;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p), "l"(pol));
+    return make_float4(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c), __uint_as_float(d));
+#elif DDEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 a, b, c, d;
+    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(a), "=r"(b), "=r"(c), "=r"(d) : "l"(p), "l"(pol));
+    return make_float4(__uint_as_float(a), __uint_as_float(b), __uint_as_float(c), __uint_as_float(d));
+#else
+    (void)pol;
+    return *reinterpret_cast<const float4*>(p);
+#endif
+}
+
+TESSERA_FN void ddec_st_st4(float* p, float4 v, u64 pol) {
+#if DDEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 a = __float_as_uint(v.x), b = __float_as_uint(v.y), c = __float_as_uint(v.z), d = __float_as_uint(v.w);
+    asm("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+        :: "l"(p), "r"(a), "r"(b), "r"(c), "r"(d), "l"(pol));
+#else
+    (void)pol;
+    *reinterpret_cast<float4*>(p) = v;
+#endif
+}
 
 TESSERA_FN float ddec_from_bf16(u16 b) { return __uint_as_float(u32(b) << 16u); }
 
@@ -76,8 +118,8 @@ template <> struct DdecVec<false> {
     static TESSERA_FN T zero() { return make_float2(0.0f, 0.0f); }
     static TESSERA_FN T ld_io(const float* p, u64 i, bool bf) { return ddec_ld2(p, i, bf); }
     static TESSERA_FN void st_io(float* p, u64 i, T v, bool bf) { ddec_st2(p, i, v, bf); }
-    static TESSERA_FN T ld_st(const float* p) { return *reinterpret_cast<const float2*>(p); }
-    static TESSERA_FN void st_st(float* p, T v) { *reinterpret_cast<float2*>(p) = v; }
+    static TESSERA_FN T ld_st(const float* p, u64) { return *reinterpret_cast<const float2*>(p); }
+    static TESSERA_FN void st_st(float* p, T v, u64) { *reinterpret_cast<float2*>(p) = v; }
     static TESSERA_FN void scale_acc(T& s, float f, float k, T& a) {
         s.x *= f; s.y *= f; a.x = fmaf(s.x, k, a.x); a.y = fmaf(s.y, k, a.y);
     }
@@ -112,8 +154,8 @@ template <> struct DdecVec<true> {
         else *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + i) =
             make_uint2(ddec_pack_bf16(v.x, v.y), ddec_pack_bf16(v.z, v.w));
     }
-    static TESSERA_FN T ld_st(const float* p) { return *reinterpret_cast<const float4*>(p); }
-    static TESSERA_FN void st_st(float* p, T v) { *reinterpret_cast<float4*>(p) = v; }
+    static TESSERA_FN T ld_st(const float* p, u64 pol) { return ddec_ld_st4(p, pol); }
+    static TESSERA_FN void st_st(float* p, T v, u64 pol) { ddec_st_st4(p, v, pol); }
     static TESSERA_FN void scale_acc(T& s, float f, float k, T& a) {
         s.x *= f; s.y *= f; s.z *= f; s.w *= f;
         a.x = fmaf(s.x, k, a.x); a.y = fmaf(s.y, k, a.y);
@@ -275,6 +317,10 @@ TESSERA_FN void ddec_run(
     u32 kh = h / (heads / kv_heads);
 
     u32 pos0 = __shfl_sync(0xFFFFFFFFu, pos_lane, u32(__ffs(m) - 1));
+    u64 pol = 0ull;
+#if DDEC_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+#endif
     T st[I_PER];
     if (pos0 == 0u) {
 #pragma unroll
@@ -283,7 +329,7 @@ TESSERA_FN void ddec_run(
         u64 sh = u64(s) * u64(heads) + u64(h);
         u64 tile_off = (sh * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
 #pragma unroll
-        for (u32 u = 0u; u < I_PER; u++) st[u] = V::ld_st(state + tile_off + u64(u) * width);
+        for (u32 u = 0u; u < I_PER; u++) st[u] = V::ld_st(state + tile_off + u64(u) * width, pol);
     }
 
     bool seen = false;
@@ -306,7 +352,7 @@ TESSERA_FN void ddec_run(
                     if (tid < DK) {
                         sm.k[tid] = ddec_ld1(k, qk_row + u64(tid), ddec_bf<HAS_BF16>(store_flags, 9u));
                         if constexpr (VEC_DECAY)
-                            sm.g[tid] = expf(ddec_ld1(decay, idx * u64(DK) + u64(tid), ddec_bf<HAS_BF16>(store_flags, 11u)));
+                            sm.g[tid] = ddec_exp(ddec_ld1(decay, idx * u64(DK) + u64(tid), ddec_bf<HAS_BF16>(store_flags, 11u)));
                     } else if constexpr (!COMMIT) {
                         sm.q[tid - DK] =
                             ddec_ld1(q, qk_row + u64(tid - DK), ddec_bf<HAS_BF16>(store_flags, 8u)) * scale;
@@ -316,7 +362,7 @@ TESSERA_FN void ddec_run(
                     if constexpr (!COMMIT)
                         sm.q[tid] = ddec_ld1(q, qk_row + u64(tid), ddec_bf<HAS_BF16>(store_flags, 8u)) * scale;
                     if constexpr (VEC_DECAY)
-                        sm.g[tid] = expf(ddec_ld1(decay, idx * u64(DK) + u64(tid), ddec_bf<HAS_BF16>(store_flags, 11u)));
+                        sm.g[tid] = ddec_exp(ddec_ld1(decay, idx * u64(DK) + u64(tid), ddec_bf<HAS_BF16>(store_flags, 11u)));
                 } else {
                     u64 qk_base = qk_row + u64(tid << 1u);
                     *reinterpret_cast<float2*>(&sm.k[tid << 1u]) =
@@ -327,12 +373,12 @@ TESSERA_FN void ddec_run(
                     }
                     if constexpr (VEC_DECAY) {
                         float2 d2 = ddec_ld2(decay, idx * u64(DK) + u64(tid << 1u), ddec_bf<HAS_BF16>(store_flags, 11u));
-                        *reinterpret_cast<float2*>(&sm.g[tid << 1u]) = make_float2(expf(d2.x), expf(d2.y));
+                        *reinterpret_cast<float2*>(&sm.g[tid << 1u]) = make_float2(ddec_exp(d2.x), ddec_exp(d2.y));
                     }
                 }
                 __syncthreads();
                 float fade = 0.0f;
-                if constexpr (!VEC_DECAY) fade = expf(ddec_ld1(decay, idx, ddec_bf<HAS_BF16>(store_flags, 11u)));
+                if constexpr (!VEC_DECAY) fade = ddec_exp(ddec_ld1(decay, idx, ddec_bf<HAS_BF16>(store_flags, 11u)));
                 float beta = ddec_ld1(rate, idx, ddec_bf<HAS_BF16>(store_flags, 12u));
                 T acc = V::zero();
 #pragma unroll
@@ -380,7 +426,7 @@ TESSERA_FN void ddec_run(
         u64 sh = u64(s) * u64(heads) + u64(h);
         u64 tile_off = (sh * u64(DK) + u64(i_base)) * u64(width) + u64(j_col);
 #pragma unroll
-        for (u32 u = 0u; u < I_PER; u++) V::st_st(keep + tile_off + u64(u) * width, st[u]);
+        for (u32 u = 0u; u < I_PER; u++) V::st_st(keep + tile_off + u64(u) * width, st[u], pol);
     }
 }
 

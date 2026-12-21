@@ -25,6 +25,10 @@ tessera_lower::knob_table! {
     v4_groups = 2, chip "sm_120";
     v4_groups = 4, chip "sm_121";
     v4_groups = 8, rows 25..=63, chip "sm_121";
+    fast_exp = 0, knob 0..=1;
+    fast_exp = 1, chip "sm_121";
+    evict = 0, knob 0..=2;
+    evict = 2, chip "sm_121";
 }
 
 fn dec_cfg(wide: bool, v4_warps: usize) -> (usize, usize, usize, usize) {
@@ -51,14 +55,7 @@ fn form_bf16(form: &dyn Stored) -> Option<bool> {
         .or_else(|| (n == F32_FORM.name()).then_some(false))
 }
 
-fn dec_source(
-    wide: bool,
-    flags: u8,
-    commit: bool,
-    vector_decay: bool,
-    v4_warps: usize,
-    groups: usize,
-) -> Source {
+fn dec_source(k: &CudaDeltaDecFast) -> Source {
     const NAMES: [&str; 16] = [
         "cuda_delta_dec128_fast",
         "cuda_delta_dec128_fast_bf16",
@@ -77,25 +74,32 @@ fn dec_source(
         "cuda_delta_dec128_v4_vd_commit",
         "cuda_delta_dec128_v4_vd_commit_bf16",
     ];
+    let commit = k.keeping == Keeping::Commits;
     let has_bf16 = if commit {
-        (flags & 0x1e) != 0
+        (k.flags & 0x1e) != 0
     } else {
-        flags != 0
+        k.flags != 0
     };
-    let idx = (usize::from(vector_decay) << 3)
+    let idx = (usize::from(k.site.vector_decay) << 3)
         | (usize::from(commit) << 2)
-        | (usize::from(wide) << 1)
+        | (usize::from(k.wide) << 1)
         | usize::from(has_bf16);
     let mut defs = Vec::new();
-    if wide {
-        if v4_warps != 8 {
-            defs.push(("DDEC_V4_WARPS", v4_warps));
+    if k.wide {
+        if k.v4_warps != 8 {
+            defs.push(("DDEC_V4_WARPS", k.v4_warps));
         }
-        if groups != 3 {
-            defs.push(("DDEC_V4_GROUPS", groups));
+        if k.groups != 3 {
+            defs.push(("DDEC_V4_GROUPS", k.groups));
         }
-    } else if groups != 8 {
-        defs.push(("DDEC_GROUPS", groups));
+    } else if k.groups != 8 {
+        defs.push(("DDEC_GROUPS", k.groups));
+    }
+    if k.fast_exp {
+        defs.push(("DDEC_FAST_EXP", 1));
+    }
+    if k.evict > 0 {
+        defs.push(("DDEC_EVICT", k.evict));
     }
     let text = tessera_device::cuda_prefixed(delta_dec_text(), defs);
     Source::Fixed {
@@ -114,14 +118,7 @@ fn dec_source(
     emits = dec_emits,
     needs = dec_needs(self.wide, self.v4_warps, self.keeping == Keeping::Commits, self.site.vector_decay),
     order = Order::PerConfig,
-    source = dec_source(
-        self.wide,
-        self.flags,
-        self.keeping == Keeping::Commits,
-        self.site.vector_decay,
-        self.v4_warps,
-        self.groups,
-    ),
+    source = dec_source(self),
     launches = dec_launches,
     commit = dec_commit,
     load = dec_load,
@@ -136,6 +133,8 @@ struct CudaDeltaDecFast {
     flags: u8,
     v4_warps: usize,
     groups: usize,
+    fast_exp: bool,
+    evict: usize,
 }
 
 fn dec_needs(wide: bool, v4_warps: usize, commit: bool, vector_decay: bool) -> Needs {
@@ -148,17 +147,17 @@ fn dec_needs(wide: bool, v4_warps: usize, commit: bool, vector_decay: bool) -> N
 fn dec_load_key(k: &CudaDeltaDecFast) -> u64 {
     let d = &k.site;
     load_key((
-        d.seqs,
-        d.rows,
-        d.heads,
-        d.kv_heads,
-        d.key_width,
-        d.width,
-        d.vector_decay,
-        k.keeping as u8,
-        k.wide,
-        k.flags,
-        k.v4_warps,
+        (d.seqs, d.rows, d.heads, d.kv_heads, d.key_width, d.width),
+        (
+            d.vector_decay,
+            k.keeping as u8,
+            k.wide,
+            k.flags,
+            k.v4_warps,
+            k.groups,
+            k.fast_exp,
+            k.evict,
+        ),
     ))
 }
 
@@ -298,6 +297,8 @@ fn propose_dec_fast(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         flags,
         v4_warps,
         groups,
+        fast_exp: tune.fast_exp() != 0,
+        evict: tune.evict(),
     };
     Some(vec![Draft::new(k, reads, s.out())])
 }
