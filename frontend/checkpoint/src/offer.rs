@@ -2,7 +2,7 @@
 
 use crate::Error;
 use std::sync::{Arc, LazyLock};
-use tessera_engine::storage::{Bf16, F16, F32, Form};
+use tessera_engine::storage::{Bf16, Block128F16, F16, F32, Form};
 use tessera_engine::{E4M3, Filed};
 
 /// How a slice's elements lie in the file.
@@ -18,6 +18,7 @@ impl Stored {
     pub const F32: Self = Self::Form(&F32);
     pub const BF16: Self = Self::Form(&Bf16);
     pub const F16: Self = Self::Form(&F16);
+    pub const B128_F16: Self = Self::Form(&Block128F16);
 
     /// The name manifests write.
     pub fn name(&self) -> &'static str {

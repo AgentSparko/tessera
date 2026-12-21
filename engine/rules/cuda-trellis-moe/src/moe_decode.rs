@@ -5,7 +5,7 @@ use super::{
     CodedChain, MixSite, Pick, any_knob_set, down_two_phase, dtr_needs, elem, is_k2_form,
     match_mix, max_tiles, meta_len, prefill_min_rows, walk_chain, wide_k2_def,
 };
-use crate::{U32_MOST, cuda_rule, f32_only};
+use crate::{U32_MOST, cuda_rule, f32_only, scale_accepts, scale_elem_bytes};
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{batched_sk_cap, global_experts, is_batched};
 use tessera_graph::{Order, Stage};
@@ -32,6 +32,11 @@ pub(crate) const DEC_PLAIN_RELU2: u32 = 1 << 9;
 pub(crate) const DEC_UP_CLAMP: u32 = 1 << 10;
 pub(crate) const DEC_GATE_CLAMP: u32 = 1 << 11;
 pub(crate) const DEC_COMPACT_ONE: u32 = 1 << 12;
+pub(crate) const DEC_GSU_SHIFT: u32 = 13;
+pub(crate) const DEC_GSV_SHIFT: u32 = 15;
+pub(crate) const DEC_USU_SHIFT: u32 = 17;
+pub(crate) const DEC_USV_SHIFT: u32 = 19;
+pub(crate) const DEC_DSU_SHIFT: u32 = 21;
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
 pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
@@ -40,6 +45,7 @@ pub(crate) const DEC_NO_MIX: u32 = 1 << 7;
 pub(crate) const DEC_OUT_BF16: u32 = 1 << 8;
 pub(crate) const DEC_DOWN_COMPACT_ONE: u32 = 1 << 9;
 pub(crate) const DEC_FIXED_MIX: u32 = 1 << 10;
+pub(crate) const DEC_DSV_SHIFT: u32 = 11;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 tessera_device::device_module!(
     moe_decode_source,
@@ -350,14 +356,24 @@ pub(crate) struct DecFc1 {
     pub(crate) knobs: DecKnobs,
 }
 fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
-    let has_sg = (k.flags & DEC_HAS_SIGNS_IN) != 0;
+    const SHIFTS: [(usize, u32); 5] = [
+        (3, DEC_GSU_SHIFT),
+        (4, DEC_GSV_SHIFT),
+        (6, DEC_USU_SHIFT),
+        (7, DEC_USV_SHIFT),
+        (8, DEC_DSU_SHIFT),
+    ];
+    if let Some(&(_, s)) = SHIFTS.iter().find(|&&(i, _)| i == input) {
+        return scale_accepts(k.flags, s, form);
+    }
     match input {
         0 => x_accepts((k.flags & DEC_X_BF16) != 0, form),
         1 => form.name() == "u32",
         2 => form.name() == k.gate_form.name(),
         5 => form.name() == k.up_form.name(),
-        3 | 4 | 6 | 7 | 8 => form.name() == "f32",
-        9 if has_sg => x_accepts((k.flags & DEC_SIGNS_IN_BF16) != 0, form),
+        9 if (k.flags & DEC_HAS_SIGNS_IN) != 0 => {
+            x_accepts((k.flags & DEC_SIGNS_IN_BF16) != 0, form)
+        }
         _ => false,
     }
 }
@@ -420,12 +436,25 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     let mid_bytes = (4 * mats * k.split_k * slots * k.ffn) as f64;
     let mid_dram = if plain { mid_bytes } else { 0.0 };
     let btab_bytes = (4 * slots * chunks * bwords) as f64;
+    let su_bpe = scale_elem_bytes(k.flags, DEC_GSU_SHIFT)
+        + if plain {
+            0.0
+        } else {
+            scale_elem_bytes(k.flags, DEC_USU_SHIFT)
+        };
+    let sv_bpe = scale_elem_bytes(k.flags, DEC_GSV_SHIFT)
+        + scale_elem_bytes(k.flags, DEC_DSU_SHIFT)
+        + if plain {
+            0.0
+        } else {
+            scale_elem_bytes(k.flags, DEC_USV_SHIFT)
+        };
     let mut reads = vec![
         gate_bytes,
         (x_elem * x_rows * k.hidden) as f64,
         ids_bytes as f64,
-        (4 * mats * slots * k.hidden) as f64,
-        (4 * (mats + 1) * slots * k.ffn) as f64,
+        su_bpe * (slots * k.hidden) as f64,
+        sv_bpe * (slots * k.ffn) as f64,
         mid_dram,
     ];
     if !plain {
@@ -503,9 +532,10 @@ pub(crate) struct DecDown {
 fn down_accepts(k: &DecDown, input: usize, form: &dyn Stored) -> bool {
     let has_sg = (k.flags & DEC_HAS_SIGNS_OUT) != 0;
     match input {
-        0 | 3 => form.name() == "f32",
+        0 => form.name() == "f32",
         1 => form.name() == "u32",
         2 => form.name() == k.down_form.name(),
+        3 => scale_accepts(k.flags, DEC_DSV_SHIFT, form),
         4 => x_accepts((k.flags & DEC_W_BF16) != 0, form),
         5 if has_sg => x_accepts((k.flags & DEC_SIGNS_OUT_BF16) != 0, form),
         _ => false,
@@ -563,7 +593,7 @@ fn down_load(k: &DecDown, _: usize) -> Option<Load> {
         k.down_form.bytes(k.max_slots * k.out_dim * k.ffn) as f64,
         (4 * k.max_slots * chunks * btab_chunk_words(grouped)) as f64,
         ids_bytes as f64,
-        (4 * k.max_slots * k.out_dim) as f64,
+        scale_elem_bytes(k.flags, DEC_DSV_SHIFT) * (k.max_slots * k.out_dim) as f64,
     ];
     if !no_mix {
         reads.push((elem((k.flags & DEC_W_BF16) != 0) * k.total_rows) as f64);

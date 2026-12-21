@@ -63,8 +63,24 @@ constexpr bool pf_wt_db = (PF_MX8 != 0) || (PF_NT <= 4u) || ((2u * PF_STRIDE + 2
 #endif
 namespace {
 constexpr u32 PF_X_BF16 = 1u << 0u, PF_HAS_SIGNS_IN = 1u << 1u, PF_SIGNS_IN_BF16 = 1u << 2u, PF_X_ROUND_BF16 = 1u << 3u;
+constexpr u32 PF_GSU_SHIFT = 4u, PF_USU_SHIFT = 6u;
 constexpr u32 PF_UP_SOFTCAP = 1u << 0u, PF_UP_Y_BF16 = 1u << 1u, PF_GATE_SOFTCAP = 1u << 2u, PF_INNER_BF16 = 1u << 3u, PF_UP_CLAMP = 1u << 4u, PF_GATE_CLAMP = 1u << 5u;
-constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u;
+constexpr u32 PF_GSV_SHIFT = 6u, PF_USV_SHIFT = 8u, PF_DSU_SHIFT = 10u;
+constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN_Y_BF16 = 1u << 2u, PF_W_BF16 = 1u << 3u, PF_DSV_SHIFT = 11u;
+}
+static __device__ __forceinline__ void pf_load_scale4(const void* p, u64 off, u32 mode, float dst[4]) {
+    if (mode == 2u) {
+        float s = prim::from_fp16(reinterpret_cast<const u16*>(p)[off >> 7u]);
+        dst[0] = dst[1] = dst[2] = dst[3] = s;
+    } else if (mode == 1u) {
+        uint2 h = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + off);
+        dst[0] = prim::from_fp16(u16(h.x));
+        dst[1] = prim::from_fp16(u16(h.x >> 16u));
+        dst[2] = prim::from_fp16(u16(h.y));
+        dst[3] = prim::from_fp16(u16(h.y >> 16u));
+    } else {
+        trellis::load4(reinterpret_cast<const float*>(p) + off, dst);
+    }
 }
 #define PF_W4_BOOKS(B, CALL) \
     if ((B) == trellis::BOOK_PMCGX) CALL(trellis::BOOK_PMCGX); else if ((B) == trellis::BOOK_PMUL1X) CALL(trellis::BOOK_PMUL1X); \
@@ -207,8 +223,8 @@ struct pf_down_tile { u32 ob0, t, b, raw, nr, active_ti, ek, num_t; bool has1, k
 
 #if !defined(PF_ONLY_KIND) || PF_ONLY_KIND == 1 || defined(PF_FUSE_PREP)
 static __device__ __forceinline__ void pf_load_su1(
-    const float* su_p, const void* signs_in, u32 raw, u32 hidden, u32 col, u32 flags, bool has_sg, bool x_rnd, float su[4]) {
-    trellis::load4(su_p + u64(raw) * hidden + col, su);
+    const void* su_p, const void* signs_in, u32 raw, u32 hidden, u32 col, u32 flags, u32 mode, bool has_sg, bool x_rnd, float su[4]) {
+    pf_load_scale4(su_p, u64(raw) * hidden + col, mode, su);
     if (has_sg && !x_rnd) {
         float sg[4]; trellis::load_e4_as(signs_in, col, (flags & PF_SIGNS_IN_BF16) != 0u, sg);
 #pragma unroll
@@ -216,10 +232,10 @@ static __device__ __forceinline__ void pf_load_su1(
     }
 }
 static __device__ __forceinline__ void pf_load_su(
-    const float* gate_su, const float* up_su, const void* signs_in, u32 raw, u32 hidden, u32 col,
+    const void* gate_su, const void* up_su, const void* signs_in, u32 raw, u32 hidden, u32 col,
     u32 flags, bool has_sg, bool x_rnd, float gsu[4], float usu[4]) {
-    pf_load_su1(gate_su, signs_in, raw, hidden, col, flags, has_sg, x_rnd, gsu);
-    pf_load_su1(up_su, signs_in, raw, hidden, col, flags, has_sg, x_rnd, usu);
+    pf_load_su1(gate_su, signs_in, raw, hidden, col, flags, (flags >> PF_GSU_SHIFT) & 3u, has_sg, x_rnd, gsu);
+    pf_load_su1(up_su, signs_in, raw, hidden, col, flags, (flags >> PF_USU_SHIFT) & 3u, has_sg, x_rnd, usu);
 }
 static __device__ __forceinline__ void pf_load_x(
     const void* x, const void* signs_in, u32 rid, u32 hidden, u32 col, u32 flags, bool x_bf16, bool x_rnd, float xv[4]) {
@@ -237,9 +253,9 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
 }
 #endif
 #if defined(PF_FUSE_PREP)
-#define PF_FP_P , const void* x_in, const float* gate_su, const float* up_su, const void* signs_in, u32 repeat, u32 pflags
+#define PF_FP_P , const void* x_in, const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
 #define PF_FP_A , xpre_f, gate_su, up_su, signs_in, repeat, pflags
-#define PF_FP_G , const float* gate_su, const float* up_su, const void* signs_in, u32 repeat, u32 pflags
+#define PF_FP_G , const void* gate_su, const void* up_su, const void* signs_in, u32 repeat, u32 pflags
 #else
 #define PF_FP_P
 #define PF_FP_A

@@ -410,3 +410,128 @@ fn open_exlr8(path: &Path, manifest: Option<&str>, reads: Reads) -> tessera_chec
 }
 
 tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);
+
+const SCALE_BLOCK: usize = 128;
+
+/// Whether `local` names a routed expert scale table.
+pub(crate) fn is_routed_scale(local: &str) -> bool {
+    matches!(
+        local,
+        "experts.gate.su"
+            | "experts.gate.sv"
+            | "experts.up.su"
+            | "experts.up.sv"
+            | "experts.down.su"
+            | "experts.down.sv"
+    )
+}
+
+/// Index key, logical width, and block size for a scale.
+fn scale_meta(
+    local: &str,
+    s: crate::experts::Sizes,
+    k2: u32,
+) -> Result<(String, usize, usize), Error> {
+    let tag = crate::experts::width_tag(k2);
+    match local {
+        "experts.gate.su" | "experts.up.su" => {
+            let p = &local["experts.".len()..local.len() - 3];
+            Ok((format!("{tag}.{p}.su_block"), s.hidden, SCALE_BLOCK))
+        }
+        "experts.gate.sv" | "experts.up.sv" => {
+            let p = &local["experts.".len()..local.len() - 3];
+            Ok((format!("{tag}.{p}.svh"), s.ffn, 1))
+        }
+        "experts.down.su" => Ok((format!("{tag}.down.suh"), s.ffn, 1)),
+        "experts.down.sv" => Ok((format!("{tag}.down.sv_block"), s.hidden, SCALE_BLOCK)),
+        _ => Err(Error::Missing(local.into())),
+    }
+}
+
+/// Reads an index scale tensor as raw f16 bytes.
+fn read_f16_bytes(idx: crate::overlay::View<'_>, key: &str) -> Result<Vec<u8>, Error> {
+    match idx.dtype(key) {
+        Some("F16") => idx.bytes(key),
+        Some(other) => Err(Error::DType(format!(
+            "{key}: expected F16 scale, got {other}"
+        ))),
+        None => Err(Error::Missing(key.into())),
+    }
+}
+
+/// Compact f16 or block-128 f16 routed scale bytes, optionally sliced.
+pub(crate) fn routed_scale(
+    idx: crate::overlay::View<'_>,
+    local: &str,
+    s: crate::experts::Sizes,
+    k2: u32,
+    mix: Option<&[u32]>,
+    cut: crate::experts::Cut,
+) -> Result<Vec<u8>, Error> {
+    if let Some(widths) = mix
+        && widths.len() != s.experts
+    {
+        return Err(Error::Format(format!(
+            "{local}: {} widths for {} experts",
+            widths.len(),
+            s.experts
+        )));
+    }
+    let (_, cols, block) = scale_meta(local, s, mix.map_or(k2, |w| w[0]))?;
+    let stored_cols = cols / block;
+    let row_bytes = stored_cols * 2;
+    let (e_first, e_count) = cut.experts.unwrap_or((0, s.experts));
+    let (c_first, c_count) = match cut.inner {
+        Some((1, f, c)) if f.is_multiple_of(block) && c.is_multiple_of(block) => {
+            (f / block, c / block)
+        }
+        _ => (0, stored_cols),
+    };
+    if e_first.saturating_add(e_count) > s.experts || c_first.saturating_add(c_count) > stored_cols
+    {
+        return Err(Error::Format(format!("{local}: scale slice out of bounds")));
+    }
+    let take = c_count * 2;
+    let Some(widths) = mix else {
+        let (key, _, _) = scale_meta(local, s, k2)?;
+        let raw = read_f16_bytes(idx, &key)?;
+        if raw.len() != s.experts * row_bytes {
+            return Err(Error::Format(format!(
+                "{local}: expected {} scale bytes, got {}",
+                s.experts * row_bytes,
+                raw.len()
+            )));
+        }
+        if c_first == 0 && c_count == stored_cols {
+            let from = e_first * row_bytes;
+            return Ok(raw[from..from + e_count * row_bytes].to_vec());
+        }
+        let mut out = Vec::with_capacity(e_count * take);
+        for e in e_first..e_first + e_count {
+            let from = e * row_bytes + c_first * 2;
+            out.extend_from_slice(&raw[from..from + take]);
+        }
+        return Ok(out);
+    };
+    let mut out = vec![0u8; e_count * take];
+    let kept = &widths[e_first..e_first + e_count];
+    for k in crate::experts::distinct(kept) {
+        let (key, _, _) = scale_meta(local, s, k)?;
+        let raw = read_f16_bytes(idx, &key)?;
+        if raw.len() != s.experts * row_bytes {
+            return Err(Error::Format(format!(
+                "{local}: expected {} scale bytes, got {}",
+                s.experts * row_bytes,
+                raw.len()
+            )));
+        }
+        for (i, &w) in kept.iter().enumerate() {
+            if w != k {
+                continue;
+            }
+            let src = (e_first + i) * row_bytes + c_first * 2;
+            out[i * take..(i + 1) * take].copy_from_slice(&raw[src..src + take]);
+        }
+    }
+    Ok(out)
+}

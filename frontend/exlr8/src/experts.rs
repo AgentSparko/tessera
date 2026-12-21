@@ -468,10 +468,14 @@ pub(crate) fn offered(
             continue;
         };
         let name = p.name();
+        let (su_stored, sv_stored) = match p {
+            Proj::Down => (Stored::F16, Stored::B128_F16),
+            _ => (Stored::B128_F16, Stored::F16),
+        };
         let routed = [
             ("weight", vec![s.experts, rows, cols], Stored::Form(rform)),
-            ("su", vec![s.experts, cols], Stored::F32),
-            ("sv", vec![s.experts, rows], Stored::F32),
+            ("su", vec![s.experts, cols], su_stored),
+            ("sv", vec![s.experts, rows], sv_stored),
         ];
         for (end, shape, stored) in routed {
             push(format!("experts.{name}.{end}"), shape, stored);

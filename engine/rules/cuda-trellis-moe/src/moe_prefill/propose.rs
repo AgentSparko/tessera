@@ -47,7 +47,10 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     if m.total_rows < pre_min || m.gate.rows <= m.gate.repeat {
         return None;
     }
-    let mut prep_flags = bit(m.x_bf16, PF_X_BF16);
+    let sm = |t: T, shift: u32| scale_mode(tree.node(t).form.name()) << shift;
+    let mut prep_flags = bit(m.x_bf16, PF_X_BF16)
+        | sm(m.gate_reads[3], PF_GSU_SHIFT)
+        | sm(m.up_reads[3], PF_USU_SHIFT);
     let mut prep_reads = vec![
         Read::Node(m.x_in),
         Read::Draft(0),
@@ -68,7 +71,10 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         7 => PF_GATE_CLAMP,
         _ => 0,
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
-        | bit(m.down.x_bf16, PF_INNER_BF16);
+        | bit(m.down.x_bf16, PF_INNER_BF16)
+        | sm(m.gate_reads[4], PF_GSV_SHIFT)
+        | sm(m.up_reads[4], PF_USV_SHIFT)
+        | sm(m.down_reads[3], PF_DSU_SHIFT);
     // Ordered mode sums picks in route order when L2 fits.
     let (out_len, out_bf16) = (m.rows * m.out_dim, tree.node(at).form.name() == "bf16");
     let has_fast =
@@ -147,7 +153,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let order = tune.ordered().map_or(auto_ord, |v| v != 0);
     let mut down_flags = bit(m.down.y_bf16, PF_DOWN_Y_BF16)
         | bit(tree.node(m.w_t).form.name() == "bf16", PF_W_BF16)
-        | bit(order, PF_ORDER | bit(out_bf16, PF_OUT_BF16));
+        | bit(order, PF_ORDER | bit(out_bf16, PF_OUT_BF16))
+        | sm(m.down_reads[4], PF_DSV_SHIFT);
     let mut down_step_reads = vec![
         Read::Draft(2),
         Read::Draft(0),
