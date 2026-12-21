@@ -17,13 +17,13 @@ pub fn push(g: &mut Graph, op: Op, args: &[NodeId]) -> NodeId {
 }
 
 /// The type `infer` gives `op` on `args`.
-pub fn attempt(g: &Graph, op: Op, args: &[NodeId]) -> Result<TensorType, TypeError> {
+pub(crate) fn attempt(g: &Graph, op: Op, args: &[NodeId]) -> Result<TensorType, TypeError> {
     let tys: Vec<&TensorType> = args.iter().map(|a| &g.node(*a).ty).collect();
     infer(g, &op, &tys)
 }
 
 /// Appends weight `name` and its node.
-pub fn weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
+pub(crate) fn weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
     g.weights.push(Weight {
         path: vec![PathSeg::Field(name.into())],
         ty,
@@ -32,7 +32,7 @@ pub fn weight(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
 }
 
 /// Embed, norm, MLP and residual, with chosen weight placements.
-pub fn mlp_with(up_at: Placement, down_at: Placement) -> (Graph, [NodeId; 5]) {
+pub(crate) fn mlp_with(up_at: Placement, down_at: Placement) -> (Graph, [NodeId; 5]) {
     let dims = vec![
         Dim::bounded(Rows, 64),
         Dim::fixed(Hidden, 8),

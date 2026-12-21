@@ -28,6 +28,7 @@ and tokens.
 <tr><td><a href="hooks">hooks/</a></td><td>tessera-engine-hooks</td><td>Engine calls and types that speculative decoders share with the engine</td></tr>
 <tr><td colspan="3"><a href="ir"><b>ir/</b></a></td></tr>
 <tr><td>&emsp;<a href="ir/graph">graph/</a></td><td>tessera-graph</td><td>The model graph: typed nodes, symbolic shapes, a JSON form</td></tr>
+<tr><td>&emsp;<a href="ir/graph-passes">graph-passes/</a></td><td>tessera-graph-passes</td><td>Graph passes: tensor and expert parallel splits, owned rows</td></tr>
 <tr><td>&emsp;<a href="ir/interp">interp/</a></td><td>tessera-interp</td><td>The CPU reference for every plan: runs a graph op by op</td></tr>
 <tr><td>&emsp;<a href="ir/kv">kv/</a></td><td>tessera-kv</td><td>Pages of kept rows, shared between runs by refcount</td></tr>
 <tr><td>&emsp;<a href="ir/mem">mem/</a></td><td>tessera-mem</td><td>Buffers in zones, typed views onto them, and storage forms</td></tr>

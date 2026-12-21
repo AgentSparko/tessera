@@ -3,7 +3,6 @@ use tessera_graph::{
     Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage,
     TensorType, View, Weight, verify,
 };
-use tessera_graph_passes::{coalesce_moe_sums, shard_aligned};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Site, ZoneKind, lower};
@@ -77,7 +76,7 @@ fn router_pin_graph() -> Graph {
 #[test]
 fn router_pin_loopback() {
     let g = router_pin_graph().wired(DType::F32);
-    let c = coalesce_moe_sums(&g, 2);
+    let c = tessera_graph_passes::coalesce_moe_sums(&g, 2);
     verify(&c).unwrap();
     let settings = host();
     let pins = Pins::all(F32_FORM)
@@ -103,7 +102,7 @@ fn router_pin_loopback() {
     assert_eq!(a, b);
     assert_eq!(b, vec![1.0 / 256.0; 8]);
 
-    let c4 = coalesce_moe_sums(&g, 4);
+    let c4 = tessera_graph_passes::coalesce_moe_sums(&g, 4);
     verify(&c4).unwrap();
     let dev4 = Device::guess(&settings)
         .pinned(
@@ -189,7 +188,7 @@ fn output_role_preserved_loopback() {
             .filter(|n| n.op == Op::Row(Row(vec![Stage::AllReduce])))
             .count()
     };
-    let c = coalesce_moe_sums(&g, 2);
+    let c = tessera_graph_passes::coalesce_moe_sums(&g, 2);
     assert_eq!((ar(&g), ar(&c)), (2, 2));
     verify(&c).unwrap();
 
@@ -283,7 +282,7 @@ fn summed_k_loopback() {
         regions: vec![],
     };
     let align = |_: u32, _: &[usize], _: usize, c: usize| c.is_multiple_of(2);
-    let sh = shard_aligned(&g, &Parts::even(6), &align)
+    let sh = tessera_graph_passes::shard_aligned(&g, &Parts::even(6), &align)
         .unwrap()
         .graph
         .wired(DType::F32);

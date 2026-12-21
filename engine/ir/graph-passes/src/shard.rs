@@ -21,8 +21,8 @@ use summed_k::{
 };
 
 use tessera_graph::{
-    EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, Placement, Row, Select, Stage,
-    TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
+    EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg, Placement, Row, Select,
+    Stage, TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
 };
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
@@ -103,7 +103,7 @@ pub fn shard_with(
     let has_overlay = out.weights.iter().any(|w| {
         w.path
             .iter()
-            .any(|seg| matches!(seg, tessera_graph::PathSeg::Field(s) if s == "overlay"))
+            .any(|seg| matches!(seg, PathSeg::Field(s) if s == "overlay"))
     });
     let mut uses = count_uses(&out);
     let mut at = 0;
@@ -343,7 +343,7 @@ pub(super) fn overlay_weight(g: &Graph, id: NodeId) -> bool {
     g.weights[w as usize]
         .path
         .iter()
-        .any(|seg| matches!(seg, tessera_graph::PathSeg::Field(s) if s == "overlay"))
+        .any(|seg| matches!(seg, PathSeg::Field(s) if s == "overlay"))
 }
 
 /// A matmul of a whole weight, read by an add.
