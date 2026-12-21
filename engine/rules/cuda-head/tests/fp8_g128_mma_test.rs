@@ -17,7 +17,7 @@ fn fp8_mma_guards() {
     let f = form::named("fp8_g128").unwrap();
     let pf = Pins::default().pin("w", f);
     let g = linear(&[Dim::bounded(Rows, 16)], 512, 64);
-    for (arch, m) in [("sm_121", 2u64), ("sm_90", 4u64), ("sm_70", 8u64)] {
+    for (arch, m) in [("sm_121", 2), ("sm_120", 2), ("sm_90", 4), ("sm_70", 8)] {
         let p = Platform::preset("cuda", arch).unwrap();
         let d = Device::default().on(p).pinned(pf.clone());
         let steps = lower(&g, 0, &[(Rows, m)], &d).unwrap().steps;
@@ -31,15 +31,19 @@ fn fp8_mma_guards() {
         return;
     };
     let mut rng = Noise(9128);
-    for (m, n, k, bf16, spike) in [
-        (3, 67, 512, true, false),
-        (4, 67, 512, false, false),
-        (9, 67, 512, false, true),
-        (5, 17, 1024, true, false),
-        (16, 67, 1536, true, false),
-        (24, 67, 1024, true, false),
-        (48, 67, 1024, true, false),
-        (80, 67, 1024, false, true),
+    for (m, n, k, bf16, spike, wide) in [
+        (3, 67, 512, true, false, false),
+        (4, 67, 512, false, false, false),
+        (9, 67, 512, false, true, false),
+        (5, 17, 1024, true, false, false),
+        (16, 67, 1536, true, false, false),
+        (24, 67, 1024, true, false, false),
+        (48, 67, 1024, true, false, false),
+        (80, 67, 1024, false, true, false),
+        (3, 67, 512, true, false, true),
+        (8, 257, 1536, true, true, true),
+        (9, 67, 512, false, true, true),
+        (16, 257, 1536, true, false, true),
     ] {
         let mut x: Vec<f32> = (0..m * k).map(|_| rng.draw() * 0.2).collect();
         if spike {
@@ -58,7 +62,12 @@ fn fp8_mma_guards() {
         } else {
             pf.clone()
         };
-        let plan = lower(&g2, 0, &[(Rows, m as u64)], &Device::guess(&s).pinned(p)).unwrap();
+        let mut dev = Device::guess(&s).pinned(p);
+        if wide {
+            dev.knobs.set("cuda_fp8_g128_mma:wide_min_rows", 1).unwrap();
+            dev.knobs.set("cuda_fp8_g128_mma:wide_min_ctas", 0).unwrap();
+        }
+        let plan = lower(&g2, 0, &[(Rows, m as u64)], &dev).unwrap();
         assert!(
             plan.steps
                 .iter()

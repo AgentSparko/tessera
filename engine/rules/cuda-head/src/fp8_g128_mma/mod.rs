@@ -21,6 +21,10 @@ tessera_lower::knob_table! {
     kernel "cuda_fp8_g128_mma" as Tune;
     min_rows = 5, knob 1..=16;
     min_rows = 3, chip "sm_121";
+    min_rows = 3, chip "sm_120";
+    wide_min_rows = 17, knob 1..=17; // 17 = off
+    wide_min_rows = 3, chip "sm_120";
+    wide_min_ctas = 128, knob 0..=4096;
     mma8_blk = 2, knob 1..=3;
     mma16_blk = 2, knob 1..=3;
     mma32_blk = 2, knob 1..=2;
@@ -51,7 +55,7 @@ tessera_device::device_module!(
     launches = Fp8G128Mma::build_launches,
     shape = self.grid(),
     load = Fp8G128Mma::cost_load,
-    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.blk)),
+    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.blk, self.wide)),
 )]
 struct Fp8G128Mma {
     m: usize,
@@ -60,15 +64,16 @@ struct Fp8G128Mma {
     x_bf16: bool,
     y_bf16: bool,
     blk: usize,
+    wide: bool,
     form: &'static dyn Stored,
 }
 
 impl Fp8G128Mma {
     fn tile_cols(&self) -> usize {
-        if self.m <= 16 {
-            TILE_COLS_16
-        } else {
+        if self.wide {
             TILE_COLS_64
+        } else {
+            TILE_COLS_16
         }
     }
 
@@ -81,10 +86,10 @@ impl Fp8G128Mma {
     }
 
     fn smem_bytes(&self) -> usize {
-        if self.m <= 16 {
-            2 * 16 * 264 * 4
-        } else {
+        if self.wide {
             (64 * 132 + 4 * 512 + 32) * 4
+        } else {
+            2 * 16 * 264 * 4
         }
     }
 
@@ -97,9 +102,11 @@ impl Fp8G128Mma {
     }
 
     fn source(&self) -> Source {
-        let (entry, mac) = match self.m {
-            0..=8 => ("tessera_fp8_g128_mma8", "FG128_MMA8_BLK"),
-            9..=16 => ("tessera_fp8_g128_mma16", "FG128_MMA16_BLK"),
+        let (entry, mac) = match (self.m, self.wide) {
+            (0..=8, false) => ("tessera_fp8_g128_mma8", "FG128_MMA8_BLK"),
+            (0..=8, true) => ("tessera_fp8_g128_wide8", "FG128_MMA32_BLK"),
+            (9..=16, false) => ("tessera_fp8_g128_mma16", "FG128_MMA16_BLK"),
+            (9..=16, true) => ("tessera_fp8_g128_wide16", "FG128_MMA32_BLK"),
             _ => ("tessera_fp8_g128_mma32", "FG128_MMA32_BLK"),
         };
         cuda_source(entry, [(mac, self.blk)])
@@ -118,9 +125,11 @@ impl Fp8G128Mma {
         let w_bytes = self.form.bytes(self.n * self.k) as f64;
         let x_bytes = (self.m * self.k * elem(self.x_bf16)) as f64;
         let y_bytes = (self.m * self.n * elem(self.y_bf16)) as f64;
-        let (mt, trips, flops_per_mt, int_ops, held) = match self.m {
-            0..=8 => (1, self.k.div_ceil(1024), 2048, 24.0, 96.0),
-            9..=16 => (2, self.k.div_ceil(1024), 2048, 24.0, 118.0),
+        let (mt, trips, flops_per_mt, int_ops, held) = match (self.m, self.wide) {
+            (0..=8, false) => (1, self.k.div_ceil(1024), 2048, 24.0, 96.0),
+            (0..=8, true) => (1, self.k / 512, 2048, 20.0, 112.0),
+            (9..=16, false) => (2, self.k.div_ceil(1024), 2048, 24.0, 118.0),
+            (9..=16, true) => (2, self.k / 512, 2048, 20.0, 118.0),
             _ => (
                 self.m.min(WIDE_TILE_ROWS).div_ceil(8),
                 self.k / 512,
@@ -163,11 +172,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if site.m < tune.min_rows() {
         return None;
     }
-    let tile_cols = if site.m <= 16 {
-        TILE_COLS_16
-    } else {
-        TILE_COLS_64
-    };
+    let wide = site.m > 16
+        || (site.m >= tune.wide_min_rows() && site.n.div_ceil(TILE_COLS_64) >= tune.wide_min_ctas());
+    let tile_cols = if wide { TILE_COLS_64 } else { TILE_COLS_16 };
     let m_tiles = if site.m <= 16 {
         1
     } else {
@@ -177,9 +184,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if ctas > MAX_GRID_X {
         return None;
     }
-    let blk = match site.m {
-        0..=8 => tune.mma8_blk(),
-        9..=16 => tune.mma16_blk(),
+    let blk = match (site.m, wide) {
+        (0..=8, false) => tune.mma8_blk(),
+        (9..=16, false) => tune.mma16_blk(),
+        (0..=16, true) => tune.mma32_blk(),
         _ if ctas <= tune.mma32_b1_max_ctas() => 1,
         _ => tune.mma32_blk(),
     };
@@ -197,6 +205,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             x_bf16: site.x_bf16,
             y_bf16: site.y_bf16,
             blk,
+            wide,
             form: site.form,
         },
         [site.x_t, site.w_t],
