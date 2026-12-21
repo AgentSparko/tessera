@@ -3,11 +3,11 @@
 use super::coalesce::{canon_ids, checked_max_dim};
 use super::summed_k::{Tx, misfit_touched, refresh_regions, retype_tx};
 use super::{
-    Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype,
+    Fit, Shares, down_matmul, insert, misfit, open, returns, retype,
     shard_gathered_scales, whole_weight,
 };
 use tessera_graph::{
-    DimExpr, EpPart, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage,
+    DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage,
     TensorType, TypeError, poly, same,
 };
 
@@ -421,52 +421,6 @@ pub(super) fn fits_ep_weight(g: &Graph, w: u32, tp: u32, fit: &Fit) -> bool {
     counts.iter().all(|&c| (fit.shares)(w, &sizes, 0, c))
 }
 
-/// Collects shareable 2D expert scale weights split across outer EP.
-pub(super) fn split_ep_scales(
-    g: &Graph,
-    updates: &mut Vec<(usize, Placement)>,
-    roots: Vec<NodeId>,
-    down_ids: NodeId,
-    down_w: u32,
-    tp: u32,
-    fit: &Fit,
-) {
-    let mut pending = roots;
-    let mut seen = vec![false; g.nodes.len()];
-    while let Some(n) = pending.pop() {
-        if std::mem::replace(&mut seen[n.0 as usize], true) {
-            continue;
-        }
-        if let Some(w) = gathered(g, n, 2) {
-            let wi = w as usize;
-            let unsplit = g.weights[wi].ty.placement == Placement::Replicated
-                && !updates.iter().any(|&(u, _)| u == wi);
-            if g.node(n).args[1] == down_ids
-                && unsplit
-                && same_axis0(g, w, down_w)
-                && only_gathers(g, w, |id| g.node(id).args[1] == down_ids)
-                && fits_ep_weight(g, w, tp, fit)
-            {
-                updates.push((
-                    wi,
-                    Placement::GroupEp {
-                        tp,
-                        kind: EpPart::Split,
-                    },
-                ));
-            }
-            continue;
-        }
-        let node = g.node(n);
-        if !matches!(
-            node.op,
-            Op::Matmul | Op::Mix(_) | Op::Select(Select::Gather)
-        ) {
-            pending.extend(node.args.iter().copied());
-        }
-    }
-}
-
 /// Checks one split `axis` of node `n` against `parts`.
 pub(super) fn axis_misfit(
     g: &Graph,
@@ -809,7 +763,7 @@ fn prune_ep_cands(g: &Graph, cands: &mut Vec<MixCand>, bad_ids: Option<&mut Vec<
     }
 }
 
-fn insert_ep_reduces(out: &mut Graph, mix_ids: Vec<NodeId>) {
+pub(super) fn insert_ep_reduces(out: &mut Graph, mix_ids: Vec<NodeId>) {
     for id in mix_ids.into_iter().rev() {
         let sum = Node {
             op: Op::Row(Row(vec![Stage::AllReduce])),
@@ -917,13 +871,16 @@ pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
         .collect();
     inserts.sort_by_key(|&(at, _, _)| std::cmp::Reverse(at.0));
     for (new, ids_node, experts) in inserts {
+        let (tp, placement) = (0, Placement::Routed);
+        let op = Op::Select(Select::Balance { experts, extra, tp });
+        let ty = TensorType {
+            placement,
+            ..out.node(ids_node).ty.clone()
+        };
         let node = Node {
-            op: Op::Select(Select::Balance { experts, extra }),
+            op,
             args: vec![ids_node],
-            ty: TensorType {
-                placement: Placement::Routed,
-                ..out.node(ids_node).ty.clone()
-            },
+            ty,
             numerics: None,
         };
         open(&mut out, new, node);

@@ -430,10 +430,7 @@ impl Keyed for Select {
             Select::Gather => h.tag("Gather"),
             Select::Take => h.tag("Take"),
             Select::TopK { k: _ } => h.tag("TopK"),
-            Select::Balance {
-                experts: _,
-                extra: _,
-            } => h.tag("Balance"),
+            Select::Balance { .. } => h.tag("Balance"),
         }
     }
 }

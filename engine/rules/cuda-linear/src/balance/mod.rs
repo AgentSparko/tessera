@@ -150,11 +150,11 @@ fn bal_load(k: &CudaBalance, _: usize) -> Option<Load> {
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
-    let Term::Op(Op::Select(Select::Balance { experts, extra })) = node.term else {
+    let Term::Op(Op::Select(Select::Balance { experts, extra, tp })) = node.term else {
         return None;
     };
     let experts = experts as usize;
-    let (ranks, rank, count) = tree.overlap_info(experts, extra)?;
+    let (ranks, rank, count) = tree.overlap_info(experts, extra, tp)?;
     let ids = node.args[0];
     let total = tree.elements(ids);
     let (rows_fixed, row_extents) =

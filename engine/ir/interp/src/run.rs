@@ -328,30 +328,31 @@ fn share<'w>(
             groups,
         } => {
             let (_, tp_rank, _) = group_of(parts, tp, r)?;
-            let mut cur = Cow::Borrowed(w);
-            if outer == Outer::Split {
-                let (first, count) = crate::balance::group_outer(parts, cur.shape[0], tp, r)?;
-                cur = Cow::Owned(slice(&cur, 0, first, count));
-            }
-            let (first, count) = part(
-                &Parts::even(tp as usize),
-                axis,
-                groups,
-                cur.shape[axis as usize],
-                tp_rank,
-            )?;
-            Ok(Cow::Owned(slice(&cur, axis as usize, first, count)))
+            let cur = match outer {
+                Outer::Split => {
+                    let (f, n) = crate::balance::group_outer(parts, w.shape[0], tp, r)?;
+                    Cow::Owned(slice(w, 0, f, n))
+                }
+                Outer::Overlap { extra } => {
+                    let (f, n) = crate::balance::group_overlap(parts, w.shape[0], tp, extra, r)?;
+                    Cow::Owned(slice(w, 0, f, n))
+                }
+                _ => Cow::Borrowed(w),
+            };
+            let (f, n) = part(&Parts::even(tp as usize), axis, groups, cur.shape[axis as usize], tp_rank)?;
+            Ok(Cow::Owned(slice(&cur, axis as usize, f, n)))
         }
-        Placement::GroupEp {
-            tp,
-            kind: EpPart::Split,
-        } => {
-            let (first, count) = crate::balance::group_outer(parts, w.shape[0], tp, r)?;
-            Ok(Cow::Owned(slice(w, 0, first, count)))
+        Placement::GroupEp { tp, kind } => {
+            let (f, n) = match kind {
+                EpPart::Split => crate::balance::group_outer(parts, w.shape[0], tp, r)?,
+                EpPart::Overlap { extra } => crate::balance::group_overlap(parts, w.shape[0], tp, extra, r)?,
+                _ => return Ok(Cow::Borrowed(w)),
+            };
+            Ok(Cow::Owned(slice(w, 0, f, n)))
         }
         Placement::Overlap { extra } => {
-            let (first, count) = crate::balance::overlap_part(parts, w.shape[0], extra, r)?;
-            Ok(Cow::Owned(slice(w, 0, first, count)))
+            let (f, n) = crate::balance::overlap_part(parts, w.shape[0], extra, r)?;
+            Ok(Cow::Owned(slice(w, 0, f, n)))
         }
         _ => Ok(Cow::Borrowed(w)),
     }
@@ -543,11 +544,6 @@ fn run_on(
                 want[axis as usize] = part(parts, axis, groups, whole[axis as usize], r)?.1;
             }
         }
-        if let Placement::Overlap { extra } = n.ty.placement {
-            for (r, want) in wants.iter_mut().enumerate() {
-                want[0] = crate::balance::overlap_part(parts, whole[0], extra, r)?.1;
-            }
-        }
         crate::balance::group_wants(n.ty.placement, parts, &whole, &mut wants)?;
         if let Placement::Owned { axis } = n.ty.placement {
             for (r, want) in wants.iter_mut().enumerate() {
@@ -723,8 +719,8 @@ fn run_on(
                     let k = *wants[r].last().expect("verified rank");
                     cpu::top_k(args[0], k, first, whole_col)?
                 }
-                Op::Select(Select::Balance { experts, extra }) => {
-                    crate::balance::balance(args[0], *experts as usize, *extra, parts, r)?
+                Op::Select(Select::Balance { experts, extra, tp }) => {
+                    crate::balance::balance(args[0], *experts as usize, *extra, *tp, parts, r)?
                 }
                 Op::Row(row) if joins(row).is_some() => {
                     let at = joins(row).expect("found");

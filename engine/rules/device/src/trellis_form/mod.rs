@@ -232,6 +232,25 @@ pub fn batched_sk_cap(
     }
 }
 
+/// Scales `knob_sk` to fill `cta_target` expected CTAs.
+pub fn cta_target_sk(
+    [ffn, total_rows, experts, mats]: [usize; 4],
+    knob_sk: usize,
+    cta_target: usize,
+    user_sk: bool,
+) -> usize {
+    if user_sk || knob_sk <= 1 || cta_target == 0 {
+        return knob_sk;
+    }
+    let exp_slots = exp_active_tiles(total_rows, experts, 8);
+    let exp_ctas = (ffn / BLOCK) * mats * exp_slots;
+    if exp_ctas == 0 {
+        knob_sk
+    } else {
+        cta_target.div_ceil(exp_ctas).clamp(1, knob_sk)
+    }
+}
+
 /// Whether ungrouped picked trellis split-K should run.
 pub fn allow_split_k(rows: usize, experts: usize, batched: bool, user_sk: bool) -> bool {
     user_sk || !batched || rows < experts.saturating_mul(2)

@@ -75,58 +75,41 @@ fn router_pin_graph() -> Graph {
 
 #[test]
 fn router_pin_loopback() {
-    let g = router_pin_graph().wired(DType::F32);
-    let c = tessera_graph_passes::coalesce_moe_sums(&g, 2);
-    verify(&c).unwrap();
-    let settings = host();
-    let pins = Pins::all(F32_FORM)
-        .activations(F32_FORM)
-        .outputs(F32_FORM)
-        .site(Site::Router, BF16_FORM);
-    let dev = Device::guess(&settings)
-        .pinned(pins)
-        .zoned(Cluster::two("a", "b"))
-        .ranked(vec![0, 1]);
+    let (g, settings) = (router_pin_graph().wired(DType::F32), host());
     let x = Tensor::f32(vec![2, 4], vec![1.0 + 1.0 / 512.0; 8]);
     let y = Tensor::f32(vec![2, 2, 2], vec![-1.0; 8]);
-    let eval = |gr: &Graph| {
-        let plans = [0, 1].map(|r| lower(gr, 0, &[], &dev.clone().as_rank(r)).unwrap());
-        let mut lb = Loopback::open(&plans, &settings).unwrap();
-        lb.run(&[x.view(), y.view()]).unwrap()[0]
-            .view()
-            .to_f32()
-            .unwrap()
-    };
-    let a = eval(&g);
-    let b = eval(&c);
-    assert_eq!(a, b);
-    assert_eq!(b, vec![1.0 / 256.0; 8]);
-
-    let c4 = tessera_graph_passes::coalesce_moe_sums(&g, 4);
-    verify(&c4).unwrap();
-    let dev4 = Device::guess(&settings)
-        .pinned(
-            Pins::all(F32_FORM)
-                .activations(F32_FORM)
-                .outputs(F32_FORM)
-                .site(Site::Router, BF16_FORM),
-        )
-        .zoned(Cluster::mesh(4, ZoneKind::Cpu))
-        .ranked(vec![0, 1, 2, 3]);
-    let eval4 = |gr: &Graph| {
-        let plans: Vec<_> = (0..4)
-            .map(|r| lower(gr, 0, &[], &dev4.clone().as_rank(r)).unwrap())
-            .collect();
-        let mut lb = Loopback::open(&plans, &settings).unwrap();
-        lb.run(&[x.view(), y.view()]).unwrap()[0]
-            .view()
-            .to_f32()
-            .unwrap()
-    };
-    let a4 = eval4(&g);
-    let b4 = eval4(&c4);
-    assert_eq!(a4, b4);
-    assert_eq!(b4, vec![1.0 / 128.0; 8]);
+    for (ranks, want) in [(2usize, 1.0 / 256.0), (4, 1.0 / 128.0)] {
+        let c = tessera_graph_passes::coalesce_moe_sums(&g, ranks);
+        verify(&c).unwrap();
+        let pins = Pins::all(F32_FORM)
+            .activations(F32_FORM)
+            .outputs(F32_FORM)
+            .site(Site::Router, BF16_FORM);
+        let zone = if ranks == 2 {
+            Cluster::two("a", "b")
+        } else {
+            Cluster::mesh(ranks, ZoneKind::Cpu)
+        };
+        let dev = Device::guess(&settings)
+            .pinned(pins)
+            .zoned(zone)
+            .ranked((0..ranks as u32).collect());
+        let eval = |gr: &Graph| {
+            let plans: Vec<_> = (0..ranks as u32)
+                .map(|r| lower(gr, 0, &[], &dev.clone().as_rank(r)).unwrap())
+                .collect();
+            Loopback::open(&plans, &settings)
+                .unwrap()
+                .run(&[x.view(), y.view()])
+                .unwrap()[0]
+                .view()
+                .to_f32()
+                .unwrap()
+        };
+        let (a, b) = (eval(&g), eval(&c));
+        assert_eq!(a, b);
+        assert_eq!(b, vec![want; 8]);
+    }
 }
 
 #[test]

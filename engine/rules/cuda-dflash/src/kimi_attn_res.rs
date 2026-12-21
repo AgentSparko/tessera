@@ -447,7 +447,7 @@ fn match_gathered_last(
     if inner_outer[1..] != outer_ext[1..] {
         return None;
     }
-    let (ranks, rank, _) = tree.overlap_info(1024, 1)?;
+    let (ranks, rank, _) = tree.overlap_info(1024, 1, 1)?;
     let (row_first, row_count) = tessera_graph::Parts::even(ranks).rows(ln.shape[0], rank);
     let w_tail: usize = ln.shape[1..].iter().product();
     if row_count == 0

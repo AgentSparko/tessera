@@ -337,7 +337,7 @@ pub fn flat_gather_info(
     k: usize,
     x_bf16: bool,
 ) -> Option<FlatGather> {
-    let (ranks, rank, _) = tree.overlap_info(1024, 1)?;
+    let (ranks, rank, _) = tree.overlap_info(1024, 1, 1)?;
     if !k.is_multiple_of(512) || !m.is_multiple_of(ranks) || m < prefill_knobs(tree, m).min_rows_128
     {
         return None;

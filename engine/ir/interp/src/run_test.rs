@@ -194,7 +194,7 @@ fn overlap_balance_parity() {
     let sk = Tensor::u32(vec![2, 4], vec![0, 1, 2, 3, 4, 5, 0, 1]);
     let loads: Vec<usize> = (0..4)
         .map(|r| {
-            let b = crate::balance::balance(&sk, 16, 2, &p4, r).unwrap();
+            let b = crate::balance::balance(&sk, 16, 2, 0, &p4, r).unwrap();
             let mut s: Vec<_> = b
                 .indices()
                 .unwrap()
@@ -247,6 +247,102 @@ fn ragged_grid_parity() {
         .unwrap()
         .graph;
     assert_eq!(sh.weights[3].ty.placement, Placement::Replicated);
+}
+
+#[test]
+fn grid_bal_rank_masks() {
+    use tessera_graph::Parts;
+    let p4 = Parts::even(4);
+    // Exact ownership: TP partners match, each active expert runs once.
+    for (e, extra, ids) in [
+        (16usize, 4u32, vec![0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]),
+        (16, 4, vec![4, 5, 6, 7, 8, 9, 10, 11, 16, 16, 0, 15]),
+        (
+            512,
+            64,
+            vec![0, 191, 192, 255, 256, 319, 320, 511, 512, 200, 201, 202],
+        ),
+    ] {
+        let sk = Tensor::u32(vec![3, 4], ids.clone());
+        let masks: Vec<Vec<u32>> = (0..4)
+            .map(|r| {
+                crate::balance::balance(&sk, e, extra, 2, &p4, r)
+                    .unwrap()
+                    .indices()
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| v as u32)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(masks[0], masks[1]);
+        assert_eq!(masks[2], masks[3]);
+        for (i, &orig) in ids.iter().enumerate() {
+            let (m0, m1) = (masks[0][i], masks[2][i]);
+            if (orig as usize) >= e {
+                assert_eq!((m0, m1), (u32::MAX, u32::MAX));
+            } else {
+                assert!((m0 == orig && m1 == u32::MAX) ^ (m0 == u32::MAX && m1 == orig));
+            }
+        }
+        if e == 16 && ids[0] == 0 {
+            let uniq = |v: &[u32]| {
+                let mut s: Vec<_> = v.iter().copied().filter(|&x| (x as usize) < e).collect();
+                s.sort_unstable();
+                s.dedup();
+                s.len()
+            };
+            assert_eq!((uniq(&masks[0]), uniq(&masks[2])), (5, 5));
+        }
+    }
+}
+
+#[test]
+fn grid_bal_parity() {
+    use tessera_graph::{EpPart, Outer, Parts, Placement};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+    let p4 = Parts::even(4);
+    let trellis =
+        |_: u32, _: &[usize], axis: usize, count: usize| axis == 0 || count.is_multiple_of(128);
+    let (g, ws) = moe_fixture(16, 4, 1280, false);
+    let sh_gb = shard_mode(&g, &p4, &trellis, MoeShard::GridBal(2, 4))
+        .unwrap()
+        .graph;
+    let sh_g2 = shard_mode(&g, &p4, &trellis, MoeShard::Grid(2))
+        .unwrap()
+        .graph;
+    let gp = |axis| Placement::Group {
+        axis,
+        tp: 2,
+        outer: Outer::Overlap { extra: 4 },
+        groups: 0,
+    };
+    assert_eq!(sh_gb.weights[1].ty.placement, gp(1));
+    assert_eq!(sh_gb.weights[2].ty.placement, gp(2));
+    assert_eq!(
+        sh_gb.weights[3].ty.placement,
+        Placement::GroupEp {
+            tp: 2,
+            kind: EpPart::Overlap { extra: 4 },
+        }
+    );
+    // Tolerance-based parity: TP/EP partials reassociate binary32 sums.
+    for rows in [3usize, 16] {
+        let xi = fill_seq(vec![rows, 4], 0.03);
+        let want = run(&g, &ws, 0, std::slice::from_ref(&xi)).unwrap();
+        let got_gb = run_ranks(&sh_gb, &ws, 0, std::slice::from_ref(&xi), 4).unwrap();
+        let got_g2 = run_ranks(&sh_g2, &ws, 0, std::slice::from_ref(&xi), 4).unwrap();
+        close(&got_gb[0], want[0].floats().unwrap());
+        close(&got_gb[0], got_g2[0].floats().unwrap());
+    }
+    let (gr, wsr) = moe_fixture(16, 4, 1280, true);
+    let sh_r = shard_mode(&gr, &p4, &trellis, MoeShard::GridBal(2, 4))
+        .unwrap()
+        .graph;
+    let xr = fill_seq(vec![3, 4], 0.03);
+    let wr = run(&gr, &wsr, 0, std::slice::from_ref(&xr)).unwrap();
+    let got_r = run_ranks(&sh_r, &wsr, 0, &[xr], 4).unwrap();
+    close(&got_r[0], wr[0].floats().unwrap());
 }
 
 #[test]

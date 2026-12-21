@@ -70,6 +70,8 @@ fn ranks_match() {
     assert!(bad.flag("--rank", "1").is_some() && bad.follows());
     assert!(bad.flag("--sums", "auto").is_some());
     assert!(bad.flag("--moe", "ep+24").is_some() && bad.flag("--moe", "ep+0").is_none());
+    assert!(bad.flag("--moe", "tp2+64").is_some() && bad.flag("--moe", "tp2+0").is_none());
+    assert!(bad.flag("--moe", "tp0+64").is_none());
     // Place::settle matches narrow activations and keeps explicit wire pins.
     let mut bf16_place = Place::mesh(2, Vec::new(), false).with_link(2e-6, 2.5e10, Tag::Measured);
     assert_eq!(bf16_place.cluster.links[0].tag, Tag::Measured);

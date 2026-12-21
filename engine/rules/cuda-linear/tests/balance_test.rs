@@ -22,6 +22,7 @@ fn bal_graph(experts: u64, k: u64, extra: u32, max_rows: u64) -> Graph {
         op: Op::Select(Select::Balance {
             experts: experts as u32,
             extra,
+            tp: 1,
         }),
         args: vec![NodeId(0)],
         ty,

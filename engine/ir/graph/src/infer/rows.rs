@@ -303,10 +303,10 @@ fn place(
                 !matches!(
                     p,
                     Placement::GroupEp {
-                        kind: EpPart::Split,
+                        kind: EpPart::Split | EpPart::Overlap { .. },
                         ..
                     } | Placement::Group {
-                        outer: Outer::Split,
+                        outer: Outer::Split | Outer::Overlap { .. },
                         ..
                     } | Placement::Overlap { .. }
                 ) && (!matches!(
@@ -334,10 +334,10 @@ fn place(
                 && !matches!(
                     p,
                     Placement::Group {
-                        outer: Outer::Split,
+                        outer: Outer::Split | Outer::Overlap { .. },
                         ..
                     } | Placement::GroupEp {
-                        kind: EpPart::Split | EpPart::Partial,
+                        kind: EpPart::Split | EpPart::Overlap { .. } | EpPart::Partial,
                         ..
                     }
                 )
@@ -380,7 +380,7 @@ fn combine_group_ep(sum: bool, p: Placement, q: Placement, lead: usize) -> Optio
     let ge = |tp, kind| GroupEp { tp, kind };
     match (p, q) {
         (GroupEp { tp, kind }, Replicated) | (Replicated, GroupEp { tp, kind })
-            if !sum && kind != EpPart::Split =>
+            if !sum && !kind.is_table() =>
         {
             Some(ge(tp, kind))
         }
@@ -459,9 +459,7 @@ fn combine(
             _ => Err(clash()),
         },
         (Group { axis, outer, .. }, Replicated)
-            if (axis as usize) < lead
-                && outer != Outer::Split
-                && (outer != Outer::Routed || !sum) =>
+            if (axis as usize) < lead && !outer.is_table() && (outer != Outer::Routed || !sum) =>
         {
             Ok(p)
         }
@@ -530,7 +528,7 @@ fn collapse(axis: u32, x: &TensorType) -> Result<TensorType, TypeError> {
             x.placement,
             Placement::Group { .. }
                 | Placement::GroupEp {
-                    kind: EpPart::Split | EpPart::Routed,
+                    kind: EpPart::Split | EpPart::Overlap { .. } | EpPart::Routed,
                     ..
                 }
         ) && !matches!(x.placement, Placement::Owned { axis: owned } if owned == axis)

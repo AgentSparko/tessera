@@ -110,7 +110,7 @@ fn type_label(ty: &TensorType) -> String {
     format!("{} {:?}{place}", ty.shape, ty.dtype)
 }
 
-fn fill(ty: &TensorType, added: bool) -> &'static str {
+pub(crate) fn fill(ty: &TensorType, added: bool) -> &'static str {
     match (added, ty.placement) {
         (true, _) => "#f4a6a6",
         (
@@ -118,7 +118,7 @@ fn fill(ty: &TensorType, added: bool) -> &'static str {
             Placement::Split { .. }
             | Placement::Group { .. }
             | Placement::GroupEp {
-                kind: EpPart::Split,
+                kind: EpPart::Split | EpPart::Overlap { .. },
                 ..
             }
             | Placement::Overlap { .. },

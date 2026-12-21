@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{U32_MOST, cuda_rule, f32_only, scale_accepts, scale_elem_bytes};
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
-use tessera_device::trellis_form::{batched_sk_cap, exp_active_tiles, global_experts, is_batched};
+use tessera_device::trellis_form::{
+    batched_sk_cap, cta_target_sk, exp_active_tiles, global_experts, is_batched,
+};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -79,6 +81,7 @@ tessera_lower::knob_table! {
     plain_sk4_max_ctas = 1280, knob 0..=U32_MOST;
     fc1_split_k = 0, knob 0..=8;
     fc1_split_k_wide = 0, knob 0..=8;
+    fc1_sk_target = 0, knob 0..=4096;
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
     q7x_smem = 0, knob 0..=1;
@@ -229,6 +232,23 @@ impl DecKnobs {
             defs.push(("DEC_WIDE_PAR", 1));
         }
     }
+}
+/// Effective decode `fc1_split_k` with CTA-target scaling and user flag.
+pub(crate) fn decode_knob_sk(
+    tree: &Tree,
+    tgt: tessera_lower::module::Target<'_>,
+    tune: &DecodeMoeTune<'_>,
+    [ffn, rows, local, ex, mats]: [usize; 5],
+    base_ctas: usize,
+) -> (usize, bool) {
+    let ks = ["fc1_split_k", "fc1_split_k_wide"];
+    let u = any_knob_set(tree, "picked_trellis_decode", &ks, &tgt);
+    let loc = rows.saturating_mul(local).div_ceil(ex.max(1));
+    let raw = eff_split_k(tree, tgt, tune, base_ctas);
+    (
+        cta_target_sk([ffn, loc, local, mats], raw, tune.fc1_sk_target(), u),
+        u,
+    )
 }
 pub(crate) fn eff_split_k(
     tree: &Tree,
@@ -942,13 +962,9 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .total_rows
         .saturating_mul(m.down.count)
         .div_ceil(ex.max(1));
-    let knob_sk = eff_split_k(tree, tgt, &tune, (m.gate.n / BLOCK) * 2 * max_slots);
-    let u = any_knob_set(
-        tree,
-        "picked_trellis_decode",
-        &["fc1_split_k", "fc1_split_k_wide"],
-        &tgt,
-    );
+    let base_ctas = (m.gate.n / BLOCK) * 2 * max_slots;
+    let dims = [m.gate.n, m.total_rows, m.down.count, ex, 2];
+    let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
     let cap_sk = is_batched(tree) || (tune.sk_cap_rows() > 0 && m.rows >= tune.sk_cap_rows());
     let sk = batched_sk_cap(
         [m.gate.n, local_rows, m.down.count, max_slots, 2],

@@ -7,6 +7,7 @@ use crate::ranks::{Wire, spec};
 use crate::stages::Setup;
 
 #[test]
+#[rustfmt::skip]
 fn uneven_ranks_meet() {
     let specs = [spec("strix:3").unwrap(), spec("gb10:1").unwrap()];
     let strix = specs[0].platform();
@@ -48,4 +49,7 @@ fn uneven_ranks_meet() {
         let met = other.filter(|o| o.sum && o.start == e.start).count();
         assert_eq!(met, specs.len());
     }
+    let mut ty = tessera_graph::TensorType::new([tessera_graph::DimName::Experts], tessera_graph::DType::F32);
+    ty.placement = tessera_graph::Placement::GroupEp { tp: 2, kind: tessera_graph::EpPart::Overlap { extra: 64 } };
+    assert_eq!((crate::dot::fill(&ty, false), crate::dot::fill(&ty, true)), ("#a8d0f0", "#f4a6a6"));
 }

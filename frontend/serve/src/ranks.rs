@@ -97,6 +97,12 @@ impl Ranks {
                     v if v.starts_with("ep+") => {
                         MoeShard::EpBal(v[3..].parse().ok().filter(|&n| n > 0)?)
                     }
+                    v if v.starts_with("tp") && v.contains('+') => {
+                        let (tp, ex) = v[2..].split_once('+')?;
+                        let tp = tp.parse().ok().filter(|&n| n > 0)?;
+                        let ex = ex.parse().ok().filter(|&n| n > 0)?;
+                        MoeShard::GridBal(tp, ex)
+                    }
                     v => MoeShard::Grid(v.strip_prefix("tp")?.parse().ok().filter(|&n| n > 0)?),
                 };
             }
@@ -442,6 +448,21 @@ impl Ranks {
                     return Err(format!(
                         "--moe tp{tp} requires even parts divisible by {tp} across {n} ranks"
                     ));
+                }
+                if let MoeShard::GridBal(tp, x) = self.moe {
+                    let n = place.parts.ranks();
+                    let ok = if tp <= 1 {
+                        n >= 2 && place.parts.is_even()
+                    } else if tp as usize == n {
+                        true
+                    } else {
+                        place.parts.group(tp, 0).is_some_and(|(ep, _, _)| ep >= 2)
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "--moe tp{tp}+{x} requires even parts with >= 2 EP groups across {n} ranks"
+                        ));
+                    }
                 }
                 if let MoeShard::EpBal(x) = self.moe
                     && (place.parts.ranks() < 2 || place.parts.0.windows(2).any(|w| w[0] != w[1]))

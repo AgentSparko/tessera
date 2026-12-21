@@ -337,6 +337,28 @@ fn axis_fits(
 
 const REPACK_3D: &[&str] = &["mxfp8", "mxfp4p", "rocmfp4", "rocmfp4_fast", "rocmfp2"];
 
+/// Whether EP outer slices fit `target` alignment and shares.
+fn ep_ok(
+    target: Repack,
+    parts: &Parts,
+    tp: u32,
+    extra: Option<u32>,
+    (n0, align, shape): (usize, usize, &[usize]),
+) -> bool {
+    let ok = |x: usize| x.is_multiple_of(align) && target.form.shares(shape, 0, x);
+    match extra {
+        None => parts.outer_counts(n0, tp).is_some_and(|cs| cs.into_iter().all(|n| n > 0 && ok(n))),
+        Some(ex) => (0..parts.ranks()).all(|rk| {
+            let got = if tp > 0 {
+                parts.group_overlap(n0, tp, ex, rk)
+            } else {
+                parts.overlap_part(n0, ex, rk)
+            };
+            got.is_some_and(|(f, n)| n > 0 && ok(f) && ok(n))
+        }),
+    }
+}
+
 /// Whether `target` fits `dims` under its sharded `placement`.
 fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts: &Parts) -> bool {
     let (outer, [r, c]) = dims;
@@ -361,54 +383,31 @@ fn fits_placement(target: Repack, dims: MatrixDims, placement: Placement, parts:
             outer: outer_mode,
             groups,
         } => {
-            if parts.group(tp, 0).is_none() {
+            if parts.group(tp, 0).is_none()
+                || !axis_fits(target, dims, (axis as usize, groups), &Parts::even(tp as usize))
+            {
                 return false;
             }
-            let tp_parts = Parts::even(tp as usize);
-            if !axis_fits(target, dims, (axis as usize, groups), &tp_parts) {
-                return false;
-            }
-            if outer_mode == Outer::Split {
-                let Some(n0) = outer else {
-                    return false;
-                };
-                let Some(counts) = parts.outer_counts(n0, tp) else {
-                    return false;
-                };
-                let shape = [n0, r, c];
-                if !counts
-                    .into_iter()
-                    .all(|n| n > 0 && target.form.shares(&shape, 0, n))
-                {
-                    return false;
+            match outer_mode {
+                Outer::Split => outer.is_some_and(|e| ep_ok(target, parts, tp, None, (e, 1, &[e, r, c]))),
+                Outer::Overlap { extra } => {
+                    outer.is_some_and(|e| ep_ok(target, parts, tp, Some(extra), (e, 1, &[e, r, c])))
                 }
+                _ => true,
             }
-            true
         }
-        Placement::GroupEp {
-            tp,
-            kind: EpPart::Split,
-        } => {
-            let (n0, align, shape): (usize, usize, &[usize]) = match outer {
-                Some(e) => (e, 1, &[e, r, c]),
-                None => (r, target.align[0], &[r, c]),
+        Placement::GroupEp { .. } | Placement::Overlap { .. } => {
+            let (tp, extra) = match placement {
+                Placement::GroupEp { tp, kind: EpPart::Split } => (tp, None),
+                Placement::GroupEp { tp, kind: EpPart::Overlap { extra } } => (tp, Some(extra)),
+                Placement::Overlap { extra } => (0, Some(extra)),
+                _ => return false,
             };
-            parts.outer_counts(n0, tp).is_some_and(|cs| {
-                cs.into_iter()
-                    .all(|n| n > 0 && n.is_multiple_of(align) && target.form.shares(shape, 0, n))
-            })
-        }
-        Placement::Overlap { extra } => {
-            let (whole, align, shape): (usize, usize, &[usize]) = match outer {
+            let (n0, align, shape): (usize, usize, &[usize]) = match outer {
                 Some(e) => (e, 1, &[e, r, c]),
                 None => (r, target.align[0].max(1), &[r, c]),
             };
-            let ok = |x: usize| x.is_multiple_of(align) && target.form.shares(shape, 0, x);
-            (0..parts.ranks()).all(|rk| {
-                parts
-                    .overlap_part(whole, extra, rk)
-                    .is_some_and(|(f, n)| n > 0 && ok(f) && ok(n))
-            })
+            ep_ok(target, parts, tp, extra, (n0, align, shape))
         }
         _ => false,
     }
@@ -451,11 +450,13 @@ fn degraded_split(before: Placement, after: Placement) -> bool {
                 groups: g1,
             },
         ) => a0 != a1 || t0 != t1 || o0 != o1 || (g0 == 0 && g1 > 0),
-        (Placement::Group { .. } | Placement::Overlap { .. }, Placement::Split { .. }) => true,
+        (
+            Placement::Group { .. } | Placement::Overlap { .. } | Placement::GroupEp { .. },
+            Placement::Split { .. },
+        ) => true,
         (Placement::GroupEp { tp: t0, kind: k0 }, Placement::GroupEp { tp: t1, kind: k1 }) => {
             t0 != t1 || k0 != k1
         }
-        (Placement::GroupEp { .. }, Placement::Split { .. }) => true,
         _ => false,
     }
 }

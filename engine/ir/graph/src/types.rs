@@ -86,8 +86,26 @@ pub enum Outer {
     Replicated,
     /// Split on axis 0 across groups.
     Split,
+    /// Overlapping windows on axis 0 across groups.
+    Overlap { extra: u32 },
     /// Each row lives in one group. Others hold zeros.
     Routed,
+}
+
+impl Outer {
+    /// Whether axis 0 is a sharded lookup table.
+    pub const fn is_table(self) -> bool {
+        self.table_extra().is_some()
+    }
+
+    /// Overlap extra for an outer-split table (`0` if disjoint).
+    pub const fn table_extra(self) -> Option<u32> {
+        match self {
+            Self::Split => Some(0),
+            Self::Overlap { extra } => Some(extra),
+            _ => None,
+        }
+    }
 }
 
 /// How a TP-replicated tensor lies across outer EP groups.
@@ -95,10 +113,28 @@ pub enum Outer {
 pub enum EpPart {
     /// Split on axis 0 across EP groups.
     Split,
+    /// Overlapping windows on axis 0 across EP groups.
+    Overlap { extra: u32 },
     /// Each row lives in one EP group.
     Routed,
     /// Partial sum across TP within one EP group.
     Partial,
+}
+
+impl EpPart {
+    /// Whether axis 0 is a sharded lookup table.
+    pub const fn is_table(self) -> bool {
+        self.table_extra().is_some()
+    }
+
+    /// Overlap extra for an outer-split table (`0` if disjoint).
+    pub const fn table_extra(self) -> Option<u32> {
+        match self {
+            Self::Split => Some(0),
+            Self::Overlap { extra } => Some(extra),
+            _ => None,
+        }
+    }
 }
 
 fn is_zero(n: &u32) -> bool {

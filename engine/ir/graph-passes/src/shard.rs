@@ -1,18 +1,21 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
 mod coalesce;
+mod grid_bal;
 #[cfg(test)]
 mod coalesce_test;
 mod ragged;
 mod summed_k;
 
+use grid_bal::split_ep_scales_split;
+use grid_bal::{group_misfit, group_overlap_misfit, route_grid_overlap};
 use coalesce::{
     attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, gather_target, leave_region,
     overlap_misfit, scale_fits,
 };
 use ragged::{
     axis_misfit, claimed_weights, fits_ep_weight, meets_min, only_gathers, outer_misfit, route_ep,
-    route_overlap, same_axis0, split_coupled_tx, split_ep_scales, sum_weight_tx, try_ragged,
+    route_overlap, same_axis0, split_coupled_tx, sum_weight_tx, try_ragged,
 };
 pub use summed_k::DEFAULT_MIN_GATHER_ELEMS;
 use summed_k::{
@@ -63,6 +66,8 @@ pub enum MoeShard {
     Tp,
     /// Split inner width by `tp`, experts by `ranks / tp`.
     Grid(u32),
+    /// Split inner width by `tp`, overlapping experts with `extra` shared.
+    GridBal(u32, u32),
 }
 
 impl From<bool> for MoeShard {
@@ -133,6 +138,10 @@ pub fn shard_with(
         MoeShard::Grid(tp) if tp <= 1 => None,
         MoeShard::Grid(tp) if tp as usize == parts.ranks() => Some(None),
         MoeShard::Grid(tp) => Some(Some(tp)),
+        MoeShard::GridBal(tp, _) if tp <= 1 => None,
+        MoeShard::GridBal(tp, _) if tp as usize == parts.ranks() => Some(None),
+        MoeShard::GridBal(tp, 0) => Some(Some(tp)),
+        MoeShard::GridBal(_, _) => None,
     };
     if let Some(grid) = moe_grid {
         let mut at = 0;
@@ -154,7 +163,19 @@ pub fn shard_with(
             }
         }
     }
-    if let MoeShard::EpBal(extra) = moe {
+    if let MoeShard::GridBal(tp, extra) = moe
+        && tp > 1
+        && (tp as usize) < parts.ranks()
+        && extra > 0
+    {
+        let bal = route_grid_overlap(&out, tp, extra, fit);
+        if adopt(&mut out, bal, fit, 256, None) {
+            (fast, base_clean) = (true, true);
+        }
+    }
+    if let MoeShard::EpBal(extra) | MoeShard::GridBal(0 | 1, extra) = moe
+        && extra > 0
+    {
         let bal = route_overlap(&out, extra, fit);
         if adopt(&mut out, bal, fit, 0, None) {
             (fast, base_clean) = (true, true);
@@ -291,49 +312,6 @@ pub(crate) struct Fit<'a> {
     pub(crate) shares: &'a Shares<'a>,
     /// Minimum weight elements (`N * K`) to amortize `AllGather`.
     pub(crate) min_gather: usize,
-}
-
-/// Checks one node's placement against `fit`.
-pub(super) fn misfit_node(g: &Graph, n: &Node, fit: &Fit) -> Option<String> {
-    match n.ty.placement {
-        Placement::Split { axis, groups } => axis_misfit(g, n, axis, groups, fit.parts, fit.shares),
-        Placement::Group {
-            axis,
-            tp,
-            outer,
-            groups,
-        } => {
-            if fit.parts.group(tp, 0).is_none() {
-                return Some(format!("group tp {tp} does not fit {:?}", fit.parts.0));
-            }
-            let tp_parts = Parts::even(tp as usize);
-            if let Some(why) = axis_misfit(g, n, axis, groups, &tp_parts, fit.shares) {
-                return Some(why);
-            }
-            if outer == Outer::Split
-                && let Some(why) = outer_misfit(g, n, tp, fit)
-            {
-                return Some(why);
-            }
-            None
-        }
-        Placement::GroupEp {
-            tp,
-            kind: EpPart::Split,
-        } => outer_misfit(g, n, tp, fit),
-        Placement::Overlap { extra } => overlap_misfit(g, n, extra, fit),
-        _ => None,
-    }
-}
-
-/// The first split `fit` cannot divide or share.
-pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
-    for n in &g.nodes {
-        if let Some(why) = misfit_node(g, n, fit) {
-            return Some(why);
-        }
-    }
-    None
 }
 
 /// Whether `id` is an overlay weight node.
@@ -561,7 +539,7 @@ fn collect_split_moe(
             ep_roots.extend(node.args.iter().skip(1).copied());
             cur = node.args[0];
         }
-        split_ep_scales(g, &mut updates, ep_roots, down_ids, down_w, tp, fit);
+        split_ep_scales_split(g, &mut updates, ep_roots, (down_ids, down_w, tp), fit);
     }
     updates.push((down_w as usize, place_moe(2, Outer::Split)));
     Some((updates, sum_at.unwrap_or(id)))
@@ -991,4 +969,29 @@ pub(crate) fn retype_node(out: &mut Graph, i: usize) -> Result<(), tessera_graph
         .collect();
     out.nodes[i].ty = infer(out, &out.nodes[i].op, &args)?;
     Ok(())
+}
+
+/// Checks one node's placement against `fit`.
+pub(crate) fn misfit_node(g: &Graph, n: &Node, fit: &Fit) -> Option<String> {
+    match n.ty.placement {
+        Placement::Split { axis, groups } => axis_misfit(g, n, axis, groups, fit.parts, fit.shares),
+        Placement::Group {
+            axis,
+            tp,
+            outer,
+            groups,
+        } => group_misfit(g, n, axis, tp, outer, groups, fit),
+        Placement::GroupEp { tp, kind } => match kind {
+            EpPart::Split => outer_misfit(g, n, tp, fit),
+            EpPart::Overlap { extra } => group_overlap_misfit(g, n, tp, extra, fit),
+            _ => None,
+        },
+        Placement::Overlap { extra } => overlap_misfit(g, n, extra, fit),
+        _ => None,
+    }
+}
+
+/// The first split `fit` cannot divide or share.
+pub(crate) fn misfit(g: &Graph, fit: &Fit) -> Option<String> {
+    g.nodes.iter().find_map(|n| misfit_node(g, n, fit))
 }

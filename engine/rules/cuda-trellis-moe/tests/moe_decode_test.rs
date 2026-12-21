@@ -829,3 +829,72 @@ fn decode_fused_gu_cuda() {
         }
     }
 }
+
+#[test]
+fn ling_sm121_dispatch() {
+    use tessera_rule_cases::testing::trellis::{grid, low, moe_dev, moe_graph, moe_spec, sm120};
+    let mut gb10 = sm120("NVIDIA GB10", 48, 273e9);
+    gb10.arch = "sm_121".into();
+    let dev = moe_dev(&gb10, tessera_lower::Compute::Bf16, "trellis_k4_mul1", true);
+    let set = |d: &tessera_lower::Device, ks: &[(&str, u64)]| {
+        let mut out = d.clone();
+        for &(k, v) in ks {
+            out.knobs.set(k, v).unwrap();
+        }
+        out
+    };
+    let uncap = set(
+        &dev,
+        &[
+            ("picked_trellis_decode:sk_cap_rows", 0),
+            ("picked_trellis_decode:fused_gu_min_rows", 64),
+        ],
+    );
+    let ovr = set(&uncap, &[("picked_trellis_decode:fc1_split_k", 4)]);
+    let tgt = set(&uncap, &[("picked_trellis_decode:fc1_sk_target", 384)]);
+    let pmr = set(&dev, &[("picked_trellis:pre_min_rows", 4096)]);
+    let ppe = set(&dev, &[("picked_trellis:pre_min_rows_per_expert", 8)]);
+    let mpe = set(
+        &dev,
+        &[("picked_trellis_moe_prefill:min_rows_per_expert", 1)],
+    );
+    let has = |p: &tessera_lower::Plan, r| p.steps.iter().any(|s| s.rule == r);
+    let (pf, dec) = ("picked_trellis_moe_prefill", "picked_trellis_decode");
+    let fc1 = "picked_trellis_dec_fc1";
+    for (ffn, want_sk) in [(384usize, [8usize, 3, 2, 1, 1]), (640, [5, 2, 1, 1, 1])] {
+        let g = moe_graph(
+            moe_spec([512, 8, 4096, ffn], [true, true], None, true),
+            None,
+        );
+        let base = (ffn / 128) * 2;
+        assert_eq!(grid(&low(&g, 1, &dev), fc1).1, base * 8);
+        for (m, sk) in [1u64, 3, 8, 16, 32].into_iter().zip(want_sk) {
+            let (pd, pu, pt) = (low(&g, m, &dev), low(&g, m, &uncap), low(&g, m, &tgt));
+            assert!(
+                has(&pd, dec)
+                    && !has(&pd, pf)
+                    && grid(&pu, fc1).1 >= base * 6
+                    && grid(&pt, fc1).1 == base * sk
+            );
+        }
+        assert_eq!(
+            (
+                grid(&low(&g, 16, &ovr), fc1).1,
+                grid(&low(&g, 16, &uncap), fc1).1
+            ),
+            (base * 4, base * if ffn > 384 { 6 } else { 8 })
+        );
+        assert!([33u64, 40, 64, 127].into_iter().all(|m| {
+            let p = low(&g, m, &dev);
+            !has(&p, pf) && !has(&p, dec)
+        }));
+        let p128 = low(&g, 128, &dev);
+        assert!(has(&p128, pf) && !has(&p128, dec) && p128.steps.iter().any(|s| s.kernel.name() == "picked_trellis_group" && s.kernel.sizes()[2] == 16));
+        assert!(
+            [&pmr, &ppe]
+                .into_iter()
+                .all(|d| !has(&low(&g, 128, d), pf) && has(&low(&g, 512, d), pf))
+        );
+        assert!(!has(&low(&g, 63, &mpe), pf) && has(&low(&g, 64, &mpe), pf));
+    }
+}

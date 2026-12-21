@@ -479,3 +479,104 @@ fn named_leaves_sum() {
         Op::Row(Row(vec![Stage::AllReduce]))
     );
 }
+
+#[test]
+fn grid_bal() {
+    use tessera_graph::DimName::{Experts, Ffn, Hidden, Rows, TopK};
+    use tessera_graph::{EpPart, ErrorKind, Outer, Placement, Select, Shape, verify};
+    use tessera_graph_passes::{MoeShard, shard_mode};
+    let p4 = Parts::even(4);
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 16),
+        Dim::fixed(Hidden, 4096),
+        Dim::fixed(Ffn, 1280),
+        Dim::fixed(Experts, 512),
+        Dim::fixed(TopK, 8),
+    ]);
+    let ft = |sh: Shape| TensorType::new(sh, DType::F32);
+    let ins = [
+        ft([Rows, TopK, Hidden].into()),
+        TensorType::new([Rows, TopK], DType::U32),
+        ft([Rows, TopK].into()),
+    ];
+    let ports = ins
+        .into_iter()
+        .map(|ty| Port {
+            role: Role::Tokens,
+            ty,
+        })
+        .collect();
+    g.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: ports,
+        outputs: Vec::new(),
+    });
+    for (name, sh) in [
+        ("gate", Shape::from([Experts, Ffn, Hidden])),
+        ("down", Shape::from([Experts, Hidden, Ffn])),
+        ("gate_su", Shape::from([Experts, Hidden])),
+        ("gate_sv", Shape::from([Experts, Ffn])),
+    ] {
+        g.weights.push(Weight {
+            path: vec![PathSeg::Field(name.into())],
+            ty: ft(sh),
+        });
+    }
+    let [x, ids, rw] = [0, 1, 2].map(|port| push(&mut g, Op::Input { entry: 0, port }, &[]));
+    let [wg, wd, su, sv] = [0, 1, 2, 3].map(|w| push(&mut g, Op::Weight(w), &[]));
+    let [su_g, wg_g, sv_g, wd_g] =
+        [su, wg, sv, wd].map(|w| push(&mut g, Op::Select(Select::Gather), &[w, ids]));
+    let xs = push(&mut g, Op::Row(Row(vec![Stage::Mul])), &[x, su_g]);
+    let h0 = push(&mut g, Op::Matmul, &[xs, wg_g]);
+    let h = push(&mut g, Op::Row(Row(vec![Stage::Mul])), &[h0, sv_g]);
+    let y = push(&mut g, Op::Matmul, &[h, wd_g]);
+    let mixed = push(&mut g, Op::Mix(1), &[y, rw]);
+    g.entries[0].outputs.push(Output {
+        role: Role::Logits,
+        node: mixed,
+    });
+
+    let tr = |_: u32, _: &[usize], ax: usize, n: usize| ax == 0 || n.is_multiple_of(128);
+    let gb = shard_mode(&g, &p4, &tr, MoeShard::GridBal(2, 64))
+        .unwrap()
+        .graph;
+    verify(&gb).unwrap();
+    let gp = |axis, extra| Placement::Group {
+        axis,
+        tp: 2,
+        outer: Outer::Overlap { extra },
+        groups: 0,
+    };
+    let ep = |extra| Placement::GroupEp {
+        tp: 2,
+        kind: EpPart::Overlap { extra },
+    };
+    assert_eq!(
+        [0, 1, 2, 3].map(|i| gb.weights[i].ty.placement),
+        [gp(1, 64), gp(2, 64), ep(64), gp(1, 64)]
+    );
+    let bal = Select::Balance {
+        experts: 512,
+        extra: 64,
+        tp: 2,
+    };
+    assert!(gb.nodes.iter().any(|n| n.op == Op::Select(bal.clone())));
+    for (w, pl) in [
+        (None, gp(1, 32)),
+        (Some(0usize), gp(1, 32)),
+        (Some(2), ep(32)),
+    ] {
+        let mut bad = gb.clone();
+        if let Some(w) = w {
+            bad.weights[w].ty.placement = pl;
+        }
+        for n in &mut bad.nodes {
+            match (w, &mut n.op) {
+                (Some(w), Op::Weight(id)) if *id == w as u32 => n.ty.placement = pl,
+                (None, Op::Select(Select::Balance { extra, .. })) => *extra = 32,
+                _ => {}
+            }
+        }
+        assert_eq!(verify(&bad).unwrap_err().error.kind, ErrorKind::Placement);
+    }
+}

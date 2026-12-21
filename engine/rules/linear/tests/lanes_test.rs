@@ -115,7 +115,11 @@ use tessera_graph::{Placement, Port, Role, Select, TensorType};
 fn bal_node(g: &Graph, experts: u32, extra: u32) -> Node {
     let mut ty = g.nodes[0].ty.clone();
     ty.placement = Placement::Routed;
-    let op = Op::Select(Select::Balance { experts, extra });
+    let op = Op::Select(Select::Balance {
+        experts,
+        extra,
+        tp: 0,
+    });
     Node {
         op,
         args: vec![NodeId(0)],
@@ -298,4 +302,49 @@ fn balance_dynamic_wide() {
         let z = run_b(&mut *r, sl, &[(ns[32], 0)], &f33);
         assert!(h[16..].iter().all(|&x| x == 0xFF) && z.iter().all(|&x| x == 0xFF));
     }
+}
+
+/// 2D GridBal lowers `balance_ids` with identical TP-pair masks.
+#[test]
+fn grid_bal_lanes() {
+    use DimName::TopK;
+    use tessera_graph::{EpPart, Parts};
+    use tessera_testkit::graphs::ids;
+    let (e, extra, tp, ranks) = (512u32, 64u32, 2u32, 4u32);
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 16), Dim::fixed(TopK, 8)]);
+    let [ix] = m.entry(EntryKind::Forward, [ids([Rows, TopK])]);
+    let mut g = m.finish([(Role::Logits, &ix)]);
+    let rt = Placement::GroupEp {
+        tp,
+        kind: EpPart::Routed,
+    };
+    g.nodes.push(Node {
+        op: Op::Select(Select::Balance {
+            experts: e,
+            extra,
+            tp,
+        }),
+        args: vec![NodeId(0)],
+        ty: g.nodes[0].ty.clone().placed(rt),
+        numerics: None,
+    });
+    g.entries[0].outputs[0].node = NodeId(1);
+    let s = host();
+    let iv = Tensor::u32(vec![3, 8], (0..24).map(|i| 180 + i * 2).collect());
+    let rids: Vec<_> = (0..ranks)
+        .map(|rk| {
+            let dev = Device::guess(&s).ranked((0..ranks).collect()).as_rank(rk);
+            let pl = lower(&g, 0, &[(Rows, 3)], &dev).unwrap();
+            assert!(pl.steps.iter().any(|st| st.rule == "balance_ids"));
+            open(pl, &s).unwrap().run(&[iv.view()]).unwrap()[0]
+                .bytes()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!((&rids[0], &rids[2]), (&rids[1], &rids[3]));
+    assert_eq!(Parts::even(4).group_overlap(512, 2, 64, 0), Some((0, 320)));
+    assert_eq!(
+        Parts::even(4).group_overlap(512, 2, 64, 2),
+        Some((192, 320))
+    );
 }

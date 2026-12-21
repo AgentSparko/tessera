@@ -14,7 +14,7 @@ pub(crate) fn select(
         Select::Gather => gather(args[0], args[1]),
         Select::Take => take(dims, args[0], args[1]),
         Select::TopK { k } => top_k(dims, k, args[0]),
-        Select::Balance { experts, extra } => balance(*experts, *extra, args[0]),
+        Select::Balance { experts, extra, tp } => balance(*experts, *extra, *tp, args[0]),
     }
 }
 
@@ -66,36 +66,51 @@ fn gather(table: &TensorType, ids: &TensorType) -> Result<TensorType, TypeError>
             Group {
                 axis,
                 tp,
-                outer: Outer::Split,
+                outer,
                 groups,
             },
-            Replicated,
-        ) if axis > 0 => Group {
-            axis: axis - 1 + lead,
-            tp,
-            outer: Outer::Routed,
-            groups,
-        },
-        (
+            idx_p,
+        ) if axis > 0
+            && ((matches!(outer, Outer::Split | Outer::Replicated) && idx_p == Replicated)
+                || (matches!(outer, Outer::Overlap { .. } | Outer::Replicated)
+                    && idx_p
+                        == GroupEp {
+                            tp,
+                            kind: EpPart::Routed,
+                        })) =>
+        {
+            let outer = if outer == Outer::Replicated && idx_p == Replicated {
+                Outer::Replicated
+            } else {
+                Outer::Routed
+            };
             Group {
-                axis,
+                axis: axis - 1 + lead,
                 tp,
-                outer: Outer::Replicated,
+                outer,
                 groups,
-            },
-            Replicated,
-        ) if axis > 0 => Group {
-            axis: axis - 1 + lead,
-            tp,
-            outer: Outer::Replicated,
-            groups,
-        },
-        (
+            }
+        }
+        (GroupEp { tp, kind }, idx_p)
+            if (kind == EpPart::Split && idx_p == Replicated)
+                || (matches!(kind, EpPart::Overlap { .. })
+                    && idx_p
+                        == GroupEp {
+                            tp,
+                            kind: EpPart::Routed,
+                        }) =>
+        {
             GroupEp {
                 tp,
-                kind: EpPart::Split,
-            },
+                kind: EpPart::Routed,
+            }
+        }
+        (
             Replicated,
+            GroupEp {
+                tp,
+                kind: EpPart::Routed,
+            },
         ) => GroupEp {
             tp,
             kind: EpPart::Routed,
@@ -179,10 +194,12 @@ fn top_k(dims: &[Dim], k: &DimExpr, x: &TensorType) -> Result<TensorType, TypeEr
     })
 }
 
-fn balance(experts: u32, extra: u32, ids: &TensorType) -> Result<TensorType, TypeError> {
-    need(experts > 0 && extra > 0, ErrorKind::Shape, || {
-        format!("balance needs positive experts and extra, got {experts}, {extra}")
-    })?;
+fn balance(experts: u32, extra: u32, tp: u32, ids: &TensorType) -> Result<TensorType, TypeError> {
+    need(
+        experts > 0 && extra > 0 && tp != 1,
+        ErrorKind::Shape,
+        || format!("balance needs positive experts/extra and tp!=1, got {experts}, {extra}, {tp}"),
+    )?;
     need(ids.dtype.is_int(), ErrorKind::DType, || {
         format!("balance indices must be integers, got {:?}", ids.dtype)
     })?;
@@ -191,10 +208,18 @@ fn balance(experts: u32, extra: u32, ids: &TensorType) -> Result<TensorType, Typ
         ErrorKind::Placement,
         || "balance indices must be replicated".into(),
     )?;
+    let placement = if tp > 1 {
+        Placement::GroupEp {
+            tp,
+            kind: EpPart::Routed,
+        }
+    } else {
+        Placement::Routed
+    };
     Ok(TensorType {
         shape: ids.shape.clone(),
         dtype: ids.dtype,
-        placement: Placement::Routed,
+        placement,
     })
 }
 
@@ -228,16 +253,10 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
     need(
         !matches!(
             x.placement,
-            Placement::GroupEp {
-                kind: EpPart::Split,
-                ..
-            }
+            Placement::GroupEp { kind, .. } if kind.is_table()
         ) && (!matches!(
             x.placement,
-            Placement::Group {
-                outer: Outer::Split,
-                ..
-            }
+            Placement::Group { outer, .. } if outer.is_table()
         ) || matches!(v, View::Slice { axis, .. } if *axis != 0)),
         ErrorKind::Placement,
         || format!("view cannot transform outer-split table {:?}", x.placement),
@@ -327,11 +346,8 @@ pub(crate) fn view(dims: &[Dim], v: &View, x: &TensorType) -> Result<TensorType,
                         | Placement::Group { axis: p, .. } if p == *axis
                 ) && !matches!(
                     x.placement,
-                    Placement::Group {
-                        outer: Outer::Split,
-                        ..
-                    } | Placement::Overlap { .. } if *axis == 0
-                ),
+                    Placement::Group { outer, .. } if outer.is_table() && *axis == 0
+                ) && !matches!(x.placement, Placement::Overlap { .. } if *axis == 0),
                 ErrorKind::Placement,
                 || "slice along a split or owned axis".into(),
             )?;
@@ -416,13 +432,10 @@ pub(crate) fn concat(
     need(
         !matches!(
             a.placement,
-            Placement::GroupEp {
-                kind: EpPart::Split,
-                ..
-            } | Placement::Group {
-                outer: Outer::Split,
-                ..
-            }
+            Placement::GroupEp { kind, .. } if kind.is_table()
+        ) && !matches!(
+            a.placement,
+            Placement::Group { outer, .. } if outer.is_table()
         ),
         ErrorKind::Placement,
         || "concat cannot join outer-split tables".into(),
@@ -433,14 +446,8 @@ pub(crate) fn concat(
             | Placement::Owned { axis }
             | Placement::Group { axis, .. } if axis == lead as u32
     ) || (lead == 0
-        && matches!(
-            a.placement,
-            Placement::Overlap { .. }
-                | Placement::Group {
-                    outer: Outer::Split,
-                    ..
-                }
-        ));
+        && (matches!(a.placement, Placement::Overlap { .. })
+            || matches!(a.placement, Placement::Group { outer, .. } if outer.is_table())));
     need(
         a.placement == b.placement && !on_last,
         ErrorKind::Placement,
