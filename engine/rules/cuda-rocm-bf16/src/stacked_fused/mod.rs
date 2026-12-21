@@ -1,6 +1,6 @@
 //! CUDA BF16 stacked matmul with fused input/output view strides.
 
-use crate::{WARPS, cuda_rule, needs, one_launch};
+use tessera_device::{cuda_rule, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
@@ -12,9 +12,10 @@ use tessera_lower::{
 const KERNEL: &str = include_str!("fused.cu");
 tessera_device::device_module!(
     fused_source,
-    fused_source_with = Cuda("stacked_fused.kernel", KERNEL, crate::LOCAL)
+    fused_source_with = Cuda("stacked_fused.kernel", KERNEL, tessera_device_linear::LOCAL)
 );
 const BLOCK: usize = 128;
+const WARPS: usize = 8;
 const THREADS: usize = 256;
 const MMA16_THREADS: usize = 128;
 const MAX_GRID_Y: usize = 65_535;
@@ -276,7 +277,8 @@ fn sf_launches(k: &StackedFused, step: &Step) -> Vec<Launch> {
         args.push(step.read(2));
         args.push(Arg::count(usize::from(gf.name() == "bf16")));
     }
-    one_launch(args, Shape::grid(grid, threads))
+    let shape = Shape::grid(grid, threads);
+    vec![Launch { args, shape }]
 }
 
 /// Checks `form` is `f32` or `bf16`.

@@ -47,6 +47,25 @@ pub fn cuda_sized(arch: &str, name: &str, units: usize, bw: f64, mx8: Option<boo
     p
 }
 
+/// Builds a CUDA test platform with optional dynamic smem.
+pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
+    let mut p = Platform {
+        backend: "cuda".into(),
+        arch: arch.into(),
+        units,
+        bandwidth: bw,
+        ..Platform::host(Limits {
+            group_bytes: 48 * 1024,
+            dynamic_group_bytes: dyn_bytes,
+            ..Limits::assumed()
+        })
+    };
+    if arch.starts_with("sm_12") {
+        p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    }
+    p
+}
+
 pub fn cuda_asked(arch: &str, name: &str, group_bytes: usize, bw: f64, intg: bool) -> Platform {
     let limits = Limits {
         lanes: 32,
