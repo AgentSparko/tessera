@@ -80,9 +80,11 @@ fn cuda_epi_selection() {
     let d121 = Device::default()
         .on(gb10.clone())
         .pinned(Pins::default().pin("w", BF16_FORM));
-    check_ent(6144, 128, 4096, None, false, true, &d121, wide);
-    check_ent(6144, 256, 4096, None, false, true, &d121, wide);
-    check_ent(6144, 512, 4096, None, false, true, &d121, big);
+    let (sk, bf) = ("tessera_mm_bf16_sk", "tessera_mm_bf16");
+    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, bf)]
+    {
+        check_ent(k, n, m, None, false, true, d, w);
+    }
     // Tall CNN 1x1 conv (6400x256x1024) stays on fast_mm_bf16 on GB10.
     let g_cnn = linear(&[Dim::bounded(Rows, 6400)], 1024, 256);
     let p_cnn = lower(&g_cnn, 0, &[(Rows, 6400)], &d121).unwrap();
@@ -258,7 +260,7 @@ fn cuda_dense_parity() {
     let (b128, b64) = ("tessera_mm_bf128", "tessera_mm_bf64");
     for (fname, k, n, m, mode, x_bf16, y_bf16, want) in cases![
         ("bf16", 4304u64, 1152u64, 16u64, 2u8 | 16, false, false, None); ("bf16", 1536, 1024, 16, 8 | 16, true, true, None);
-        ("bf16", 4304, 1152, 64, 0, false, false, None); ("bf16", 1152, 4304, 40, 6 | 16, true, false, None);
+        ("bf16", 4304, 1152, 64, 0, false, false, None); ("bf16", 7168, 224, 24, 0, true, true, None); ("bf16", 7168, 224, 32, 0, false, false, None); ("bf16", 1152, 4304, 40, 6 | 16, true, false, None);
         ("bf16", 1152, 4304, 64, 7, false, true, None); ("bf16", 512, 4304, 192, 6 | 16, false, false, Some((b128, false, e0)));
         ("bf16", 1024, 2048, 256, 8 | 16, true, true, Some((b128, false, e0))); ("int4_g32", 768, 2048, 3, 0, true, true, Some((g8, false, e0)));
         ("int4_g32", 1280, 2048, 4, 2 | 16, false, false, Some((g8, false, e0))); ("int4_g32", 1536, 2048, 8, 8 | 16, true, false, Some((g8, false, e0)));
