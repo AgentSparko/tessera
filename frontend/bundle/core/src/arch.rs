@@ -136,8 +136,8 @@ impl Arch {
     }
 }
 
-adopt! {
-    pub static ARCHES: Detect<Arch>, key |a| a.name;
+tessera_frontend_registry::registry! {
+    pub static ARCHES: Detect<Arch>;
 }
 
 /// Loads a one-file model: path, sizes, rules, steps, overrides, taps.
@@ -175,17 +175,15 @@ pub(crate) fn open_file(
 #[macro_export]
 macro_rules! arch {
     ($name:literal, [$($spot:expr),* $(,)?] $(, $field:ident: $value:expr)* $(,)?) => {
-        const _: () = {
-            $crate::arch::scatter! {
-                #[scatter($crate::arch::ARCHES)]
-                static ARCH: $crate::arch::Arch = $crate::arch::Arch {
-                    name: $name,
-                    spot: &[$($spot),*],
-                    $($field: Some($value),)*
-                    ..$crate::arch::Arch::NONE
-                };
+        $crate::arch::register! {
+            [$crate::arch::ARCHES]: Detect<$crate::arch::Arch>,
+            $name => $crate::arch::Arch {
+                name: $name,
+                spot: &[$($spot),*],
+                $($field: Some($value),)*
+                ..$crate::arch::Arch::NONE
             }
-        };
+        }
     };
 }
 /// The registered names, sorted, for error text.
@@ -267,7 +265,7 @@ pub(crate) fn open_hidden(
 
 /// The architecture registered as `name`.
 pub fn find(name: &str) -> Option<&'static Arch> {
-    ARCHES.iter().find(|a| a.name == name)
+    ARCHES.iter().find(|a| a.name == name).map(|a| &a.value)
 }
 
 /// The one architecture `json` describes.
@@ -276,7 +274,7 @@ pub fn spot(json: &str) -> Result<&'static Arch> {
     let mut hits = Vec::new();
     for arch in ARCHES.iter() {
         if arch.spots(&v, json) {
-            hits.push(arch);
+            hits.push(&arch.value);
         }
     }
     match hits.as_slice() {
