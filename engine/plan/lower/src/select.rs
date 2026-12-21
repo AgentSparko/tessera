@@ -210,7 +210,7 @@ pub(crate) fn select_with(
     tree.lanes = device.platform.limits.lanes;
     let backend = tessera_engine_settings::Backend::named(&device.platform.backend);
     // Devices without matrix tiles fall back to split lanes.
-    let is_host = device.platform.backend == tessera_platform::LowerPlatform::HOST;
+    let is_host = device.platform.backend == tessera_platform::platform::LowerPlatform::HOST;
     tree.tile_lanes = match (device.platform.tile().is_some(), is_host, backend) {
         (false, _, _) => 0,
         (true, true, _) => tree.lanes,

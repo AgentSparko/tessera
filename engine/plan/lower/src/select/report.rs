@@ -7,7 +7,7 @@ use crate::tree::T;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use tessera_engine_settings::Backend;
-use tessera_platform::LowerPlatform;
+use tessera_platform::platform::LowerPlatform;
 use tessera_sim::ZoneKind;
 
 /// Why one candidate fast-path rule did not cover a site.
