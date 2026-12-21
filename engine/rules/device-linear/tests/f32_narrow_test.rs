@@ -1,6 +1,6 @@
 //! Selection and parity tests for narrow F32 and BF16 GEMV/MM.
 mod common;
-use common::{cases, cuda_plat, cuda_platform, floats_weight, parity, same, with_rms_x};
+use common::{cases, cuda_platform, floats_weight, parity, same, with_rms_x};
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
 use tessera_graph::{DType, Dim, Graph};
@@ -8,6 +8,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Pins};
 use tessera_lower::{Device, lower};
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::linear;
 type Cases<'a> = &'a [(usize, usize, usize, &'a str)];

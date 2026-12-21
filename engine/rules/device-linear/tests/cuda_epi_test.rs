@@ -1,8 +1,7 @@
 //! CUDA sigmoid/tanh, gated epilogue, and 128x128 BF16 matmul tests.
 mod common;
 use common::{
-    cases, cuda_plat, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same,
-    tuned,
+    cases, cuda_platform, device_run, draw, floats_weight, packed_weight, parity, same, tuned,
 };
 use tessera_cuda_rocm_trellis as _;
 use tessera_device_linear as _;
@@ -13,6 +12,7 @@ use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Pins, Platform, Settings, Site, Weight, lower};
 use tessera_mem::trellis;
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::graphs::{linear, with_bf16_x, with_epi, with_stage};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 fn gated_graph(k: u64, n: u64, act: Option<Act>, gated: bool) -> Graph {

@@ -1,6 +1,6 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
 mod common;
-use common::{cases, cuda_bf16, cuda_plat, cuda_platform as live_cuda, device_run};
+use common::{cases, cuda_bf16, cuda_platform as live_cuda, device_run};
 use common::{fixed_meta, packed_weight, parity, tuned};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
@@ -11,6 +11,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, max_abs_diff, x_pair, x_pair_of};

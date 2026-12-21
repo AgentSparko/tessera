@@ -9,11 +9,15 @@ description = "CUDA and ROCm BF16 decode projection kernels"
 [dependencies]
 tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
+tessera-device-linear = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-interp = { workspace = true }
+tessera-kernels = { workspace = true }
+tessera-linear = { workspace = true }
+tessera-rule-cases = { workspace = true }
 tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-run-device = { workspace = true }

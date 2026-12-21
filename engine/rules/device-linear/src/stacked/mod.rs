@@ -1,6 +1,5 @@
 //! Stacked BF16 matmul and optional RoPE tail fusion.
 
-mod fused;
 #[cfg(test)]
 mod test;
 

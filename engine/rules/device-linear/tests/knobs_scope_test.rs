@@ -1,6 +1,6 @@
 //! Scoped knob resolution tests across device-linear rules.
 mod common;
-use common::{cases, cuda_plat, fixed_meta, multi_graph};
+use common::{cases, fixed_meta, multi_graph};
 use tessera_device_linear as _;
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, Op, TensorType};
@@ -8,6 +8,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::named;
 use tessera_lower::{Device, Pins, Shape, lower};
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::graphs;
 fn dev(arch: &str, bw: f64, pin: &str, rule: &str, spec: &str) -> Device {
     let mut d = Device::default()

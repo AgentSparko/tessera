@@ -1,8 +1,8 @@
 //! Lowering and CUDA parity tests for small-batch MXFP8 matmul.
 mod common;
 use common::{
-    cases, cuda_bf16, cuda_plat, cuda_platform, device_run, draw, find_multi, fixed_meta,
-    floats_weight, multi_graph, parity, same, tuned, with_rms_x,
+    cases, cuda_bf16, cuda_platform, device_run, draw, find_multi, fixed_meta, floats_weight,
+    multi_graph, parity, same, tuned, with_rms_x,
 };
 use tessera_device_linear as _;
 use tessera_graph::DimName::Rows;
@@ -12,6 +12,7 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Arg, Compute, Device, Pins, Plan, Platform, Settings, Site, Source, lower};
+use tessera_rule_cases::testing::cuda::cuda_plat;
 use tessera_testkit::graphs::{linear, push_node, with_bf16_x, with_epi};
 use tessera_testkit::{Noise, cosine_f32, x_pair, x_pair_of};
 const R8: &str = "tessera_mm_mxfp8_r8";

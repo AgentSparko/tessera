@@ -13,6 +13,7 @@ pub mod picked;
 pub mod rocm;
 pub mod scope;
 pub mod slot_bias;
+pub mod stacked;
 pub mod trellis;
 pub mod trellis_graphs;
 

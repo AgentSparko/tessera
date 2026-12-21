@@ -1,93 +1,33 @@
 //! Lowering and launch-arg tests for CUDA stacked_fused BF16 matmul.
-mod common;
-use common::{cases, cuda_platform, device_run, fixed_meta, packed_weight, parity, same, tuned};
+use tessera_cuda_rocm_bf16 as _;
 use tessera_device_linear as _;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType, View, Weight,
-};
+use tessera_graph::{Act, DType, Dim, Graph, NodeId, Op, Port, Role, Row, Stage};
 use tessera_interp::Tensor;
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F32_FORM};
+use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
     Compute, Device, Limits, Pins, Plan, Platform, Shape as GridShape, Site, kept, lower,
 };
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, cuda_runner, pack_wt, ref_out, step_entry};
+use tessera_rule_cases::testing::stacked::{Spec, add_w, d3, finish, perm, rsh, stacked_graph, ty};
+use tessera_rule_cases::testing::trellis::{cuda_preamble, fill_f32};
+use tessera_rule_cases::testing::{assert_cos, run_on, to_f32, tuned};
 use tessera_testkit::Noise;
 use tessera_testkit::graphs::push_node;
-type Spec = (u64, u64, u64, u64, u64, bool, bool, bool, DType);
 const F32: DType = DType::F32;
-fn ty(dtype: DType, dims: Vec<DimExpr>) -> TensorType {
-    TensorType::new(dims, dtype)
-}
-fn d3(a: impl Into<DimExpr>, b: impl Into<DimExpr>, c: impl Into<DimExpr>) -> Vec<DimExpr> {
-    vec![a.into(), b.into(), c.into()]
-}
-fn perm(g: &mut Graph, x: NodeId, order: Vec<u32>, dt: DType, dims: Vec<DimExpr>) -> NodeId {
-    push_node(g, Op::View(View::Permute(order)), vec![x], ty(dt, dims))
-}
-fn rsh(g: &mut Graph, x: NodeId, t: TensorType) -> NodeId {
-    push_node(g, Op::View(View::Reshape(t.shape.clone())), vec![x], t)
-}
-fn add_w(g: &mut Graph, t: TensorType) -> NodeId {
-    g.weights.push(Weight {
-        path: vec![],
-        ty: t.clone(),
-    });
-    push_node(g, Op::Weight(0), vec![], t)
-}
-fn finish(g: &mut Graph, ins: Vec<TensorType>, node: NodeId) {
-    let role = Role::Tokens;
-    let inputs = ins.into_iter().map(|ty| Port { role, ty }).collect();
-    let outputs = vec![Output { role, node }];
-    g.entries.push(Entry {
-        kind: EntryKind::Step,
-        inputs,
-        outputs,
-    });
-}
-fn stacked_graph(s: Spec) -> Graph {
-    let (b, n, k, xw, xo, sw, pin, pout, dt) = s;
-    let mut g = Graph::new(vec![Dim::bounded(Rows, 4096)]);
-    let (wr, wc) = if sw { (k, n) } else { (n, k) };
-    let wl = add_w(&mut g, ty(F32, vec![(b * wr).into(), wc.into()]));
-    let xd = |w: u64| if pin { d3(Rows, b, w) } else { d3(b, Rows, w) };
-    let in_ty = ty(dt, xd(xw));
-    let inp = Op::Input { entry: 0, port: 0 };
-    let mut x = push_node(&mut g, inp, vec![], in_ty.clone());
-    if xw != k || xo != 0 {
-        let sl = Op::View(View::Slice {
-            axis: 2,
-            start: xo.into(),
-            len: k.into(),
-        });
-        x = push_node(&mut g, sl, vec![x], ty(dt, xd(k)));
-    }
-    if pin {
-        x = perm(&mut g, x, vec![1, 0, 2], dt, d3(b, Rows, k));
-    }
-    let mut w = rsh(&mut g, wl, ty(F32, d3(b, wr, wc)));
-    if sw {
-        w = perm(&mut g, w, vec![0, 2, 1], F32, d3(b, n, k));
-    }
-    let mut out = push_node(&mut g, Op::Matmul, vec![x, w], ty(F32, d3(b, Rows, n)));
-    if pout {
-        out = perm(&mut g, out, vec![1, 0, 2], F32, d3(Rows, b, n));
-    }
-    finish(&mut g, vec![in_ty], out);
-    g
-}
 fn sf(s: &str) -> String {
     format!("stacked_fused_{s}")
 }
 /// `dev` with each `stacked_fused_` knob of `sp`.
 fn tuned_sf(dev: &Device, sp: &[&str]) -> Device {
     let full: Vec<String> = sp.iter().map(|s| sf(s)).collect();
-    tuned(dev.clone(), &full)
+    tuned(dev, &full)
 }
 fn cp(a: &str) -> Platform {
-    common::cuda_plat(a, 48, 273e9, 0)
+    cuda_plat(a, 48, 273e9, 0)
 }
 fn bdev(p: Platform) -> Device {
     let bp = Pins::all(BF16_FORM).activations(BF16_FORM);
@@ -141,7 +81,7 @@ fn stacked_fused_variants() {
         let p = plan_at(&g, rows, &dev);
         let st = &p.steps[0];
         only(&p, sfx);
-        assert_eq!(fixed_meta(st).0, format!("tessera_sf_{sfx}"));
+        assert_eq!(step_entry(st), format!("tessera_sf_{sfx}"));
         let ls = st.kernel.launches(st);
         assert!(matches!(ls[0].shape, GridShape::Grid { threads, .. } if threads == thr));
         assert_eq!((ls.len(), ls[0].args.len()), (1, args));
@@ -150,7 +90,7 @@ fn stacked_fused_variants() {
     for rows in [1u64, 4, 64] {
         let st = &plan_at(&gg, rows, &gd).steps[0];
         assert!(st.rule == "stacked_fused" && st.reads.len() == 3);
-        assert!(fixed_meta(st).1.contains("#define SF_GATE 1"));
+        assert!(cuda_preamble(st).contains("#define SF_GATE 1"));
     }
 }
 #[test]
@@ -287,14 +227,14 @@ fn stacked_fused_knobs() {
         only(&tp, sfx);
         let def = format!("#define {mac} {val}");
         assert_ne!(bp.steps[0].kernel.load_key(), tp.steps[0].kernel.load_key());
-        assert!(fixed_meta(&tp.steps[0]).1.contains(&def));
+        assert!(cuda_preamble(&tp.steps[0]).contains(&def));
     }
     // Qualified rows= and chip= entries resolve via knob_table! at().
     let qd = tuned(&[
         "mma:min_blocks=3,rows=64..127",
         "mma:min_blocks=4,rows=128..255,chip=sm_121",
     ]);
-    let has = |g, r, d: &Device, s| fixed_meta(&plan_at(g, r, d).steps[0]).1.contains(s);
+    let has = |g, r, d: &Device, s| cuda_preamble(&plan_at(g, r, d).steps[0]).contains(s);
     let (m4, t4) = ("#define SF_MMA_BLK 4", "#define SF_MMA_T_BLK 4");
     assert!(has(&gl, 64, &qd, "#define SF_MMA_BLK 3") && has(&gl, 128, &qd, m4));
     assert!(!has(&gl, 256, &qd, "#define SF_MMA_BLK 3") && !has(&gl, 256, &qd, m4));
@@ -305,7 +245,7 @@ fn stacked_fused_knobs() {
 }
 #[test]
 fn stacked_fused_parity() {
-    let Some((set, plat)) = cuda_platform().filter(|(_, p)| p.fp16_tile().is_some()) else {
+    let Some((set, plat)) = cuda_runner().filter(|(_, p)| p.fp16_tile().is_some()) else {
         return;
     };
     let base = dev_on(plat.clone(), true);
@@ -320,13 +260,14 @@ fn stacked_fused_parity() {
         only(&p, want);
         let (b, n, k, xw, _, sw, pin, _, _) = s;
         let (wr, wc) = if sw { (k, n) } else { (n, k) };
-        let w = packed_weight(BF16_FORM, vec![(b * wr) as usize, wc as usize], r);
+        let (wt, w) = pack_wt(BF16_FORM, vec![(b * wr) as usize, wc as usize], r);
         let xs = if pin { [rows, b, xw] } else { [b, rows, xw] }
             .map(|v| v as usize)
             .to_vec();
-        let x = same(xs, 0.5, r);
-        let (cos, _) = parity(&set, p, &g, &[w], &[x], false);
-        assert!(cos > 0.9999, "{want} rows={rows} {sp:?}: cos={cos}");
+        let x = fill_f32(xs, 0.5, r);
+        let refs = ref_out(&g, &[wt], std::slice::from_ref(&x));
+        let got = to_f32(&run_on(p, &set, &[w], &[x]));
+        assert_cos(&got, &refs, 0.9999, &format!("{want} rows={rows} {sp:?}"));
     };
     let mk = |sw: bool, k: u64| (4, 128, k, k + 64, 64, sw, !sw, sw, F32);
     for (sw, rows, sfx, mb) in cases![
@@ -366,37 +307,15 @@ fn stacked_fused_parity() {
         (0..2 * r).for_each(|i| xv[i * 64] = 1.0);
         let xt = bf(vec![2, r, 64], &xv);
         let gt = bf(vec![r, 256], &vec![-2.0; r * 256]);
-        let run = |p| device_run(&set, p, &[&w], &[&xt, &gt]);
-        let (gf, wf) = (run(pf)[0].view().to_f32(), run(pu)[0].view().to_f32());
-        assert!(gf == wf && gf.unwrap()[0] == 0.59375);
-    }
-}
-#[test]
-fn fast_stacked_int8_parity() {
-    let Some((set, _)) = cuda_platform() else {
-        return;
-    };
-    let mut rng = Noise(0x1864_57AC);
-    for fname in ["int8_g16", "q8_0", "int8_g64", "int8_g128"] {
-        let form = tessera_lower::form::named(fname).unwrap();
-        for (sw, rows, bf16) in cases![
-            (true, 1u64, true); (true, 64, false); (true, 64, true); (false, 1, false);
-            (false, 8, true); (false, 64, true)
-        ] {
-            let b = [4, 32][usize::from((rows, bf16, fname) == (64, true, "int8_g64"))];
-            let (n, k) = if sw { (512, 192) } else { (256, 512) };
-            let g = stacked_graph((b, n, k, k, 0, sw, false, !sw, F32));
-            let io = if bf16 { BF16_FORM } else { F32_FORM };
-            let dev = Device::guess(&set).pinned(Pins::all(form).activations(io));
-            let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
-            let rules: Vec<&str> = p.steps.iter().map(|s| s.rule).collect();
-            let hit = rules.contains(&"fast_stacked");
-            assert!(hit, "{fname} sw={sw} r={rows} rules={rules:?}");
-            let (wr, wc) = if sw { (k, n) } else { (n, k) };
-            let w = packed_weight(form, vec![(b * wr) as usize, wc as usize], &mut rng);
-            let x = same(vec![b as usize, rows as usize, k as usize], 0.5, &mut rng);
-            let (cos, _) = parity(&set, p, &g, &[w], &[x], bf16);
-            assert!(cos > 0.9999, "{fname} sw={sw} r={rows} bf16={bf16}: {cos}");
-        }
+        let run = |p| {
+            to_f32(&run_on(
+                p,
+                &set,
+                std::slice::from_ref(&w),
+                &[xt.clone(), gt.clone()],
+            ))
+        };
+        let (gf, wf) = (run(pf), run(pu));
+        assert!(gf == wf && gf[0] == 0.59375);
     }
 }

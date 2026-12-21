@@ -5,7 +5,7 @@ use tessera_graph::DimName::Rows;
 use tessera_graph::{Act, Dim, DimExpr, Graph, Node, NodeId, Op, PathSeg, Row, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_lower::{Device, Limits, Plan, Platform, Settings, Weight, lower};
+use tessera_lower::{Device, Plan, Platform, Settings, Weight, lower};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::graphs::{linear, push_node};
@@ -106,24 +106,6 @@ pub fn with_rms_x(mut g: Graph, eps: f32) -> Graph {
         ..mat
     });
     g
-}
-/// Builds a CUDA test platform with optional dynamic smem.
-pub fn cuda_plat(arch: &str, units: usize, bw: f64, dyn_bytes: usize) -> Platform {
-    let mut p = Platform {
-        backend: "cuda".into(),
-        arch: arch.into(),
-        units,
-        bandwidth: bw,
-        ..Platform::host(Limits {
-            group_bytes: 48 * 1024,
-            dynamic_group_bytes: dyn_bytes,
-            ..Limits::assumed()
-        })
-    };
-    if arch.starts_with("sm_12") {
-        p.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    }
-    p
 }
 /// The `fast_mm_mxfp8_multi` step of `p`, if any.
 pub fn find_multi(p: &Plan) -> Option<&tessera_lower::Step> {
