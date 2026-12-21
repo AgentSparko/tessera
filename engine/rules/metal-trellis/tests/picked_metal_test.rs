@@ -14,7 +14,7 @@ use tessera_rule_cases::testing::{
 };
 use tessera_run_device::testing::host;
 use tessera_testkit::Noise;
-use tessera_testkit::graphs::{PICK_CAP, PickPost, TrellisPick, trellis_pick};
+use tessera_testkit::graphs::{PICK_CAP, PickPost, TrellisPick, picked_ffn, trellis_pick};
 use tessera_trace::Graph;
 
 const RULE: &str = "picked_trellis_metal";
@@ -188,6 +188,21 @@ fn grouped_decode_select() {
     assert_eq!(entries(&p1), ["tm_pick_pmul1xf16_k2_t"]);
     let p4 = plan_rows(&wide, "trellis_k2_pmul1x_f16", 4, apple());
     assert_eq!(entries(&p4), ["tm_pick_group", "tm_pickgrp_pmul1xf16_k2_t"]);
+    // Shared PickGroup deduplicates across sibling gate/up projections.
+    let ffn = picked_ffn(64, [16, 4, 256, 256], true, true);
+    let ffn_dev = Device::guess(&host()).on(apple()).pinned(
+        Pins::default()
+            .pin("gate", named("trellis_k2_pmul1x_f16").unwrap())
+            .pin("up", named("trellis_k2_pmul1x_f16").unwrap()),
+    );
+    let ffn_plan = lower(&ffn, 0, &[(Rows, 8)], &ffn_dev).unwrap();
+    assert_eq!(
+        entries(&ffn_plan)
+            .into_iter()
+            .filter(|&e| e == "tm_pick_group")
+            .count(),
+        1
+    );
     // Capped decode posts fuse in grouped, direct, and split-K paths.
     let pins = Pins::default().pin("codes", named("trellis_mix_pmcgx").unwrap());
     let dev = Device::guess(&host()).on(apple()).pinned(pins);

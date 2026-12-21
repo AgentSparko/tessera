@@ -736,6 +736,7 @@ fn reduce_launches(r: &MetalReduce, step: &Step) -> Vec<Launch> {
     source = fixed(turn_in_label(self).1),
     launches = turn_in_launches,
     load = turn_in_load,
+    shared,
     load_key = tessera_lower::load_key((
         self.shape,
         self.turned,

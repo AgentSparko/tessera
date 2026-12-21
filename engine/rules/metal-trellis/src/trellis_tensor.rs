@@ -169,6 +169,7 @@ fn source(entry: &'static str) -> Source {
     source = fixed("tm_pick_turn_x"),
     launches = turn_launches,
     load = turn_load,
+    shared,
 )]
 struct PickTurn {
     rows: usize,
