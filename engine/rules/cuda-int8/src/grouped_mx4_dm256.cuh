@@ -68,7 +68,9 @@ static __device__ __forceinline__ void mx4_dmr_b_frag(u32 q, u32 b[2]) {
 }
 
 static __device__ __forceinline__ u32 mx4_div_tk(u32 p, u32 top_k) {
+    if (top_k == 10u) return static_cast<u32>((u64(p) * 0xCCCCCCCDull) >> 35u);
     if (top_k == 6u) return static_cast<u32>((u64(p) * 0xAAAAAAABull) >> 34u);
+    if (top_k == 1u) return p;
     return p / top_k;
 }
 

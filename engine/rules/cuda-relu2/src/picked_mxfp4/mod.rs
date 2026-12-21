@@ -15,8 +15,9 @@ const SRC: &str = include_str!("picked_mxfp4.cu");
 const WIDE_WARPS: usize = 4;
 const SMEM_U32_PER_WARP: usize = 140;
 const WIDE_SMEM: usize = WIDE_WARPS * SMEM_U32_PER_WARP * 4;
-const K768_COLS_PER_CTA: usize = WIDE_WARPS * 8;
-const K768_WIDE_SMEM: usize = WIDE_WARPS * 208 * 4;
+const K768_WIDE_COLS: usize = 32;
+const K768_GRP_COLS: usize = 64;
+const K768_WIDE_SMEM: usize = 1636 * 4;
 const K768_X_ELEMS: usize = 4 * 768;
 const K768_GRP_SMEM_BASE: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
 
@@ -223,7 +224,9 @@ impl CudaPickedMxfp4 {
     }
 
     fn max_blk(&self) -> u32 {
-        if self.kind == PickKind::Grp && self.is_k768() && self.x_bf16 {
+        if self.is_k768()
+            && (self.kind == PickKind::Wide || (self.kind == PickKind::Grp && self.x_bf16))
+        {
             8
         } else {
             self.kind.meta().3
@@ -232,7 +235,12 @@ impl CudaPickedMxfp4 {
 
     fn across(&self) -> usize {
         if self.is_k768() {
-            self.n.div_ceil(K768_COLS_PER_CTA)
+            let cols = if self.kind == PickKind::Grp {
+                K768_GRP_COLS
+            } else {
+                K768_WIDE_COLS
+            };
+            self.n.div_ceil(cols)
         } else {
             self.kind.across(self.n)
         }
@@ -252,7 +260,12 @@ impl CudaPickedMxfp4 {
 }
 
 fn picked_source(k: &CudaPickedMxfp4) -> Source {
-    let (entry, kind, blk_def, _) = k.kind.meta();
+    let (base_entry, kind, blk_def, _) = k.kind.meta();
+    let entry = if k.kind == PickKind::Grp && k.is_k768() {
+        "cuda_picked_mxfp4_grp4_k768"
+    } else {
+        base_entry
+    };
     let mut defs = vec![("MX4_ONLY_KIND", kind)];
     if let Some(mb) = k.min_blocks {
         defs.push((blk_def, mb as usize));

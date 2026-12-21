@@ -81,9 +81,10 @@ fn gemm_source(k: &GroupedMx4) -> Source {
         };
         gemm_entry(k.out_form.name() == "f32", mode, k.tile_m)
     };
+    let gm_def = ["DS41_MX4_GM", "DS41_MX4_RES_GM"][usize::from(entry == "ds41_mx4_r2q_bm64")];
     let defs = [
         k.min_blocks.map(|mb| ("DS41_MX4_MIN_BLOCKS", mb as usize)),
-        k.group_m.map(|gm| ("DS41_MX4_GM", gm as usize)),
+        k.group_m.map(|gm| (gm_def, gm as usize)),
         (k.dmix_gn > 0).then_some(("DS41_MX4_DMIX_GN", k.dmix_gn as usize)),
         (k.dmix_evict != 0).then_some(("DS41_MX4_DMIX_EVICT", k.dmix_evict as usize)),
         (k.dmix_res >= 2 && k.dmr_bm64).then_some(("DS41_MX4_DMR_BM", BM_SMALL)),
@@ -134,7 +135,8 @@ fn gemm_needs(k: &GroupedMx4) -> Needs {
     let smem = if dyn_smem != 0 {
         0
     } else {
-        mx4_smem(k.tile_m, k.gu_q, k.dmix_bn256, k.dmix_res == 1)
+        let sf = k.sorted_x && k.out_form.name() == "f32";
+        mx4_smem(k.tile_m, k.gu_q, k.relu2, k.dmix_bn256, sf, k.dmix_res == 1)
     };
     Needs {
         mxfp8_tile: true,
@@ -167,7 +169,7 @@ fn gemm_n_tile(k: &GroupedMx4) -> usize {
     accepts = gemm_accepts,
     emits = gemm_emits,
     needs = gemm_needs(self),
-    order = Order::PerConfig,
+    order = if self.dmix_topk > 0 { Order::Any } else { Order::PerConfig },
     source = gemm_source(self),
     launches = gemm_launches,
     load = gemm_load,
@@ -301,7 +303,7 @@ fn gemm_launches(k: &GroupedMx4, step: &Step) -> Vec<Launch> {
     accepts = gemm_ip_accepts,
     emits = gemm_ip_emits,
     needs = gemm_needs(&self.0),
-    order = Order::PerConfig,
+    order = Order::Any,
     source = gemm_source(&self.0),
     launches = gemm_ip_launches,
     load = gemm_ip_load,
@@ -463,6 +465,7 @@ fn match_pick(tree: &Tree, mat: T, n_align: usize) -> Option<PickSite> {
     let x_rows = site.rows / site.repeat;
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     if tune.enabled() == 0
+        || !site.grid_fits_u32()
         || site.rows < tune.min_rows()
         || site.rows < site.count().saturating_mul(tune.min_rpe())
     {
@@ -662,6 +665,7 @@ fn match_fused(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<
     let x_rows = gs.rows / gs.repeat;
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     if tune.enabled() == 0
+        || !gs.grid_fits_u32()
         || gs.rows < tune.min_rows()
         || gs.rows < gs.count().saturating_mul(tune.min_rpe())
     {
@@ -696,6 +700,7 @@ fn match_relu2(tree: &Tree, at: T, out_form: &'static dyn Stored) -> Option<Vec<
     let x_rows = pick.rows / pick.repeat;
     let tune = Mx4Tune::at(&tree.knobs, plan_target(tree, x_rows));
     if tune.enabled() == 0
+        || !pick.grid_fits_u32()
         || pick.rows < tune.min_rows()
         || pick.rows < pick.count().saturating_mul(tune.min_rpe())
     {
@@ -723,7 +728,8 @@ fn mix_site(tree: &Tree, at: T) -> Option<(PickSite, MixMatch)> {
         return None;
     }
     let site = match_mx4_pick_any(tree, m.down, 64, Some(MAX_EXPERTS))?;
-    (site.repeat == 1 && site.rows == m.x_rows * m.top_k && site.n() == m.n).then_some((site, m))
+    (site.grid_fits_u32() && site.repeat == 1 && site.rows == m.x_rows * m.top_k && site.n() == m.n)
+        .then_some((site, m))
 }
 
 fn match_down_mix(
@@ -789,6 +795,7 @@ fn match_routed_ffn(
     };
     let gs = up.pick();
     if gs.n() != ds.k()
+        || !gs.grid_fits_u32()
         || !gs.n().is_multiple_of(64)
         || gs.ids != ds.ids
         || gs.count() != ds.count()

@@ -13,11 +13,13 @@ const RES_CUH: &str = include_str!("grouped_mx4_res.cuh");
 const DM256_CUH: &str = include_str!("grouped_mx4_dm256.cuh");
 const WIDE_CUH: &str = include_str!("grouped_mx4_wide.cuh");
 const PLANAR_CUH: &str = include_str!("grouped_mx4_planar.cuh");
+const T3_RES_CUH: &str = include_str!("grouped_mx4_t3_res.cuh");
 const MX4_LOCAL: &[(&str, &str)] = &[
     ("grouped_mx4_res.cuh", RES_CUH),
     ("grouped_mx4_dm256.cuh", DM256_CUH),
     ("grouped_mx4_planar.cuh", PLANAR_CUH),
     ("grouped_mx4_wide.cuh", WIDE_CUH),
+    ("grouped_mx4_t3_res.cuh", T3_RES_CUH),
 ];
 pub(crate) const MAX_EXPERTS: usize = 1024;
 pub(crate) const THREADS: usize = 256;
@@ -55,14 +57,27 @@ pub(crate) const BM_SMALL: usize = 64;
 pub(crate) const BM_LARGE: usize = 256;
 pub(crate) const BK: usize = 32;
 const SMEM_BN256: usize = 41_792;
+const SMEM_R2Q_BM64: usize = 44_368;
+const SMEM_DM256_SQM64: usize = 47_184;
 const SMEM_RES: usize = 47_520;
 const SMEM_GU256: usize = 46_144;
 
-pub(crate) const fn mx4_smem(tile_m: usize, gu_q: bool, dmix_bn256: bool, dmix_res: bool) -> usize {
+pub(crate) const fn mx4_smem(
+    tile_m: usize,
+    gu_q: bool,
+    relu2: bool,
+    dmix_bn256: bool,
+    sq_f32: bool,
+    dmix_res: bool,
+) -> usize {
     if dmix_res {
         SMEM_RES
     } else if gu_q && tile_m == BM_LARGE {
         SMEM_GU256
+    } else if gu_q && relu2 && tile_m == BM_SMALL {
+        SMEM_R2Q_BM64
+    } else if dmix_bn256 && sq_f32 && tile_m == BM_SMALL {
+        SMEM_DM256_SQM64
     } else if dmix_bn256 {
         SMEM_BN256
     } else {
@@ -622,6 +637,13 @@ impl PickSite {
     }
     pub fn shared(&self) -> bool {
         self.share.is_some()
+    }
+    pub(crate) fn grid_fits_u32(&self) -> bool {
+        let max_y = self
+            .count()
+            .saturating_add(self.rows.div_ceil(BM_SMALL))
+            .saturating_mul(2);
+        self.n().div_ceil(32).saturating_mul(max_y) <= u32::MAX as usize
     }
 }
 
