@@ -33,25 +33,23 @@ impl Dialect {
     };
 }
 
-tessera_frontend_registry::adopt! {
+tessera_frontend_registry::registry! {
     /// Every registered dialect.
-    pub static DIALECTS: Detect<Dialect>, key |d| d.name;
+    pub static DIALECTS: Detect<Dialect>;
 }
 
 /// Registers a dialect: name, then the fields it sets.
 #[macro_export]
 macro_rules! dialect {
     ($name:literal, $($field:ident: $value:expr),+ $(,)?) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::DIALECTS)]
-                static DIALECT: $crate::Dialect = $crate::Dialect {
-                    name: $name,
-                    $($field: $value,)+
-                    ..$crate::Dialect::PLAIN
-                };
+        $crate::register! {
+            [$crate::DIALECTS]: Detect<$crate::Dialect>,
+            $name => $crate::Dialect {
+                name: $name,
+                $($field: $value,)+
+                ..$crate::Dialect::PLAIN
             }
-        };
+        }
     };
 }
 
