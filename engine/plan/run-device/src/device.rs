@@ -173,11 +173,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         ctx.bind_numa();
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::for_settings(settings, &ctx.platform());
-        base.streams = settings.weight_streaming;
-        base.stages = settings.weight_staging;
-        if settings.memory == Memory::Device {
-            base.extend_budget(tessera_gpukit::attic::available(settings));
-        }
+        (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
+        let avail =
+            (settings.memory == Memory::Device).then(|| tessera_gpukit::attic::available(settings));
+        base.set_device_reserve(settings, avail.unwrap_or(0));
         let integrated = ctx.platform().integrated;
         let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);
         let mut runner = Self {
@@ -667,6 +666,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn base_mut(&mut self) -> &mut Base {
         &mut self.base
+    }
+    fn attic_bytes(&self) -> u64 {
+        let f = |b: &Buffer| device_buf::<D>(b).attic_bytes();
+        self.base.held.buffers().map(f).sum()
     }
 
     fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {

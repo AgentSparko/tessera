@@ -15,7 +15,7 @@ use tessera_lower::{Compute, Draft, Kernel, Load, Needs, Read, Shape, T, Tree, l
 pub(crate) const SRC: &str = include_str!("bf16_n256.cu");
 const SMEM_BYTES: usize = 73_728;
 const SMEM_2STAGE_BF16: usize = 49_152;
-const SMEM_2STAGE_MX8: usize = 53_248;
+const SMEM_2STAGE_MX8: usize = 43_008;
 pub(crate) const MIN_ROWS: usize = 256;
 pub(crate) const MIN_N: usize = 144;
 pub(crate) const MAX_N_TILE: usize = 256;

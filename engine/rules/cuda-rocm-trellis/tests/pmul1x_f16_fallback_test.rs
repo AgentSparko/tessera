@@ -478,6 +478,7 @@ fn mul1_f16_cuda() {
         (12, Codebook::Mul1F16, &[4, 9, 12, 16, 37]),
         (8, Codebook::Mcg, &[1, 4, 12]),
         (8, Codebook::Pmcgx, &[1, 4, 12]),
+        (4, Codebook::Q7x, &[1, 4, 37, 130]),
     ];
     for &(tk2, tbook, ms) in turned_cases {
         let (load, _, weight) =
@@ -497,10 +498,36 @@ fn mul1_f16_cuda() {
             let x = Tensor::f32(vec![m, 512], (0..m * 512).map(|_| rng.draw()).collect());
             let (got, want) = (run_t(&target, &x), run_t(&native, &x));
             let top = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+            let (rel, cos) = (max_abs_diff(&got, &want) / top, cosine_f32(&got, &want));
+            let (max_rel, min_cos) = if tbook == Codebook::Q7x && m > 16 {
+                (0.05, 0.998)
+            } else {
+                (4e-3, 0.99999)
+            };
             assert!(
-                max_abs_diff(&got, &want) / top < 4e-3 && cosine_f32(&got, &want) > 0.99999,
-                "k2={tk2} turned {tbook:?} m={m}"
+                rel < max_rel && cos > min_cos,
+                "k2={tk2} turned {tbook:?} m={m}: rel={rel} cos={cos}"
             );
+        }
+    }
+    // Dense q7x numerical parity across mma_tile and dtr_kloop.
+    for (k4, side) in [(3u32, 1u32), (4, INPUT_SIDE), (5, 1)] {
+        let (load, w_f32, weight) =
+            make_dense_weight([512, 256], k4, Codebook::Q7x, side, || rng.word() as u8);
+        let dev = Device::guess(&target)
+            .with_compute(Compute::Bf16)
+            .pinned(Pins::default().pin("w", load));
+        for m in [1usize, 4, 12, 37, 130] {
+            let pfx = if m <= 16 { "dtr_q7x_" } else { "dtr_pre_gen" };
+            let es = entries(&low(&g, m as u64, &dev), |r| r == "trellis_mma");
+            assert!(
+                es.iter().any(|e| e.starts_with(pfx)),
+                "{} m={m}",
+                load.name()
+            );
+            let xs: Vec<f32> = (0..m * 512).map(|_| rng.draw() * 0.5).collect();
+            let cfg = (Compute::Bf16, true, 1.5, 0.998);
+            run_dense_check(&target, &g, (load, &weight, &w_f32), xs, [m, 512, 256], cfg);
         }
     }
 }

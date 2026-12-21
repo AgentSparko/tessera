@@ -183,6 +183,7 @@ macro_rules! fwd_run {
 impl<T: Transport> Run for Rank<T> {
     fwd_run!(ref base() -> &Base);
     fwd_run!(mut base_mut() -> &mut Base);
+    fwd_run!(ref attic_bytes() -> u64);
     fwd_run!(ref validate_plan(plan: &Plan) -> Result<(), Error>);
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
         let res = carried(plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
@@ -237,6 +238,44 @@ impl<T: Transport> Run for Rank<T> {
     }
     fwd_run!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
     fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
+    fwd_run!(ref can_sample_rows() -> bool);
+
+    fn sample_rows(
+        &mut self,
+        slot: tessera_lower::Slot,
+        vocab: usize,
+        rows: &[crate::SampleRow],
+    ) -> Result<Option<Vec<u32>>, Error> {
+        self.pause_if(self.grid.as_ref().is_some_and(|g| !g.capturable()))?;
+        let res = self.runner.run_mut().sample_rows(slot, vocab, rows);
+        finish_sync(&mut self.queued_sums, self.grid.as_deref_mut(), res)
+    }
+
+    fn sample_rows_into(
+        &mut self,
+        slot: tessera_lower::Slot,
+        vocab: usize,
+        rows: &[crate::SampleRow],
+        dst: u64,
+        param_slot: (usize, usize),
+    ) -> Result<bool, Error> {
+        self.pause_if(self.grid.as_ref().is_some_and(|g| !g.capturable()))?;
+        self.runner
+            .run_mut()
+            .sample_rows_into(slot, vocab, rows, dst, param_slot)
+    }
+
+    fn verify_rows(
+        &mut self,
+        slot: tessera_lower::Slot,
+        vocab: usize,
+        rows: &[crate::VerifyRow],
+    ) -> Result<Option<Vec<crate::Drawn>>, Error> {
+        self.pause_if(self.grid.as_ref().is_some_and(|g| !g.capturable()))?;
+        let res = self.runner.run_mut().verify_rows(slot, vocab, rows);
+        finish_sync(&mut self.queued_sums, self.grid.as_deref_mut(), res)
+    }
+
     fwd_run!(mut copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error>);
     fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
     fwd_run!(ref has_state_snap(dst: u32, src: u32, snap: u32) -> bool);
@@ -460,4 +499,30 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(ref compiled() -> (usize, usize));
     fwd_run!(ref platform() -> Platform);
     fwd_run!(ref precision() -> Precision);
+}
+
+fn finish_sync<O>(
+    queued: &mut bool,
+    grid: Option<&mut (dyn crate::Sum + 'static)>,
+    res: Result<Option<O>, Error>,
+) -> Result<Option<O>, Error> {
+    match res {
+        Ok(Some(out)) => {
+            if std::mem::take(queued)
+                && let Some(g) = grid
+            {
+                g.check()?;
+            }
+            Ok(Some(out))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            if std::mem::take(queued)
+                && let Some(g) = grid
+            {
+                let _ = g.check();
+            }
+            Err(e)
+        }
+    }
 }

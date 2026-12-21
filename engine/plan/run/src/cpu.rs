@@ -104,8 +104,10 @@ impl Runner {
         compiles: bool,
     ) -> Result<Self, Error> {
         let lanes = settings.host_lanes;
+        let mut base = Base::for_settings(settings, &Platform::host(Limits::host(lanes)));
+        base.set_device_reserve(settings, 0);
         let mut runner = Self {
-            base: Base::for_settings(settings, &Platform::host(Limits::host(lanes))),
+            base,
             bodies: Vec::new(),
             compiled: Vec::new(),
             known: HashMap::new(),
@@ -268,7 +270,7 @@ fn budgeted(base: &Base) -> impl FnMut(u32, usize, Holds) -> Result<Buffer, Erro
         .total()
         .saturating_add(base.beside)
         .saturating_add(base.stage)
-        .saturating_add(base.other_bytes());
+        .saturating_add(base.peer_charge());
     move |zone, bytes, h| {
         let next = crate::held::check_repack_alloc(used, bytes, budget, true)?;
         let buf = host_buf(zone, bytes, h)?;

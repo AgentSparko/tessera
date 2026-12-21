@@ -31,11 +31,41 @@ P2P_FN bool peers_at(
     return true;
 }
 
-// Leader polls all peer flags, then one barrier and fence.
+// Leader or SG0 polls all peer flags, then one barrier.
 P2P_FN bool spin_peers(
     P2P_GLOBAL const ulong* areas, ulong mine, ulong seq, uint me, uint nr,
-    ulong want, bool acks P2P_SYNC_PARAMS) {
+    ulong want, bool acks, bool lean, bool fast_sync P2P_SYNC_PARAMS) {
+#ifdef P2P_INTEL
+    if (fast_sync && lean && !acks && nr == 4u) {
+        if (get_sub_group_id() == 0u) {
+            uint tid = lane_tid();
+            bool active = (tid >= 1u && tid < nr);
+            __global const ulong* flag = tail_of(mine, seq, (me + tid) & 3u, nr);
+            ulong spin = 1ul;
+            ulong next_check = 256ul;
+            for (;;) {
+                ulong seen = active ? load_uc_u64(flag) : want;
+                if (sub_group_all(tid == 0u || tid >= nr || seen >= want)) break;
+                int quit = 0;
+                if (tid == 0u && spin >= next_check) {
+                    next_check += 256ul;
+                    if (load_fault(fault) != 0u) {
+                        *stop = 1;
+                        quit = 1;
+                    } else if (max_spins != 0ul && spin > max_spins) {
+                        cas_fault(fault, STATUS_TIMEOUT);
+                        *stop = 1;
+                        quit = 1;
+                    }
+                }
+                if (sub_group_broadcast(quit, 0u) != 0) break;
+                spin++;
+            }
+        }
+    } else
+#endif
     if (is_leader_thread()) {
+        uint cap = spin_cap(lean, want, seq);
         ulong spin = 1ul;
         uint steps = 1u;
         ulong next_check = 256ul;
@@ -53,43 +83,240 @@ P2P_FN bool spin_peers(
                 }
             }
             spin += spin_delay(spin, steps);
-            steps = steps < P2P_SPIN_BACKOFF_MAX ? (steps << 1u) : P2P_SPIN_BACKOFF_MAX;
+            steps = steps < cap ? (steps << 1u) : cap;
             spin++;
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (*stop != 0) return false;
-    fence_acq();
+    // Peer loads bypass caches, so lean skips this fence.
+    if (!lean) fence_acq();
     return true;
 }
 
+// Lean drops the WAR ack poll and post-sum system fence.
+
+// Generation g-1 observed every peer tail, stored after g-2 acks.
+
+// Acks are monotone, so the ack poll never spins.
+
+// Initial acks cover the first two generations.
+
+#ifdef P2P_INTEL
+// Fused single-read push to three peers for aligned BF16.
+static inline void write_slice_all(
+    __global const ulong* areas, ulong seq, uint me, ulong src,
+    uint n, uint lo4, uint hi4) {
+    ulong off = slot_off(seq, me, 4u);
+    ulong rem1 = areas[(me + 1u) & 3u] + off;
+    ulong rem2 = areas[(me + 2u) & 3u] + off;
+    ulong rem3 = areas[(me + 3u) & 3u] + off;
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        uint2 w = ((__global const uint2*)src)[lo4];
+        store_u2_at(rem1, lo4, w);
+        store_u2_at(rem2, lo4, w);
+        store_u2_at(rem3, lo4, w);
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        uint j = q << 1;
+        uint2 a = ((__global const uint2*)src)[j];
+        uint2 b = ((__global const uint2*)src)[j + 1u];
+        uint4 pk = u4_of(a.x, a.y, b.x, b.y);
+        store_u4_at(rem1, q, pk);
+        store_u4_at(rem2, q, pk);
+        store_u4_at(rem3, q, pk);
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        uint2 w = ((__global const uint2*)src)[p1];
+        store_u2_at(rem1, p1, w);
+        store_u2_at(rem2, p1, w);
+        store_u2_at(rem3, p1, w);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            float tv = round_wire(load_io1(src, base + tid, true), WIRE_BF16);
+            P2P_STORE_F32(tail_floats(rem1, base, WIRE_BF16) + tid, tv);
+            P2P_STORE_F32(tail_floats(rem2, base, WIRE_BF16) + tid, tv);
+            P2P_STORE_F32(tail_floats(rem3, base, WIRE_BF16) + tid, tv);
+        }
+    }
+}
+
+// Rank-ascending four-rank BF16 sum for one vec4 lane.
+static inline float4 sum_one_vec4(
+    ulong s0, ulong s1, ulong s2, ulong s3,
+    uint me, ulong src, uint j, bool aligned_src, bool io_bf16) {
+    float4 my = load_io4(src, j, aligned_src, io_bf16);
+    if (!io_bf16) my = round_wire4(my, WIRE_BF16);
+    float4 v0 = (me == 0u) ? my : unpack_bf16x4(load_fresh_u2_at(s0, j));
+    float4 v1 = (me == 1u) ? my : unpack_bf16x4(load_fresh_u2_at(s1, j));
+    float4 v2 = (me == 2u) ? my : unpack_bf16x4(load_fresh_u2_at(s2, j));
+    float4 v3 = (me == 3u) ? my : unpack_bf16x4(load_fresh_u2_at(s3, j));
+    return add4(add4(add4(add4(f4_zero(), v0), v1), v2), v3);
+}
+
+// Hoisted 16B uncached loads with rank-ascending BF16 accumulation.
+static inline void sum_slice_fast(
+    ulong mine, ulong seq, uint me, ulong src, ulong dst,
+    uint n, uint lo4, uint hi4, bool aligned_src, bool aligned_dst, bool io_bf16) {
+    ulong s0 = mine + slot_off(seq, 0u, 4u);
+    ulong s1 = mine + slot_off(seq, 1u, 4u);
+    ulong s2 = mine + slot_off(seq, 2u, 4u);
+    ulong s3 = mine + slot_off(seq, 3u, 4u);
+    uint tid = lane_tid();
+    uint nt = lane_nt();
+    uint p0 = (lo4 & 1u) ? (lo4 + 1u) : lo4;
+    uint p1 = hi4 & ~1u;
+    if (lo4 < hi4 && (lo4 & 1u) != 0u && tid == 0u) {
+        store_io4(dst, lo4,
+                  sum_one_vec4(s0, s1, s2, s3, me, src, lo4, aligned_src, io_bf16),
+                  aligned_dst, io_bf16);
+    }
+    for (uint q = (p0 >> 1) + tid; q < (p1 >> 1); q += nt) {
+        uint j = q << 1;
+        uint4 r0 = (me == 0u) ? (uint4)(0u) : load_u4_at(s0, q);
+        uint4 r1 = (me == 1u) ? (uint4)(0u) : load_u4_at(s1, q);
+        uint4 r2 = (me == 2u) ? (uint4)(0u) : load_u4_at(s2, q);
+        uint4 r3 = (me == 3u) ? (uint4)(0u) : load_u4_at(s3, q);
+        float4 my_lo = load_io4(src, j, aligned_src, io_bf16);
+        float4 my_hi = load_io4(src, j + 1u, aligned_src, io_bf16);
+        if (!io_bf16) {
+            my_lo = round_wire4(my_lo, WIRE_BF16);
+            my_hi = round_wire4(my_hi, WIRE_BF16);
+        }
+        float4 v0_lo = (me == 0u) ? my_lo : unpack_bf16x4((uint2)(r0.x, r0.y));
+        float4 v1_lo = (me == 1u) ? my_lo : unpack_bf16x4((uint2)(r1.x, r1.y));
+        float4 v2_lo = (me == 2u) ? my_lo : unpack_bf16x4((uint2)(r2.x, r2.y));
+        float4 v3_lo = (me == 3u) ? my_lo : unpack_bf16x4((uint2)(r3.x, r3.y));
+        float4 acc_lo = add4(add4(add4(add4(f4_zero(), v0_lo), v1_lo), v2_lo), v3_lo);
+        float4 v0_hi = (me == 0u) ? my_hi : unpack_bf16x4((uint2)(r0.z, r0.w));
+        float4 v1_hi = (me == 1u) ? my_hi : unpack_bf16x4((uint2)(r1.z, r1.w));
+        float4 v2_hi = (me == 2u) ? my_hi : unpack_bf16x4((uint2)(r2.z, r2.w));
+        float4 v3_hi = (me == 3u) ? my_hi : unpack_bf16x4((uint2)(r3.z, r3.w));
+        float4 acc_hi = add4(add4(add4(add4(f4_zero(), v0_hi), v1_hi), v2_hi), v3_hi);
+        store_io4(dst, j, acc_lo, aligned_dst, io_bf16);
+        store_io4(dst, j + 1u, acc_hi, aligned_dst, io_bf16);
+    }
+    if (p1 < hi4 && p1 >= p0 && tid == 0u) {
+        store_io4(dst, p1,
+                  sum_one_vec4(s0, s1, s2, s3, me, src, p1, aligned_src, io_bf16),
+                  aligned_dst, io_bf16);
+    }
+    if (is_leader_block()) {
+        uint base = (n / 4u) * 4u;
+        if (tid < n - base) {
+            uint idx = base + tid;
+            float acc = 0.0f;
+            for (uint r = 0u; r < 4u; r++) {
+                if (r == me) {
+                    acc += round_wire(load_io1(src, idx, io_bf16), WIRE_BF16);
+                } else {
+                    __global const float* peer = tail_floats(mine + slot_off(seq, r, 4u), base, WIRE_BF16);
+                    acc += load_fresh_f32(peer + tid);
+                }
+            }
+            store_io1(dst, idx, acc, io_bf16);
+        }
+    }
+}
+
+// Publishes peer tail flags after the system release gate.
+static inline void publish_tails(
+    __global const ulong* areas, ulong seq, uint me, uint nr,
+    bool fast, bool lean, bool fast_sync) {
+    if (fast_sync && lean && nr == 4u) {
+        uint tid = lane_tid();
+        if (tid >= 1u && tid < 4u) {
+            store_uc_u64(tail_of(areas[(me + tid) & 3u], seq, me, 4u), seq);
+        }
+    } else if (fast) {
+        uint tid = lane_tid();
+        if (tid >= 1u && tid < nr) {
+            store_rel_sys(tail_of(areas[(me + tid) % nr], seq, me, nr), seq);
+        }
+    } else if (is_leader_thread()) {
+        for (uint k = 1u; k < nr; k++) {
+            store_rel_sys(tail_of(areas[(me + k) % nr], seq, me, nr), seq);
+        }
+    }
+}
+
+// Publishes sequence advance and peer acks with system release.
+static inline void publish_acks(
+    __global const ulong* areas, __global ulong* seq_ptr, ulong seq, uint me, uint nr,
+    bool last, bool fast) {
+    if (fast) {
+        uint tid = lane_tid();
+        if (tid == 0u && last) store_rel_sys(seq_ptr, seq + (ulong)1);
+        if (tid >= 1u && tid < nr) {
+            store_rel_sys(ack_of(areas[(me + tid) % nr], nr, me), seq);
+        }
+    } else if (is_leader_thread()) {
+        if (last) store_rel_sys(seq_ptr, seq + (ulong)1);
+        for (uint k = 1u; k < nr; k++) {
+            store_rel_sys(ack_of(areas[(me + k) % nr], nr, me), seq);
+        }
+    }
+}
+#endif
+
+// The post-sum gate needs only a global barrier.
 P2P_W_TMPL
 P2P_FN bool one_shot(
     P2P_GLOBAL const ulong* areas, P2P_GLOBAL ulong* seq_ptr, ulong mine, ulong seq,
     uint me, uint nr, ulong src, ulong dst,
     uint n, uint lo4, uint hi4,
-    bool aligned_src, bool aligned_dst, bool io_bf16, bool last P2P_SYNC_PARAMS
-    P2P_TIMING_PARAM P2P_W_PARAM) {
+    bool aligned_src, bool aligned_dst, bool io_bf16, bool last, bool lean, bool fast,
+    bool fast_sync P2P_SYNC_PARAMS P2P_TIMING_PARAM P2P_W_PARAM) {
     // Acks from every peer precede the slot write.
-    if (!spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true P2P_SYNC_ARGS)) return false;
-    for (uint k = 1u; k < nr; k++) {
-        uint peer = (me + k) % nr;
-        P2P_W_CALL(write_slice)(
-            areas[peer], seq, me, nr, src, n, lo4, hi4, aligned_src, io_bf16 P2P_W_ARG);
+    if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true, lean, false P2P_SYNC_ARGS)) {
+        return false;
+    }
+#ifdef P2P_INTEL
+    if (fast && P2P_W_VAL == WIRE_BF16 && io_bf16 && aligned_src && nr == 4u) {
+        write_slice_all(areas, seq, me, src, n, lo4, hi4);
+    } else
+#endif
+    {
+        for (uint k = 1u; k < nr; k++) {
+            uint peer = (me + k) % nr;
+            P2P_W_CALL(write_slice)(
+                areas[peer], seq, me, nr, src, n, lo4, hi4, aligned_src, io_bf16 P2P_W_ARG);
+        }
     }
     one_shot_gate(true);
+#ifdef P2P_INTEL
+    publish_tails(areas, seq, me, nr, fast, lean, fast_sync);
+#else
     if (is_leader_thread()) {
         for (uint k = 1u; k < nr; k++) {
             uint peer = (me + k) % nr;
             store_rel_sys(tail_of(areas[peer], seq, me, nr), seq);
         }
     }
+#endif
     // Every peer tail published before the sum reads.
-    if (!spin_peers(areas, mine, seq, me, nr, seq, false P2P_SYNC_ARGS)) return false;
+    if (!spin_peers(areas, mine, seq, me, nr, seq, false, lean, fast_sync P2P_SYNC_ARGS)) return false;
     P2P_TIMING_MARK(tm);
-    P2P_W_CALL(sum_slice)(
-        areas, seq, me, nr, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
-    one_shot_gate(true);
+#ifdef P2P_INTEL
+    if (fast && P2P_W_VAL == WIRE_BF16 && nr == 4u) {
+        sum_slice_fast(mine, seq, me, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16);
+    } else
+#endif
+    {
+        P2P_W_CALL(sum_slice)(
+            areas, seq, me, nr, src, dst, n, lo4, hi4, aligned_src, aligned_dst, io_bf16 P2P_W_ARG);
+    }
+    if (lean) barrier(CLK_GLOBAL_MEM_FENCE);
+    else one_shot_gate(true);
+#ifdef P2P_INTEL
+    publish_acks(areas, seq_ptr, seq, me, nr, last, fast);
+#else
     if (is_leader_thread()) {
         if (last) store_rel_sys(seq_ptr, seq + (ulong)1);
         for (uint k = 1u; k < nr; k++) {
@@ -97,5 +324,6 @@ P2P_FN bool one_shot(
             store_rel_sys(ack_of(areas[peer], nr, me), seq);
         }
     }
+#endif
     return true;
 }

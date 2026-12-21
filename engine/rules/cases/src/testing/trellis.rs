@@ -179,8 +179,13 @@ pub fn pack_form(
     let [experts, inp, out] = dims;
     let word = &mut || rng.word();
     let Some(ws) = widths else {
-        let (k2, _) = trellis::parse_form_half(fname).unwrap();
-        return trellis::drawn(2 * k2, [experts, out, inp], side, word);
+        let (bits, book) = trellis::parse_form_cuda(fname).unwrap();
+        let k4 = if book == trellis::Q7X_BOOK {
+            bits
+        } else {
+            2 * bits
+        };
+        return trellis::drawn(k4, [experts, out, inp], side, word);
     };
     trellis::drawn_mixed([out, inp], side, ws, word)
 }
@@ -188,7 +193,7 @@ pub fn pack_form(
 /// `pack_form`, with cycled widths for a mixed form.
 fn pack_cycled(dims: [usize; 3], fname: &str, side: u32, rng: &mut Noise) -> Vec<u8> {
     let cycle: Vec<u32> = (0..dims[0]).map(|i| [2u32, 3, 4][i % 3]).collect();
-    let mixed = trellis::parse_form_half(fname).is_none();
+    let mixed = trellis::parse_form_cuda(fname).is_none();
     pack_form(dims, fname, mixed.then_some(&cycle[..]), side, rng)
 }
 
@@ -868,9 +873,13 @@ pub fn make_dense_weight(
     next: impl FnMut() -> u8,
 ) -> (&'static dyn Load, Vec<f32>, Weight) {
     let [inp, out] = dims;
-    let form = form_for_half(k2, book).unwrap();
+    let (form, div) = if book == Codebook::Q7x {
+        (trellis::form_for_quarter(k2, book).unwrap(), 32usize)
+    } else {
+        (form_for_half(k2, book).unwrap(), 16usize)
+    };
     let load = named(form.name()).unwrap();
-    let mut codes = vec![0u8; inp * out * k2 as usize / 16];
+    let mut codes = vec![0u8; inp * out * k2 as usize / div];
     codes.fill_with(next);
     let bytes = packed(inp, out, side, &codes);
     let w_f32 = form.unpack_all(&bytes);

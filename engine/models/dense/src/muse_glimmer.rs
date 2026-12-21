@@ -157,6 +157,7 @@ impl Pass<'_> {
             ),
             None => (heads, Mask::Causal),
         };
+        let gate = h.matmul(&l.attn_gate);
         let [q, k, v] = heads.heads([&l.q, &l.k, &l.v], h, |x, side| match side {
             Side::Query => x.rms(c.eps).scale(c.query_scale),
             Side::Key => x.rms(c.eps),
@@ -172,7 +173,7 @@ impl Pass<'_> {
             }
             None => self.m.attend(mask, scale, [&q, &k, &v], None),
         };
-        let gate = h.matmul(&l.attn_gate).act(Act::Sigmoid);
+        let gate = gate.act(Act::Sigmoid);
         heads.merge_in(out).mul(&gate).matmul(&l.o)
     }
 
@@ -192,7 +193,11 @@ impl Pass<'_> {
                 let [a] = m.composite(Composite::Attention, || [self.attention(i, l, &h)]);
                 let r = x.add(&norm(&a, &l.post_attn, c.post_eps));
                 let h = norm(&r, &l.pre_ff, c.eps);
-                let [f] = m.composite(Composite::Mlp, || [l.mlp.eval(&h)]);
+                let [f] = m.composite(Composite::Mlp, || {
+                    let gate = h.matmul(&l.mlp.gate);
+                    let up = h.matmul(&l.mlp.up);
+                    [gate.act(Act::Silu).mul(&up).matmul(&l.mlp.down)]
+                });
                 [r.add(&norm(&f, &l.post_ff, c.post_eps))]
             });
             x = next;

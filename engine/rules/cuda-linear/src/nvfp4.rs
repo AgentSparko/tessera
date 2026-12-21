@@ -3,12 +3,12 @@
 use crate::{flag, match_matmul};
 use tessera_device::{Backend, needs};
 use tessera_graph::Order;
+use tessera_linear::Projections;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Step, T, Tree,
-    load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Tree, load_key,
 };
 
 tessera_lower::knob_table! {
@@ -23,6 +23,7 @@ mod base {
         kernel "nvfp4";
         abstract {}
         concrete {
+            multi: NV4_MULTI = 0, knob 0..=1;
             a4: NV4_A4 = 0, knob 0..=1;
             warps: NV4_WARPS = 4, knob 1..=16;
             rows: NV4_ROWS = 1, knob 1..=4;
@@ -31,23 +32,19 @@ mod base {
     }
 
     const fn required(_: &Port) -> &'static [&'static str] {
-        &["a4", "warps", "rows", "tiles"]
+        &["multi", "a4", "warps", "rows", "tiles"]
     }
 
     pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
         let site = match_matmul(tree, at, "nvfp4", 16)?;
-        let (m, n, k) = (site.m, site.n, site.k);
-        if [m, n, k].iter().any(|&v| v == 0 || v > u32::MAX as usize) {
-            return None;
-        }
-        n.checked_mul(k)?.checked_add(4)?;
-        m.checked_mul(k)?.checked_mul(4)?;
-        m.checked_mul(n)?.checked_mul(4)?;
+        let (m, k) = (site.m, site.k);
         let target = Target {
             rows: m as u64,
             chip: &tree.chip,
         };
         let tune = port.tune(&tree.knobs, &target);
+        let group = Projections::from_site(&site, tree, at, (tune.multi() != 0).then_some(8));
+        let n = group.checked_width(m, k)?;
         let calibrated = tune.a4() != 0
             && tree.compute_at(at) == Compute::Bf16
             && k.is_multiple_of(64)
@@ -57,6 +54,8 @@ mod base {
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0);
         let kernel = Nv4 {
+            widths: group.widths(),
+            weight_bytes: group.weight_bytes(site.form, k),
             m,
             n,
             k,
@@ -81,10 +80,10 @@ mod base {
             let words = groups / 4 * 9;
             return Some(Ok(vec![
                 Draft::new(pack, [site.x_t], words),
-                Draft::new(kernel, [Read::Draft(0), Read::Node(site.w_t)], m * n),
+                group.draft(kernel, Read::Draft(0), m),
             ]));
         }
-        Some(Ok(vec![Draft::new(kernel, [site.x_t, site.w_t], m * n)]))
+        Some(Ok(vec![group.draft(kernel, Read::Node(site.x_t), m)]))
     }
 }
 
@@ -109,15 +108,18 @@ tessera_lower::kernel_module! {
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = Needs { bf16_tile: self.mma, mxfp8_tile: self.scale.is_some(), ..needs(Backend::Cuda, 0, self.tune.warps() * 32) },
-    accepts = weight_x_accepts(input, self.scale.is_none() && self.flags & 1 != 0, self.form, form),
+    accepts = weight_x_accepts(input.min(1), self.scale.is_none() && self.flags & 1 != 0, self.form, form),
     emits = x_accepts(self.flags & 2 != 0, form),
+    emits_at = x_accepts(self.flags & 2 != 0, form),
     source = PORT.source(self.tune, if self.scale.is_some() { "tessera_nvfp4_a4" } else if self.mma { "tessera_nvfp4_mma" } else { "tessera_nvfp4_mm" }),
-    launches = launches(step, &[self.m, self.n, self.k, self.flags as usize], self.grid(), self.scale),
+    launches = launches(Projections::launch(step, [self.m, self.k], self.widths, self.flags, self.tune.multi() != 0, self.grid()), self.scale),
     shape = self.grid(),
     load = Some(self.traffic()),
-    load_key = load_key((self.m, self.n, self.k, self.flags, self.mma, self.scale.is_some(), self.tune)),
+    load_key = load_key((self.m, self.widths, self.k, self.flags, self.mma, self.scale.is_some(), self.tune)),
 )]
 struct Nv4 {
+    widths: [usize; 4],
+    weight_bytes: usize,
     m: usize,
     n: usize,
     k: usize,
@@ -181,7 +183,7 @@ impl Nv4 {
             threads: self.n.div_ceil(self.tune.warps() * cols) * tiles * group,
             trips: self.k.div_ceil(stride) as f64,
             trip,
-            reads: vec![self.form.bytes(self.n * self.k) as f64, bytes_x as f64],
+            reads: vec![self.weight_bytes as f64, bytes_x as f64],
             written: (y * self.m * self.n) as f64,
             flight: bytes as f64,
             ..Load::default()
@@ -189,8 +191,7 @@ impl Nv4 {
     }
 }
 
-fn launches(step: &Step, dims: &[usize], grid: Shape, scale: Option<f32>) -> Vec<Launch> {
-    let mut launch = Launch::plain(step, dims, grid);
+fn launches(mut launch: Launch, scale: Option<f32>) -> Vec<Launch> {
     if let Some(s) = scale {
         launch.args.push(Arg::value(&s));
     }
@@ -208,7 +209,7 @@ fn launches(step: &Step, dims: &[usize], grid: Shape, scale: Option<f32>) -> Vec
     accepts = x_accepts(self.bf, form),
     emits = x_accepts(false, form),
     source = PORT.source(self.tune, "tessera_nvfp4_pack"),
-    launches = launches(step, &[self.groups, usize::from(self.bf)], self.grid(), Some(self.scale)),
+    launches = launches(Launch::plain(step, &[self.groups, usize::from(self.bf)], self.grid()), Some(self.scale)),
     shape = self.grid(),
 )]
 struct Pack {

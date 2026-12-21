@@ -15,6 +15,8 @@ pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repai
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};
 #[doc(hidden)]
+pub use tessera_frontend_registry::register;
+#[doc(hidden)]
 pub use tessera_frontend_registry::scatter;
 
 use std::error::Error;

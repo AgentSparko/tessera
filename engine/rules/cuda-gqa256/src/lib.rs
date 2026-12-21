@@ -1,4 +1,7 @@
-//! CUDA listed GQA-256 attention rules (BF16 MMA and exact FP32).
+//! CUDA listed GQA-256 rules and D=512 GQA decode and prefill.
+
+mod flash512;
+mod gqa512;
 
 use tessera_cuda_attention::{
     MLA_COMMON_CUH, io_forms, io_match, page_shift, parse_span, plain_io,

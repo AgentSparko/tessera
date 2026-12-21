@@ -212,6 +212,10 @@ pub trait Api: Sync + Sized + 'static {
     fn alloc_kept(&self, _own: &Self::Own, _device: c_int, size: usize) -> Result<u64, Error> {
         self.alloc(size)
     }
+    /// Carveout bytes backing the allocation at `ptr`, or zero.
+    fn attic_bytes(&self, _own: &Self::Own, _ptr: u64) -> u64 {
+        0
+    }
     fn on_alloc(&self, _own: &Self::Own, _ptr: u64, _size: usize) {}
     fn on_pin(&self, _own: &Self::Own, _host: u64, _dev: u64, _size: usize) {}
     fn on_unpin(&self, _own: &Self::Own, _host: u64) {}
@@ -968,18 +972,4 @@ unsafe impl<A: Api> Sync for Kernel<A> {}
 
 mod shared;
 pub use shared::Graph;
-pub(crate) use shared::shared_api;
-
-/// Bytes a second from clock in kHz and bus bits.
-pub(crate) fn bandwidth(clock_khz: i32, bus_bits: i32) -> f64 {
-    // Memory moves on both clock edges.
-    2.0 * clock_khz as f64 * 1e3 * bus_bits as f64 / 8.0
-}
-
-/// A device's memory. Integrated devices may use all host memory.
-pub(crate) fn device_memory(total: u64, integrated: bool) -> u64 {
-    match integrated {
-        true => total.max(crate::platform::host_memory()),
-        false => total,
-    }
-}
+pub(crate) use shared::{bandwidth, device_memory, shared_api};

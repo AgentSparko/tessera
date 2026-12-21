@@ -75,6 +75,18 @@ static inline void store_rel_sys(__global ulong* p, ulong v) {
         memory_scope_all_svm_devices);
 }
 
+// Uncached 64-bit peer flag load via LSC.
+static inline ulong load_uc_u64(__global const ulong* p) {
+    uint2 v = __builtin_IB_lsc_load_global_uint2((__global const uint*)p, 0, P2P_LSC_UC_UC);
+    return ((ulong)v.y << 32) | (ulong)v.x;
+}
+
+// Uncached 64-bit peer flag store via LSC.
+static inline void store_uc_u64(__global ulong* p, ulong v) {
+    __builtin_IB_lsc_store_global_uint2(
+        (__global uint*)p, 0, (uint2)((uint)v, (uint)(v >> 32)), P2P_LSC_UC_UC);
+}
+
 static inline uint load_fault(__global const uint* fault) {
     return atomic_load_explicit(
         (__global atomic_uint*)fault,
@@ -390,6 +402,23 @@ static inline void store_peer4(ulong slot_ptr, uint j, float4 v, const uint wire
 
 // Upper bound on the delay inserted between two peer-flag polls.
 #define P2P_SPIN_BACKOFF_MAX 64u
+
+// Poll cap for near waits under the lean diet.
+#define P2P_LEAN_BACKOFF_MAX 4u
+
+// `sched` bit selecting the lean one-shot sum diet.
+#define SCHED_LEAN_SUM 32u
+
+// `sched` bit selecting the fast one-shot path.
+#define SCHED_FAST_OS 64u
+
+// `sched` bit selecting fast one-shot sync.
+#define SCHED_FAST_SYNC 128u
+
+// Caps poll delay: 4 near, 64 otherwise.
+static inline uint spin_cap(bool lean, ulong want, ulong seq) {
+    return (lean && want + 1ul >= seq) ? P2P_LEAN_BACKOFF_MAX : P2P_SPIN_BACKOFF_MAX;
+}
 
 // Delays the next peer-flag poll to pace a long wait.
 

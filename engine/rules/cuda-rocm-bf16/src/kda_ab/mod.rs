@@ -439,7 +439,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && tree.elements(h) == rows.checked_mul(k)?
         && tree.elements(at) == rows.checked_mul(n_b)?;
     ok.then_some(())?;
-    let mut d = match_decay(tree, tessera_composites::nested(tree, at, &AB, &DECAY)?)?;
+    let mut d = match_decay(tree, AB.nested(tree, at, &DECAY)?)?;
     let fa_bf16 = is_bf16(tree.node(d.reads[0]).form)?;
     let (_, n_fa, fa_k) = leaf_w(tree, w_fa)?;
     let fa_ok = d.kernel.m == rows

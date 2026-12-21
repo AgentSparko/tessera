@@ -196,6 +196,9 @@ macro_rules! draft_methods {
             pub fn held_bytes(&self) -> u64 {
                 self.core.runner.held().total()
             }
+            pub fn attic_bytes(&self) -> u64 {
+                self.core.runner.attic_bytes()
+            }
             /// Toggles external solo pool growth management on this drafter.
             pub fn set_managed_pool(&mut self, managed: bool) {
                 self.core.managed_pool = managed;

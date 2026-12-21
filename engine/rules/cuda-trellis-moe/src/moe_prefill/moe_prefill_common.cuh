@@ -144,6 +144,28 @@ static __device__ __forceinline__ void pf_run_mma(
 #endif
 }
 
+template <u32 K4, bool SPLIT_TI = true>
+static __device__ __forceinline__ void pf_run_mma_q7x(
+    const u8* wg_nxt, bool has_nxt, u64 wpol, const u32* btab, u32 lane, u32 active_ti,
+    const trellis::word_map& wm, u32 raw[], float acc[PF_NT][4]) {
+#if PF_MX8
+    (void)SPLIT_TI;
+    trellis::run_mma_q7x_mx8<K4, PF_NT, true>(wg_nxt, has_nxt, wpol, btab, lane, wm, active_ti, raw, acc);
+#else
+    const u32* xb = btab + (lane << 1u);
+    #define PF_MQ(N) trellis::blk_mma_q7x_direct<K4, N>(wg_nxt, has_nxt, wpol, xb, 512u, lane, wm, raw, acc)
+    if constexpr (!SPLIT_TI) { (void)active_ti; PF_MQ(PF_NT); }
+    else if (active_ti <= 1u) PF_MQ(1u); else if (active_ti <= 2u) PF_MQ(2u);
+    else if constexpr (PF_NT == 4u) { if (active_ti == 3u) PF_MQ(3u); else PF_MQ(4u); }
+    else if constexpr (PF_NT == 8u) {
+        if (active_ti == 3u) PF_MQ(3u); else if (active_ti == 4u) PF_MQ(4u);
+        else if (active_ti == 5u) PF_MQ(5u); else if (active_ti == 6u) PF_MQ(6u);
+        else if (active_ti == 7u) PF_MQ(7u); else PF_MQ(8u);
+    }
+    #undef PF_MQ
+#endif
+}
+
 // Weight L2 evict: unset auto, 0 normal, 1 first.
 #ifdef PF_W_EVICT
 #define PF_HALF_EVICT (PF_W_EVICT != 0)

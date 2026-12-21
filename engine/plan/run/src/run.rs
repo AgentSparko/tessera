@@ -7,8 +7,10 @@ use crate::{Backed, CacheTrim, Error, HostPool, SavedKv, TapStageOp, TapStageOut
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::{ops::Range, path::PathBuf};
-use tessera_engine_settings::{Lease, Memory, Reads, Settings, progress::Progress};
+use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
+mod budget;
+pub use budget::reserve_charge;
 use tessera_graph::DimName;
 use tessera_kv::{Move, PageCopy};
 use tessera_lower::Precision;
@@ -27,10 +29,22 @@ pub struct Base {
     launches: OnceLock<Vec<OnceLock<Vec<Launch>>>>,
     /// The most bytes a plan may use. `None` checks nothing.
     pub budget: Option<u64>,
+    /// Whether the budget came from device memory.
+    pub device_memory: bool,
     /// Bytes the runner holds beside the plan's buffers.
     pub beside: u64,
-    /// Bytes reserved for other co-resident runners during sizing.
+    /// Bytes reserved for other co-resident runners at peak.
     pub reserve: u64,
+    /// Bytes actually subtracted from the budget for `reserve`.
+    pub reserve_charged: u64,
+    /// Bytes of `reserve` already resident in host RAM.
+    pub reserve_held: u64,
+    /// Bytes of `reserve` backed by a carveout lease.
+    pub reserve_attic: u64,
+    /// Peer carveout bytes already absent from `budget` when opened.
+    pub attic_open: u64,
+    /// Bytes of other live sizing runners beside this one.
+    pub live: u64,
     /// Bytes of the device stage for state snapshots.
     pub stage: u64,
     /// Whether weights past the budget may page from the host.
@@ -57,75 +71,6 @@ pub struct Base {
 }
 pub use crate::held::{STATE_SNAPS, recurrent_slices, stage_bytes};
 impl Base {
-    /// Empty, with the plan budget `memory` gives on `platform`.
-    pub fn new(memory: Memory, platform: &Platform) -> Self {
-        // Discrete GPUs keep a tenth spare.
-        let budget = match memory {
-            Memory::Off => None,
-            Memory::Bytes(bytes) => Some(bytes),
-            Memory::Device if platform.memory == 0 => None,
-            Memory::Device if platform.integrated => Some(platform.memory),
-            Memory::Device => Some(platform.memory - platform.memory / 10),
-        };
-        Self {
-            budget,
-            ..Self::default()
-        }
-    }
-    /// Empty, sharing `settings.ledger` on `platform`.
-    pub fn for_settings(settings: &Settings, platform: &Platform) -> Self {
-        let mut base = Self::new(settings.memory, platform);
-        base.lease = Some(settings.ledger.claim(&platform.backend));
-        base
-    }
-    /// Bytes reserved by other live runners on the same backend.
-    pub fn other_bytes(&self) -> u64 {
-        self.lease.as_ref().map_or(0, |l| l.others())
-    }
-    /// Bytes currently reserved by this runner in the ledger.
-    pub fn reserved_bytes(&self) -> u64 {
-        self.lease.as_ref().map_or(0, |l| l.get())
-    }
-    /// Remaining budget after other live runners on the same backend.
-    pub fn avail_budget(&self) -> Option<u64> {
-        self.budget.map(|l| l.saturating_sub(self.other_bytes()))
-    }
-    /// Over-budget error when `local` plus peers exceeds `self.budget`.
-    pub fn over_budget(&self, local: u64) -> Option<Error> {
-        let (budget, planned) = (self.budget?, local.saturating_add(self.other_bytes()));
-        (planned > budget).then_some(Error::OverBudget { planned, budget })
-    }
-    /// Atomically checks `self.budget` and reserves `local` bytes.
-    pub fn try_reserve(&self, local: u64) -> Result<(), Error> {
-        match &self.lease {
-            Some(l) => l
-                .try_reserve(local, self.budget)
-                .map(|_| ())
-                .map_err(|(planned, budget)| Error::OverBudget { planned, budget }),
-            None => self.over_budget(local).map_or(Ok(()), Err),
-        }
-    }
-    /// Live bytes held or planned by this runner plus `extra`.
-    pub fn live_bytes(&self, extra: u64) -> u64 {
-        let held = self.held.total() + self.held.pending_var_bytes() + self.beside + self.stage;
-        held.max(self.planned()).saturating_add(extra)
-    }
-    /// Updates this runner's reservation in the shared backend ledger.
-    pub fn sync_ledger(&self, extra: u64) {
-        if let Some(lease) = &self.lease {
-            lease.set(self.live_bytes(extra));
-        }
-    }
-    /// Extends a device-derived budget with external carveout bytes.
-    pub fn extend_budget(&mut self, extra: u64) {
-        if let Some(budget) = &mut self.budget {
-            *budget = budget.saturating_add(extra);
-        }
-    }
-    /// Memory budget in bytes, if bounded.
-    pub fn budget(&self) -> Option<u64> {
-        self.budget
-    }
     /// Budget bytes in use: the plan and the expert cache.
     pub fn planned(&self) -> u64 {
         let buffers: u64 = self.plan.buffers.iter().map(|b| *b as u64).sum();
@@ -335,6 +280,10 @@ pub fn line(count: usize) -> (usize, usize) {
 pub trait Run {
     fn base(&self) -> &Base;
     fn base_mut(&mut self) -> &mut Base;
+    /// Bytes of held buffers backed by a carveout lease.
+    fn attic_bytes(&self) -> u64 {
+        0
+    }
     /// Checks whether `plan` fits this runner's memory budget.
     fn validate_plan(&self, plan: &Plan) -> Result<(), Error> {
         let base = self.base();

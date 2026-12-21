@@ -1,7 +1,7 @@
 //! Fused Metal HyperConn residual injection with grouped RMSNorm and gating.
 
 use crate::form_bf16;
-use tessera_composites::hc_post::{gain_shape_ok, match_post_norm, peel_reshape};
+use tessera_lower::sites::{gain_shape_ok, match_post_norm, peel_reshape};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{

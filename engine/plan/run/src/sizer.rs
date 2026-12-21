@@ -1,7 +1,7 @@
 //! Runners that count the bytes of plans, and allocate nothing.
 
 use crate::Error;
-use crate::run::{Base, Run};
+use crate::run::{Base, Run, reserve_charge};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -425,15 +425,30 @@ pub fn host_id() -> u64 {
 /// Projected unified-RAM peak if staging `net_extra` fits, else `None`.
 pub fn stage_fits(
     runner: &dyn Run,
+    extra: (u64, u64),
+    full: [u64; 5],
+    reserves: (u64, u64),
+) -> Option<u64> {
+    let platform = runner.platform();
+    let unified = platform.integrated || platform.backend == "host";
+    let live =
+        (unified && !runner.device().contains("sizing") && host_memory() > 0).then(host_headroom);
+    stage_fits_at(runner, extra, full, (reserves, live))
+}
+
+/// Like `stage_fits`, with injected host headroom when live checking.
+pub(crate) fn stage_fits_at(
+    runner: &dyn Run,
     (net_extra, largest): (u64, u64),
     full: [u64; 5],
-    (knob_reserve, held_reserve): (u64, u64),
+    ((knob_reserve, held_reserve), live_avail): ((u64, u64), Option<u64>),
 ) -> Option<u64> {
     let pending = runner.held().pending_var_bytes();
     if net_extra == 0 && pending == 0 {
         return Some(0);
     }
-    let Some(budget) = runner.base().budget() else {
+    let base = runner.base();
+    let Some(budget) = base.budget() else {
         return Some(0);
     };
     let platform = runner.platform();
@@ -468,11 +483,29 @@ pub fn stage_fits(
     let need_extra = [net_extra, gk, gt, gn, gc, gp]
         .into_iter()
         .fold(0u64, u64::saturating_add);
-    let reserve = runner
-        .base()
-        .reserve
-        .saturating_add(runner.base().other_bytes())
-        .max(knob_reserve);
+    let peak = base.reserve.max(knob_reserve);
+    let held = base.reserve_held.max(held_reserve).min(peak);
+    let leased = if base.device_memory {
+        base.reserve_attic.min(peak)
+    } else {
+        0
+    };
+    let memory = if base.device_memory {
+        Memory::Device
+    } else {
+        Memory::Off
+    };
+    let charged = reserve_charge(memory, peak, leased);
+    let (peers, peer_attic) = base.other_pair();
+    let attic_delta = peer_attic.saturating_sub(base.attic_open);
+    let total = if base.device_memory {
+        charged
+            .max(peers)
+            .max(base.live)
+            .saturating_add(attic_delta)
+    } else {
+        charged.max(peers).saturating_add(attic_delta)
+    };
     let mem = platform.memory;
     if platform.integrated || platform.backend == "host" {
         // Unified RAM also holds OS, load copies, and drafters.
@@ -482,17 +515,15 @@ pub fn stage_fits(
         } else {
             budget
         };
-        let mut cap = base_cap.saturating_sub(reserve);
-        let live_check = !runner.device().contains("sizing") && host_memory() > 0;
-        let unheld_reserve = reserve.saturating_sub(held_reserve);
-        if live_check {
-            let avail = host_headroom();
-            let held = runner.held().total();
-            let live_spare = spare.min(avail.saturating_add(held) / 10);
+        let mut cap = base_cap.saturating_sub(total);
+        let unheld = peak.saturating_sub(held);
+        if let Some(avail) = live_avail {
+            let held_now = runner.held().total();
+            let live_spare = spare.min(avail.saturating_add(held_now) / 10);
             let live = avail
-                .saturating_add(held)
+                .saturating_add(held_now)
                 .saturating_sub(live_spare)
-                .saturating_sub(unheld_reserve);
+                .saturating_sub(unheld);
             cap = cap.min(live);
         }
         let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
@@ -502,13 +533,13 @@ pub fn stage_fits(
         } else {
             load_pk.max(run_pk)
         };
-        return (projected <= cap).then_some(if live_check {
-            projected.saturating_add(unheld_reserve)
+        return (projected <= cap).then_some(if live_avail.is_some() {
+            projected.saturating_add(unheld)
         } else {
             0
         });
     }
-    (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(reserve)).then_some(0)
+    (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(total)).then_some(0)
 }
 
 /// The platform a runner for `settings` would report.
@@ -725,10 +756,13 @@ impl Sizer {
         };
         let plat = platform(settings);
         let mut base = Base::new(settings.memory, &plat);
-        if settings.memory == Memory::Device {
-            base.extend_budget(attic(settings));
-            base.reserve = other_live;
-        }
+        let avail = if settings.memory == Memory::Device {
+            attic(settings)
+        } else {
+            0
+        };
+        base.set_device_reserve(settings, avail);
+        base.live = other_live;
         let counter = Arc::new(Mutex::new(Counter {
             tracked,
             at,

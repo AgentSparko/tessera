@@ -1,6 +1,7 @@
 //! CUDA split-K GQA decode and verify attention for D=512.
 
-use super::{KeptSpan, LOCAL, io_forms, io_match, parse_span, wave_splits};
+use super::LOCAL;
+use tessera_cuda_attention::{KeptSpan, io_forms, io_match, parse_span, wave_splits};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, io_defs, needs};
 use tessera_graph::{Attend, DimName, Op, Order};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read};
@@ -278,7 +279,7 @@ macro_rules! attention_args {
             $(Arg::count($splits),)?
             Arg::count($k.window.0),
             Arg::count($k.window.1),
-            Arg::count($crate::page_shift($k.kept)),
+            Arg::count(tessera_cuda_attention::page_shift($k.kept)),
             Arg::count($sink),
         ]
     }};

@@ -1,5 +1,5 @@
 //! Checks the named composite of `qwen4_exp` against linked rules.
-use tessera_composites::{Want, unmet, wants};
+use tessera_composites::Want;
 use tessera_graph::DimName::{Context, Picks, Rows, Seqs};
 use tessera_graph::{Act, DimExpr, DimName, Graph, Op, Row, Stage, body_hash, trim};
 use tessera_models::Stack;
@@ -30,7 +30,7 @@ fn traced() -> Graph {
 #[test]
 fn wants_declared() {
     let g = traced();
-    let real = wants().find(|w| w.name == HC_DOWN_INJECT);
+    let real = Want::all().find(|w| w.name == HC_DOWN_INJECT);
     let real = *real.expect("a linked want");
     let (gate, count): (&[&str], &[&str]) = (&["x", "gate"], &["down_scale"]);
     let broken = [
@@ -65,7 +65,7 @@ fn wants_declared() {
         ),
     ];
     for (want, why) in broken {
-        let lost = unmet(&want, &[&g]).expect(why);
+        let lost = want.unmet(&[&g]).expect(why);
         assert!(lost.contains(why), "{lost}");
     }
 }
@@ -104,7 +104,7 @@ fn changed_body_declines() {
     let mut named = g.regions.iter().filter_map(|r| r.named.as_ref());
     let named = named.find(|n| n.name == HC_DOWN_INJECT);
     let hash = format!("body {:#018x} is unverified", named.unwrap().body);
-    let rules: Vec<_> = wants()
+    let rules: Vec<_> = Want::all()
         .filter(|w| w.name == HC_DOWN_INJECT && w.rule.starts_with("cuda_"))
         .map(|w| format!("rule `{}` declined `{HC_DOWN_INJECT}` at node", w.rule))
         .collect();

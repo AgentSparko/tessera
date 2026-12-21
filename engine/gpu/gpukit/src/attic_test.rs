@@ -364,6 +364,7 @@ fn borrow_failopen_and_release() {
 
     let va = sess.alloc(Some(&cfg), &vmm, 8 * SLICE).expect("borrowed");
     assert_eq!((sess.lender(), sess.borrowed()), ("atticd", cap));
+    assert_eq!((sess.carve_of(va), sess.carve_of(0)), (cap, 0));
     assert_eq!(srv.free.load(Ordering::Relaxed), 0);
     assert_eq!(vmm.mapped.borrow().len(), 2);
     assert_eq!(sess.alloc(Some(&cfg), &vmm, SLICE), None);
@@ -390,6 +391,20 @@ fn borrow_failopen_and_release() {
     assert_eq!(retry.borrowed(), (2 * SLICE) as u64);
     retry.release_all(&vmm);
     srv2.wait_free(cap / 2);
+    let half = SLICE / 2;
+    let vd = sess.alloc(Some(&cfg), &vmm, half).expect("unaligned");
+    assert_eq!(
+        (sess.borrowed(), sess.carve_of(vd)),
+        (SLICE as u64, half as u64)
+    );
+    let vt = sess.alloc(Some(&cfg), &vmm, 3 * SLICE).expect("target");
+    assert!(sess.free(&vmm, vd));
+    assert_eq!(
+        (sess.carve_of(vd), sess.carve_of(vt)),
+        (0, (3 * SLICE) as u64)
+    );
+    assert_eq!(sess.alloc(Some(&cfg), &vmm, half), None);
+    assert!(sess.free(&vmm, vt));
     drop((va2, srv, srv2));
 }
 
@@ -420,13 +435,11 @@ fn dispram_and_fallback() {
             },
         ],
     };
-    assert_eq!(
-        available(&Settings {
-            attic: Some(auto.clone()),
-            ..Settings::default()
-        }),
-        cap
-    );
+    let s_with = |a: &Attic| Settings {
+        attic: Some(a.clone()),
+        ..Settings::default()
+    };
+    assert_eq!(available(&s_with(&auto)), cap);
     let mut sess = Session::default();
     let va = sess.alloc(Some(&auto), &vmm, 8 * SLICE).expect("dispram");
     assert_eq!((sess.lender(), sess.borrowed()), ("dispramd", cap));
@@ -435,46 +448,28 @@ fn dispram_and_fallback() {
     dsrv.wait_free(cap);
 
     // Lender order picks dispramd first when both run.
+    let end = |socket, key| AtticLender { socket, key };
     let asrv = Server::start(&asock, Mode::Attic, "attic_key", cap, cap, false);
-    let a_end = AtticLender {
-        socket: asock,
-        key: AtticKey::File(key_path),
-    };
-    let d_end = AtticLender {
-        socket: dsock.clone(),
-        key: AtticKey::Inline(Attic::DISPRAM_KEY.into()),
-    };
+    let a_end = end(asock, AtticKey::File(key_path));
+    let d_end = end(dsock.clone(), AtticKey::Inline(Attic::DISPRAM_KEY.into()));
     let mut k_sess = Session::default();
     let k_cfg = Attic {
         lenders: vec![d_end, a_end],
     };
     assert!(k_sess.alloc(Some(&k_cfg), &vmm, 2 * SLICE).is_some());
-    assert_eq!(k_sess.lender(), "dispramd");
-    assert_eq!(asrv.free.load(Ordering::Relaxed), cap);
+    assert!(k_sess.lender() == "dispramd" && asrv.free.load(Ordering::Relaxed) == cap);
     k_sess.release_all(&vmm);
     dsrv.wait_free(cap);
 
     // Fragmented dispramd uses largest contiguous run.
     let fsock = dir.join("frag.sock");
-    let fsrv = Server::start(
-        &fsock,
-        Mode::Dispram,
-        Attic::DISPRAM_KEY,
-        cap,
-        (2 * SLICE) as u64,
-        false,
-    );
+    let two = (2 * SLICE) as u64;
+    let fsrv = Server::start(&fsock, Mode::Dispram, Attic::DISPRAM_KEY, cap, two, false);
     let fcfg = Attic::dispram(fsock);
-    assert_eq!(
-        available(&Settings {
-            attic: Some(fcfg.clone()),
-            ..Settings::default()
-        }),
-        (2 * SLICE) as u64
-    );
+    assert_eq!(available(&s_with(&fcfg)), two);
     let mut fsess = Session::default();
     assert!(fsess.alloc(Some(&fcfg), &vmm, 4 * SLICE).is_some());
-    assert_eq!(fsess.borrowed(), (2 * SLICE) as u64);
+    assert_eq!(fsess.borrowed(), two);
     fsess.release_all(&vmm);
     fsrv.wait_free(cap);
 
@@ -483,15 +478,12 @@ fn dispram_and_fallback() {
     let rcfg = Attic::dispram(rsock);
     let mut rsess = Session::default();
     assert!(rsess.alloc(Some(&rcfg), &vmm, 4 * SLICE).is_some());
-    assert_eq!(rsess.borrowed(), (2 * SLICE) as u64);
+    assert_eq!(rsess.borrowed(), two);
     rsess.release_all(&vmm);
     rsrv.wait_free(cap / 2);
 
     let bad = Attic {
-        lenders: vec![AtticLender {
-            socket: dsock,
-            key: AtticKey::Inline("wrong_key".into()),
-        }],
+        lenders: vec![end(dsock, AtticKey::Inline("wrong_key".into()))],
     };
     assert_eq!(Session::default().alloc(Some(&bad), &vmm, 2 * SLICE), None);
     drop((dsrv, asrv, fsrv, rsrv));

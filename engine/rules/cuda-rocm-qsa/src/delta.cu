@@ -240,12 +240,6 @@ TESSERA_FN void rdl_chunk_body(
 #define RDL_NG_BOUNDS __launch_bounds__(RDL_NG_THREADS)
 #endif
 
-TESSERA_FN float rdl_dot4_bf16(u32 lo_pair, u32 hi_pair, float h0, float h1, float h2, float cur) {
-    float t0 = __uint_as_float(lo_pair << 16u), t1 = __uint_as_float(lo_pair & 0xffff0000u);
-    float t2 = __uint_as_float(hi_pair << 16u), t3 = __uint_as_float(hi_pair & 0xffff0000u);
-    return fmaf(cur, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
-}
-
 // Single-row 4-tap causal conv + SiLU + optional 128-wide RMS into LDS.
 TESSERA_FN void rdl_conv4_head(
     const float* x, const u8* w, float* st, float* sm_dst,
@@ -265,10 +259,10 @@ TESSERA_FN void rdl_conv4_head(
         const uint4* wp = reinterpret_cast<const uint4*>(w + (u64(c) << 3u));
         uint4 q0 = wp[0], q1 = wp[1];
         sum = make_float4(
-            rdl_dot4_bf16(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
-            rdl_dot4_bf16(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
-            rdl_dot4_bf16(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
-            rdl_dot4_bf16(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
+            prim::dot4_bf16_u2(q0.x, q0.y, h0.x, h1.x, h2.x, cur.x),
+            prim::dot4_bf16_u2(q0.z, q0.w, h0.y, h1.y, h2.y, cur.y),
+            prim::dot4_bf16_u2(q1.x, q1.y, h0.z, h1.z, h2.z, cur.z),
+            prim::dot4_bf16_u2(q1.z, q1.w, h0.w, h1.w, h2.w, cur.w));
     } else {
         const float4* wp = reinterpret_cast<const float4*>(w) + c;
         float4 t = wp[0];

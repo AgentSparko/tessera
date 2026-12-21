@@ -333,13 +333,13 @@ kernel_file! {
     pdl,
 )]
 struct PostGateNormCuda {
-    spec: tessera_composites::gate_norm::PostGateNorm,
+    spec: tessera_kernels::gate_norm::PostGateNorm,
     small: bool,
     tune: base::Tune,
 }
 
 fn propose_post(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let spec = tessera_composites::gate_norm::PostGateNorm::find_io(tree, at, true)?;
+    let spec = tessera_kernels::gate_norm::PostGateNorm::find_io(tree, at, true)?;
     let small = spec.groups_total() <= SMALL_ROW_LIMIT;
     let tune = PORT.tune(&tree.knobs, &plan_target(tree, spec.rows));
     let k = PostGateNormCuda { spec, small, tune };

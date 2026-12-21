@@ -2584,6 +2584,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-device",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",
@@ -2591,6 +2592,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3898,7 +3900,6 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-automod",
- "tessera-composites",
  "tessera-device",
  "tessera-gpukit",
  "tessera-graph",
@@ -3978,7 +3979,6 @@ version = "0.1.0"
 dependencies = [
  "tessera-attention",
  "tessera-automod",
- "tessera-composites",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-delta",

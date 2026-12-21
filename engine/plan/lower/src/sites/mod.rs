@@ -7,8 +7,10 @@ pub use chain::Chain;
 pub use coded::{Coded, group_launch, group_load};
 pub use conv::match_conv_site;
 pub use gather::Gather;
+pub use hc_post::{gain_shape_ok, match_post_norm, peel_reshape};
 pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
 pub use near::Near;
+pub use resid_gate::{match_pair, match_resid_gate};
 pub use stage::Stage;
 pub use top::Top;
 

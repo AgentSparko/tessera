@@ -38,7 +38,13 @@ fn scoped_moe_knobs() {
         assert_eq!(dec_rows, dec, "{chip}");
         if chip == "sm_121" {
             let rpe = (pf.bm16_max_rpe(), pf.bm32_max_rpe(), pf.fuse_wide_max_rpe());
-            assert_eq!(rpe, (3, 6, 6));
+            assert_eq!(rpe, (11, 28, 24));
+            let dn = (
+                pf.single_ob_max_k(),
+                pf.single_ob_max_mb(),
+                pf.swizzle_wide_mb(),
+            );
+            assert_eq!(dn, (1536, 12, 10));
         }
     }
     for (ovr, want) in [

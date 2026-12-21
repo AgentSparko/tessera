@@ -5,7 +5,7 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
-use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner, reopen};
+use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner};
 use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
@@ -17,9 +17,9 @@ use tessera_engine::comm::Transport;
 use tessera_engine::note;
 use tessera_engine::sums::Sum;
 use tessera_engine::{
-    BatchDFlash, BoundedKvConfig, CostModel, Drafter, Engine, Event, Graph, Knobs, ModeTokens,
-    Pins, Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen, SpecStats,
-    Speculate, Steps,
+    BatchDFlash, BoundedKvConfig, CostModel, DraftAllowance, Drafter, Engine, Event, Graph, Knobs,
+    ModeTokens, Pins, Place, PleConfig, PleStore, Probe, Recipe, Request, Settings, Sink, SpecLen,
+    SpecStats, Speculate, Steps,
 };
 use tessera_tasks::{Generate, Job, Steer};
 
@@ -89,27 +89,26 @@ pub(super) fn open_target(
     target: Bundle,
     settings: &Settings,
     spec_defaults: &Knobs,
-    (verify, held, peak): (usize, u64, impl FnOnce(Option<usize>) -> u64),
+    (verify, held, attic, peak): (usize, u64, u64, impl FnOnce(Option<usize>) -> u64),
     bounded: Option<BoundedKvConfig>,
-) -> Result<(Engine, Bundle, Recipe), String> {
+) -> Result<(Engine, Bundle, Recipe, DraftAllowance), String> {
     let (o, target) = (load.options, repack_target(load, target)?);
     let mut recipe = target_recipe(o, settings, &target, false);
-    let budget = settings.memory != tessera_engine::Memory::Off;
-    let d = tessera_engine::draft_knobs(
-        !o.ranks.alone(),
-        budget,
-        o.max_batch_rows,
-        verify,
-        held,
-        peak,
-    );
+    let d = tessera_engine::draft_knobs(o.max_batch_rows, verify);
     let base = spec_defaults.then(&d);
     if !base.is_empty() {
         recipe.shape = tessera_engine::layer_knobs(&base, &recipe.shape);
     }
     let parts = (&target.graph, &target.weights, target.ple.as_ref());
-    let engine = open_engine(o, links, parts, &recipe, settings, bounded)?;
-    Ok((engine, target, recipe))
+    let (engine, reserved) = tessera_engine::open_target_with_reserve(
+        settings,
+        o.max_batch_rows,
+        peak,
+        held,
+        attic,
+        |tset| open_engine(o, links, parts, &recipe, tset, bounded),
+    )?;
+    Ok((engine, target, recipe, reserved))
 }
 
 /// The recipe a target opens with.
@@ -643,8 +642,9 @@ pub(super) fn open_dflash(
     tessera_engine::trim_heap();
     let max_k = mtp_cap.map_or(draft_k, |k| k.min(draft_k));
     let v = (o.slots * (load.count("--spec-len", max_k).min(max_k) + 1)).max(tree_budget);
-    let res = (v, drafter.held_bytes(), |p| drafter.peak_bytes(p));
-    let (mut engine, mut target, recipe) = open_target(
+    let peak = |p| drafter.peak_bytes(p);
+    let res = (v, drafter.held_bytes(), drafter.attic_bytes(), peak);
+    let (mut engine, mut target, recipe, reserved) = open_target(
         load,
         target_links,
         target,
@@ -695,7 +695,7 @@ pub(super) fn open_dflash(
         (&mut engine, drafter),
         (served, tuner.as_deref()),
         (recipe, draft_recipe, draft_kept, dedicated_sum),
-        (sl, reuse, (max_k, tree_budget)),
+        (sl, reuse, (max_k, tree_budget), reserved),
     )?;
     let _ = engine.dismiss();
     Ok(())
@@ -717,17 +717,14 @@ fn drain_live<T>(
     Ok(None)
 }
 
+type DFlashKeep = (Recipe, Recipe, Option<DraftBundle>, bool);
+
 fn serve_dflash(
     (load, settings): (&Load, &Settings),
     (engine, mut drafter): (&mut Engine, Drafter),
     (served, tuner): (Served, Option<&Tuner>),
-    (mut current, mut draft_recipe, draft_kept, dedicated_sum): (
-        Recipe,
-        Recipe,
-        Option<DraftBundle>,
-        bool,
-    ),
-    (sl, reuse, caps): (SpecLen, bool, (usize, usize)),
+    (mut current, mut draft_recipe, draft_kept, dedicated_sum): DFlashKeep,
+    (sl, reuse, caps, reserved): (SpecLen, bool, (usize, usize), DraftAllowance),
 ) -> Result<(), String> {
     let (o, batched) = (load.options, load.options.slots > 1);
     let modes = (batched && sl.is_adaptive()).then(|| super::mtp::mode_tokens(&served.generate));
@@ -768,10 +765,10 @@ fn serve_dflash(
             break;
         };
         drafter = apply_slow_dflash(
-            (o, settings),
+            (o, settings, tuner),
             (engine, drafter),
             (&mut current, &mut draft_recipe, draft_kept.as_ref()),
-            (asked, tuner, dedicated_sum, caps),
+            (asked, dedicated_sum, caps, reserved),
         )?;
     }
     Ok(())
@@ -779,10 +776,10 @@ fn serve_dflash(
 
 /// Applies a non-live target retune and/or targeted drafter reopen.
 fn apply_slow_dflash(
-    (o, settings): (&Options, &Settings),
+    (o, settings, tuner): (&Options, &Settings, &Tuner),
     (engine, mut drafter): (&mut Engine, Drafter),
     (current, draft_recipe, bundle): (&mut Recipe, &mut Recipe, Option<&DraftBundle>),
-    (asked, tuner, dedicated_sum, caps): (Asked, &Tuner, bool, (usize, usize)),
+    (asked, dedicated_sum, caps, reserved): (Asked, bool, (usize, usize), DraftAllowance),
 ) -> Result<Drafter, String> {
     let start = Instant::now();
     let plan = reload_plan(
@@ -803,15 +800,20 @@ fn apply_slow_dflash(
         ),
         ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive => {
             let de = if let (Some(next_draft), Some(bundle)) = (asked.draft, bundle) {
-                drop(drafter);
-                let open_d = |r: &Recipe| {
-                    let mut d = open_drafter_at(o, None, bundle, r, settings)?;
-                    d.set_dedicated_sum(dedicated_sum);
-                    warm_drafter(o, engine, &mut d)?;
-                    Ok(d)
-                };
-                let (d, now, de) = reopen(draft_recipe, next_draft, open_d)?;
-                (drafter, *draft_recipe, draft_done) = (d, now, true);
+                let got = super::swap_dflash_draft(
+                    drafter,
+                    (draft_recipe, next_draft),
+                    (settings, o.max_batch_rows, reserved),
+                    |r| {
+                        let mut d = open_drafter_at(o, None, bundle, r, settings)?;
+                        d.set_dedicated_sum(dedicated_sum);
+                        Ok(d)
+                    },
+                    (Drafter::attic_bytes, Drafter::peak_bytes),
+                    |d| warm_drafter(o, engine, d),
+                );
+                let (d, now, swapped, de) = got.map_err(|f| (tuner.close(f.clone()), f).1)?;
+                (drafter, *draft_recipe, draft_done) = (d, now, swapped);
                 de
             } else {
                 Some("drafter reload requires a single rank: restart with the recipe".into())

@@ -234,9 +234,9 @@ const DEC_FAST: [DecFast; 24] = dec_fast![
     (5, 8, "k4_mul1_f16", 2048),
     (5, 10, "k5_mul1_f16", 2560),
     (5, 12, "k6_mul1_f16", 3072),
-    (6, 3, "k0p75_q7x", 384),
-    (6, 4, "k1_q7x", 512),
-    (6, 5, "k1p25_q7x", 640)
+    (6, 3, "k0p75_q7x", 0),
+    (6, 4, "k1_q7x", 0),
+    (6, 5, "k1p25_q7x", 0)
 ];
 const DEC_WIDE_GEN: [[&str; 3]; 3] = [
     dec_names!("k4p5_gen"),

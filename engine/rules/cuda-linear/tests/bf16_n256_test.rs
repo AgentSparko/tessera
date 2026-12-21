@@ -236,6 +236,30 @@ fn bf16_knobs() {
     let d_ov = with_knobs(d_bf, N256, &["bf16_max_rows=8192"]);
     let p_ov = lower(&g_8k, 0, &[(Rows, 8192)], &d_ov).unwrap();
     assert_eq!(names(&p_ov), vec![N256]);
+    let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
+    let d_mx8 = bf_dev(
+        gb10(),
+        Pins::default()
+            .pin("w", mx8)
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM),
+        Compute::Bf16,
+    )
+    .favoring(N256);
+    let p_mx8 = lower(
+        &bf_graph(256, 2048, Epi::Plain, DType::Bf16),
+        0,
+        &[(Rows, 2048)],
+        &d_mx8,
+    )
+    .expect("lower mxint8 2-stage");
+    let step = p_mx8
+        .steps
+        .iter()
+        .find(|s| s.kernel.name().starts_with(N256))
+        .expect("bf16_n256 step");
+    assert_eq!(step.kernel.needs().dynamic_shared, 43_008);
+    assert!(step.kernel.needs().dynamic_shared <= 49_152);
 }
 
 #[test]
@@ -285,4 +309,33 @@ fn bf16_n256_cuda_parity() {
             run_parity_case(&settings, (260, n, k, epi, x_bf16, want));
         }
     }
+    let mx8 = tessera_lower::form::named("mxint8").expect("mxint8 form");
+    let dev_mx8 = Device::guess(&settings)
+        .pinned(
+            Pins::default()
+                .pin("w", mx8)
+                .activations(BF16_FORM)
+                .outputs(F32_FORM),
+        )
+        .with_compute(Compute::Exact)
+        .favoring(N256);
+    let g_mx8 = bf_graph(256, 512, Epi::Plain, DType::Bf16);
+    let plan_mx8 = lower(&g_mx8, 0, &[(Rows, 260)], &dev_mx8).expect("lower mxint8 parity");
+    assert_eq!(plan_mx8.steps[0].kernel.needs().dynamic_shared, 43_008);
+    let mut rng = Noise(9101);
+    let w_mx8 = rand_tensor(&mut rng, vec![256, 512], 0.25, mx8);
+    let x_raw: Vec<f32> = (0..260 * 512).map(|_| rng.draw() * 0.5).collect();
+    let x_ref = Tensor::f32(vec![260, 512], BF16_FORM.roundtrip(&x_raw));
+    let want = ref_out(
+        &bf_graph(256, 512, Epi::Plain, DType::F32),
+        std::slice::from_ref(&w_mx8),
+        &[x_ref],
+    );
+    let got = gpu_out(
+        plan_mx8,
+        &settings,
+        &[&w_mx8],
+        &[act_in(vec![260, 512], &x_raw, true)],
+    );
+    assert_close(&want, &got, 0.9999, 1e-2, "mxint8 2-stage");
 }

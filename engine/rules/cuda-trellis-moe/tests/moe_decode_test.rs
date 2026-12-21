@@ -324,6 +324,9 @@ fn decode_moe_cuda_parity() {
         ("k2_pmul1x", 256, 17, &[1, 8]),
         ("mix_pmul1x", 256, 35, &[1, 6]),
         ("k1p5_pmul1x", 256, 3, &[1, 6]),
+        ("k0p75_q7x", 256, 3, &[1, 4]),
+        ("k1_q7x", 512, 19, &[1, 2, 4, 8]),
+        ("k1p25_q7x", 256, 35, &[1, 6]),
     ];
     for &(tag, ffn, bits, row_list) in cases {
         let fname = format!("trellis_{tag}");

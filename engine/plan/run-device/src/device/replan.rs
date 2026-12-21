@@ -977,7 +977,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 .saturating_add(self.base.beside)
                 .saturating_add(self.base.stage)
                 .saturating_add(self.mx4_kn.bytes())
-                .saturating_add(self.base.other_bytes()),
+                .saturating_add(self.base.peer_charge()),
         );
         self.base
             .held

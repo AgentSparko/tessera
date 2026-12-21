@@ -19,25 +19,14 @@ fn p2p_kernel_flattens() {
         let flat = flatten("p2p.kernel", &source, &|_| None, &options).unwrap();
         texts.push(flat.text);
     }
+    let syms = "tessera_p2p_sum tessera_p2p_sum_bf16 tessera_p2p_sum_fp16 tessera_p2p_sum_fp8 \
+        tessera_p2p_rs_fp8 tessera_p2p_gather tessera_p2p_gather_rows tessera_p2p_gather_rows_bf16 \
+        tessera_p2p_gather_rows_fp16 tessera_p2p_gather_rows_fp8 rs_ag_n rs_reduce_own sum_range \
+        add_pair seq_ptr timeout_ticks SCHED_IO_BF16 load_io4";
     for text in &texts {
-        assert!(text.contains("tessera_p2p_sum"));
-        assert!(text.contains("tessera_p2p_sum_bf16"));
-        assert!(text.contains("tessera_p2p_sum_fp16"));
-        assert!(text.contains("tessera_p2p_sum_fp8"));
-        assert!(text.contains("tessera_p2p_rs_fp8"));
-        assert!(text.contains("tessera_p2p_gather"));
-        assert!(text.contains("tessera_p2p_gather_rows"));
-        assert!(text.contains("tessera_p2p_gather_rows_bf16"));
-        assert!(text.contains("tessera_p2p_gather_rows_fp16"));
-        assert!(text.contains("tessera_p2p_gather_rows_fp8"));
-        assert!(text.contains("rs_ag_n"));
-        assert!(text.contains("rs_reduce_own"));
-        assert!(text.contains("sum_range"));
-        assert!(text.contains("add_pair"));
-        assert!(text.contains("seq_ptr"));
-        assert!(text.contains("timeout_ticks"));
-        assert!(text.contains("SCHED_IO_BF16"));
-        assert!(text.contains("load_io4"));
+        for sym in syms.split_whitespace() {
+            assert!(text.contains(sym), "missing {sym}");
+        }
     }
 }
 
@@ -241,29 +230,23 @@ fn spin_units_backend_split() {
 fn p2p_grid_and_packer() {
     let mut k = Knobs::default();
     let d = p2p_resolve_knobs(&k, "sm_120");
-    assert_eq!(resolved_grids(&d, 188), (LARGE_GRID, 64));
-    assert_eq!(resolved_grids(&d, 48), (LARGE_GRID, 24));
-    assert_eq!(resolved_grids(&d, 8), (8, 8));
-
-    // Legacy `grid` override caps both all-reduce and collective paths.
+    assert_eq!(
+        [188, 48, 8].map(|u| resolved_grids(&d, u)),
+        [(LARGE_GRID, 64), (LARGE_GRID, 24), (8, 8)]
+    );
     k.parse("p2p_sum:grid=10").unwrap();
-    let g_only = p2p_resolve_knobs(&k, "sm_120");
-    assert_eq!(resolved_grids(&g_only, 188), (10, 10));
-
-    // Explicit `collect_grid` overrides `grid` for reduce-scatter / gather-rows.
+    assert_eq!(
+        resolved_grids(&p2p_resolve_knobs(&k, "sm_120"), 188),
+        (10, 10)
+    );
     k.parse("p2p_sum:collect_grid=48").unwrap();
     let both = p2p_resolve_knobs(&k, "sm_120");
-    assert_eq!(resolved_grids(&both, 188), (10, 48));
-    assert_eq!(resolved_grids(&both, 32), (10, 32));
-
-    // CUDA/ROCm P2P kernels must keep the shared exact `prim::pack_fp8_blk`.
-    let flat = flatten(
-        "p2p.kernel",
-        &source(),
-        &|_| None,
-        &Options::plain(Backend::Cuda),
-    )
-    .unwrap();
+    assert_eq!(
+        (resolved_grids(&both, 188), resolved_grids(&both, 32)),
+        ((10, 48), (10, 32))
+    );
+    let opts = Options::plain(Backend::Cuda);
+    let flat = flatten("p2p.kernel", &source(), &|_| None, &opts).unwrap();
     assert!(flat.text.contains("using prim::pack_fp8_blk;"));
     let bits = (598.5_f32 / 448.0_f32).to_bits();
     assert_eq!(((bits + 0xFFFF) >> 16) as u16, 0x3FAB);
@@ -273,15 +256,30 @@ fn p2p_grid_and_packer() {
 fn intel_one_shot_dispatch() {
     use std::{fs, process::Command};
     let intel = intel_source();
-    assert!(intel.contains("else if (sched == 4u && blocks == 1u"));
-    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 3);
-    // Post-broadcast barrier prevents multi-row SLM WAR hazard.
+    for s in [
+        "else if (sched == 4u && blocks == 1u",
+        "write_slice_all(",
+        "sum_slice_fast(",
+        "SCHED_FAST_SYNC",
+        "load_uc_u64(",
+        "store_uc_u64(",
+        "sub_group_all(",
+        "sub_group_broadcast(",
+        "if (!lean && !spin_peers(areas, mine, seq, me, nr, seq - (ulong)2",
+        "if (lean) barrier(CLK_GLOBAL_MEM_FENCE);",
+        "if (!lean) fence_acq();",
+    ] {
+        assert!(intel.contains(s), "missing {s}");
+    }
+    assert_eq!(intel.matches("spin_peers(areas, mine").count(), 4);
+    let f = &intel[intel.find("static inline bool fused_push(").unwrap()..][..1400];
+    assert!(f.contains(
+        "if (lean) {\n        return spin_peers(areas, mine, seq, me, nr, seq, false, lean,"
+    ));
     let wg = intel.find("norm_wg_sum(").unwrap();
     assert!(intel[wg..wg + 500].contains("res = red[0];\n    barrier(CLK_LOCAL_MEM_FENCE);"));
-    // Peer ack wait precedes slot writes in `fused_push`.
-    let p = &intel[intel.find("fused_push(").unwrap()..][..1024];
-    let ack = p.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
-    assert!(ack.unwrap() < p.find("write_slice(").unwrap());
+    let ack = f.find("spin_peers(areas, mine, seq, me, nr, seq - (ulong)2, true");
+    assert!(ack.unwrap() < f.find("write_slice(").unwrap());
     let c = crate::p2p::ONE_SHOT_MAX;
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 5120, c), (4, 1));
     assert_eq!(crate::p2p::intel_sched(true, 0, 1, 4, 8192, c), (4, 1));
@@ -294,12 +292,10 @@ fn intel_one_shot_dispatch() {
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     fs::write(format!("{d}/k.cl"), &intel).unwrap();
-    let b = run(&format!(
-        "compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0"
-    ))
-    .unwrap();
-    let cmd = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
-    let dis = b.status.success() && run(&cmd).unwrap().status.success();
+    let cl = format!("compile -file {d}/k.cl -device 0xe223 -output {d}/k -options -cl-std=CL2.0");
+    let b = run(&cl).unwrap();
+    let dm = format!("disasm -file {d}/k_bmg.bin -device 0xe223 -dump {d} -q");
+    let dis = b.status.success() && run(&dm).unwrap().status.success();
     let rd = |f| fs::read_to_string(format!("{d}/{f}")).unwrap_or_default();
     let (ze, a0, a1) = (
         rd(".ze_info"),
@@ -311,9 +307,22 @@ fn intel_one_shot_dispatch() {
     assert!(dis && !log.contains("warning:"), "ocloc:\n{log}");
     assert!(!ze.contains("spill_mem_size:") && !ze.contains("scratch_mem_size:"));
     let ops = "fence.ugm.evict.sysrel fence.ugm.invalidate.gpus load.ugm.d32x2.a64.uc.uc store.ugm.d32x2.a64.uc.uc";
-    for asm in [a0, a1] {
-        for op in ops.split(' ') {
-            assert!(asm.contains(op), "missing {op}");
-        }
+    for op in ops.split(' ') {
+        assert!(a0.contains(op) && a1.contains(op), "missing {op}");
     }
+    assert!(a0.contains("load.ugm.d32x4.a64.uc.uc") && a0.contains("store.ugm.d32x4.a64.uc.uc"));
+    let has_fast_spin = |asm: &str| {
+        let lines: Vec<_> = asm.lines().collect();
+        lines.iter().enumerate().any(|(i, l)| {
+            let w = &lines[i..(i + 90).min(lines.len())];
+            l.contains("load.ugm.d32x2.a64.uc.uc")
+                && w.iter().any(|x| x.contains("atomic_icas.ugm.d32.a64"))
+                && w.iter().all(|x| !x.contains("fence.ugm.invalidate"))
+        })
+    };
+    assert!(
+        has_fast_spin(&a0)
+            && has_fast_spin(&a1)
+            && a0.matches("store.ugm.d32x2.a64.uc.uc").count() >= 17
+    );
 }

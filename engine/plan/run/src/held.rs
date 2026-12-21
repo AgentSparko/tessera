@@ -166,6 +166,11 @@ impl Held {
         self.all.iter().map(|b| b.bytes() as u64).sum()
     }
 
+    /// Every live buffer.
+    pub fn buffers(&self) -> impl Iterator<Item = &Buffer> {
+        self.all.iter()
+    }
+
     /// Buffers bound for the active plan, in plan order.
     pub fn bound(&self) -> impl Iterator<Item = &Buffer> + '_ {
         self.bound.iter().map(|&at| &self.all[at])

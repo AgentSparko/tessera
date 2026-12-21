@@ -1,6 +1,6 @@
 //! Single-CTA vectorized fused RMSNorm and residual gate for CUDA decode.
 
-use tessera_composites::resid_gate::match_resid_gate;
+use tessera_lower::sites::match_resid_gate;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
