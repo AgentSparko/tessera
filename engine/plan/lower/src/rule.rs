@@ -12,10 +12,8 @@ use tessera_codegen::kept::Layout;
 use tessera_engine_settings::Backend;
 use tessera_graph::Mask;
 
-use tessera_registry::adopt;
 #[doc(hidden)]
 pub use tessera_registry::register;
-pub use tessera_registry::scatter;
 
 /// The sizes one attention works over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,8 +347,8 @@ impl PartialEq for Rule {
     }
 }
 
-adopt! {
-    pub static RULES: All<Rule>, key |r| r.name;
+tessera_registry::registry! {
+    pub static RULES: All<Rule>;
 }
 
 /// Lists declined composite bodies. Its closure names rules here.
@@ -373,13 +371,13 @@ register!([DECLINES]: All<Declines>, "none" => none_declined);
 macro_rules! rule {
     ($name:literal, $propose:path) => {
         const _: () = {
-            $crate::rule::scatter! {
-                #[scatter($crate::rule::RULES)]
-                static RULE: $crate::rule::Rule = $crate::rule::Rule {
+            $crate::rule::register! {
+                [$crate::rule::RULES]: All<$crate::rule::Rule>,
+                $name => $crate::rule::Rule {
                     name: $name,
                     propose: &($propose as $crate::rule::ProposeFn),
                     module: module_path!(),
-                };
+                }
             }
         };
     };
@@ -401,13 +399,13 @@ macro_rules! rule {
                 why_not: $why,
                 lacks: $lacks,
             };
-            $crate::rule::scatter! {
-                #[scatter($crate::rule::RULES)]
-                static RULE: $crate::rule::Rule = $crate::rule::Rule {
+            $crate::rule::register! {
+                [$crate::rule::RULES]: All<$crate::rule::Rule>,
+                $name => $crate::rule::Rule {
                     name: $name,
                     propose: &FAST,
                     module: module_path!(),
-                };
+                }
             }
         };
     };
@@ -473,7 +471,8 @@ pub fn rules() -> Vec<&'static Rule> {
 
 /// The registered rules and `made`, in name order.
 pub(crate) fn rules_with(made: &[&'static Rule]) -> Vec<&'static Rule> {
-    let mut all: Vec<&'static Rule> = RULES.iter().chain(made.iter().copied()).collect();
+    let mut all: Vec<&'static Rule> = RULES.iter().map(|r| &r.value).collect();
+    all.extend_from_slice(made);
     all.sort_by_key(|r| r.name);
     all
 }
