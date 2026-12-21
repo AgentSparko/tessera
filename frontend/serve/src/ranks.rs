@@ -166,6 +166,8 @@ impl Ranks {
         if !self.mentat.enabled() || tessera_engine::sizer::counting() {
             return Ok(None);
         }
+        let joining = (self.mentat.effective_ranks() > 1)
+            .then(|| progress.step("join ranks", Unit::Items, None));
         let (session, resolved) = ClusterSession::start(
             &self.mentat,
             model,
@@ -174,6 +176,9 @@ impl Ranks {
             settings,
             &|msg| progress.note(msg),
         )?;
+        if let Some(joining) = joining {
+            joining.finish();
+        }
         if let Some(ResolvedCluster {
             rank,
             peers,

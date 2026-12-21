@@ -146,32 +146,37 @@ fn mentat_flags() {
     );
     assert!(o.ranks.validate_mentat().is_err());
     for (k, v) in [
-        ("--group", "g"),
-        ("--ranks", "4"),
-        ("--head", "10.0.0.1"),
-        ("--peer-port", "29501"),
-        ("--join-timeout", "0"),
+        ("--group", "g"), ("--ranks", "4"), ("--head", "10.0.0.1"),
+        ("--peer-port", "29501"), ("--join-timeout", "0"),
     ] {
         assert!(o.flag(k, v.into()).is_some(), "{k}");
     }
     assert!(!o.ranks.alone() && o.ranks.count() == 4 && o.ranks.validate_mentat().is_ok());
     assert!(o.flag("--rank", "0".into()).is_some() && o.ranks.validate_mentat().is_err());
     let mut env_r = Ranks::default();
-    let bad = MentatEnv {
-        shape: Some("bad".into()),
-        ..Default::default()
-    };
+    let bad = MentatEnv { shape: Some("bad".into()), ..Default::default() };
     assert!(env_r.apply_mentat(&bad).is_err());
     let good = MentatEnv {
-        addr: Some("127.0.0.1".into()),
-        group: Some("eg".into()),
-        head: Some("10.0.0.1".into()),
-        ranks: Some(2),
-        shape: Some("mesh".into()),
-        port: Some(29502),
-        timeout: Some(30),
+        addr: Some("127.0.0.1".into()), group: Some("eg".into()), head: Some("10.0.0.1".into()),
+        ranks: Some(2), shape: Some("mesh".into()), port: Some(29502), timeout: Some(30),
     };
     assert!(env_r.apply_mentat(&good).is_ok() && !env_r.alone() && env_r.count() == 2);
+    use std::sync::{Arc, Mutex};
+    use tessera_engine::progress::{Event, Progress, Report, State};
+    struct Spy(Mutex<Vec<State>>);
+    impl Report for Spy {
+        fn report(&self, e: &Event) {
+            assert_eq!(&*e.name, "join ranks");
+            self.0.lock().unwrap().push(e.state);
+        }
+    }
+    let hit = |n| {
+        let (s, mut r) = (Arc::new(Spy(Default::default())), Ranks::default());
+        assert!(r.flag("--mentat", "bad://addr").is_some() && r.flag("--ranks", n).is_some());
+        assert!(r.start_mentat("d", &host_settings(), &Progress::new(s.clone())).is_err());
+        s.0.lock().unwrap().clone()
+    };
+    assert!(hit("2") == [State::Start, State::Stopped] && hit("1").is_empty());
 }
 #[test]
 fn control_kept_with_arx() {
