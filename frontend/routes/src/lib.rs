@@ -290,18 +290,58 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     let mut out = json!({
         "id": m.info.name,
         "object": "model",
-        "created": wire::now(),
+        "created": m.created,
         "owned_by": "tessera",
         "root": m.info.name,
-        "max_model_len": m.info.context,
     });
-    if let Some(vm) = m.generator.as_deref().and_then(|g| g.vision_model()) {
-        out["vision"] = true.into();
-        out["vision_model"] = vm.into();
+    let has_context = m.generator.is_some()
+        || m.embed.is_some()
+        || m.decide.is_some()
+        || m.speech.is_some()
+        || m.stream_asr.is_some();
+    if has_context && m.info.context > 0 {
+        out["max_model_len"] = m.info.context.into();
+        out["context_length"] = m.info.context.into();
     }
-    if let Some(am) = m.generator.as_deref().and_then(|g| g.audio_model()) {
-        out["audio"] = true.into();
-        out["audio_model"] = am.into();
+    if let Some(g) = m.generator.as_deref() {
+        let response = m.chat.as_ref().and_then(|c| c.response());
+        out["chat"] = m.chat.as_deref().is_some_and(|c| c.has_template()).into();
+        out["tools"] = response.is_some_and(|p| p.supports_tools()).into();
+        out["reasoning"] = response.is_some_and(|p| p.supports_thinking()).into();
+        out["guided"] = g.supports_guided_formats().into();
+        if let Some(effort) = &m.default_effort {
+            out["default_reasoning_effort"] = effort.as_str().into();
+        }
+        if let Some(budget) = m.default_thinking_budget {
+            out["default_thinking_budget"] = budget.into();
+        }
+        if !m.default_sampling.is_empty() {
+            out["default_sampling"] = json!(m.default_sampling);
+        }
+        if let Some(slots) = m.slots {
+            out["slots"] = slots.into();
+        }
+        if let Some(kv) = m.kv_cache_tokens {
+            out["kv_cache_tokens"] = kv.into();
+        }
+        if let Some(vm) = g.vision_model() {
+            out["vision"] = true.into();
+            out["vision_model"] = vm.into();
+        }
+        if let Some(am) = g.audio_model() {
+            out["audio"] = true.into();
+            out["audio_model"] = am.into();
+        }
+    }
+    if let Some(e) = m.embed.as_deref() {
+        out["embed"] = true.into();
+        if let Some(info) = e.info() {
+            out["embedding_dimensions"] = info.dimensions.into();
+            out["max_input_tokens"] = info.max_tokens.into();
+            if info.vision {
+                out["vision"] = true.into();
+            }
+        }
     }
     if let Some(d) = m.diarize.as_deref() {
         out["diarize"] = true.into();
@@ -339,8 +379,9 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
         out["detect_task"] = info.task.into();
         out["classes"] = info.classes.into();
     }
-    if m.image.is_some() {
+    if let Some(img) = m.image.as_deref() {
         out["image"] = true.into();
+        out["image_sizes"] = json!(img.sizes());
     }
     if m.video.is_some() {
         out["video"] = true.into();

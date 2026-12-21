@@ -95,6 +95,11 @@ impl ResponseParser {
         self.tool_calls.is_some()
     }
 
+    /// Whether this parser defines a thinking block.
+    pub fn supports_thinking(&self) -> bool {
+        self.thinking.is_some()
+    }
+
     /// Prompt end that skips thinking, and a thinking budget.
     pub fn thinking_off(&self, tools: bool) -> Option<(&str, Option<u32>)> {
         let [plain, tooled] = self.thinking_off.as_ref()?;

@@ -39,6 +39,11 @@ pub trait Tokens: Send + Sync {
 
 /// Messages to one prompt, in the model's chat layout.
 pub trait Chat: Send + Sync {
+    /// Whether a chat template is loaded.
+    fn has_template(&self) -> bool {
+        true
+    }
+
     fn render_options(
         &self,
         messages: &[Message],
@@ -268,6 +273,11 @@ pub trait Generator: Send + Sync {
         true
     }
 
+    /// Whether guided structured output formats are enabled.
+    fn supports_guided_formats(&self) -> bool {
+        self.supports_guides()
+    }
+
     /// Opens a live sequence. `None`: the generator has none.
     fn open_live(&self) -> Result<Option<Box<dyn LiveSequence>>, Error> {
         Ok(None)
@@ -452,8 +462,21 @@ pub fn finish_vec(
     Ok(v)
 }
 
+/// Static metadata for an embedding model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbedInfo {
+    pub dimensions: usize,
+    pub max_tokens: usize,
+    pub vision: bool,
+}
+
 /// Texts or multimodal items to vectors. Calls can block.
 pub trait Embed: Send + Sync {
+    /// Static metadata advertised on `/v1/models`, when known.
+    fn info(&self) -> Option<EmbedInfo> {
+        None
+    }
+
     fn embed(&self, texts: &[String]) -> Result<Embedded, Error>;
 
     fn embed_inputs(
@@ -522,7 +545,7 @@ impl Image {
 }
 
 /// The image sizes a painter makes, in pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct Sizes {
     /// Width and height are multiples of this.
     pub step: usize,
@@ -635,16 +658,30 @@ pub trait Tune: Send + Sync {
 }
 
 /// The model's own values for unset request knobs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct SamplingDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub think_temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_p: Option<f32>,
 }
 
 impl SamplingDefaults {
+    /// Whether no sampling defaults are set.
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none()
+            && self.think_temperature.is_none()
+            && self.top_p.is_none()
+            && self.top_k.is_none()
+            && self.min_p.is_none()
+    }
+
     /// Resolves request sampling knobs against model defaults.
     pub fn resolve(
         &self,
@@ -706,6 +743,8 @@ pub trait Recall: Send + Sync {
 /// A loaded model: each trait it serves.
 pub struct Model {
     pub info: Info,
+    /// Unix timestamp in seconds when the model loaded.
+    pub created: u64,
     pub tokens: Arc<dyn Tokens>,
     pub chat: Option<Arc<dyn Chat>>,
     /// The served `--default-reasoning-effort`.
@@ -714,6 +753,10 @@ pub struct Model {
     pub default_thinking_budget: Option<u32>,
     /// Model defaults for omitted request fields.
     pub default_sampling: SamplingDefaults,
+    /// Concurrent sequence slots, when known.
+    pub slots: Option<usize>,
+    /// KV cache capacity in tokens, when known.
+    pub kv_cache_tokens: Option<usize>,
     pub generator: Option<Arc<dyn Generator>>,
     pub embed: Option<Arc<dyn Embed>>,
     pub image: Option<Arc<dyn GenerateImage>>,
@@ -739,13 +782,19 @@ pub struct Model {
 impl Model {
     /// Starts a model with no task handlers.
     pub fn new(info: Info, tokens: Arc<dyn Tokens>) -> Self {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         Self {
             info,
+            created,
             tokens,
             chat: None,
             default_effort: None,
             default_thinking_budget: None,
             default_sampling: SamplingDefaults::default(),
+            slots: None,
+            kv_cache_tokens: None,
             generator: None,
             embed: None,
             image: None,

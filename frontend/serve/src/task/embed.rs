@@ -22,6 +22,13 @@ fn open(load: &Load, settings: Settings) -> Result<(), String> {
         o.progress.clone(),
     );
     let e = Arc::new(e.map_err(|e| e.to_string())?);
-    load.fill(e.clone(), |m| m.embed = Some(e as Arc<dyn Embed>));
+    load.fill(e.clone(), |m| {
+        if let Some(info) = e.info()
+            && info.max_tokens > 0
+        {
+            m.info.context = info.max_tokens;
+        }
+        m.embed = Some(e as Arc<dyn Embed>);
+    });
     Ok(())
 }

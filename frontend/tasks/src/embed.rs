@@ -4,7 +4,8 @@ mod waves;
 
 use crate::Error;
 use crate::api::{
-    Embed, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens, finish_vec,
+    Embed, EmbedInfo, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens,
+    finish_vec,
 };
 use crate::vision::decode_image;
 use crate::worker::spawn_ready;
@@ -748,6 +749,14 @@ impl Threaded {
 }
 
 impl Embed for Threaded {
+    fn info(&self) -> Option<EmbedInfo> {
+        Some(EmbedInfo {
+            dimensions: self.prep.hidden,
+            max_tokens: self.prep.shape.max_tokens,
+            vision: self.prep.has_vision,
+        })
+    }
+
     fn embed(&self, texts: &[String]) -> Result<Embedded, Error> {
         let inputs: Vec<EmbedInput> = texts.iter().cloned().map(EmbedInput::Text).collect();
         self.embed_inputs(&inputs, EmbedOptions::default())

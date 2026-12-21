@@ -154,6 +154,10 @@ impl Tokens for Generate {
 }
 
 impl Chat for Generate {
+    fn has_template(&self) -> bool {
+        self.template.is_some()
+    }
+
     fn render_options(
         &self,
         messages: &[Message],
@@ -235,6 +239,10 @@ impl Diarize for Queued {
 impl Generator for Queued {
     fn supports_guides(&self) -> bool {
         matches!(self.generate.steer, Steer::Guided(_))
+    }
+
+    fn supports_guided_formats(&self) -> bool {
+        matches!(self.generate.steer, Steer::Guided(Some(_)))
     }
 
     fn vision_model(&self) -> Option<&'static str> {

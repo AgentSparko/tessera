@@ -93,6 +93,12 @@ fn speculative_engine_gate() {
     let (jobs, queue) = mpsc::channel();
     let solo = make_queued(TINY, Steer::Guided(Some(Arc::new(Open))), jobs.clone());
     let b = &make_queued(TINY, Steer::Unguided("batched speculative decoding"), jobs);
+    assert!(
+        solo.supports_guides()
+            && solo.supports_guided_formats()
+            && !crate::api::Chat::has_template(&*solo.generate)
+    );
+    assert!(!b.supports_guides() && !b.supports_guided_formats());
     let with = |f: Change| {
         let mut p = Params::default();
         f(&mut p);
@@ -129,6 +135,7 @@ fn check_stop_token_identity() {
     let file = r#"{"model":{"type":"WordLevel","vocab":{"preface ":0,"<think>é":1},"unk_token":"preface "},"decoder":{"type":"Fuse"}}"#.as_bytes();
     let (jobs, queue) = mpsc::channel();
     let queued = make_queued(file, Steer::Guided(None), jobs);
+    assert!(queued.supports_guides() && !queued.supports_guided_formats());
     let (sink, rx) = channel();
     let params = Params {
         stop: vec!["ZZ".into()],

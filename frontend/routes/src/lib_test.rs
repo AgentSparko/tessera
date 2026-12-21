@@ -7,8 +7,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_tasks::Error;
 use tessera_tasks::api::{
-    AsrStream, Generator, Params, Read, Score, Sink, StreamAsr, StreamAsrConfig, StreamAsrInfo,
+    AsrStream, Embed, EmbedInfo, Embedded, Generator, Params, Read, SamplingDefaults, Score, Sink,
+    StreamAsr, StreamAsrConfig, StreamAsrInfo,
 };
+struct VisionEmbed;
+impl Embed for VisionEmbed {
+    fn info(&self) -> Option<EmbedInfo> {
+        Some(EmbedInfo {
+            dimensions: 1024,
+            max_tokens: 8192,
+            vision: true,
+        })
+    }
+    fn embed(&self, _: &[String]) -> Result<Embedded, Error> {
+        Ok(Embedded::default())
+    }
+}
 struct AsrOnly;
 impl StreamAsr for AsrOnly {
     fn info(&self) -> StreamAsrInfo {
@@ -44,9 +58,16 @@ fn small_routes() {
     let (_, models) = json(&slot, "/v1/models", None);
     let first = &models["data"][0];
     assert_eq!(
-        (&first["id"], &first["max_model_len"], &first["image"]),
-        (&json!("m"), &json!(16), &json!(true))
+        (
+            &first["id"],
+            &first["max_model_len"],
+            &first["context_length"],
+            &first["image"]
+        ),
+        (&json!("m"), &json!(16), &json!(16), &json!(true))
     );
+    assert!(first["chat"] == true && first["tools"] == false && first["reasoning"] == false);
+    assert!(first["guided"] == true && first.get("default_sampling").is_none());
     let (_, tokens) = json(&slot, "/tokenize", Some(json!({"prompt": "ab"})));
     assert_eq!(
         tokens,
@@ -182,6 +203,47 @@ fn conversation_card() {
     let text = card(|_| {});
     assert!(text.get("conversation").is_none() && text.get("realtime").is_none());
     assert!(text.get("transcribe").is_none());
+}
+#[test]
+fn card_metadata() {
+    let mock = Arc::new(MockGenerator::default());
+    let cfg = r#"{"response_template":{"fields":{"thinking":{"open":"<think>","close":"</think>"},"tool_calls":{"open":"<tool_call>","close":"</tool_call>","content":"json"}}}}"#;
+    let parser = tessera_chat::ResponseParser::from_config(cfg).unwrap();
+    let slot = crate::mocks::loaded_as(&mock, |m| {
+        m.created = 1_700_000_000;
+        m.chat = Some(Arc::new(MockChat { response: parser }));
+        m.default_effort = Some("medium".into());
+        m.default_thinking_budget = Some(256);
+        m.default_sampling = SamplingDefaults {
+            temperature: Some(0.5),
+            top_p: Some(0.75),
+            ..SamplingDefaults::default()
+        };
+        (m.slots, m.kv_cache_tokens) = (Some(8), Some(4096));
+        m.embed = Some(Arc::new(VisionEmbed));
+    });
+    let (_, list) = json(&slot, "/v1/models", None);
+    let (_, one) = json(&slot, "/v1/models/m", None);
+    assert!(list["data"][0]["created"] == 1_700_000_000 && one["created"] == 1_700_000_000);
+    assert!(one["chat"] == true && one["tools"] == true && one["reasoning"] == true);
+    assert!(one["guided"] == true && one["default_reasoning_effort"] == "medium");
+    assert!(one["default_thinking_budget"] == 256 && one["slots"] == 8);
+    assert!(one["kv_cache_tokens"] == 4096 && one["embed"] == true && one["vision"] == true);
+    assert!(one["embedding_dimensions"] == 1024 && one["max_input_tokens"] == 8192);
+    assert_eq!(
+        one["default_sampling"],
+        json!({"temperature": 0.5, "top_p": 0.75})
+    );
+    assert_eq!(
+        one["image_sizes"],
+        json!({"step": 2, "largest": 8, "default": 2, "rectangular": true})
+    );
+    let img_only = crate::mocks::loaded_as(&mock, |m| {
+        (m.generator, m.embed, m.decide) = (None, None, None);
+    });
+    let (_, img) = json(&img_only, "/v1/models/m", None);
+    assert!(img["image"] == true && img.get("max_model_len").is_none());
+    assert!(img.get("context_length").is_none() && img.get("chat").is_none());
 }
 #[test]
 fn retrieve_model() {

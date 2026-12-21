@@ -344,6 +344,8 @@ impl<'a> Load<'a> {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
             default_sampling: self.sampling,
+            slots: Some(self.options.slots),
+            kv_cache_tokens: self.options.kv_cache_tokens,
             speech: beside.speech,
             stream_asr: beside.asr,
             strict: self.options.strict,
