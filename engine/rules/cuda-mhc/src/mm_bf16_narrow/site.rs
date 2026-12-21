@@ -1,6 +1,6 @@
 //! Epilogue site matcher for streaming narrow BF16 matmul.
 
-use crate::kit::form_bf16;
+use crate::form_bf16;
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::{T, Term, Tree};
 

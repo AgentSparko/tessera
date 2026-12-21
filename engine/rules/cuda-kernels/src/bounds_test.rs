@@ -1,7 +1,4 @@
 //! Allocation-free u32 loop-wrap boundary tests.
-use crate::norm_gate::{
-    MAX_ROWS as NG_MAX_ROWS, MAX_WIDTH as NG_MAX_WIDTH, SMALL_ROW_LIMIT, check_bounds,
-};
 use crate::shared_mlp::{
     MAX_K as SMLP_MAX_K, MAX_ROWS as SMLP_MAX_ROWS, MAX_SITU_M, WeightKind,
     check_single_row_bounds, check_situ_bounds, situ_work,
@@ -25,18 +22,4 @@ fn smlp_bounds_reject_wrap() {
     }
     assert!(check_situ_bounds(WeightKind::Mxfp8, 8, 1 << 31, 1 << 30).is_some());
     assert!(situ_work(8, 1 << 31, 1 << 30).is_finite());
-}
-#[test]
-fn norm_bounds_reject_wrap() {
-    assert!(check_bounds(1, 0xffff_fffc).is_none());
-    assert!(check_bounds(1, 0xffff_ff80).is_none());
-    assert!(check_bounds(1, NG_MAX_WIDTH + 1).is_none());
-    assert!(check_bounds(u32::MAX as usize, 128).is_none());
-    assert!(check_bounds(NG_MAX_ROWS + 1, 128).is_none());
-    assert!(check_bounds(0, 128).is_none());
-    assert!(check_bounds(1, 0).is_none());
-    assert!(check_bounds(1, 6).is_none());
-    assert_eq!(check_bounds(1, NG_MAX_WIDTH & !3), Some(1));
-    assert_eq!(check_bounds(SMALL_ROW_LIMIT, 128), Some(1));
-    assert_eq!(check_bounds(NG_MAX_ROWS, 128), Some(4));
 }

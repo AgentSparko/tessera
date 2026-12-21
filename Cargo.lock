@@ -2687,11 +2687,14 @@ dependencies = [
 name = "tessera-cuda-mhc"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-device",
+ "tessera-fused",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
+ "tessera-linear",
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",

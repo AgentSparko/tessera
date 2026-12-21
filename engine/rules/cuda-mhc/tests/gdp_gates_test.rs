@@ -1,6 +1,6 @@
 //! GDP gate lowering tests.
 
-use tessera_cuda_kernels as _;
+use tessera_cuda_mhc as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Act, DType, Dim, DimName, EntryKind, Graph, Role, TensorType};
 use tessera_linear as _;

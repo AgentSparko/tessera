@@ -1,6 +1,6 @@
 //! Fused CUDA GDP decay and beta projection rule.
 
-use crate::kit::{form_bf16, kernel_file, plan_target};
+use crate::{form_bf16, kernel_file, plan_target};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{BF16_FORM, Load as Stored, writable};
 use tessera_lower::{

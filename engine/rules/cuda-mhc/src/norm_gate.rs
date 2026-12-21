@@ -1,6 +1,6 @@
 //! Fused CUDA/ROCm RMSNorm with output activation gate.
 
-use crate::kit::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
+use crate::{flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, needs, rocm_rule};
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::{Load as Stored, plain, writable};

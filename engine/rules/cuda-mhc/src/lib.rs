@@ -1,7 +1,12 @@
 //! CUDA multi-stream mHC and wide-residual lowering rules.
 
+#[cfg(test)]
+mod bounds_test;
+mod gdp_gates;
 mod mhc;
 mod mhc_post_rms;
+mod mm_bf16_narrow;
+mod norm_gate;
 mod wide_residual;
 
 tessera_lower::kernel_header!("cuda-mhc", "mhc_common.cuh");

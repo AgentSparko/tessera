@@ -3,12 +3,12 @@ mod common;
 use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
-use common::{shift_input, sig_gate, smlp, to_f32, tuned, typed};
+use common::{shift_input, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::{Context, Rows};
-use tessera_graph::{Bf16, Composite, DType, Graph, NodeId, Op, Region};
+use tessera_graph::{Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
@@ -19,8 +19,8 @@ use tessera_lower::{
 use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
-use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, narrow, wide_top_k};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -425,94 +425,6 @@ fn top_k_ties() {
         }
     }
 }
-/// Narrow matmul on exact, extreme and rounding inputs.
-mod narrow {
-    use super::*;
-    fn spec(epi: NarrowEpi) -> Narrow {
-        Narrow {
-            k: 64,
-            n: 4,
-            epi,
-            prep: false,
-            batch: 0,
-            keep_product: false,
-            max_rows: 4096,
-        }
-    }
-    fn plan(g: &tessera_graph::Graph, rows: usize, pins: Pins, s: &Settings) -> Plan {
-        let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(s).pinned(pins)).unwrap();
-        assert!(names(&plan).contains(&"cuda_mm_bf16_narrow"));
-        plan
-    }
-    fn bf16(v: f32) -> f32 {
-        f32::from(Bf16::from(v))
-    }
-    /// Fp32 range stays bit-exact. Huge inputs avoid NaN.
-    #[test]
-    fn exact_range() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::Plain));
-        for rows in [4usize, 64] {
-            let mut x = vec![0.0f32; rows * 64];
-            for r in 0..rows {
-                x[r * 64..r * 64 + 4].copy_from_slice(&[131072.0, 2.0f32.powi(-25), 1.0e38, -1.0]);
-            }
-            let mut w = vec![0.0f32; 4 * 64];
-            [0, 1, 65, 128, 131, 194]
-                .into_iter()
-                .for_each(|i| w[i] = 1.0);
-            let (x, w) = (Tensor::f32(vec![rows, 64], x), Tensor::f32(vec![4, 64], w));
-            let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-            let got = exec(plan(&g, rows, Pins::all(BF16_FORM), &s), &[w], &[x], &s);
-            let [g, w] = [&got[0], &want[0]].map(|t| bits(t.floats().unwrap()));
-            assert_eq!(g, w, "rows={rows}");
-        }
-        use NarrowEpi::{HcInject, Relu, Sigmoid, Silu, Tanh};
-        for epi in [HcInject, Sigmoid, Silu, Tanh, Relu] {
-            let g = narrow(&spec(epi));
-            let (mut x, mut w) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
-            for i in 0..4 {
-                x[i * 64] = if i % 2 == 0 { 1.0e38 } else { -1.0e38 };
-                w[i * 64] = 1.0;
-            }
-            let (ins, ws) = ([Tensor::f32(vec![4, 64], x)], [Tensor::f32(vec![4, 64], w)]);
-            let got = exec(plan(&g, 4, Pins::all(BF16_FORM), &s), &ws, &ins, &s);
-            assert!(to_f32(&got[0]).iter().all(|v| !v.is_nan()), "{epi:?}");
-        }
-    }
-    /// Bf16 activations round at each stage boundary.
-    #[test]
-    fn bf16_rounding() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::HcInject));
-        let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-        for rows in [4usize, 40] {
-            let x: Vec<f32> = (0..rows * 64)
-                .map(|i| (((i / 64) * 7 + (i % 64) * 3) as f32 * 0.017).sin())
-                .collect();
-            let w: Vec<f32> = (0..4 * 64)
-                .map(|i| bf16((((i / 64) * 13 + (i % 64) * 5) as f32 * 0.031).cos() * 0.25))
-                .collect();
-            let mut want = vec![0.0f32; rows * 4];
-            for r in 0..rows {
-                for c in 0..4 {
-                    let mut acc = 0.0f32;
-                    for k in 0..64 {
-                        acc = w[c * 64 + k].mul_add(x[r * 64 + k], acc);
-                    }
-                    let t = bf16(0.25 * bf16(acc));
-                    want[r * 4 + c] = 2.0 * bf16(1.0 / (1.0 + (-t).exp()));
-                }
-            }
-            let ins = [Tensor::f32(vec![rows, 64], x)];
-            let ws = [Tensor::f32(vec![4, 64], w)];
-            let got = exec(plan(&g, rows, pins.clone(), &s), &ws, &ins, &s);
-            let got = got[0].floats().unwrap();
-            let off = max_abs_diff(got, &want);
-            assert!(off <= 1e-6, "rows={rows} off={off:e}");
-        }
-    }
-}
 /// A huge input times a block scale stays finite.
 #[test]
 fn smlp_finite_range() {
@@ -554,73 +466,6 @@ fn smlp_finite_range() {
             let got = exec(plan, &ws, &ins, &s);
             let (gf, wf) = (got[0].floats().unwrap(), want[0].floats().unwrap());
             assert_close(gf, wf, 1e-5, &format!("{part:?}"));
-        }
-    }
-}
-/// Norm gate rounding and range on crafted values.
-mod norm_gate {
-    use super::*;
-    const PROBES: [u32; 8] = [
-        0x3f80_8000,
-        0x3f81_8000,
-        0xbf80_8000,
-        0xbf81_8000,
-        0x7f7f_0000,
-        0x7f7f_c000,
-        0xff7f_c000,
-        0,
-    ];
-    /// One row through a norm gate of weight `w`.
-    fn go(s: &Settings, pins: Pins, eps: f32, ins: [Vec<f32>; 3]) -> Vec<f32> {
-        let [w, x, z] = ins;
-        let width = w.len();
-        let g = sig_gate(1, width as u64, eps, 2048);
-        let plan = lower(&g, 0, &[(Rows, 1)], &Device::guess(s).pinned(pins)).unwrap();
-        assert_eq!(plan.steps.len(), 1);
-        let row = |v| Tensor::f32(vec![1, 1, width], v);
-        let got = exec(plan, &[Tensor::f32(vec![width], w)], &[row(x), row(z)], s);
-        got[0].view().to_f32().unwrap()
-    }
-    /// Bf16 outputs round half to even and saturate.
-    #[test]
-    fn bf16_rounding() {
-        let Some(s) = cuda() else { return };
-        let pins = bf16_io(Pins::default()).pin("norm", F32_FORM);
-        let w: Vec<f32> = (0..128).map(|i| f32::from_bits(PROBES[i % 8])).collect();
-        let got = go(&s, pins, 0.0, [w.clone(), vec![1.0; 128], vec![100.0; 128]]);
-        for (g, w) in got.iter().zip(&w) {
-            assert_eq!(g.to_bits(), u32::from(Bf16::from(*w).0) << 16);
-        }
-    }
-    /// Huge, tiny, NaN and inf rows follow the norm.
-    #[test]
-    fn extreme_rows() {
-        let Some(s) = cuda() else { return };
-        let pins = Pins::default().pin("norm", F32_FORM);
-        for wl in [128usize, 256] {
-            let (z, one) = (vec![0.0; wl], vec![1.0; wl]);
-            for (scale, eps) in [(1e20, 1e-6), (3e38, 1e-6), (1e-22, 0.0), (1e-20, 0.0)] {
-                let got = go(
-                    &s,
-                    pins.clone(),
-                    eps,
-                    [one.clone(), vec![scale; wl], z.clone()],
-                );
-                assert!(got.iter().all(|v| v.is_finite() && (v - 0.5).abs() < 1e-5));
-            }
-            let got = go(
-                &s,
-                pins.clone(),
-                1e-6,
-                [vec![3e38; wl], vec![0.5; wl], z.clone()],
-            );
-            assert_close(&got, &vec![1.5e38; wl], 1e-5, "huge weight");
-            let (mut nan, mut inf) = (vec![1.0; wl], vec![1.0; wl]);
-            (nan[wl - 7], inf[17]) = (f32::NAN, f32::INFINITY);
-            let got = go(&s, pins.clone(), 1e-6, [one.clone(), nan, z.clone()]);
-            assert!(got.iter().all(|v| v.is_nan()));
-            let got = go(&s, pins.clone(), 1e-6, [one.clone(), inf, z.clone()]);
-            assert!(got[17].is_nan() && got.iter().enumerate().all(|(i, &v)| i == 17 || v == 0.0));
         }
     }
 }
@@ -709,58 +554,6 @@ fn bf16_rne_and_sat() {
     let (hyp, g0, p0) = (to_f32(&got[2]), to_f32(&got[0]), to_f32(&gp[0]));
     assert_eq!((hyp[0], hyp[1]), (1.0, 1.015_625));
     assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive() && max_abs_diff(&g0, &p0) <= 2e-2);
-}
-/// Fused pre-scale, RMSNorm, residual add, and scalar multiply parity.
-#[test]
-fn norm_post_cuda_parity() {
-    use tessera_graph::{Dim, DimName::Hidden, EntryKind, Role};
-    use tessera_testkit::graphs::floats;
-    use tessera_trace::{Model, Norm, Scalar, Weights, declare};
-    #[derive(Weights)]
-    struct Pw {
-        #[shape(Hidden)]
-        w: Norm,
-        #[shape()]
-        s: Scalar,
-    }
-    let Some(s) = cuda() else { return };
-    let mut rng = Noise(9057);
-    let dev = Device::guess(&s).pinned(bf16_io(Pins::default()));
-    let d0 = dev.clone().without("norm_post_cuda");
-    let fp = || floats([Rows, Hidden]);
-    for (mode, rows, w, want_k) in [
-        (0u8, 128, 512, "norm_add_scale_cuda"),
-        (1, 16, 512, "norm_add_cuda"),
-        (2, 130, 512, "scale_norm_cuda"),
-        (0, 73, 2048, "norm_add_scale_cuda"),
-    ] {
-        let dims = vec![
-            Dim::bounded(Rows, rows as u64),
-            Dim::fixed(Hidden, w as u64),
-        ];
-        let m = Model::new(dims);
-        let pw: Pw = declare(&m);
-        let [y, res] = m.entry(EntryKind::Forward, [fp(), fp()]);
-        let out = match mode {
-            0 => res.add(&y.rms_norm(&pw.w, 1e-6)).mul_scalar(&pw.s),
-            1 => res.add(&y.rms_norm(&pw.w, 1e-6)),
-            _ => y.scale((w as f32).powf(-0.5)).rms_norm(&pw.w, 1e-6),
-        };
-        let g = m.finish([(Role::Logits, &out)]);
-        let d = [(Rows, rows as u64)];
-        let p1 = lower(&g, 0, &d, &dev).unwrap();
-        let p0 = lower(&g, 0, &d, &d0).unwrap();
-        assert!(p1.steps.iter().any(|st| st.kernel.name() == want_k));
-        let ws = [rng.scaled(&[w], false, 1.0), rng.scaled(&[1], false, 0.5)];
-        let x = rng.scaled(&[rows, w], false, 1.0);
-        let xs = [x.clone(), x];
-        let wn = &ws[..1 + usize::from(mode == 0)];
-        let (a, b) = (
-            to_f32(&exec(p1, wn, &xs, &s)[0]),
-            to_f32(&exec(p0, wn, &xs, &s)[0]),
-        );
-        assert!(max_abs_diff(&a, &b) <= 2e-2);
-    }
 }
 fn scaled_top_k(r: u64, w: u64, k: u64) -> Graph {
     use tessera_graph::{Dim, DimName::TopK, EntryKind, Role::Logits, TensorType};

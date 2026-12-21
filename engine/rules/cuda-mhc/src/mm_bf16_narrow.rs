@@ -1,6 +1,6 @@
 //! Streaming multi-row narrow BF16 matmul rule on CUDA.
 
-use crate::kit::{LeafMm, form_bf16, kernel_file, leaf_mm, plan_target};
+use crate::{form_bf16, kernel_file, plan_target};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{
@@ -179,6 +179,48 @@ fn nm_launches(k: &NarrowMm, step: &Step) -> Vec<Launch> {
         ],
         shape: k.shape().expect("a grid"),
     }]
+}
+
+/// A matmul of rows `x` by a BF16 leaf weight.
+struct LeafMm {
+    x: T,
+    w: T,
+    rows: usize,
+    n: usize,
+    k: usize,
+    x_bf16: bool,
+}
+
+/// Matches matmul `mat` under `at` within `limits(n, k)`.
+fn leaf_mm(tree: &Tree, mat: T, at: T, limits: impl Fn(usize, usize) -> bool) -> Option<LeafMm> {
+    let node = tree.node(mat);
+    let (x, w) = (node.args[0], node.args[1]);
+    if !tree.leaf(w) || tree.node(w).form.name() != BF16_FORM.name() {
+        return None;
+    }
+    let x_bf16 = form_bf16(tree.node(x).form)?;
+    let [n, k] = tree.node(w).shape[..] else {
+        return None;
+    };
+    if !limits(n, k) {
+        return None;
+    }
+    if tree.node(x).shape.last() != Some(&k) || tree.node(at).shape.last() != Some(&n) {
+        return None;
+    }
+    let total_x = tree.elements(x);
+    if total_x == 0 || !total_x.is_multiple_of(k) {
+        return None;
+    }
+    let rows = total_x / k;
+    Some(LeafMm {
+        x,
+        w,
+        rows,
+        n,
+        k,
+        x_bf16,
+    })
 }
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
