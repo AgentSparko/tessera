@@ -447,7 +447,7 @@ pub fn copy_pad_rows(
     src: u64,
     (dst_row, rows, pad_to, width): (usize, usize, usize, usize),
 ) -> Result<(), Error> {
-    if dst.form.block() != 1 || !matches!(dst.form.name(), "f32" | "bf16") {
+    if dst.form.block() != 1 || !matches!(dst.form.name(), "f32" | "bf16" | "u32") {
         return Err(tessera_run::Error::InputShape(0).into());
     }
     let rb = width * dst.form.bytes(1);

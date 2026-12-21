@@ -1,7 +1,7 @@
 use super::{Error, context_bucket, copy_pad_rows, row_bucket};
 use std::ops::Range;
 use tessera_codegen::Precision;
-use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, U32_FORM};
 use tessera_lower::{Plan, Platform, Slot};
 use tessera_run::{Base, Error as RunError, Run};
 
@@ -186,7 +186,7 @@ fn copy_pad_bf16() {
         dims: 2,
         shape: [6, 8, 0, 0],
     };
-    for (form, elem) in [(BF16_FORM, 2usize), (F32_FORM, 4usize)] {
+    for (form, elem) in [(BF16_FORM, 2usize), (F32_FORM, 4usize), (U32_FORM, 4usize)] {
         let row_bytes = 8 * elem;
         let src: Vec<u8> = (0..2 * row_bytes)
             .map(|i| (i as u8).wrapping_add(1))
