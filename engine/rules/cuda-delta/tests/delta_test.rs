@@ -269,9 +269,9 @@ fn cuda_delta_one_exact() {
     assert!(matches!(st(0), Arg::Value(b) if b.as_slice() == 126u32.to_ne_bytes()));
     assert!(matches!(st(pk.commit().start), Arg::Value(b) if b.as_slice() == 127u32.to_ne_bytes()));
 }
-fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
+fn hh_graph_bounded(s: u64, d: [u64; 4], hh: u32, max_rows: u64) -> Graph {
     use DimName::{HeadDim as Dk, Heads as H, Hidden as Dv, KvHeads as Kh, Seqs as S};
-    let mut ds = vec![Dim::bounded(Rows, 4096), Dim::fixed(S, s)];
+    let mut ds = vec![Dim::bounded(Rows, max_rows), Dim::fixed(S, s)];
     for (n, v) in [H, Kh, Dk, Dv].into_iter().zip(d) {
         ds.push(Dim::fixed(n, v));
     }
@@ -290,6 +290,9 @@ fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
     let sc = (d[2] as f32).sqrt().recip();
     let out = m.delta_householder_rows(sc, hh, &st, [&q, &k, &v], [&g, &b], [&sl, &po]);
     m.finish([(Role::Logits, &out)])
+}
+fn hh_graph(s: u64, d: [u64; 4], hh: u32) -> Graph {
+    hh_graph_bounded(s, d, hh, 4096)
 }
 #[test]
 fn rocm_hh_parity() {
@@ -362,23 +365,47 @@ fn rocm_hh_parity() {
     }
 }
 
-fn hh_range_input(n: usize, start: u32) -> [Tensor; 7] {
+fn hh_sparse_input(
+    n: usize,
+    start: u32,
+    q_split: usize,
+    writes: &[(usize, f32, f32)],
+    k_ovr: &[(usize, &[f32])],
+    q_tail: &[f32],
+    g_ovr: &[(usize, f32)],
+) -> [Tensor; 7] {
     let mut q = vec![0.; n * 2 * 128];
     let mut k = vec![0.; n * 2 * 3 * 128];
     let mut v = vec![0.; n * 4 * 3 * 64];
+    let mut g = vec![0.; n * 4];
     let mut rate = vec![0.; n * 4 * 3];
-    for row in q.as_chunks_mut::<128>().0 {
-        row[usize::from(start == 0)] = 1.;
+    for (i, row) in q.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+        if start == 0 && i < q_split {
+            (row[1], row[129]) = (1., 1.);
+        } else {
+            row[..q_tail.len()].copy_from_slice(q_tail);
+            row[128..128 + q_tail.len()].copy_from_slice(q_tail);
+        }
     }
     for row in k.as_chunks_mut::<128>().0 {
         row[0] = 1.;
     }
     if start == 0 {
-        for (i, val) in [(0, -0.75), (11, 255.)] {
+        for &(i, ks) in k_ovr {
+            for kh in 0..2 {
+                let row = &mut k[((i * 2 + kh) * 3) * 128..][..128];
+                row[0] = 0.;
+                row[..ks.len()].copy_from_slice(ks);
+            }
+        }
+        for &(i, dv) in g_ovr {
+            g[i * 4..][..4].fill(dv);
+        }
+        for &(i, val, r) in writes {
             for h in 0..4 {
                 let j = (i * 4 + h) * 3;
-                rate[j] = 1.;
-                v[j * 64..][..64].fill(val * 2_f32.powi(120));
+                rate[j] = r;
+                v[j * 64..][..64].fill(val);
             }
         }
     }
@@ -387,8 +414,53 @@ fn hh_range_input(n: usize, start: u32) -> [Tensor; 7] {
         bf(vec![n, 2, 128], &q),
         bf(vec![n, 2, 3, 128], &k),
         bf(vec![n, 4, 3, 64], &v),
-        bf(vec![n, 4], &vec![0.; n * 4]),
+        bf(vec![n, 4], &g),
         bf(vec![n, 4, 3], &rate),
+        Tensor::u32(vec![n], vec![0; n]),
+        Tensor::u32(vec![n], (start..start + n as u32).collect()),
+    ]
+}
+
+fn hh_range_input(n: usize, start: u32) -> [Tensor; 7] {
+    // Huge-scale chunks fall back before chunk 2 cancels RHS.
+    let ws = [
+        (0, -0.75 * 2_f32.powi(63), 1.0),
+        (21, 0.75 * 2_f32.powi(64), 1.0),
+        (42, 0.0, 1.0),
+        (43, 1.0, 1.0),
+    ];
+    hh_sparse_input(n, start, 43, &ws, &[], &[1.0], &[])
+}
+
+fn hh_drift_input(n: usize, start: u32, h: usize, kh: usize, read_only: bool) -> [Tensor; 7] {
+    let mut q = vec![0.; n * kh * 128];
+    let mut k = vec![0.; n * kh * 3 * 128];
+    let mut v = vec![0.; n * h * 3 * 64];
+    let rate = vec![if read_only { 0. } else { 1. }; n * h * 3];
+    for row in q.as_chunks_mut::<128>().0 {
+        row[0] = 1.;
+    }
+    for row in k.as_chunks_mut::<128>().0 {
+        row[0] = 1.;
+    }
+    if !read_only {
+        let vals = [1.0f32, -1.0, 3.0 / 1024.0];
+        for i in 0..n {
+            for head in 0..h {
+                for (step, &val) in vals.iter().enumerate() {
+                    let j = (i * h + head) * 3 + step;
+                    v[j * 64..][..64].fill(val);
+                }
+            }
+        }
+    }
+    let bf = |shape, xs: &[f32]| Tensor::from_bytes(shape, Bf, &BF16_FORM.pack(xs));
+    [
+        bf(vec![n, kh, 128], &q),
+        bf(vec![n, kh, 3, 128], &k),
+        bf(vec![n, h, 3, 64], &v),
+        bf(vec![n, h], &vec![0.; n * h]),
+        bf(vec![n, h, 3], &rate),
         Tensor::u32(vec![n], vec![0; n]),
         Tensor::u32(vec![n], (start..start + n as u32).collect()),
     ]
@@ -400,13 +472,29 @@ fn cuda_hh_wy_prefill() {
     let dev = Device::guess(&Settings::default())
         .on(cuda_plat("sm_121", 99))
         .with_compute(Compute::Bf16);
-    let wy = "cuda_delta_hh_wy";
-    let old = "cuda_delta_hh_128";
-    assert_eq!(
-        bare_bounds(include_str!("../src/delta_hh_wy.cu"), Backend::Cuda),
-        0
+    let (scan, prep) = ("cuda_delta_hh_wy_scan", "cuda_delta_hh_wy_prep");
+    let (wy, wy8, old) = (
+        "cuda_delta_hh_wy_v16",
+        "cuda_delta_hh_wy_v8",
+        "cuda_delta_hh_128",
     );
-    assert_eq!(row_entry(&g, 256, &dev), wy);
+    for src in [
+        include_str!("../src/delta_hh_wy.cu"),
+        include_str!("../src/delta_hh_wy_prep.cuh"),
+        include_str!("../src/delta_hh_wy_v8.cuh"),
+    ] {
+        assert_eq!(bare_bounds(src, Backend::Cuda), 0);
+    }
+    let ents = |gr: &Graph, r: u64, d: &Device| {
+        lower(gr, 0, &[(Rows, r)], d)
+            .unwrap()
+            .steps
+            .iter()
+            .map(step_entry)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ents(&g, 256, &dev), vec![scan, prep, wy]);
+    assert_ne!(ents(&g, 256, &dev)[2], "cuda_delta_hh_wy");
     assert_eq!(row_entry(&g, 224, &dev), old);
     assert_eq!(
         row_entry(&g, 256, &dev.clone().with_compute(Compute::Exact)),
@@ -416,10 +504,101 @@ fn cuda_hh_wy_prefill() {
         row_entry(&g, 256, &dev.clone().on(cuda_plat("sm_75", 64))),
         old
     );
+    // TP=1 uses v16 and TP=2 single-seq uses v8.
+    let (g_tp1, g_tp2) = (
+        hh_graph(1, [24, 24, 128, 64], 3),
+        hh_graph(1, [12, 12, 128, 64], 3),
+    );
+    let g_tp2_m = hh_graph(16, [12, 12, 128, 64], 3);
+    assert_eq!(ents(&g_tp1, 256, &dev), vec![scan, prep, wy]);
+    assert_eq!(ents(&g_tp2, 256, &dev), vec![scan, prep, wy8]);
+    assert_eq!(ents(&g_tp2_m, 256, &dev), vec![scan, prep, wy]);
+    assert_eq!(
+        ents(
+            &g_tp1,
+            256,
+            &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=1"])
+        ),
+        vec![scan, prep, wy8]
+    );
+    assert_eq!(
+        ents(
+            &g_tp2,
+            256,
+            &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=2"])
+        ),
+        vec![scan, prep, wy]
+    );
+    let lp256 = |gr: &Graph, dv: &Device| lower(gr, 0, &[(Rows, 256)], dv).unwrap();
+    let p_g1 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:groups=1"]));
+    assert!(step_text(&p_g1.steps[2]).contains("#define CDH_WY_GROUPS 1\n"));
+    let p_g2 = lp256(&g, &dev);
+    for legacy in ["cuda_delta_hh_wy:groups=3", "cuda_delta_hh_wy:groups=4"] {
+        let p_leg = lp256(&g, &tuned(&dev, &[legacy]));
+        assert!(step_text(&p_leg.steps[2]).contains("#define CDH_WY_GROUPS 2\n"));
+        assert_eq!(
+            p_leg.steps[2].kernel.load_key(),
+            p_g2.steps[2].kernel.load_key()
+        );
+    }
+    // Check load ops, form-aware bytes, width-free prep, and tile traffic.
+    let (l_scan, l_prep, l_rec16) = (
+        p_g2.steps[0].kernel.load(0).unwrap(),
+        p_g2.steps[1].kernel.load(0).unwrap(),
+        p_g2.steps[2].kernel.load(0).unwrap(),
+    );
+    assert!(l_scan.trip.loads > 0.0 && l_scan.reads.len() == 2);
+    assert!(l_prep.trip.bf16_flops > 0.0 && l_prep.loaded() > 0.0 && l_prep.reads.len() == 5);
+    assert!(l_rec16.trip.bf16_flops > 0.0 && l_rec16.loaded() > 0.0 && l_rec16.reads.len() == 8);
+    let g_w128 = hh_graph(2, [4, 2, 128, 128], 3);
+    let p_w128 = lp256(&g_w128, &dev);
+    assert_eq!(p_g2.steps[1].kernel.work(0), p_w128.steps[1].kernel.work(0));
+    assert_eq!(p_g2.steps[1].kernel.load(0), p_w128.steps[1].kernel.load(0));
+    let p_v8 = lp256(&g, &tuned(&dev, &["cuda_delta_hh_wy:rec_v_tile=1"]));
+    let l_rec8 = p_v8.steps[2].kernel.load(0).unwrap();
+    assert_eq!(l_rec8.reads, l_rec16.reads);
+    assert!(l_rec8.loaded() > l_rec16.loaded());
+    let bp = Pins::all(BF16_FORM)
+        .activations(BF16_FORM)
+        .outputs(BF16_FORM);
+    let p_bf16 = lp256(&retyped(g.clone(), Bf, Bf), &dev.clone().pinned(bp.clone()));
+    let (l_prep_bf, l_rec_bf) = (
+        p_bf16.steps[1].kernel.load(0).unwrap(),
+        p_bf16.steps[2].kernel.load(0).unwrap(),
+    );
+    assert!(l_prep_bf.reads[0] < l_prep.reads[0] && l_rec_bf.reads[2] < l_rec16.reads[2]);
+    // Synthetic extreme boundary checks avoid integer overflow during lowering.
+    let g_big = hh_graph_bounded(1, [4096, 4096, 128, 1 << 20], 16, 1 << 20);
+    let p_big = lower(
+        &g_big,
+        0,
+        &[(Rows, 1 << 20)],
+        &dev.clone().without("delta_rows").without("cpu_delta_rows"),
+    )
+    .unwrap();
+    assert_eq!(step_entry(&p_big.steps[2]), wy);
+    assert!(p_big.steps.iter().all(|s| {
+        s.kernel.work(0).is_finite()
+            && s.kernel
+                .load(0)
+                .is_some_and(|l| l.written.is_finite() && l.loaded().is_finite())
+    }));
+    let g_max = hh_graph_bounded(1, [16, 16, 128, 1024], 16, 1 << 20);
+    let p_max = lower(&g_max, 0, &[(Rows, 1 << 20)], &dev).unwrap();
+    assert_eq!(step_entry(&p_max.steps[2]), wy8);
+    assert!(p_max.steps.iter().all(|s| s.kernel.work(0).is_finite()));
+    let g_over_rows = hh_graph_bounded(1, [4, 2, 128, 64], 3, (u32::MAX as u64) - 31);
+    assert_eq!(row_entry(&g_over_rows, (u32::MAX as u64) - 31, &dev), old);
+    let g_over_w = hh_graph_bounded(1, [4, 2, 128, (u32::MAX as u64) - 15], 3, 256);
+    assert_eq!(row_entry(&g_over_w, 256, &dev), old);
+    let g_over_y = hh_graph_bounded(2, [32_768, 32_768, 128, 8], 3, 256);
+    assert_eq!(row_entry(&g_over_y, 256, &dev), old);
+
     let range = hh_range_input(256, 0);
     let v = to_f32(&range[2]);
-    // Finite second-chunk RHS rounds to BF16 infinity.
-    assert_eq!((v[11 * 4 * 3 * 64] - v[0]).to_bits(), 0x7f7fc000);
+    // Extreme-scale values trigger fallback before clean resumption.
+    assert!(v[0].abs() <= 2_f32.powi(64));
+    assert!((v[21 * 4 * 3 * 64] - v[0]).abs() > 2_f32.powi(64));
     let off = ["cuda_delta_hh_wy:enabled=0"];
     let disabled = tuned(&dev, &off);
     assert_eq!(row_entry(&g, 256, &disabled), old);
@@ -428,7 +607,7 @@ fn cuda_hh_wy_prefill() {
         let plan = |d| lower(&short, 0, &[(Rows, n)], d).unwrap();
         let (a, b) = (plan(&dev), plan(&disabled));
         let (x, y) = (&a.steps[0], &b.steps[0]);
-        assert_ne!(step_entry(x), wy);
+        assert_ne!(step_entry(x), scan);
         assert_eq!(step_entry(x), step_entry(y));
         assert_eq!(step_text(x), step_text(y));
         assert_eq!(x.kernel.load_key(), y.kernel.load_key());
@@ -443,22 +622,23 @@ fn cuda_hh_wy_prefill() {
     if d.platform.bf16_tile().is_none() {
         return;
     }
+    let ov_pos: Vec<u32> = (0..256).map(|i| i & 1).collect();
+    let dup_pos: Vec<u32> = (0..256).map(|i| if i == 42 { 41 } else { i }).collect();
+    let rst_pos: Vec<u32> = (0..256)
+        .map(|i| if i < 100 { i } else { i - 100 })
+        .collect();
     for bf in [false, true] {
         let (graph, device) = if bf {
-            (
-                retyped(g.clone(), Bf, Bf),
-                d.clone().pinned(
-                    Pins::all(BF16_FORM)
-                        .activations(BF16_FORM)
-                        .outputs(BF16_FORM),
-                ),
-            )
+            (retyped(g.clone(), Bf, Bf), d.clone().pinned(bp.clone()))
         } else {
             (g.clone(), d.clone())
         };
         let plan = |r, dev: &Device| lower(&graph, 0, &[(Rows, r)], dev).unwrap();
         let pf = plan(257, &device);
-        assert_eq!(step_entry(&pf.steps[0]), wy);
+        assert_eq!(
+            pf.steps.iter().map(step_entry).collect::<Vec<_>>(),
+            vec![scan, prep, wy]
+        );
         let mut fast = open(pf, &settings).unwrap();
         let reference = tuned(&device, &off);
         let mut base = open(plan(257, &reference), &settings).unwrap();
@@ -483,17 +663,188 @@ fn cuda_hh_wy_prefill() {
             .unzip();
         check(&slots, &pos, 702);
         check(&[0], &[387], 703);
+        check(&[0; 256], &ov_pos, 704);
+        check(&[0; 256], &dup_pos, 705);
+        check(&[0; 256], &rst_pos, 706);
         if bf {
-            for (n, input) in [(256, &range), (1, &hh_range_input(1, 256))] {
-                let (expected, got) = compare(n, input);
-                assert_eq!(got, expected);
-                if n == 256 {
-                    assert!(got.iter().all(|&x| x == 0.));
-                } else {
-                    assert!(got.iter().all(|&x| x.is_finite() && x > 0.));
+            // Check RHS overflow, cancellation, WY resume, Cq precision, and decode.
+            let sp = |split,
+                      ws: &[(usize, f32, f32)],
+                      ko: &[(usize, &[f32])],
+                      qt: &[f32],
+                      go: &[(usize, f32)]| {
+                hh_sparse_input(256, 0, split, ws, ko, qt, go)
+            };
+            let (k_tilt, k_unit): (&[f32], &[f32]) = (&[1.0, 0.125], &[0.5, 0.5, 0.5, 0.5]);
+            let sp30 =
+                |ws: &[(usize, f32, f32)], ko: &[(usize, &[f32])]| sp(30, ws, ko, &[1.0], &[]);
+            let mut hilos: Vec<_> = [
+                (0.0, 1.0, 1.0, &[][..]),
+                (0.0, 3.0, 1.0, &[]),
+                (0.0, 42.0, 1.0, &[]),
+                (16_384.0, 1.0, 1.0, &[]),
+                (16_384.0, 3.0, 1.0, &[]),
+                (16_384.0, 42.0, 1.0, &[]),
+                (16_384.0, -16_256.0, 0.5, &[]),
+                (34_048.0, -55_808.0, 0.378_906_25, &[]),
+                (96_256.0, -62_720.0, 0.605_468_75, &[]),
+                (34_048.0, -55_808.0, 0.378_906_25, &[(30, k_tilt)]),
+                (96_256.0, -62_720.0, 0.605_468_75, &[(30, k_tilt)]),
+                (8_256.0, -32_000.0, 117.0 / 256.0, &[(30, k_unit)]),
+                (-13_312.0, 47_872.0, 125.0 / 256.0, &[(30, k_unit)]),
+            ]
+            .into_iter()
+            .map(|(a, b, r, ko)| sp30(&[(0, 1_056_768.0, 0.625), (29, a, 1.0), (30, b, r)], ko))
+            .collect();
+            // Shifted boundary, 3-term U_dec/S0 carry, and FP32 RHS/dot/Cq guards.
+            for (v0, v29, r29, v30, r30) in [
+                (2_f32.powi(26), 0.0, 1.0, 1.0, 1.0),
+                (-1_048_576.0, 37_888.0, 0.496_093_75, 27_264.0, 0.949_218_75),
+                (33_554_432.0, 96_256.0, 1.0, -62_720.0, 155.0 / 256.0),
+                (67_108_864.0, 34_048.0, 1.0, -55_808.0, 97.0 / 256.0),
+            ] {
+                hilos.push(sp30(&[(0, v0, 1.0), (29, v29, r29), (30, v30, r30)], &[]));
+            }
+            for (v0, v20, v29, v30) in [
+                (-4.0, 1_056_768.0, 16_384.0, 1.0),
+                (-1.0 / 128.0, 2_064.0, 32.0, 1.0 / 512.0),
+            ] {
+                let ws = [
+                    (0, v0, 1.0),
+                    (20, v20, 0.625),
+                    (29, v29, 1.0),
+                    (30, v30, 1.0),
+                ];
+                hilos.push(sp30(&ws, &[]));
+            }
+            let (q_cq, k_cq): (&[f32], &[f32]) =
+                (&[1.0, 0.0, 3.0 / 1024.0], &[0.5, 0.0, 0.5, 0.5, 0.5]);
+            let cq_ws = [(29, 64.0, 1.0), (30, -1.0 / 32.0, 1.0)];
+            let cq_qk = sp(30, &cq_ws, &[(29, k_cq)], q_cq, &[]);
+            let cq_dec = hh_sparse_input(1, 256, 0, &[], &[], q_cq, &[]);
+            let cqg_ws = [(29, 128.0, 1.0), (30, 0.0625, 1.0)];
+            hilos.push(sp(30, &cqg_ws, &[], &[1.0], &[(30, -0.25)]));
+            let rws = [
+                (0, -0.75 * 2_f32.powi(63), 1.0),
+                (21, 0.75 * 2_f32.powi(64), 1.0),
+                (41, 0.0, 1.0),
+                (42, 1.0, 1.0),
+            ];
+            let mut go: Vec<_> = (21..=39).map(|r| (r, -64.0_f32)).collect();
+            go.push((40, -1.0 / 16384.0));
+            let decays: Vec<_> = [(2048.0_f32, -0.5_f32), (1984.0, -0.5), (512.0, -7.0 / 64.0)]
+                .into_iter()
+                .map(|(a, v41)| {
+                    let ws = [(39, -a, 1.0), (40, a, 0.5), (41, v41, 0.0625)];
+                    sp(40, &ws, &[], &[1.0], &go)
+                })
+                .collect();
+            let resumed = sp(42, &rws, &[], &[1.0], &[]);
+            let dec_zero = hh_range_input(1, 256);
+            let drift_pf = hh_drift_input(256, 0, 4, 2, false);
+            let drift_dec = hh_drift_input(1, 256, 4, 2, true);
+            for (tile_knob, want_rec) in [
+                ("cuda_delta_hh_wy:rec_v_tile=2", wy),
+                ("cuda_delta_hh_wy:rec_v_tile=1", wy8),
+            ] {
+                let dt = tuned(&device, &[tile_knob]);
+                let p_t = plan(256, &dt);
+                assert_eq!(step_entry(&p_t.steps[2]), want_rec);
+                let run_pair = |rt: &mut dyn Run, rb: &mut dyn Run, n: u64, inp: &[Tensor; 7]| {
+                    let vs = inp.each_ref().map(Tensor::view);
+                    rt.replan(&plan(n, &dt)).unwrap();
+                    rb.replan(&plan(n, &reference)).unwrap();
+                    (
+                        to_f32(&rt.run(&vs).unwrap().remove(0)),
+                        to_f32(&rb.run(&vs).unwrap().remove(0)),
+                    )
+                };
+                for (split, pref, dec) in [
+                    (43usize, &range, &dec_zero),
+                    (42, &resumed, &dec_zero),
+                    (30, &cq_qk, &cq_dec),
+                ]
+                .into_iter()
+                .chain(hilos.iter().map(|h| (30, h, &dec_zero)))
+                .chain(decays.iter().map(|d| (40, d, &dec_zero)))
+                {
+                    let mut rt = open(p_t.clone(), &settings).unwrap();
+                    let mut rb = open(plan(256, &reference), &settings).unwrap();
+                    for (n, inp) in [(256u64, pref), (1, dec)] {
+                        let (got, expected) = run_pair(rt.as_mut(), rb.as_mut(), n, inp);
+                        assert_eq!(got, expected);
+                        let tail = if n == 256 {
+                            assert!(got[..split * 4 * 64].iter().all(|&x| x == 0.));
+                            &got[split * 4 * 64..]
+                        } else {
+                            &got[..]
+                        };
+                        assert!(tail.iter().all(|&x| x.is_finite() && x > 0.));
+                    }
+                }
+                // Adversarial U-residual cancellation check plus decode on both tiles.
+                let mut rt = open(p_t, &settings).unwrap();
+                let mut rb = open(plan(256, &reference), &settings).unwrap();
+                for (n, inp, tag) in [(256u64, &drift_pf, "pf"), (1, &drift_dec, "dec")] {
+                    let (got, expected) = run_pair(rt.as_mut(), rb.as_mut(), n, inp);
+                    let (err, cos) = diff_cos(&expected, &got);
+                    assert!(
+                        got.iter().all(|&x| x.is_finite() && x > 0.) && err < 0.005 && cos > 0.999,
+                        "{want_rec} drift_{tag}: max_abs={err:.6} cos={cos:.6}"
+                    );
                 }
             }
         }
+    }
+    // Live TP=1 and TP=2 parity across resume, duplicates, and overflow.
+    let dbf = d.clone().pinned(bp.clone());
+    let run_live = |gr: &Graph, shape: [usize; 5], want_rec: &str, cases: &[(Vec<u32>, u64)]| {
+        let gbf = retyped(gr.clone(), Bf, Bf);
+        let lp = |n, dv: &Device| lower(&gbf, 0, &[(Rows, n)], dv).unwrap();
+        let p_fast = lp(257, &dbf);
+        assert_eq!(step_entry(&p_fast.steps[2]), want_rec);
+        let d_ref = tuned(&dbf, &off);
+        let mut r_fast = open(p_fast, &settings).unwrap();
+        let mut r_ref = open(lp(257, &d_ref), &settings).unwrap();
+        for (pos, seed) in cases {
+            let n = pos.len();
+            let (di, _) = delta_io(shape, [&vec![0; n], pos], true, *seed);
+            let vs = di.each_ref().map(Tensor::view);
+            r_fast.replan(&lp(n as u64, &dbf)).unwrap();
+            r_ref.replan(&lp(n as u64, &d_ref)).unwrap();
+            let a = to_f32(&r_ref.run(&vs).unwrap().remove(0));
+            let b = to_f32(&r_fast.run(&vs).unwrap().remove(0));
+            let (err, cos) = diff_cos(&a, &b);
+            assert!(
+                b.iter().all(|x| x.is_finite()) && err < 0.005 && cos > 0.999,
+                "{want_rec} seed={seed} n={n}: max_abs={err:.6} cos={cos:.6}"
+            );
+        }
+    };
+    let tp_cases = [
+        ((0..257).collect::<Vec<_>>(), 710u64),
+        ((257..514).collect::<Vec<_>>(), 711),
+        (vec![514], 712),
+        (dup_pos, 713),
+        (rst_pos, 714),
+        (ov_pos, 715),
+    ];
+    for (gr, h, want_rec) in [(&g_tp1, 24usize, wy), (&g_tp2, 12usize, wy8)] {
+        run_live(gr, [h, h, 128, 64, 3], want_rec, &tp_cases);
+    }
+    // Live checks for HH=2, HH=16, and width-24 v16 tail.
+    for (h, kh, dv, hh, want_rec, seed) in [
+        (4usize, 2usize, 64usize, 2u32, wy8, 720u64),
+        (4, 2, 64, 16, wy8, 721),
+        (24, 8, 24, 3, wy, 722),
+    ] {
+        let g_t = hh_graph(1, [h as u64, kh as u64, 128, dv as u64], hh);
+        run_live(
+            &g_t,
+            [h, kh, 128, dv, hh as usize],
+            want_rec,
+            &[((0..257).collect(), seed), (vec![257], seed + 10)],
+        );
     }
 }
 

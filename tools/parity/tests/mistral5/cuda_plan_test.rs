@@ -3,8 +3,17 @@
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{DType, MoeShard, Parts, coalesce_moe_sums, shard_mode};
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Cluster, Compute, Device, Pins, Platform, Recipe, Settings, ZoneKind, lower};
+use tessera_lower::{
+    Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Source, ZoneKind, lower,
+};
 use tessera_models::mistral5::{Config, Moe, stepper};
+
+fn entry_count(plan: &tessera_lower::Plan, want: &str) -> usize {
+    plan.steps
+        .iter()
+        .filter(|s| matches!(s.kernel.source(), Source::Fixed { entry, .. } if entry == want))
+        .count()
+}
 
 fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usize, ranks: usize) {
     let g = stepper::<Moe>(cfg);
@@ -30,6 +39,11 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         assert!(count("fast_gqa256_attend") >= want_dsa, "rows={rows}");
         assert_eq!(count("cuda_route"), want_moe, "rows={rows}");
     }
+    let pf1 = lower(&g, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &dev).unwrap();
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_scan"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_prep"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy_v16"), want_gdp);
+    assert_eq!(entry_count(&pf1, "cuda_delta_hh_wy"), 0);
     let sh = shard_mode(&g, &Parts::even(ranks), &|_, _, _, _| true, MoeShard::Tp)
         .unwrap()
         .graph
@@ -39,6 +53,8 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
         .zoned(Cluster::mesh(ranks, ZoneKind::Gpu))
         .ranked((0..ranks as u32).collect())
         .as_rank(0);
+    let pf_tp = lower(&sh, 0, &[(Seqs, 1), (Rows, 256), (Context, 4096)], &rdev).unwrap();
+    assert_eq!(entry_count(&pf_tp, "cuda_delta_hh_wy_v8"), want_gdp);
     let sz = [(Seqs, 1), (Rows, 1), (Context, 4096)];
     let sums = |gr| {
         lower(gr, 0, &sz, &rdev)
