@@ -108,6 +108,21 @@ static __device__ __forceinline__ float nr_load_sq4(
     return sq;
 }
 
+template <bool XB, bool WB>
+static __device__ __forceinline__ void nr_load_scaled4(
+    const nr_x_t* x, const nr_w_t* weight, u64 base, u32 off, float inv, float (&v)[4]) {
+    nr_load4<XB>(x, base + off, v);
+    if constexpr (NR_WEIGHTED != 0) {
+        float w[4];
+        nr_load4<WB>(weight, off, w);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] = (v[i] * inv) * w[i];
+    } else {
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) v[i] *= inv;
+    }
+}
+
 template <bool YB>
 static __device__ __forceinline__ void nr_emit4(
     nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, const float (&x0)[4], const float (&x1)[4],
@@ -142,10 +157,12 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
     u32 h0 = (wid - s * groups) * h_per_warp;
     u32 h1 = min(heads, h0 + h_per_warp);
     u32 pos = positions[s];
-    u32 pairs = width >> 1u;
-    float inv_w = 1.0f / float(width);
 
 #if NR_CHUNKS > 0
+    (void)width;
+    constexpr u32 W = 256u * NR_CHUNKS;
+    constexpr u32 P = 128u * NR_CHUNKS;
+    constexpr float INV_W = 1.0f / float(W);
     float w0[NR_CHUNKS][4], w1[NR_CHUNKS][4];
     float cs[NR_CHUNKS][4], sn[NR_CHUNKS][4];
 #pragma unroll
@@ -153,29 +170,33 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         u32 p0 = (c << 7u) + (lane << 2u);
         if constexpr (NR_WEIGHTED != 0) {
             nr_load4<WB>(weight, p0, w0[c]);
-            nr_load4<WB>(weight, pairs + p0, w1[c]);
+            nr_load4<WB>(weight, P + p0, w1[c]);
         }
 #pragma unroll
         for (u32 i = 0u; i < 4u; i++) {
             nr_sincos(pos, p0 + i, turned, log2_step, cs[c][i], sn[c][i]);
         }
     }
-    for (u32 h = h0; h < h1; h++) {
-        u64 base = (u64(s) * heads + h) * width;
+    u64 base0 = (u64(s) * heads + h0) * W + (lane << 2u);
+    const nr_x_t* xp = x + base0;
+    nr_y_t* yp = out + base0;
+    u32 nh = h1 - h0;
+    for (u32 h = 0u; h < nh; h++, xp += W, yp += W) {
         float x0[NR_CHUNKS][4], x1[NR_CHUNKS][4];
         float sq = 0.0f;
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
-            sq += nr_load_sq4<XB>(x, base, pairs, (c << 7u) + (lane << 2u), x0[c], x1[c]);
+            sq += nr_load_sq4<XB>(xp, 0u, P, c << 7u, x0[c], x1[c]);
         }
-        float inv = rsqrtf(nr_warp_sum(sq) * inv_w + eps);
+        float inv = rsqrtf(nr_warp_sum(sq) * INV_W + eps);
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
-            u32 p0 = (c << 7u) + (lane << 2u);
-            nr_emit4<YB>(out, base, pairs, p0, inv, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
+            nr_emit4<YB>(yp, 0u, P, c << 7u, inv, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
         }
     }
 #else
+    u32 pairs = width >> 1u;
+    float inv_w = 1.0f / float(width);
     for (u32 h = h0; h < h1; h++) {
         u64 base = (u64(s) * heads + h) * width;
         float sq = 0.0f;
@@ -185,18 +206,19 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
         }
         float inv = rsqrtf(nr_warp_sum(sq) * inv_w + eps);
         for (u32 p0 = lane << 2u; p0 < pairs; p0 += 128u) {
-            float x0[4], x1[4], w0[4], w1[4], cs[4], sn[4];
-            nr_load4<XB>(x, base + p0, x0);
-            nr_load4<XB>(x, base + pairs + p0, x1);
-            if constexpr (NR_WEIGHTED != 0) {
-                nr_load4<WB>(weight, p0, w0);
-                nr_load4<WB>(weight, pairs + p0, w1);
-            }
+            float x0[4], x1[4];
+            nr_load_scaled4<XB, WB>(x, weight, base, p0, inv, x0);
+            nr_load_scaled4<XB, WB>(x, weight, base, pairs + p0, inv, x1);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
-                nr_sincos(pos, p0 + i, turned, log2_step, cs[i], sn[i]);
+                float cs, sn;
+                nr_sincos(pos, p0 + i, turned, log2_step, cs, sn);
+                float y0 = x0[i], y1 = x1[i];
+                x0[i] = y0 * cs - y1 * sn;
+                x1[i] = y0 * sn + y1 * cs;
             }
-            nr_emit4<YB>(out, base, pairs, p0, inv, x0, x1, w0, w1, cs, sn);
+            nr_store4<YB>(out, base + p0, x0);
+            nr_store4<YB>(out, base + pairs + p0, x1);
         }
     }
 #endif
