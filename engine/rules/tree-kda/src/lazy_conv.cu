@@ -21,34 +21,6 @@ TESSERA_FN float4 lc_zero4() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
 TESSERA_FN float4 lc_ld_f4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 TESSERA_FN void lc_st_f4(float* p, float4 v) { *reinterpret_cast<float4*>(p) = v; }
 
-TESSERA_FN float lc_bf16_low(u32 bits) { return prim::from_bf16(static_cast<u16>(bits)); }
-TESSERA_FN float lc_bf16_high(u32 bits) { return prim::from_bf16(static_cast<u16>(bits >> 16u)); }
-
-template <bool IO_BF16>
-TESSERA_FN float4 lc_ld_io4(const void* p, u64 off) {
-    if constexpr (!IO_BF16) return lc_ld_f4(static_cast<const float*>(p) + off);
-    const uint2* src = reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
-    uint2 raw = src[0];
-    return make_float4(lc_bf16_low(raw.x), lc_bf16_high(raw.x),
-                       lc_bf16_low(raw.y), lc_bf16_high(raw.y));
-}
-
-template <bool IO_BF16>
-TESSERA_FN void lc_st_io4(void* p, u64 off, float4 v) {
-    if constexpr (!IO_BF16) {
-        lc_st_f4(static_cast<float*>(p) + off, v);
-    } else {
-        uint2* dst = reinterpret_cast<uint2*>(static_cast<u16*>(p) + off);
-        dst[0] = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
-    }
-}
-
-TESSERA_FN float lc_dot4_bf16(u32 lo_p, u32 hi_p, float h0, float h1, float h2, float cur) {
-    float t0 = __uint_as_float(lo_p << 16u), t1 = __uint_as_float(lo_p & 0xffff0000u);
-    float t2 = __uint_as_float(hi_p << 16u), t3 = __uint_as_float(hi_p & 0xffff0000u);
-    return fmaf(cur, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
-}
-
 template <bool W_BF16>
 struct LcTap4;
 
@@ -66,10 +38,10 @@ struct LcTap4<true> {
     }
     TESSERA_FN float4 sum(float4 h0, float4 h1, float4 h2, float4 cur) const {
         float4 out;
-        out.x = lc_dot4_bf16(q[0].x, q[0].y, h0.x, h1.x, h2.x, cur.x);
-        out.y = lc_dot4_bf16(q[0].z, q[0].w, h0.y, h1.y, h2.y, cur.y);
-        out.z = lc_dot4_bf16(q[1].x, q[1].y, h0.z, h1.z, h2.z, cur.z);
-        out.w = lc_dot4_bf16(q[1].z, q[1].w, h0.w, h1.w, h2.w, cur.w);
+        out.x = prim::dot4_bf16_u2(q[0].x, q[0].y, h0.x, h1.x, h2.x, cur.x);
+        out.y = prim::dot4_bf16_u2(q[0].z, q[0].w, h0.y, h1.y, h2.y, cur.y);
+        out.z = prim::dot4_bf16_u2(q[1].x, q[1].y, h0.z, h1.z, h2.z, cur.z);
+        out.w = prim::dot4_bf16_u2(q[1].z, q[1].w, h0.w, h1.w, h2.w, cur.w);
         return out;
     }
 };
@@ -185,7 +157,7 @@ TESSERA_FN void lconv_run(
             u32 po = prev_pos[idx];
             if (committed && po == last_p) continue;
             if (po == 0u) h0 = h1 = h2 = lc_zero4();
-            float4 cur = on ? lc_ld_io4<IO_BF16>(prev_x, u64(idx) * u64(width) + c) : lc_zero4();
+            float4 cur = on ? prim::load_io4<IO_BF16>(prev_x, u64(idx) * u64(width) + c) : lc_zero4();
             h0 = h1;
             h1 = h2;
             h2 = cur;
@@ -218,12 +190,12 @@ TESSERA_FN void lconv_run(
         u32 r_slot = slots[r];
         if (r_slot != s) {
             if (s == 0u && r_slot >= seqs && on) {
-                lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
+                prim::store_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
             }
             continue;
         }
         if (((active >> r) & 1u) == 0u) {
-            if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
+            if (on) prim::store_io4<IO_BF16>(out, u64(r) * u64(width) + c, lc_zero4());
             continue;
         }
         // Collapse duplicate position onto its canonical ancestor.
@@ -233,7 +205,7 @@ TESSERA_FN void lconv_run(
             if (p < cur && positions[cur] == positions[p]) cur = p;
             else break;
         }
-        float4 cur_x = on ? lc_ld_io4<IO_BF16>(x, u64(cur) * u64(width) + c) : lc_zero4();
+        float4 cur_x = on ? prim::load_io4<IO_BF16>(x, u64(cur) * u64(width) + c) : lc_zero4();
         float4 lag[3] = {lc_zero4(), lc_zero4(), lc_zero4()};
         u32 walk = cur, in_tree = 1u, root_pos = positions[cur], live_off = 0u;
         if (root_pos == 0u) in_tree = 0u;
@@ -249,7 +221,7 @@ TESSERA_FN void lconv_run(
                         if (gp < walk && positions[walk] == positions[gp]) walk = gp;
                         else break;
                     }
-                    if (on) v = lc_ld_io4<IO_BF16>(x, u64(walk) * u64(width) + c);
+                    if (on) v = prim::load_io4<IO_BF16>(x, u64(walk) * u64(width) + c);
                     if (positions[walk] == 0u) {
                         in_tree = 0u;
                         root_pos = 0u;
@@ -269,7 +241,7 @@ TESSERA_FN void lconv_run(
         }
         float4 sum = on ? taps4.sum(lag[0], lag[1], lag[2], cur_x) : lc_zero4();
         float4 y = lc_post<POST_RMS>(sum, eps, scale, rms_dim);
-        if (on) lc_st_io4<IO_BF16>(out, u64(r) * u64(width) + c, y);
+        if (on) prim::store_io4<IO_BF16>(out, u64(r) * u64(width) + c, y);
     }
 }
 

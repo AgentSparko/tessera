@@ -855,6 +855,32 @@ TESSERA_FN float softcap_bits(float v, u32 bits, bool scale_bf16 = false, bool t
     return cap * v;
 }
 
+template <bool IO_BF16>
+TESSERA_FN float4 load_io4(const void* p, u64 off) {
+    if constexpr (!IO_BF16) {
+        return *reinterpret_cast<const float4*>(static_cast<const float*>(p) + off);
+    }
+    uint2 r = *reinterpret_cast<const uint2*>(static_cast<const u16*>(p) + off);
+    return make_float4(from_bits(r.x << 16u), from_bits(r.x & 0xFFFF0000u),
+                       from_bits(r.y << 16u), from_bits(r.y & 0xFFFF0000u));
+}
+
+template <bool IO_BF16>
+TESSERA_FN void store_io4(void* p, u64 off, float4 v) {
+    if constexpr (!IO_BF16) {
+        *reinterpret_cast<float4*>(static_cast<float*>(p) + off) = v;
+        return;
+    }
+    *reinterpret_cast<uint2*>(static_cast<u16*>(p) + off) =
+        make_uint2(to_bf16x2(v.x, v.y), to_bf16x2(v.z, v.w));
+}
+
+TESSERA_FN float dot4_bf16_u2(u32 lo, u32 hi, float h0, float h1, float h2, float cur) {
+    float t0 = from_bits(lo << 16u), t1 = from_bits(lo & 0xFFFF0000u);
+    float t2 = from_bits(hi << 16u), t3 = from_bits(hi & 0xFFFF0000u);
+    return fmaf(cur, t3, fmaf(h2, t2, fmaf(h1, t1, h0 * t0)));
+}
+
 }  // namespace prim
 }  // namespace tessera
 
