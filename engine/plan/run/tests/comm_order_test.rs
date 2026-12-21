@@ -15,7 +15,9 @@ use tessera_mem::DType;
 use tessera_run::testing::{
     Pair, Scripted, all_reduce, host, op as base_op, pair, step as base_step, value,
 };
-use tessera_run::{Base, Error as RunError, Loopback, Rank, RankRun, Run, Sum};
+use tessera_run::{
+    Base, Drawn, Error as RunError, Loopback, Rank, RankRun, Run, SampleRow, Sum, VerifyRow,
+};
 
 /// `ops` in order on rank `rank`, writing the last value.
 fn ranked(rank: u32, ranks: u32, inputs: u32, values: Vec<Value>, ops: Vec<Op>) -> Plan {
@@ -447,6 +449,12 @@ macro_rules! fwd_fail {
     (ref $f:ident($($a:ident: $t:ty),*) -> $r:ty) => {
         fn $f(&self, $($a: $t),*) -> $r { self.0.$f($($a),*) }
     };
+    (ret $f:ident($($a:ident: $t:ty),*) -> $r:ty = |$s:ident| $e:expr) => {
+        fn $f(&mut self, $($a: $t),*) -> $r { let $s = self; $e }
+    };
+    (ref_ret $f:ident($($a:ident: $t:ty),*) -> $r:ty = |$s:ident| $e:expr) => {
+        fn $f(&self, $($a: $t),*) -> $r { let $s = self; $e }
+    };
 }
 
 impl Run for FailRun {
@@ -470,9 +478,11 @@ impl Run for FailRun {
         }
         self.0.read(s)
     }
-    fn address(&self, s: Slot) -> Option<u64> {
-        self.1[3].then(|| 0x1000 + u64::from(s.buffer) * 256)
-    }
+    fwd_fail!(ref_ret address(s: Slot) -> Option<u64> = |me| me.1[3].then(|| 0x1000 + u64::from(s.buffer) * 256));
+    fwd_fail!(ref_ret can_sample_rows() -> bool = |_me| true);
+    fwd_fail!(ret sample_rows(_s: Slot, _v: usize, r: &[SampleRow]) -> Opt<u32> = |_me| Ok(Some(vec![42; r.len()])));
+    fwd_fail!(ret sample_rows_into(_s: Slot, _v: usize, _r: &[SampleRow], _d: u64, _p: (usize, usize)) -> Result<bool, RunError> = |_me| Ok(true));
+    fwd_fail!(ret verify_rows(_s: Slot, _v: usize, r: &[VerifyRow]) -> Opt<Drawn> = |_me| Ok(Some(vec![Drawn::new(9, 1000, 250); r.len()])));
     fn settle_forward(&mut self, m: bool, r: bool, g: Option<&mut Grid>) -> Result<(), RunError> {
         if let Some(log) = &self.3 {
             if m && let Some(g) = g {
@@ -486,20 +496,13 @@ impl Run for FailRun {
 type Grid = dyn Sum + 'static;
 type StepRes = Result<Option<usize>, RunError>;
 type Rng = Range<usize>;
+type Opt<T> = Result<Option<Vec<T>>, RunError>;
 
 impl RankRun for FailRun {
-    fn can_graph(&self, _: Rng) -> bool {
-        self.1[2]
-    }
-    fn has_pager(&self) -> bool {
-        self.3.is_some()
-    }
-    fn refresh_with(&mut self, _: Option<&mut Grid>) -> Result<(), RunError> {
-        Ok(())
-    }
-    fn replan_with(&mut self, p: &Plan, _: Option<&mut Grid>) -> Result<(), RunError> {
-        self.0.replan(p)
-    }
+    fwd_fail!(ref_ret can_graph(_r: Rng) -> bool = |me| me.1[2]);
+    fwd_fail!(ref_ret has_pager() -> bool = |me| me.3.is_some());
+    fwd_fail!(ret refresh_with(_g: Option<&mut Grid>) -> Result<(), RunError> = |_me| Ok(()));
+    fwd_fail!(ret replan_with(p: &Plan, _g: Option<&mut Grid>) -> Result<(), RunError> = |me| me.0.replan(p));
     fn run_with(&mut self, s: Rng, w: bool, c: bool, g: &mut Grid) -> StepRes {
         self.run_span_with(s, (w, w), c, Some(g))
     }
@@ -534,6 +537,9 @@ impl Sum for DeclineGrid {
             return (!f.load(Relaxed)).then_some(()).ok_or(RunError::NoGrids);
         }
         Ok(())
+    }
+    fn check(&mut self) -> Result<(), RunError> {
+        if self.0 { self.pause() } else { Ok(()) }
     }
 }
 
@@ -731,4 +737,21 @@ fn rank_pager_settles() {
     assert!(r.queue(0..2).is_ok() && *log.lock().unwrap() == [(false, true)]);
     let (mut r, log) = mk(1, false, None, Some(false));
     assert!(r.submit(0..2).is_ok() && *log.lock().unwrap() == [(true, false)]);
+    let (sr, b) = (SampleRow::new(0.6, 0.95, 0.05, 0.25, 20), ps.load(Relaxed));
+    let (vr, d) = (VerifyRow::new(sr, 3, 0), Drawn::new(9, 1000, 250));
+    assert!(
+        r.can_sample_rows()
+            && r.sample_rows(s, 4, &[sr]).unwrap() == Some(vec![42])
+            && r.sample_rows_into(s, 4, &[sr], 0x2000, (0, 1)).unwrap()
+    );
+    assert!(r.verify_rows(s, 4, &[vr]).unwrap() == Some(vec![d]) && ps.load(Relaxed) == b + 3);
+    let (mut r, _) = mk(0, true, None, Some(true));
+    assert!(
+        r.queue(0..2).is_ok()
+            && r.sample_rows(s, 4, &[sr]).unwrap() == Some(vec![42])
+            && ps.load(Relaxed) == b + 4
+            && r.queue(0..2).is_ok()
+    );
+    fl.store(true, Relaxed);
+    assert!(ng(r.verify_rows(s, 4, &[vr]).map(|_| ())) && ps.load(Relaxed) == b + 5);
 }
