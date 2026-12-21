@@ -76,7 +76,7 @@ pub fn weights(dir: &Path, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
     pull(graph, &*offer, 0, &[&rules])
 }
 
-tessera_overlay::key_mapper!(flux2_targets);
+tessera_overlay::key_mapper!("flux2", flux2_targets);
 
 fn kohya_stem(stem: &str) -> Option<String> {
     let rest = stem.strip_prefix("lora_unet_")?;

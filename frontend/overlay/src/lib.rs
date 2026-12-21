@@ -5,7 +5,7 @@ mod keys;
 pub mod merge;
 
 pub use graph::{GraphOverlay, apply_overlays};
-pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, scatter};
+pub use keys::{KEY_MAPPERS, KeyMapper, mapped_targets, register};
 pub use offer::{LoraOffer, OverlayOffer};
 pub use spec::{Apply, LoraSpec, Mode, OverlayConfig, OverlaySpec, glob_match};
 
