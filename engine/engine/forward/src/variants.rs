@@ -54,13 +54,33 @@ fn lcm(a: usize, b: usize) -> usize {
 
 /// Rounds launch rows up to rank-aligned buckets above 64.
 pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
-    if ranks <= 1
-        || ranks.is_power_of_two()
-        || ranks > 24
-        || (ranks >> ranks.trailing_zeros()) != 3
-        || n <= 64
-    {
+    if ranks <= 1 || ranks.is_power_of_two() || ranks > 24 || n <= 64 {
         return row_bucket(n);
+    }
+    if (ranks >> ranks.trailing_zeros()) != 3 {
+        let mut s0 = lcm(2, ranks);
+        while s0 * 2 <= 64 {
+            s0 *= 2;
+        }
+        let lim0 = 4 * s0;
+        if n <= lim0 {
+            return n.div_ceil(s0) * s0;
+        }
+        let (s1, lim1) = (2 * s0, 8 * s0);
+        if n <= lim1 {
+            return n.div_ceil(s1) * s1;
+        }
+        let s2 = 4 * s0;
+        let lim2 = tessera_engine_settings::FAST_MAX_ROWS.div_ceil(s2) * s2;
+        if n <= lim2 {
+            return n.div_ceil(s2) * s2;
+        }
+        let s3 = 8 * s0;
+        return n
+            .div_ceil(s3)
+            .checked_next_power_of_two()
+            .and_then(|p| p.checked_mul(s3))
+            .unwrap_or(n);
     }
     let s32 = lcm(32, ranks);
     let lim32 = 256usize.div_ceil(s32) * s32;
@@ -88,7 +108,7 @@ pub fn row_bucket_for(n: usize, ranks: usize) -> usize {
 pub fn bucket_ranks(device: &Device) -> (usize, usize) {
     let r = device.ranks();
     let min_own = device.knobs.rank_thresholds().0;
-    if r <= 1 || r.is_power_of_two() || r > 24 || (r >> r.trailing_zeros()) != 3 || min_own == 0 {
+    if r <= 1 || r.is_power_of_two() || r > 24 || min_own == 0 {
         return (1, 0);
     }
     let w = device.division().0;

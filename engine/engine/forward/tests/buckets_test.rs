@@ -60,7 +60,7 @@ fn buckets_under_double() {
 
 #[test]
 fn row_bucket_for_ranks() {
-    for ranks in [0, 1, 2, 4, 5, 7, 8, 9, 16, 31, 32] {
+    for ranks in [0, 1, 2, 4, 8, 16, 31, 32] {
         for n in [0, 1, 9, 10, 64, 65, 256, 257, 512, 1024, 2048, 3000] {
             assert_eq!(row_bucket_for(n, ranks), row_bucket(n));
         }
@@ -81,7 +81,7 @@ fn row_bucket_for_ranks() {
     off.knobs = Knobs::default();
     off.knobs.parse("ranks:own_rows=0").unwrap();
     assert_eq!(bucket_ranks(&off), (1, 0));
-    for ranks in [3, 6, 12, 24] {
+    for ranks in [3, 5, 6, 7, 9, 10, 12, 23, 24] {
         let mut prev = 0;
         for n in 0..=4096 {
             let b = row_bucket_for(n, ranks);
@@ -90,6 +90,7 @@ fn row_bucket_for_ranks() {
             prev = b;
         }
     }
+    assert_eq!(row_bucket_for(2048, 5), 2080);
 }
 
 #[test]
