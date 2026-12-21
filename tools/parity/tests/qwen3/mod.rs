@@ -24,4 +24,4 @@ const SPEC: Spec = Spec {
     golden: Some(LOGITS),
 };
 
-suite!(SPEC);
+suite!("qwen3", SPEC);

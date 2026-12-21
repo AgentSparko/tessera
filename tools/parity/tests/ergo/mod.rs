@@ -37,7 +37,7 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("ergo", SPEC);
 
 mod composite_test;
 mod dspark_test;

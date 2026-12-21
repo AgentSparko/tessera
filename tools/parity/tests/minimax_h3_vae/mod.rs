@@ -41,4 +41,4 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("minimax_h3_vae", SPEC);

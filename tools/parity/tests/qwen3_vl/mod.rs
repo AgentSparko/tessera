@@ -23,7 +23,7 @@ mod vision {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("qwen3_vl_vision", SPEC);
 }
 
 mod text {
@@ -44,5 +44,5 @@ mod text {
         golden: None,
     };
 
-    suite!(SPEC);
+    suite!("qwen3_vl_text", SPEC);
 }

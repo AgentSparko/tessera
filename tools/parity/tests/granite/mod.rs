@@ -20,4 +20,4 @@ const SPEC: Spec = Spec {
     golden: Some(LOGITS),
 };
 
-suite!(SPEC);
+suite!("granite", SPEC);

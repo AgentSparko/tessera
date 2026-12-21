@@ -23,7 +23,7 @@ const BASE: Spec = Spec {
     golden: None,
 };
 
-suite!(BASE);
+suite!("nemotron_asr_stream_sub", BASE);
 
 mod enc {
     use super::*;
@@ -33,7 +33,7 @@ mod enc {
         parameters: 609_660_544,
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_asr_stream_enc", SPEC);
 }
 
 mod dec {
@@ -44,7 +44,7 @@ mod dec {
         parameters: 6_968_960,
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_asr_stream_dec", SPEC);
 }
 
 mod joint {
@@ -55,5 +55,5 @@ mod joint {
         parameters: 8_389_408,
         ..BASE
     };
-    suite!(SPEC);
+    suite!("nemotron_asr_stream_joint", SPEC);
 }

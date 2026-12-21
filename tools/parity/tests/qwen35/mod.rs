@@ -93,7 +93,7 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("qwen35", SPEC);
 
 /// The fixture for `part`, if this host has it.
 fn part(name: &str) -> Option<PathBuf> {

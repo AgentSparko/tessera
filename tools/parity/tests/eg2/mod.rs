@@ -66,4 +66,4 @@ const SPEC: Spec = Spec {
     golden: Some(GOLDEN),
 };
 
-suite!(SPEC);
+suite!("eg2", SPEC);

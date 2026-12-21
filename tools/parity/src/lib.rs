@@ -115,12 +115,9 @@ macro_rules! decoder {
     };
 }
 
-#[doc(hidden)]
-pub use tessera_lower::rule::scatter;
-
-tessera_lower::rule::adopt! {
+tessera_registry::registry! {
     /// Every spec a `suite!` links into this binary.
-    pub static SPECS: All<&'static Spec>, key |s| s.name;
+    pub static SPECS: All<&'static Spec>;
 }
 
 /// A trace of a config outside the releases.
@@ -134,6 +131,8 @@ tessera_registry::registry! {
     pub static SOURCES: ByName<Source>;
 }
 
+#[doc(hidden)]
+pub use tessera_graph::same_text;
 #[doc(hidden)]
 pub use tessera_registry::register;
 
@@ -175,16 +174,18 @@ pub fn wants_met() {
     }
 }
 
-/// The tests every model runs: `suite!(SPEC)`.
+/// The tests every model runs: `suite!("name", SPEC)`.
 #[macro_export]
 macro_rules! suite {
-    ($spec:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::SPECS)]
-                static LISTED: &$crate::Spec = &$spec;
-            }
-        };
+    ($name:literal, $spec:expr) => {
+        $crate::register! {
+            [$crate::SPECS]: All<&'static $crate::Spec>,
+            $name => &$spec
+        }
+        const _: () = assert!(
+            $crate::same_text($spec.name, $name),
+            concat!("suite \"", $name, "\" is not the spec name"),
+        );
 
         #[test]
         fn traces() {

@@ -43,7 +43,7 @@ const SPEC: Spec = Spec {
     golden: None,
 };
 
-suite!(SPEC);
+suite!("ernie55", SPEC);
 
 /// Baidu vLLM-ERNIE reference logits on `tiny_cfg`.
 const BAIDU_GOLDEN: [f32; 96] = [
