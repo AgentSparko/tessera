@@ -327,11 +327,13 @@ TESSERA_FN void route_wave_body(ROUTE_PARAMS) {
 
 // Register-resident 1-wave/row fused router or top-k for narrow F32 rows.
 extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave(ROUTE_PARAMS) {
+    TESSERA_PDL();
     route_wave_body<false>(ROUTE_ARGS);
 }
 
 // 1-wave/row fused router or top-k for narrow BF16 rows.
 extern "C" __global__ __launch_bounds__(TESSERA_LANES) void rocm_route_wave_bf16(ROUTE_PARAMS) {
+    TESSERA_PDL();
     route_wave_body<true>(ROUTE_ARGS);
 }
 
@@ -604,6 +606,7 @@ constexpr u32 ROUTE_WAVE512_MAX_WARPS = ROUTE_WAVE512_WARPS > 8u ? ROUTE_WAVE512
 // Register-resident 1-wave/row or 4-warp/row router for 256 < width <= 512.
 extern "C" __global__ __launch_bounds__(ROUTE_WAVE512_MAX_WARPS * TESSERA_LANES) void
 rocm_route_wave512(ROUTE_PARAMS) {
+    TESSERA_PDL();
     __shared__ RouteBlockSmem<4u> sm_blk;
     u32 scores_bf16 = (route_mode >> 8u) & 1u, out_bf16 = (route_mode >> 9u) & 1u;
     u32 add_bf16 = (route_mode >> 10u) & 1u, unit_bf16 = (route_mode >> 11u) & 1u;
@@ -678,6 +681,7 @@ rocm_route_wave512(ROUTE_PARAMS) {
 
 #define ROUTE_WIDE_ENTRY(NAME, EXT_BF16)                                                        \
 extern "C" __global__ __launch_bounds__(ROUTE_WIDE_WARPS * TESSERA_LANES) void NAME(ROUTE_PARAMS) { \
+    TESSERA_PDL(); \
     u32 scores_bf16 = (EXT_BF16) ? ((route_mode >> 8u) & 1u) : 0u, out_bf16 = (EXT_BF16) ? ((route_mode >> 9u) & 1u) : 0u; \
     u32 add_bf16 = (EXT_BF16) ? ((route_mode >> 10u) & 1u) : 0u, unit_bf16 = (EXT_BF16) ? ((route_mode >> 11u) & 1u) : 0u; \
     if (EXT_BF16) route_mode &= 0xffu;                                                          \

@@ -291,7 +291,7 @@ static __device__ __forceinline__ u32 topk_block_scan_packed(u32 val, u32 tid, u
 // Stage 1: per-split 11-bit top histogram via vectorized loads.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_HIST_GROUPS) void TOPK_SYM(hist)(
     const TopkIn* x, u32* hist_out, u32 rows, u32 width, u32 splits, u32 live_width) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ u32 sm_hist[TOPK_BINS];
 #pragma unroll
@@ -315,7 +315,7 @@ struct TopkFilterSmem {
 // Stage 2: reduce histograms and filter candidates per split.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_FILTER_GROUPS) void TOPK_SYM(filter)(
     const TopkIn* x, const u32* hist_in, u32* cand_out, u32 rows, u32 width, u32 k, u32 splits, u32 live_width) {
-    u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    TESSERA_PDL(); u32 s = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || s >= splits) return;
     __shared__ TopkFilterSmem sm;
     u32 b_base = tid << 3u, tot[8] = {}, pre[8] = {};
@@ -701,7 +701,7 @@ static __device__ __forceinline__ void topk_emit_ordered4(
 // Stage 3: select tie-bucket winners and bitonic-sort top k.
 extern "C" __global__ TOPK_BOUNDS(TOPK_THREADS, TOPK_FINISH_GROUPS) void TOPK_SYM(finish)(
     const TopkIn* x, const u32* cand_in, u32* out, u32 rows, u32 width, u32 k, u32 splits, u32 first, u32 whole, u32 live_width) {
-    u32 row = blockIdx.x, tid = threadIdx.x;
+    TESSERA_PDL(); u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     u32 scan_w = min(live_width, width);
     __shared__ TopkFinishSmem sm;
@@ -878,7 +878,7 @@ static __device__ __forceinline__ u32 topk_emit4(
 template <u32 TH>
 static __device__ __forceinline__ void topk_row_body(
     const TopkIn* x, u32* out, u32 rows, u32 width, u32 k, u32 first, u32 whole, u32 live_width) {
-    u32 row = blockIdx.x, tid = threadIdx.x;
+    TESSERA_PDL(); u32 row = blockIdx.x, tid = threadIdx.x;
     if (row >= rows) return;
     u32 scan_w = min(live_width, width);
     constexpr u32 WARPS = TH / 32u;

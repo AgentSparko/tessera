@@ -435,3 +435,4 @@ fn malformed_inputs_untouched() {
         assert_eq!(coalesce_moe_sums(&w, 2), w);
     }
 }
+

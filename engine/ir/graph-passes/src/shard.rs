@@ -1,14 +1,16 @@
 //! Tensor parallel splits matmuls. Expert parallel splits sets.
 
 mod coalesce;
+mod coalesce_gather;
+#[cfg(test)]
+mod coalesce_gather_test;
 mod grid_bal;
 #[cfg(test)]
 mod coalesce_test;
 mod ragged;
 mod summed_k;
 
-use grid_bal::split_ep_scales_split;
-use grid_bal::{group_misfit, group_overlap_misfit, route_grid_overlap};
+use grid_bal::{group_misfit, group_overlap_misfit, route_grid_overlap, split_ep_scales_split};
 use coalesce::{
     attend_args, canon_ids, coalesce_moe_sums as coalesce_pass, gather_target, leave_region,
     overlap_misfit, scale_fits,
@@ -18,11 +20,7 @@ use ragged::{
     route_overlap, same_axis0, split_coupled_tx, sum_weight_tx, try_ragged,
 };
 pub use summed_k::DEFAULT_MIN_GATHER_ELEMS;
-use summed_k::{
-    Tx, adopt_tx, count_uses, feeders, is_typed, merge, overlay_add, retype_tx, settle_tx,
-    split_summed_k,
-};
-
+use summed_k::*;
 use tessera_graph::{
     EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, PathSeg, Placement, Row, Select,
     Stage, TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
@@ -195,6 +193,7 @@ pub fn shard_with(
     }
     summed_k::gather_heavy(&mut out, fit, &mut whole);
     coalesce::shard_argmax(&mut out, fit);
+    coalesce_gather::coalesce_gathers(&mut out, fit);
     verify(&out)?;
     Ok(Sharded { graph: out, whole })
 }

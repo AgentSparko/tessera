@@ -59,6 +59,7 @@ fn idx_entry(
         (self.idx.q_bf16, self.idx.y_bf16, self.idx.w_bf16, self.store_cs, self.swap_grid, self.skip_tail),
     )),
     unproven,
+    pdl,
 )]
 struct FastIndexer {
     idx: TiledIndexer,

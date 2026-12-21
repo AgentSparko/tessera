@@ -1,14 +1,14 @@
 //! Peephole fusion of adjacent `AllReduce` and residual-add RMS norm steps.
 
 use super::Runner;
-use super::split_ar::SplitPlan;
+use super::split_ar::{SplitPlan, is_plain_add, match_cross_add};
 use crate::lanes::LaneSync;
 use std::collections::HashMap;
 use std::ops::Range;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_lower::kernels::{AllReduce, GatherRows, Map, MapStage, ReduceScatter};
-use tessera_lower::{Arg, Extent, Kernel, Plan, Slot, Step};
+use tessera_lower::kernels::{AllReduce, GatherRows, ReduceScatter};
+use tessera_lower::{Arg, Extent, Plan, Slot, Step};
 use tessera_mem::DType;
 use tessera_run::rank::{Sum, wire};
 use tessera_run::{AddNorm, Error, HcPostSum};
@@ -192,6 +192,21 @@ pub(super) fn run_cross<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
         if let Some((gr_at, tmp)) = redirect {
             direct.set_ar_from(gr_at, tmp);
         }
+        return Ok(Some((skip, next_rel)));
+    }
+    if let Some((skip, next_rel, mut args)) =
+        match_cross_add(runner, order, sync, direct, at, false)
+    {
+        if let Some(p) = direct.ar_from(at) {
+            args.from = p;
+        }
+        if grid.sum_add_norm(args)? {
+            return Ok(Some((skip, next_rel)));
+        }
+    }
+    if let Some((skip, next_rel, args)) = match_cross_add(runner, order, sync, direct, at, true)
+        && grid.reduce_scatter_add_norm(args)?
+    {
         return Ok(Some((skip, next_rel)));
     }
     let addr = |s: Slot| runner.slot_ptr(s);
@@ -462,7 +477,7 @@ pub(super) fn match_add_norm_pair<D: Device + Launch<Kernel = <D as Device>::Ker
 // `split_lane0` requires the consumer on the split-phase wait lane.
 
 /// Gates shared by consumers folded into an all-reduce.
-fn fusable_next<D: Device>(
+pub(super) fn fusable_next<D: Device>(
     runner: &Runner<D>,
     step: &Step,
     next: &Step,
@@ -606,7 +621,7 @@ fn match_rs_add_norm<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
     Ok(None)
 }
 
-fn rs_aligned(plan: &Plan, step: &Step) -> bool {
+pub(super) fn rs_aligned(plan: &Plan, step: &Step) -> bool {
     if step.kernel.name() != ReduceScatter::NAME || step.reads.len() != 1 {
         return false;
     }
@@ -621,19 +636,7 @@ fn rs_aligned(plan: &Plan, step: &Step) -> bool {
         && step.reads[0].len == sizes[1]
 }
 
-fn is_plain_add(step: &Step) -> bool {
-    if step.kernel.name() != "map" || step.reads.len() != 2 || !step.also.is_empty() {
-        return false;
-    }
-    let forms = vec![step.reads[0].form, step.reads[1].form];
-    let out = step.write.form;
-    [false, true].into_iter().any(|wide| {
-        let probe = Map(vec![MapStage::Add], vec![None], forms.clone(), out, wide);
-        step.kernel.source_key() == probe.source_key()
-    })
-}
-
-pub(super) fn check_narrow_step(plan: &Plan, step: &Step, nar_i: usize) -> Option<Slot> {
+pub(crate) fn check_narrow_step(plan: &Plan, step: &Step, nar_i: usize) -> Option<Slot> {
     let nar = &plan.steps[nar_i];
     (nar.kernel.name() == "narrow"
         && nar.reads.len() == 1

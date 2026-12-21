@@ -858,3 +858,45 @@ pub(super) fn build_users(nodes: &[super::Node], counts: &[u32]) -> (Vec<u32>, V
     }
     (off, dst)
 }
+
+/// Resolves view forms across coalesced `AllGather` boundaries.
+pub(super) fn gather_view_form(
+    tree: &Tree<'_>,
+    op: &Op,
+    pl: Placement,
+    args: &[T],
+    role: Option<Role>,
+) -> Option<&'static dyn Load> {
+    let n0 = tree.node(*args.first()?);
+    match op {
+        Op::View(View::Concat) if matches!(pl, Placement::Partial | Placement::Split { .. }) => {
+            let same = |&a| tree.node(a).form.name() == n0.form.name();
+            Some(if args.iter().all(same) {
+                n0.form
+            } else {
+                F32_FORM
+            })
+        }
+        Op::View(View::Permute(_)) if matches!(pl, Placement::Split { .. }) => Some(n0.form),
+        Op::View(View::Slice { start, .. }) if role.is_none() => match n0.term {
+            Term::Stage(Stage::AllReduce) => Some(n0.form),
+            Term::Stage(Stage::AllGather) => {
+                let p = tree.node(n0.args[0]);
+                let c = matches!(p.term, Term::Op(Op::View(View::Permute(_))))
+                    .then(|| tree.node(p.args[0]))
+                    .filter(|c| c.term == Term::Op(Op::View(View::Concat)) && c.args.len() == 2)?;
+                tree.eval(start)
+                    .map(|o| tree.node(c.args[usize::from(o != 0)]).form)
+            }
+            _ => None,
+        },
+        Op::View(View::Permute(_))
+            if role.is_none()
+                && matches!(n0.term, Term::Op(Op::View(View::Slice { .. })))
+                && tree.node(n0.args[0]).term == Term::Stage(Stage::AllGather) =>
+        {
+            Some(n0.form)
+        }
+        _ => None,
+    }
+}

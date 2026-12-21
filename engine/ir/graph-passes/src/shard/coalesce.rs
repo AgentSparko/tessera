@@ -14,7 +14,7 @@ fn product_expr(dims: &[DimExpr]) -> DimExpr {
         .unwrap_or(DimExpr::Const(1))
 }
 
-fn is_live(g: &Graph, id: NodeId) -> bool {
+pub(super) fn is_live(g: &Graph, id: NodeId) -> bool {
     g.nodes.iter().any(|n| n.args.contains(&id))
         || g.entries
             .iter()
@@ -43,7 +43,7 @@ fn blocks_hoist(node: &Node) -> bool {
     }
 }
 
-fn redirect(g: &mut Graph, from: NodeId, to: NodeId) {
+pub(super) fn redirect(g: &mut Graph, from: NodeId, to: NodeId) {
     let sub = |n: &mut NodeId| {
         if *n == from {
             *n = to;
@@ -92,7 +92,7 @@ pub(super) fn attend_args(g: &Graph, node: &Node, pending: &mut Vec<NodeId>) -> 
 }
 
 /// Inserts `node` at `at` inside every region that contains `at`.
-fn insert_before(g: &mut Graph, at: NodeId, node: Node) {
+pub(super) fn insert_before(g: &mut Graph, at: NodeId, node: Node) {
     let shift = |n: &mut NodeId| {
         if *n >= at {
             n.0 += 1;
@@ -116,7 +116,7 @@ fn insert_before(g: &mut Graph, at: NodeId, node: Node) {
     }
 }
 
-fn contains(r: &Region, id: NodeId) -> bool {
+pub(super) fn contains(r: &Region, id: NodeId) -> bool {
     r.start <= id && id < r.end
 }
 
@@ -186,7 +186,7 @@ fn entry_needed(g: &Graph) -> Vec<Vec<bool>> {
         .collect()
 }
 
-fn remove_dead(g: &mut Graph, dead: NodeId) {
+pub(super) fn remove_dead(g: &mut Graph, dead: NodeId) {
     debug_assert!(!is_live(g, dead));
     g.nodes.remove(dead.0 as usize);
     let shift = |n: &mut NodeId| {
@@ -208,7 +208,7 @@ fn remove_dead(g: &mut Graph, dead: NodeId) {
 }
 
 /// Hoists `pb`'s backward cone in `[ar_a..=pb]` ahead of `ar_a`.
-fn hoist_cone(
+pub(super) fn hoist_cone(
     g: &mut Graph,
     pa: NodeId,
     pb: NodeId,

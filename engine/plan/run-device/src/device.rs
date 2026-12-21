@@ -29,7 +29,7 @@ use tessera_run::{
 use tessera_steps::hazard::Waves;
 
 mod build;
-mod fuse_ar;
+pub(crate) mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
 pub(crate) mod io_stage;
@@ -40,7 +40,7 @@ mod replan;
 #[cfg(test)]
 pub(crate) mod replay_test;
 mod sample;
-mod split_ar;
+pub(crate) mod split_ar;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;

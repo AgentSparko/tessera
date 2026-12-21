@@ -357,6 +357,7 @@ fn rows_then_u32(k: &Topk, input: usize, form: &dyn Stored) -> bool {
     load = topk_load,
     load_key = load_key((self.stage, self.counts(), self.live, self.text.key())),
     unproven,
+    pdl,
 )]
 struct Topk {
     text: Text,

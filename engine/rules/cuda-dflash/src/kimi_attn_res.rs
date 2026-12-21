@@ -5,14 +5,15 @@ use tessera_graph::{DType, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
 use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
-    Tree, define_prefix, load_key, prefixed,
+    Arg, Backend, Draft, Extent, GUESS, Home, Kernel, Launch, Load, Read, Shape, Source, Step, T,
+    Term, Tree, define_prefix, load_key, prefixed,
 };
 
 const LANES: usize = 32;
 const WIDE: usize = 4;
 const MAX_PREV: usize = 31;
 const MAX_V8_SLOTS: usize = 4;
+const SPLIT_PART_STRIDE: usize = 65;
 pub(crate) const MAX_ROWS: usize = i32::MAX as usize;
 pub(crate) const MAX_WIDTH: usize = (u32::MAX as usize) - 4096;
 
@@ -27,6 +28,60 @@ tessera_lower::knob_table! {
     gather_last = 1, knob 0..=1;
     stream_ld = 0, knob 0..=2;
     stream_ld = 1, chip "sm_121";
+    split_h, knob 0..=16, unset;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct KarSplitCfg {
+    splits: usize,
+    score_warps: usize,
+    score_slots: usize,
+    score_mg: usize,
+}
+
+fn pick_split_h(site: &KarSite, v8: &KarV8Cfg, tune: &KarV8Tune) -> Option<KarSplitCfg> {
+    if site.width < 4096 || !site.width.is_multiple_of(8) {
+        return None;
+    }
+    let rows = site.outer.most();
+    let splits = match tune.split_h() {
+        Some(1) => return None,
+        Some(0) | None => {
+            if rows > 8 {
+                return None;
+            }
+            if rows <= 2 {
+                7
+            } else if rows <= 4 {
+                4
+            } else {
+                2
+            }
+        }
+        Some(s) => s,
+    };
+    if splits < 2 {
+        return None;
+    }
+    let chunk_v8 = (site.width / 8).div_ceil(splits);
+    let score_warps = chunk_v8.div_ceil(LANES).clamp(1, 32);
+    let score_slots = chunk_v8.div_ceil(score_warps * LANES);
+    if score_slots == 0 || score_slots > MAX_V8_SLOTS || v8.slots > MAX_V8_SLOTS {
+        return None;
+    }
+    let score_mg = if score_warps <= 8 {
+        4
+    } else if score_warps <= 16 {
+        2
+    } else {
+        1
+    };
+    Some(KarSplitCfg {
+        splits,
+        score_warps,
+        score_slots,
+        score_mg,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -227,69 +282,107 @@ fn kar_source(k: &KimiAttnRes) -> Source {
     )
 }
 
-fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
+fn kar_input_ok(flags: u8, input: usize, form: &dyn Stored) -> bool {
     let bit = match input {
         0..=3 => input as u8,
-        4 if k.has_onorm() => 4,
+        4 if (flags & F_HAS_ONORM) != 0 => 4,
         _ => return false,
     };
-    form_bf16(form) == Some(flag_bf16(k.flags, bit))
+    form_bf16(form) == Some(flag_bf16(flags, bit))
+}
+
+fn kar_accepts(k: &KimiAttnRes, input: usize, form: &dyn Stored) -> bool {
+    kar_input_ok(k.flags, input, form)
 }
 
 fn kar_emits(k: &KimiAttnRes, form: &dyn Stored) -> bool {
     form_bf16(form) == Some(flag_bf16(k.flags, 5))
 }
 
-fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
-    let onorm = if k.has_onorm() {
+fn kar_mix_launches(
+    step: &Step,
+    outer: Extent,
+    dims: [usize; 2],
+    threads: usize,
+    eps: [f32; 2],
+    flags: u8,
+    splits: Option<usize>,
+) -> Vec<Launch> {
+    let has_onorm = (flags & F_HAS_ONORM) != 0;
+    let onorm = if has_onorm {
         step.read(4)
     } else {
         step.read(2)
     };
-    let shape = Shape::Grid {
-        across: k.outer.most(),
-        down: 1,
-        threads: k.warps() * LANES,
-    };
+    let mut args = vec![step.read(0), step.read(1), step.read(2), step.read(3), onorm];
+    if splits.is_some() {
+        args.push(step.read(if has_onorm { 5 } else { 4 }));
+    }
+    args.extend([
+        step.out(),
+        Arg::size(outer),
+        Arg::count(dims[0]),
+        Arg::count(dims[1]),
+    ]);
+    if let Some(s) = splits {
+        args.push(Arg::count(s));
+    }
+    args.extend([
+        Arg::value(&eps[0]),
+        Arg::value(&eps[1]),
+        Arg::count(flags as usize),
+    ]);
     vec![Launch {
-        args: vec![
-            step.read(0),
-            step.read(1),
-            step.read(2),
-            step.read(3),
-            onorm,
-            step.out(),
-            Arg::size(k.outer),
-            Arg::count(k.prev),
-            Arg::count(k.width),
-            Arg::value(&k.res_eps),
-            Arg::value(&k.out_eps),
-            Arg::count(k.flags as usize),
-        ],
-        shape,
+        args,
+        shape: Shape::Grid {
+            across: outer.most(),
+            down: 1,
+            threads,
+        },
     }]
 }
 
-fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
-    let outer = k.outer.most();
-    let threads = k.warps() * LANES;
+fn kar_launches(k: &KimiAttnRes, step: &Step) -> Vec<Launch> {
+    kar_mix_launches(
+        step,
+        k.outer,
+        [k.prev, k.width],
+        k.warps() * LANES,
+        [k.res_eps, k.out_eps],
+        k.flags,
+        None,
+    )
+}
+
+fn kar_mix_load(
+    flags: u8,
+    outer: usize,
+    prev: usize,
+    width: usize,
+    threads: usize,
+    group_bytes: usize,
+    extra_read: Option<f64>,
+) -> Option<Load> {
     let mut reads = vec![
-        flag_bytes(k.flags, 0, outer * k.prev * k.width),
-        flag_bytes(k.flags, 1, outer * k.width),
-        flag_bytes(k.flags, 2, k.width),
-        flag_bytes(k.flags, 3, k.width),
+        flag_bytes(flags, 0, outer * prev * width),
+        flag_bytes(flags, 1, outer * width),
+        flag_bytes(flags, 2, width),
+        flag_bytes(flags, 3, width),
     ];
-    if k.has_onorm() {
-        reads.push(flag_bytes(k.flags, 4, k.width));
+    if (flags & F_HAS_ONORM) != 0 {
+        reads.push(flag_bytes(flags, 4, width));
+    }
+    if let Some(extra) = extra_read {
+        reads.push(extra);
     }
     Some(Load {
         threads: outer * threads,
         group: threads,
-        trips: (k.prev + 1) as f64,
+        trips: (prev + 1) as f64,
         reads,
-        written: flag_bytes(k.flags, 5, outer * k.width),
+        written: flag_bytes(flags, 5, outer * width),
         flight: 256.0,
-        group_bytes: k.group_bytes() as f64,
+        group_bytes: group_bytes as f64,
         ..Load::default()
     })
 }
@@ -301,6 +394,18 @@ struct GatherLast {
     start: usize,
     wire: DType,
     bf16: bool,
+}
+
+fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
+    kar_mix_load(
+        k.flags,
+        k.outer.most(),
+        k.prev,
+        k.width,
+        k.warps() * LANES,
+        k.group_bytes(),
+        None,
+    )
 }
 
 struct KarSite {
@@ -577,13 +682,22 @@ fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
     let rn_bf16 = form_bf16(plain(tree.node(rn0).form))?;
     let rp_bf16 = form_bf16(plain(tree.node(rp0).form))?;
 
+    let is_static_w = |id| {
+        matches!(
+            tree.node(id).term,
+            Term::Leaf(Home::Weight(_) | Home::Part(..))
+        )
+    };
+    let static_w = is_static_w(rn0) && is_static_w(rp0);
+
     let flags = u8::from(j_bf16)
         | (u8::from(l_bf16) << 1)
         | (u8::from(rn_bf16) << 2)
         | (u8::from(rp_bf16) << 3)
         | (u8::from(on_bf16) << 4)
         | (u8::from(out_bf16) << 5)
-        | (u8::from(out_norm.is_some()) << 6);
+        | (u8::from(out_norm.is_some()) << 6)
+        | (u8::from(static_w) << 7);
 
     Some(KarSite {
         outer,
@@ -601,6 +715,211 @@ fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
     })
 }
 
+/// Split-H Stage 1: multi-CTA partial `(dot, sq)` reduction.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "kimi_attn_res_split_score_cuda",
+    sizes = [self.outer.most(), self.prev, self.width, self.split.splits],
+    work = self.outer.most() * (self.prev + 1) * self.width,
+    guess = GUESS * 0.12,
+    order = Order::PerConfig,
+    accepts = kar_split_score_accepts,
+    emits = form.name() == "f32",
+    needs = PORT.module.needs(self.group_bytes(), self.split.score_warps * LANES),
+    source = kar_split_score_source(self),
+    launches = kar_split_score_launches,
+    load = kar_split_score_load,
+    load_key = load_key((
+        self.outer.most(),
+        self.prev,
+        self.width,
+        self.flags,
+        self.tune,
+        self.v8,
+        self.split,
+    )),
+    pdl,
+)]
+struct KimiAttnResSplitScore {
+    outer: Extent,
+    prev: usize,
+    width: usize,
+    flags: u8,
+    tune: base::Tune,
+    v8: KarV8Cfg,
+    split: KarSplitCfg,
+}
+
+impl KimiAttnResSplitScore {
+    fn group_bytes(&self) -> usize {
+        (4 * (self.split.score_warps * 64 + 2)).next_multiple_of(16)
+    }
+}
+
+fn kar_split_score_source(k: &KimiAttnResSplitScore) -> Source {
+    let src = PORT.source(k.tune, "kar_split_score");
+    prepend_defines(
+        src,
+        &[
+            ("KAR_V8_WARPS", k.split.score_warps),
+            ("KAR_V8_MIN_GROUPS", k.split.score_mg),
+            ("KAR_SLOTS", k.split.score_slots),
+            ("KAR_CACHE", 0),
+            ("KAR_V8_J_BF16", usize::from(k.v8.j_bf16)),
+            ("KAR_V8_L_BF16", usize::from(k.v8.l_bf16)),
+        ],
+    )
+}
+
+fn kar_split_score_accepts(k: &KimiAttnResSplitScore, input: usize, form: &dyn Stored) -> bool {
+    if input > 3 {
+        return false;
+    }
+    form_bf16(form) == Some(flag_bf16(k.flags, input as u8))
+}
+
+fn kar_split_score_launches(k: &KimiAttnResSplitScore, step: &Step) -> Vec<Launch> {
+    let shape = Shape::Grid {
+        across: k.split.splits,
+        down: k.outer.most(),
+        threads: k.split.score_warps * LANES,
+    };
+    vec![Launch {
+        args: vec![
+            step.read(0),
+            step.read(1),
+            step.read(2),
+            step.read(3),
+            step.out(),
+            Arg::size(k.outer),
+            Arg::count(k.prev),
+            Arg::count(k.width),
+            Arg::count(k.split.splits),
+            Arg::count(k.flags as usize),
+        ],
+        shape,
+    }]
+}
+
+fn kar_split_score_load(k: &KimiAttnResSplitScore, _: usize) -> Option<Load> {
+    let outer = k.outer.most();
+    let threads = k.split.score_warps * LANES;
+    Some(Load {
+        threads: outer * k.split.splits * threads,
+        group: threads,
+        trips: (k.prev + 1) as f64,
+        reads: vec![
+            flag_bytes(k.flags, 0, outer * k.prev * k.width),
+            flag_bytes(k.flags, 1, outer * k.width),
+            flag_bytes(k.flags, 2, k.width),
+            flag_bytes(k.flags, 3, k.width),
+        ],
+        written: (4 * outer * k.split.splits * SPLIT_PART_STRIDE) as f64,
+        flight: 256.0,
+        group_bytes: k.group_bytes() as f64,
+        ..Load::default()
+    })
+}
+
+/// Split-H Stage 2: softmax, weighted mix, and optional RMSNorm.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = if self.has_onorm() { "kimi_attn_res_split_norm_cuda" } else { "kimi_attn_res_split_cuda" },
+    sizes = [self.outer.most(), self.prev, self.width, self.splits],
+    work = self.outer.most() * (self.prev + 1) * self.width,
+    guess = GUESS * 0.12,
+    order = Order::PerConfig,
+    accepts = kar_split_finish_accepts,
+    emits = kar_split_finish_emits,
+    needs = PORT.module.needs(self.group_bytes(), self.v8.warps * LANES),
+    source = kar_split_finish_source(self),
+    launches = kar_split_finish_launches,
+    load = kar_split_finish_load,
+    load_key = load_key((
+        self.outer.most(),
+        self.prev,
+        self.width,
+        self.splits,
+        self.flags,
+        self.tune,
+        self.v8,
+    )),
+    pdl,
+)]
+struct KimiAttnResSplitFinish {
+    outer: Extent,
+    prev: usize,
+    width: usize,
+    splits: usize,
+    res_eps: f32,
+    out_eps: f32,
+    flags: u8,
+    tune: base::Tune,
+    v8: KarV8Cfg,
+}
+
+impl KimiAttnResSplitFinish {
+    fn has_onorm(&self) -> bool {
+        (self.flags & F_HAS_ONORM) != 0
+    }
+
+    fn group_bytes(&self) -> usize {
+        (4 * (self.v8.warps + 34)).next_multiple_of(16)
+    }
+}
+
+fn kar_split_finish_source(k: &KimiAttnResSplitFinish) -> Source {
+    let src = PORT.source(k.tune, "kar_split_finish");
+    prepend_defines(
+        src,
+        &[
+            ("KAR_V8_WARPS", k.v8.warps),
+            ("KAR_V8_MIN_GROUPS", k.v8.min_groups),
+            ("KAR_SLOTS", k.v8.slots),
+            ("KAR_CACHE", 0),
+            ("KAR_V8_J_BF16", usize::from(k.v8.j_bf16)),
+            ("KAR_V8_L_BF16", usize::from(k.v8.l_bf16)),
+        ],
+    )
+}
+
+fn kar_split_finish_accepts(k: &KimiAttnResSplitFinish, input: usize, form: &dyn Stored) -> bool {
+    let part_idx = if k.has_onorm() { 5 } else { 4 };
+    if input == part_idx {
+        return form.name() == "f32";
+    }
+    kar_input_ok(k.flags, input, form)
+}
+
+fn kar_split_finish_emits(k: &KimiAttnResSplitFinish, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(flag_bf16(k.flags, 5))
+}
+
+fn kar_split_finish_launches(k: &KimiAttnResSplitFinish, step: &Step) -> Vec<Launch> {
+    kar_mix_launches(
+        step,
+        k.outer,
+        [k.prev, k.width],
+        k.v8.warps * LANES,
+        [k.res_eps, k.out_eps],
+        k.flags,
+        Some(k.splits),
+    )
+}
+
+fn kar_split_finish_load(k: &KimiAttnResSplitFinish, _: usize) -> Option<Load> {
+    let outer = k.outer.most();
+    kar_mix_load(
+        k.flags,
+        outer,
+        k.prev,
+        k.width,
+        k.v8.warps * LANES,
+        k.group_bytes(),
+        Some((4 * outer * k.splits * SPLIT_PART_STRIDE) as f64),
+    )
+}
+
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
     let site = match_site(tree, at)?;
     let target = plan_target(tree, site.outer.most());
@@ -611,40 +930,48 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     }
     let legacy_tuned = tune.warps() != 16 || tune.trips() != 4 || tune.min_groups() != 1;
     let v8 = (!legacy_tuned).then(|| pick_v8(&site, &v8_tune)).flatten();
-    let kernel = KimiAttnRes {
-        outer: site.outer,
-        prev: site.prev,
-        width: site.width,
-        res_eps: site.res_eps,
-        out_eps: site.out_eps,
-        flags: site.flags,
-        tune,
-        v8,
-    };
     let out_len = site.outer.most() * site.width;
-    if let Some(g) = site.gathered {
-        let gr = GatherRows {
-            len: g.len,
-            start: g.start,
-            wire: g.wire,
-            bf16: g.bf16,
-        };
+    let mut drafts = Vec::new();
+    let last_read = if let Some(ref g) = site.gathered {
+        let gr = GatherRows { len: g.len, start: g.start, wire: g.wire, bf16: g.bf16 };
         let mut d0 = Draft::new(gr, [Read::Node(g.inner_last)], g.len);
         d0.writes = Some(g.last_gr);
-        let mut reads = vec![
-            Read::Node(site.joined),
-            Read::Draft(0),
-            Read::Node(site.res_norm),
-            Read::Node(site.res_proj),
-        ];
-        if let Some(on) = site.out_norm {
-            reads.push(Read::Node(on));
-        }
-        return Some(Ok(vec![d0, Draft::new(kernel, reads, out_len)]));
+        drafts.push(d0);
+        Read::Draft(0)
+    } else {
+        Read::Node(site.last)
+    };
+    let mut reads = vec![
+        Read::Node(site.joined),
+        last_read,
+        Read::Node(site.res_norm),
+        Read::Node(site.res_proj),
+    ];
+    if let Some(v8_cfg) = v8
+        && let Some(split) = pick_split_h(&site, &v8_cfg, &v8_tune)
+    {
+        let part_len = site.outer.most() * split.splits * SPLIT_PART_STRIDE;
+        let score = KimiAttnResSplitScore {
+            outer: site.outer, prev: site.prev, width: site.width,
+            flags: site.flags, tune, v8: v8_cfg, split,
+        };
+        let finish = KimiAttnResSplitFinish {
+            outer: site.outer, prev: site.prev, width: site.width,
+            splits: split.splits, res_eps: site.res_eps, out_eps: site.out_eps,
+            flags: site.flags, tune, v8: v8_cfg,
+        };
+        let score_idx = drafts.len();
+        drafts.push(Draft::new(score, reads.clone(), part_len));
+        if let Some(on) = site.out_norm { reads.push(Read::Node(on)); }
+        reads.push(Read::Draft(score_idx));
+        drafts.push(Draft::new(finish, reads, out_len));
+        return Some(Ok(drafts));
     }
-    let mut reads = vec![site.joined, site.last, site.res_norm, site.res_proj];
-    if let Some(on) = site.out_norm {
-        reads.push(on);
-    }
-    Some(Ok(vec![Draft::new(kernel, reads, out_len)]))
+    let kernel = KimiAttnRes {
+        outer: site.outer, prev: site.prev, width: site.width,
+        res_eps: site.res_eps, out_eps: site.out_eps, flags: site.flags, tune, v8,
+    };
+    if let Some(on) = site.out_norm { reads.push(Read::Node(on)); }
+    drafts.push(Draft::new(kernel, reads, out_len));
+    Some(Ok(drafts))
 }

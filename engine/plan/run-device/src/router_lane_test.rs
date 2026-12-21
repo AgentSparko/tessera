@@ -56,3 +56,41 @@ fn router_lane_waits() {
     assert_eq!(sync.waits[1], vec![sync.records[0].unwrap()]);
     assert_eq!(sync.waits[3..5], [vec![], vec![sync.records[2].unwrap()]]);
 }
+
+#[test]
+fn plain_add_checks() {
+    use crate::device::fuse_ar::check_narrow_step;
+    use crate::device::split_ar::check_plain_add_with;
+    use tessera_lower::form::{BF16_FORM, F32_FORM};
+    use tessera_lower::kernels::{AllReduce, Map, MapStage, ReduceScatter};
+    use tessera_lower::{Output, Slot, Step};
+    use tessera_mem::DType;
+    let slot = |b, n, bf| Slot { form: if bf { BF16_FORM } else { F32_FORM }, ..Slot::floats(b, n) };
+    let mk_s = |kernel, reads, write| Step { kernel, rule: "t", site: None, reads, write, also: vec![], covers: vec![], zone: 0, lane: 0, table: None, index_table: None };
+    let mk_add = |a: Slot, b: Slot, d: Slot, st| mk_s(KernelRef::new(Map(vec![st], vec![None], vec![a.form, b.form], d.form, true)), vec![a, b], d);
+    let mk_p = |steps, out: Option<Slot>, ranks| Plan { steps, outputs: out.map(|s| Output { slot: s, shape: vec![s.len] }).into_iter().collect(), ranks, ..Plan::default() };
+    let addr = |s: Slot| (s.buffer as u64 + 1) * 1000;
+    let (ai, ao, re, ou) = (slot(0, 7168, true), slot(1, 7168, true), slot(2, 7168, true), slot(3, 7168, true));
+    let ar = mk_s(KernelRef::new(AllReduce { len: 7168, wire: DType::Bf16, bf16: true }), vec![ai], ao);
+    let chk = |p: &Plan| check_plain_add_with(p, &p.steps[0], (ao, false), 1, false, addr);
+    let p4 = mk_p(vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)], None, 4);
+    let g = chk(&p4).unwrap();
+    assert_eq!((g.weight, g.save, g.rows, g.width, g.from, g.resid, g.out), (0, None, 28, 256, 1000, 3000, 4000));
+    assert_eq!(chk(&mk_p(vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)], None, 6)).unwrap().width, 7168);
+    assert_eq!(chk(&mk_p(vec![ar.clone(), mk_add(re, ao, re, MapStage::Add)], None, 4)).unwrap().out, 3000);
+    for bad in [
+        mk_p(vec![ar.clone(), mk_add(re, ao, ai, MapStage::Add)], None, 4),
+        mk_p(vec![ar.clone(), mk_add(re, ao, ou, MapStage::Add)], Some(ao), 4),
+        mk_p(vec![ar, mk_add(re, ao, ou, MapStage::Mul)], None, 4),
+    ] {
+        assert!(chk(&bad).is_none());
+    }
+    let n = 128 * 7168;
+    let (ri, rf, nb, rr, ro) = (slot(0, n * 4, false), slot(1, n, false), slot(2, n, true), slot(3, n, true), slot(4, n, true));
+    let rs = mk_s(KernelRef::new(ReduceScatter { start: 0, total: n * 4, wire: DType::Fp8, bf16: false }), vec![ri], rf);
+    let nar_s = mk_s(KernelRef::new(StubCommit { name: "narrow", keeping: Keeping::Stores, no_spare: false, side_route: false }), vec![rf], nb);
+    let rp = mk_p(vec![rs, nar_s, mk_add(rr, nb, ro, MapStage::Add)], None, 4);
+    let nar = check_narrow_step(&rp, &rp.steps[0], 1).unwrap();
+    let rg = check_plain_add_with(&rp, &rp.steps[0], (nar, true), 2, true, addr).unwrap();
+    assert_eq!((rg.weight, rg.rows, rg.width, rg.ar_round_bf16, rg.io_bf16), (0, 128, 7168, true, false));
+}
