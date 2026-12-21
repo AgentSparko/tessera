@@ -283,14 +283,34 @@ fn form_is_bf16(name: &str) -> Option<bool> {
 }
 
 /// Matches `scores` or unshared `scores + bias`.
-fn match_bias(tree: &Tree, top_x: T, scores: T, width: usize) -> Option<Option<(T, bool, bool)>> {
+pub fn match_bias(
+    tree: &Tree,
+    top_x: T,
+    scores: T,
+    width: usize,
+) -> Option<Option<(T, bool, bool)>> {
+    match_bias_shared(tree, top_x, scores, width, false)
+}
+
+/// Matches `scores` or `scores + bias`, even shared.
+pub fn match_bias_shared(
+    tree: &Tree,
+    top_x: T,
+    scores: T,
+    width: usize,
+    shared: bool,
+) -> Option<Option<(T, bool, bool)>> {
     if top_x == scores {
         return Some(None);
     }
-    let &[left, right] = tree.inner(top_x, &Term::Stage(Stage::Add))? else {
+    let node = tree.node(top_x);
+    if node.term != Term::Stage(Stage::Add) || (!shared && tree.root(top_x)) {
+        return None;
+    }
+    let &[left, right] = node.args.as_slice() else {
         return None;
     };
-    let add_bf16 = form_is_bf16(tree.node(top_x).form.name())?;
+    let add_bf16 = form_is_bf16(node.form.name())?;
     [(left, right), (right, left)]
         .into_iter()
         .find_map(|(s, b)| {
@@ -341,6 +361,32 @@ pub fn route_head(tree: &Tree, at: T) -> Option<RouteHead> {
     })
 }
 
+/// The `take` under a router head.
+pub struct RouteTake {
+    pub scores: T,
+    pub ids: T,
+    pub top: sites::Top,
+    pub take_bf16: bool,
+    pub scores_bf16: bool,
+}
+
+/// Matches the `take` under a router head.
+pub fn route_take(tree: &Tree, take_id: T) -> Option<RouteTake> {
+    let &[scores, ids] = tree.inner(take_id, &Term::Op(Op::Select(Select::Take)))? else {
+        return None;
+    };
+    let take_bf16 = form_is_bf16(tree.node(take_id).form.name())?;
+    let scores_bf16 = form_is_bf16(tree.node(scores).form.name())?;
+    let top: sites::Top = tree.site(ids)?;
+    Some(RouteTake {
+        scores,
+        ids,
+        top,
+        take_bf16,
+        scores_bf16,
+    })
+}
+
 /// Matches fused unit-sum or softmax router patterns.
 fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Vec<Draft>> {
     let RouteHead {
@@ -350,15 +396,16 @@ fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Opt
         post_softmax,
         take: take_id,
     } = route_head(tree, at)?;
-    let &[scores, ids] = tree.inner(take_id, &Term::Op(Op::Select(Select::Take)))? else {
-        return None;
-    };
-    let take_bf16 = form_is_bf16(tree.node(take_id).form.name())?;
-    let scores_bf16 = form_is_bf16(tree.node(scores).form.name())?;
+    let RouteTake {
+        scores,
+        ids,
+        top,
+        take_bf16,
+        scores_bf16,
+    } = route_take(tree, take_id)?;
     if take_bf16 && !scores_bf16 {
         return None;
     }
-    let top: sites::Top = tree.site(ids)?;
     let (rows, width, k) = (top.rows, top.width, top.k);
     let bad = rows == 0
         || width == 0

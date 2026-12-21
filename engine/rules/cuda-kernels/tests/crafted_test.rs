@@ -3,7 +3,7 @@ mod common;
 use common::{
     assert_close, bf16_io, bits, cuda, exec, fixed_src, gb10_host, live_platform, live_runs,
 };
-use common::{sig_gate, smlp, to_f32, tuned, typed};
+use common::{shift_input, sig_gate, smlp, to_f32, tuned, typed};
 use tessera_cuda_kernels as _;
 use tessera_gpukit::backend::Backend;
 use tessera_gpukit::platform::Platform;
@@ -44,17 +44,6 @@ fn device(settings: &Settings, bf16: bool, compute: Compute) -> Device {
 fn tensor(bf16: bool, shape: Vec<usize>, vals: &[f32]) -> Tensor {
     let dt = if bf16 { DType::Bf16 } else { DType::F32 };
     typed(shape, dt, vals.to_vec())
-}
-/// Moves input 0 to `shift` bytes into a new buffer.
-fn shift_input(plan: &mut Plan, shift: usize) {
-    let buf = plan.buffers.len() as u32;
-    plan.buffers.push(plan.inputs[0].bytes() + shift);
-    if !plan.zones.is_empty() {
-        plan.zones.push(0);
-    }
-    for loc in [&mut plan.inputs[0], &mut plan.steps[0].reads[0]] {
-        (loc.buffer, loc.offset) = (buf, shift);
-    }
 }
 /// Runs `spec` on `scores` under `compute`. NaN matches NaN.
 fn check(settings: &Settings, spec: &Route, compute: Compute, scores: &[f32], shift: usize) {
