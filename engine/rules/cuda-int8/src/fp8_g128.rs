@@ -1,8 +1,8 @@
 //! Streaming CUDA decode matmul for `fp8_g128` weights.
 
-use tessera_cuda_linear::{flag, match_matmul};
 use tessera_device::io::{weight_x_accepts, x_accepts};
 use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{flag, match_matmul};
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;

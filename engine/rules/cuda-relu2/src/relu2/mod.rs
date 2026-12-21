@@ -1,6 +1,6 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
-use tessera_cuda_linear::flag;
+use tessera_device::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};

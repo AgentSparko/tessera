@@ -3,7 +3,7 @@
 mod dense;
 pub mod io;
 
-pub use dense::{Dense, launch_args};
+pub use dense::{Dense, MatmulSite, launch_args, match_matmul, match_matmul_with};
 
 use io::BLOCK;
 use std::fmt;

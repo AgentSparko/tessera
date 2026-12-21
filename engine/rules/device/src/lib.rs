@@ -74,7 +74,7 @@ pub use flatten::{Flat, Options, flatten};
 pub use tessera_gpukit::backend::Backend;
 pub use tessera_gpukit::launch;
 pub use trellis_form::io;
-pub use trellis_form::{Dense, launch_args};
+pub use trellis_form::{Dense, MatmulSite, launch_args, match_matmul, match_matmul_with};
 
 pub(crate) use layout::EDITION;
 
@@ -146,6 +146,11 @@ pub fn sm_arch(chip: &str) -> Option<u32> {
     let s = chip.strip_prefix("sm_")?;
     let digits = s.trim_end_matches(|c: char| !c.is_ascii_digit());
     digits.parse().ok()
+}
+
+/// Returns `bit` when `cond` is true, or zero.
+pub fn flag(cond: bool, bit: u32) -> u32 {
+    if cond { bit } else { 0 }
 }
 
 /// Whether `flags` sets `bit`, the BF16 flag of one tensor.
