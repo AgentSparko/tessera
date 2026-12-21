@@ -31,7 +31,10 @@ const WAIT: u64 = 60;
 const TTL: u64 = 300;
 
 /// Interval between lease renewals.
+#[cfg(not(test))]
 const RENEW: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RENEW: Duration = Duration::from_millis(15);
 
 /// How long the saved state may lag a ready answer.
 const LAG: Duration = Duration::from_secs(5);
@@ -679,7 +682,9 @@ impl Job<'_> {
 
     /// Puts the request and waits until it is held.
     fn ask(&mut self, what: &str) -> Result<Status, Error> {
-        let mut st = self.client.put(&self.name, &self.body())?;
+        let body = self.body();
+        let mut st = self.client.put(&self.name, &body)?;
+        let mut renewed = Instant::now();
         self.placed = true;
         let label = format!("model-loader {}: {what}", self.model);
         let step = self.progress.step(label, Unit::Bytes, Some(st.bytes_total));
@@ -696,6 +701,13 @@ impl Job<'_> {
                 );
             }
             let seen = (st.error.clone(), st.bytes_done);
+            if renewed.elapsed() >= RENEW {
+                st = self.client.put(&self.name, &body)?;
+                renewed = Instant::now();
+                if st.state == "ready" || st.state == "invalid" {
+                    break;
+                }
+            }
             st = self.client.wait(&self.name, WAIT)?;
             // A new error or new bytes restarts the count.
             let same = !st.error.is_empty() && (st.error.clone(), st.bytes_done) == seen;
