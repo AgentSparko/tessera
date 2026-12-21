@@ -26,7 +26,6 @@ tessera_lower::knob_table! {
     pf_split_min_k = 512, knob 256..=8192;
     tx_min_rows = 9, knob 9..=65536;
     tx_tile_goal = 64, knob 1..=512;
-    a8 = 0, knob 0..=1;
     a8_scale = 0, knob 0..=1;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
@@ -529,7 +528,10 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     let tune = TrellisTune::at(&tree.knobs, tessera_lower::plan_target(tree, m));
     // The int8 prep reads f32 rows.
     let turned = s.turn[0].is_some() && !s.x_bf16;
-    let on = [tune.a8(), tune.a8_scale()];
+    let on = [
+        usize::from(tree.act_dtypes.dense == tessera_lower::form::ActDtype::Int8),
+        tune.a8_scale(),
+    ];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
     let tx_bm = dense_tx_bm(m, n, tune, a8);
     let kernel = TrellisMetal {

@@ -4,7 +4,7 @@ use tessera_device::Dense;
 use tessera_device::io::{BLOCK, THREADS, cuda_needs, x_accepts};
 use tessera_device::{f32_only, io_defs, sm_arch};
 use tessera_graph::{DimName, Order};
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{ActDtype, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Read, Shape, Step, T, Tree};
 pub use tessera_mem::trellis::int8::{quantize, weight_code};
@@ -37,7 +37,6 @@ macro_rules! a8_knobs {
     ($($kernel:literal as $name:ident;)*) => {$(
         tessera_lower::knob_table! {
             kernel $kernel as $name;
-            a8 = 0, knob 0..=1;
             a8_scale = 0, knob 0..=1;
             a8_fuse = 1, knob 0..=1;
             a8_fuse = 0, rows 513..=u64::MAX, chip "sm_121";
@@ -77,25 +76,15 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
         rows,
         chip: &tree.chip,
     };
-    let on = if d.turned() {
-        let t = TurnedA8::at(&tree.knobs, target);
-        [t.a8(), t.a8_scale()]
+    let scale = if d.turned() {
+        TurnedA8::at(&tree.knobs, target).a8_scale()
     } else {
-        let t = MmaA8::at(&tree.knobs, target);
-        [t.a8(), t.a8_scale()]
+        MmaA8::at(&tree.knobs, target).a8_scale()
     };
     let act = tree.act_dtypes.dense;
-    let on = match act {
-        tessera_lower::form::ActDtype::Int8 => [1, on[1]],
-        tessera_lower::form::ActDtype::Fp16
-        | tessera_lower::form::ActDtype::Fp8
-        | tessera_lower::form::ActDtype::Fp4 => [0, on[1]],
-        tessera_lower::form::ActDtype::Auto => on,
-    };
+    let on = [usize::from(act == ActDtype::Int8), scale];
     // MXFP8 tiles need sm_120 or later.
-    let mx8_tile = mx8
-        && act != tessera_lower::form::ActDtype::Int8
-        && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let mx8_tile = mx8 && act != ActDtype::Int8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let ok = [
         d.turned() && !mx8_tile,
         tree.compute_at(mm) == Compute::Bf16,

@@ -1,7 +1,7 @@
 //! Fused CUDA prefill 2-projection ReLU^2 rotated trellis MoE.
 
-use tessera_device::flag;
 use tessera_cuda_rocm_trellis::{coded_compute, dtr_needs, parse_trellis, prefill_min_rows};
+use tessera_device::flag;
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_device::{Backend, cuda_rule, f32_only, needs, sm_arch};
@@ -70,7 +70,6 @@ tessera_lower::knob_table! {
     up8_k2_min_blocks, knob 1..=4, unset;
     up_min_blocks, knob 1..=2, unset;
     dn_min_blocks, knob 1..=2, unset;
-    a8 = 0, knob 0..=1;
     mx8_f16 = 0, knob 0..=1;
     bm128_rows_per_expert = 64, chip "sm_121";
     mx8_dual_ob = 0, chip "sm_121";
@@ -867,8 +866,8 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
     let act = tree.act_dtypes.moe;
-    let want_a8 = act == ActDtype::Int8 || (act == ActDtype::Auto && tune.a8() != 0);
-    let a8 = want_a8 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
+    let a8 =
+        act == ActDtype::Int8 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
     let mx8 = !a8
         && act != ActDtype::Fp16
         && sm_arch(&tree.chip).is_some_and(|v| v >= 120)

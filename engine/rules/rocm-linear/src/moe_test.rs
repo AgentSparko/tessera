@@ -304,7 +304,7 @@ fn rocm_picked_mix_parity() {
             assert!(p.steps.iter().any(|s| s.kernel.name() == uf));
             if a8_def {
                 let mut f16 = dev.clone();
-                f16.knobs.parse("rocm_picked_trellis:a8=0").unwrap();
+                f16.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Fp16;
                 let p = lower(&g, 0, &[(Rows, toks as u64)], &f16).unwrap();
                 assert_eq!(
                     p.steps.last().unwrap().kernel.name(),

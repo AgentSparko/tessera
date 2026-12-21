@@ -46,8 +46,6 @@ tessera_lower::knob_table! {
     group_min_rows = 16, knob 1..=256;
     shared_splits = 8, knob 1..=16;
     pf_atomic_mix = 1, knob 0..=1;
-    a8 = 0, knob 0..=1;
-    a8 = 1, chip "gfx1151";
     a8_waves = 0, knob 0..=16;
     a8_waves = 8, chip "gfx1151";
     waves_per_eu, knob 1..=16, unset;
@@ -67,8 +65,11 @@ pub(crate) fn pre_len(rows: usize, count: usize, k: usize, a8: bool) -> usize {
     max_pick_subtiles(rows, count) * if a8 { 33 * (k / 8) } else { 8 * k }
 }
 
-pub(crate) fn use_pf_a8(tree: &Tree, tune: &Tune, site: &Coded, book: u32) -> bool {
-    tune.a8() != 0 && site.turned && book == 3 && tree.chip.starts_with("gfx11")
+pub(crate) fn use_pf_a8(tree: &Tree, _tune: &Tune, site: &Coded, book: u32) -> bool {
+    let act = tree.act_dtypes.moe;
+    let want_a8 = act == tessera_lower::form::ActDtype::Int8
+        || (act == tessera_lower::form::ActDtype::Auto && tree.chip == "gfx1151");
+    want_a8 && site.turned && book == 3 && tree.chip.starts_with("gfx11")
 }
 
 pub(crate) fn pf_waves(tune: &Tune, a8: bool) -> Option<usize> {

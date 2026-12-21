@@ -60,6 +60,7 @@ fn prep_a8_fuse() {
         let mut plat = sm120("NVIDIA", 48, 273e9);
         plat.arch = arch.into();
         let mut dev = Device::default().on(plat).pinned(pins.clone());
+        dev.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
         dev.compute = tessera_lower::Compute::Bf16;
         for kv in knobs {
             dev.knobs.parse(kv).unwrap();
@@ -72,12 +73,8 @@ fn prep_a8_fuse() {
     };
     let pair = fuse_test_graph(0, 512, 512);
     let ln = fuse_test_graph(1, 512, 512);
-    let on = ["trellis_turned:a8=1", "trellis_turned:a8_scale=1"];
-    let off = [
-        "trellis_turned:a8=1",
-        "trellis_turned:a8_scale=1",
-        "trellis_turned:a8_fuse=0",
-    ];
+    let on = ["trellis_turned:a8_scale=1"];
+    let off = ["trellis_turned:a8_scale=1", "trellis_turned:a8_fuse=0"];
     assert!(run(&pair, 128, "sm_121", &on).contains(&"trellis_prep_a8_pair"));
     assert!(run(&ln, 128, "sm_121", &on).contains(&"trellis_prep_a8_ln"));
     assert!(!run(&pair, 128, "sm_121", &off).contains(&"trellis_prep_a8_pair"));

@@ -224,11 +224,8 @@ pub struct Embedder {
     gpu: bool,
 }
 
-/// GPU embedder knobs beneath the recipe: int8 activations on GB10.
-const GPU_EMBED_KNOBS: [(&str, u64); 2] = [
-    ("trellis_turned:a8,chip=sm_121", 1),
-    ("trellis_turned:a8_scale,rows=1..512,chip=sm_121", 1),
-];
+/// GPU embedder knobs: int8 block scale on GB10.
+const GPU_EMBED_KNOBS: [(&str, u64); 1] = [("trellis_turned:a8_scale,rows=1..512,chip=sm_121", 1)];
 
 /// Builds an embedder lowering recipe, defaulting GPU compute to BF16.
 pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
@@ -243,6 +240,9 @@ pub(crate) fn embed_recipe(lower: &Lower, pins: Pins, gpu: bool) -> Recipe {
         recipe.compute = Compute::Bf16;
     }
     if gpu && recipe.compute == Compute::Bf16 {
+        if recipe.pins.act_dtypes.dense == tessera_engine::form::ActDtype::Auto {
+            recipe.pins.act_dtypes.dense = tessera_engine::form::ActDtype::Int8;
+        }
         let mut base = Knobs::default();
         for (spot, value) in GPU_EMBED_KNOBS {
             base.set(spot, value).expect("GPU embed knob");

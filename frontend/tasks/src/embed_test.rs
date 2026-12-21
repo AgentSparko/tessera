@@ -146,20 +146,14 @@ fn embed_recipe_defaults() {
     let gpu = embed_recipe(&lo, Pins::default(), true);
     assert!(gpu.compute == Compute::Bf16 && gpu.pins.is_native());
     assert_eq!(gpu.shape.get("tiled", "band"), Some(64));
-    let a8 = |r: &Recipe, rows, chip| {
-        let k = r.shape.for_plan(Some(rows), chip);
-        [
-            k.get("trellis_turned", "a8"),
-            k.get("trellis_turned", "a8_scale"),
-        ]
-    };
-    assert_eq!(a8(&gpu, 128, "sm_121"), [Some(1), Some(1)]);
-    assert_eq!(a8(&gpu, 4096, "sm_121"), [Some(1), None]);
-    assert_eq!(a8(&gpu, 128, "sm_120"), [None, None]);
-    assert_eq!(a8(&cpu, 128, "sm_121"), [None, None]);
-    lo.recipe.shape.set("trellis_turned:a8", 0).unwrap();
-    let off = embed_recipe(&lo, Pins::default(), true);
-    assert_eq!(a8(&off, 128, "sm_121")[0], Some(0));
+    use tessera_engine::form::ActDtype::{Auto, Fp16, Int8};
+    let sc = |r: &Recipe, n, c| r.shape.for_plan(Some(n), c).get("trellis_turned", "a8_scale");
+    assert!((gpu.pins.act_dtypes.dense, cpu.pins.act_dtypes.dense) == (Int8, Auto));
+    assert_eq!(sc(&gpu, 128, "sm_121"), Some(1));
+    assert!(sc(&gpu, 4096, "sm_121").is_none() && sc(&gpu, 128, "sm_120").is_none());
+    assert!(sc(&cpu, 128, "sm_121").is_none());
+    lo.recipe.pins.act_dtypes.dense = Fp16;
+    assert!(embed_recipe(&lo, Pins::default(), true).pins.act_dtypes.dense == Fp16);
     let mut exact = Lower::default();
     exact.recipe.dtype = vec![Dtype::parse(":operand=f32").unwrap()];
     assert_eq!(

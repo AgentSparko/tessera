@@ -473,7 +473,9 @@ fn mul1_f16_prefill_metadata() {
         for plat in [gb10_plat(), sm120_plat()] {
             let a8 = up_f.ends_with("pmul1x_f16");
             let mut dev = r2_dev(&plat, up_f, dn_f, bf16);
-            dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
+            if a8 {
+                dev.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+            }
             let p = lower(&g, 0, &[(Rows, rows)], &dev.favoring(R2_PF)).unwrap();
             assert_pf_selected(&p, &format!("{up_f}/{dn_f}/m={mask}"));
         }
@@ -488,7 +490,7 @@ fn a8_ampere_select() {
         Platform::preset("cuda", "sm_86").unwrap(),
     );
     let mut dev = r2_dev(&plat, f, f, false);
-    dev.knobs = pf_knobs(&[("a8", 1)]);
+    dev.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
     let (g, at) = (
         ergo_moe_graph(R2Cfg::new(8, 2, 256, 256, false, false, false)),
         [(Rows, 96)],
@@ -499,15 +501,11 @@ fn a8_ampere_select() {
         "picked_trellis_r2_pf_up",
         "#define R2_PF_A8 1"
     ));
-    let knobs = tessera_lower::explain(&g, 0, &at, &dev).unwrap().knobs;
-    assert!(
-        knobs.iter().any(|k| k.kernel == R2_PF && k.name == "a8"),
-        "{knobs:?}"
-    );
     // Dense keeps A8 where MXFP8 cannot serve it.
     for f in [f, "trellis_k3_pmul1x_f16"] {
         let mut dev = tessera_rule_cases::testing::trellis::pinned(&plat, Compute::Bf16, f);
-        for kv in ["a8=1", "a8_scale=1", "mx8_f16=1"] {
+        dev.pins.act_dtypes.dense = tessera_lower::form::ActDtype::Int8;
+        for kv in ["a8_scale=1", "mx8_f16=1"] {
             dev.knobs.parse(&format!("trellis_turned:{kv}")).unwrap();
         }
         let g = tessera_testkit::graphs::turned(&[tessera_graph::Dim::bounded(Rows, 256)]);
@@ -526,7 +524,7 @@ fn a8_ampere_select() {
                 .iter()
                 .any(|k| k.kernel == "trellis_turned" && k.name == n)
         };
-        assert!(read("a8") && read("a8_scale"), "{knobs:?}");
+        assert!(read("a8_scale"), "{knobs:?}");
     }
 }
 
@@ -760,7 +758,9 @@ fn cuda_pf_parity() {
         let w = R2Weights::make(cfg, up_f, dn_f, &mut rng);
         let mut dev = r2_dev(&gpu, up_f, dn_f, bf16);
         let a8 = up_f.ends_with("pmul1x_f16");
-        dev.knobs = pf_knobs(&[("a8", u64::from(a8))]);
+        if a8 {
+            dev.pins.act_dtypes.moe = tessera_lower::form::ActDtype::Int8;
+        }
         let fused = lower(&g, 0, &[(Rows, rows)], &dev.clone().favoring(R2_PF)).unwrap();
         let lbl = format!("{up_f}/{dn_f}/h={h}/bf={bf16}/tail={tail}");
         assert_pf_selected(&fused, &lbl);
