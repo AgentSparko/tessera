@@ -10,8 +10,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use tessera_graph::DimName;
-use tessera_platform::LowerPlatform;
-use tessera_platform::platform::{host_available, host_memory};
+use tessera_platform::platform::{LowerPlatform, host_available, host_memory};
 use tessera_sim::Cluster;
 
 /// A way's seconds in a zone, or why it failed.

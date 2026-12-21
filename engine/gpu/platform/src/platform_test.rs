@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::Limits;
+use crate::limits::Limits;
 use crate::platform::{Asked, LowerPlatform, Platform, TABLE, backend_of, row_for, rows};
 
 #[test]

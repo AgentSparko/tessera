@@ -573,16 +573,19 @@ fn pre_cuda_smem(t: &TrellisPreMma) -> usize {
             [33_280, 20_736, 26_128, 34_832],
         ][usize::from(t.mx8)][ti];
     }
+    let pmcgx_fast = t.mx8 && t.ks == 1 && !t.rot_out && t.bits == 8 && t.book == 2;
     let small_k2 = is_k2_form(t.bits, t.book) && matches!(t.bits, 3 | 4);
     match (t.tile, t.mx8, small_k2) {
         (32, true, true) => 20_736,
         (32, true, false) => 25_088,
         (64, true, true) => (4352 + 512 * w) * 4,
+        (64, true, false) if pmcgx_fast => 17_408,
         (64, true, false) if t.ks > 1 => 20_736,
         (96, true, true) => (6528 + 512 * w) * 4,
         (96, true, false) if t.ks > 1 => 26_128,
         (96, true, false) => 42_496,
         (128, true, true) => (8704 + 512 * w) * 4,
+        (128, true, false) if pmcgx_fast => 34_816,
         (128, true, false) => 34_832,
         (_, true, _) => 33_792,
         (32, false, true) => 24_576,
