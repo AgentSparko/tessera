@@ -37,21 +37,19 @@ pub trait Renderer: Sync {
     fn edges(&self) -> bool;
 }
 
-tessera_frontend_registry::adopt! {
+tessera_frontend_registry::registry! {
     /// Every registered native renderer.
-    pub static RENDERERS: Detect<&'static dyn Renderer>, key |r| r.name();
+    pub static RENDERERS: Detect<&'static dyn Renderer>;
 }
 
-/// Registers a native renderer: a `&'static dyn Renderer` expression.
+/// Registers a native renderer: name, then a `&'static dyn Renderer`.
 #[macro_export]
 macro_rules! renderer {
-    ($renderer:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::RENDERERS)]
-                static RENDERER: &'static dyn $crate::Renderer = $renderer;
-            }
-        };
+    ($name:literal, $renderer:expr) => {
+        $crate::register! {
+            [$crate::RENDERERS]: Detect<&'static dyn $crate::Renderer>,
+            $name => $renderer
+        }
     };
 }
 
@@ -60,7 +58,8 @@ pub(crate) fn detect(
     signs: &Signs<'_>,
 ) -> Result<Option<&'static dyn Renderer>, Box<dyn Error + Send + Sync>> {
     let mut found: Option<&'static dyn Renderer> = None;
-    for &renderer in RENDERERS.iter() {
+    for entry in RENDERERS.iter() {
+        let renderer = entry.value;
         if !renderer.detect(signs) {
             continue;
         }

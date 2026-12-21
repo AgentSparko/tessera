@@ -4,7 +4,7 @@ mod mistral5;
 #[cfg(test)]
 mod mistral5_test;
 
-tessera_chat::renderer!(&mistral5::Mistral5);
+tessera_chat::renderer!("mistral5", &mistral5::Mistral5);
 
 tessera_chat::reply_format!("deepseek", include_str!("../deepseek.json"));
 tessera_chat::reply_format!("deepseek_v41", include_str!("../deepseek_v41.json"));
