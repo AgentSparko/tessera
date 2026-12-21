@@ -319,6 +319,7 @@ fn card(m: &Model, turns: Option<&Turns>) -> Value {
     if let Some(a) = m.stream_asr.as_deref() {
         let info = a.info();
         out["realtime"] = true.into();
+        out["transcribe"] = true.into();
         if m.generator.is_some() {
             out["conversation"] = true.into();
         }
