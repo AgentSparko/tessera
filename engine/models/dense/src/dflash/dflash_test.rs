@@ -226,7 +226,7 @@ fn mixed_swa_runs() {
         let g = stepper::<Norm>(&cfg);
         assert!(tessera_graph::verify(&g).is_ok());
         let ropes = g.nodes.iter().filter(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.iter().any(|s| matches!(s, tessera_graph::Stage::Rope { .. })))).count();
-        assert_eq!(ropes, if causal { 5 } else { 2 });
+        assert_eq!(ropes, 5);
         let ws = tessera_testkit::weights(&g, &mut tessera_testkit::Noise(11));
         let att = if causal {
             Tensor::u32(vec![4], (4..8).collect())

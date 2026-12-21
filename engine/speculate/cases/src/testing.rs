@@ -4,6 +4,7 @@ mod beam;
 mod build;
 mod case;
 pub mod d2d;
+pub mod dflash_tree;
 pub mod drift;
 mod drive;
 pub mod guided;

@@ -81,6 +81,17 @@ fn suffix_l3_cap() {
 
 #[test]
 fn suffix_dflash_modes() {
+    let custom = SuffixCfg::from_knob(|k, n| match (k, n) {
+        ("spec", "suffix_min") => Some(3),
+        ("spec", "suffix_max") => Some(32),
+        ("spec", "suffix_bypass") => Some(8),
+        _ => None,
+    });
+    assert_eq!(
+        (custom.min_len, custom.max_k, custom.bypass_min),
+        (3, 32, 8)
+    );
+    assert_eq!(SuffixCfg::from_knob(|_, _| None), SuffixCfg::default());
     let mut hist: Vec<u32> = (10..30).collect();
     hist.extend_from_slice(&[10, 11, 12, 13, 14, 15]);
     let mut st = SuffixState::new(SuffixCfg::default(), &hist);

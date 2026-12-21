@@ -489,8 +489,6 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     if ats.is_empty() {
         return false;
     }
-    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-    ats.dedup();
     let has_out_topk = ats.iter().any(|&at| {
         tried
             .entries
@@ -498,6 +496,18 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
             .flat_map(|e| &e.outputs)
             .any(|o| o.node == at)
     });
+    if has_out_topk {
+        ats.extend(
+            tried
+                .entries
+                .iter()
+                .flat_map(|e| &e.outputs)
+                .filter(|o| o.role == tessera_graph::Role::Logits)
+                .map(|o| o.node),
+        );
+    }
+    ats.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+    ats.dedup();
     for at in ats {
         let is_out = tried
             .entries
@@ -656,6 +666,45 @@ pub fn shard(g: &Graph, parts: &Parts, shares: &Shares) -> Result<Sharded, Verif
                         };
                         insert_stage(&mut tried, at, Stage::AllGather);
                     }
+                }
+            }
+            "kernel_projection" => {
+                let others: Vec<NodeId> = (0..out.nodes.len())
+                    .filter(|&k| k + 1 != i)
+                    .map(|k| NodeId(k as u32))
+                    .filter(|&k| {
+                        out.node(k)
+                            .args
+                            .iter()
+                            .any(|a| out.node(*a).op == Op::Weight(w))
+                    })
+                    .collect();
+                let mut mms = vec![id];
+                let mut ok = true;
+                for &k in &others {
+                    let n = out.node(k);
+                    if n.op == Op::Matmul
+                        && n.args
+                            .get(1)
+                            .is_some_and(|a| out.node(*a).op == Op::Weight(w))
+                    {
+                        mms.push(k);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || !split_weight(&mut tried, w_node, 0) {
+                    continue;
+                }
+                mms.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                for m in mms {
+                    let at = if rotated {
+                        rotated_out(&mut tried, m)
+                    } else {
+                        m
+                    };
+                    insert_stage(&mut tried, at, Stage::AllGather);
                 }
             }
             "o" | "down" => {

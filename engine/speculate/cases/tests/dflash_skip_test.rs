@@ -484,3 +484,11 @@ fn tp_spec_kv_resize() {
         prompts
     );
 }
+
+#[test]
+fn dflash_tree_and_conv() {
+    use tessera_speculate_cases::testing::dflash_tree as dt;
+    dt::tp_tree_fallback_sync();
+    dt::slot_transition_nonzero_tree();
+    dt::tp4_conv_proj_parity();
+}

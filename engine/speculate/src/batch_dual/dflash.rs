@@ -21,9 +21,11 @@ use tessera_speculate_core::dflash_ttt::TttState;
 use tessera_speculate_core::follow::{replay_admit_any, sync_adopt};
 use tessera_speculate_core::guided::GuidedSeq;
 use tessera_speculate_draft::Drafter;
+use tessera_speculate_tree::{SpecTree, TreeConfig};
 mod guided;
 #[cfg(test)]
 mod guided_test;
+mod tree;
 use guided::{DFlashTaps, spill_stages};
 /// DFlash state of one prefilling prompt.
 pub struct DFlashPre {
@@ -42,6 +44,7 @@ pub struct DFlashSlot {
     d_base: usize,
     skip: BatchSkip,
     peak_rows: usize,
+    pending_tree: Option<SpecTree>,
 }
 type DFlashSeq = Slot<DFlashSlot>;
 pub struct DFlashJob {
@@ -66,6 +69,7 @@ pub struct DFlash<'a> {
     chain_cfg: [usize; 3],
     snaps: SlotSnaps,
     slot_floor: Vec<usize>,
+    tree: Option<TreeConfig>,
 }
 /// Multi-slot continuous-batching DFlash decoder.
 pub type BatchDFlash<'a> = Round<'a, DFlash<'a>>;
@@ -81,6 +85,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             usize::from(knob("spec", "chain_refill").unwrap_or(0) != 0),
         ];
         self.draft.timing = *self.cfg.spec_len.timing();
+        self.draft.tree = TreeConfig::from_knobs(&knob);
         self
     }
     /// Swaps live knobs in place without dropping batch state.
@@ -101,6 +106,7 @@ impl<'a> Round<'a, DFlash<'a>> {
             self.cfg.apply_spec_len(next);
             self.cfg.spec_sync = true;
         }
+        self.draft.tree = TreeConfig::from_knobs(|k, n| self.core.target.knob(k, n));
     }
     fn save_prefill_snap(&mut self, slot: u32, end: usize, n: usize) -> Result<(), Error> {
         let res = self
@@ -156,7 +162,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         self.draft.drafter.note_stage(it.d.skip.take_stats());
         let hit = byp.is_some();
         if let Some(d) = byp {
-            (it.seq.drafts, it.d.last_lp) = (d, None);
+            (it.seq.drafts, it.d.last_lp, it.d.pending_tree) = (d, None, None);
             self.draft.drafter.ttt.clear_cached([it.seq.slot]);
         }
         Ok(hit)
@@ -228,6 +234,7 @@ impl<'a> Round<'a, DFlash<'a>> {
                 d_base,
                 skip,
                 peak_rows: n,
+                pending_tree: None,
             },
         });
         if !can_spec {
@@ -306,6 +313,14 @@ impl<'a> Round<'a, DFlash<'a>> {
             return Ok(0.0);
         }
         self.warm_ple(finished);
+        let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
+        let live = self.active.len().saturating_sub(dead);
+        if let Some(tcfg) = self.can_tree_draft(&jobs, live) {
+            return self.draft_tree_solo(&jobs[0], tcfg, raw_taps, cached_host, finished);
+        }
+        for job in &jobs {
+            self.active[job.active_idx].d.pending_tree = None;
+        }
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
         let mut raw = if jobs.len() == 1 && jobs[0].d_old == jobs[0].d_new {
@@ -499,7 +514,16 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
     }
     fn verify(r: &mut Round<'a, Self>) -> Res<()> {
         if r.active.iter().any(|s| s.seq.guided.is_some()) {
+            for s in &mut r.active {
+                s.d.pending_tree = None;
+            }
             return r.verify_and_draft_guided();
+        }
+        if r.active.len() == 1 && r.active[0].d.pending_tree.is_some() {
+            return r.verify_tree_solo();
+        }
+        for s in &mut r.active {
+            s.d.pending_tree = None;
         }
         r.verify_round()
     }
@@ -587,6 +611,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             chain_cfg: [1, 50, 0],
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
+            tree: None,
         };
         Ok((core, cfg, draft))
     }

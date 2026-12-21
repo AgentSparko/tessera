@@ -41,6 +41,11 @@ fn widens_to_f32() {
     assert_eq!(Offer::packed(&f, "b").unwrap(), B);
     assert_eq!(Offer::packed_rows(&f, "b", (0, 1)).unwrap(), B);
     assert_eq!(crate::open(&path, None).unwrap().packed("b").unwrap(), B);
+    let nh = r#"{"__metadata__":null,"h":{"dtype":"F16","shape":[3],"data_offsets":[0,6]}}"#;
+    let np = write("null-meta", nh, &[0x00, 0x3c, 0x66, 0x2e, 0x80, 0xc2]);
+    let nf = File::open(&np).unwrap();
+    assert!(nf.floats("h").unwrap() == [1.0, 0.099_975_586, -3.25] && nf.meta("format").is_none());
+    std::fs::remove_file(np).unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
@@ -157,3 +162,4 @@ fn exlr8_release_needs_exlr8() {
     };
     assert!(err.to_string().contains("link tessera-exlr8"), "{err}");
 }
+

@@ -245,7 +245,78 @@ fn draw_logits(
     Some(out)
 }
 
-/// Walks a candidate lattice greedily or with Gumbel-Max coupling.
+/// Maximizes expected draft length up to f64 rounding.
+fn walk_lattice_dp(cands: &[u32], scores: &[f32], n: usize, k: usize) -> (Vec<u32>, Vec<f32>) {
+    if n == 0 || k == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut choice = vec![0usize; n * k];
+    let mut chosen_lp = vec![f32::NAN; n * k];
+    let mut next_v = vec![0.0f64; k];
+    let mut cur_v = vec![0.0f64; k];
+    for t in (0..n).rev() {
+        let u_lim = if t == 0 { 1 } else { k };
+        for u in 0..u_lim {
+            let base = (t * k + u) * k;
+            let row = &scores[base..base + k];
+            let any_nan = row.iter().any(|v| v.is_nan());
+            let mut argmax_c = 0usize;
+            let mut max_v = f32::NEG_INFINITY;
+            for (c, &v) in row.iter().enumerate() {
+                if v > max_v {
+                    max_v = v;
+                    argmax_c = c;
+                }
+            }
+            if !max_v.is_finite() || any_nan {
+                choice[t * k + u] = argmax_c;
+                chosen_lp[t * k + u] = f32::NAN;
+                cur_v[u] = 0.0;
+                continue;
+            }
+            let max_f = f64::from(max_v);
+            let mut sum = 0.0f64;
+            for &v in row {
+                if v.is_finite() {
+                    sum += (f64::from(v) - max_f).exp();
+                }
+            }
+            if !(sum > 0.0 && sum.is_finite()) {
+                choice[t * k + u] = argmax_c;
+                chosen_lp[t * k + u] = f32::NAN;
+                cur_v[u] = 0.0;
+                continue;
+            }
+            let (inv_sum, log_sum) = (1.0 / sum, sum.ln());
+            let mut best = argmax_c;
+            let mut best_v = -1.0f64;
+            for (c, &v) in row.iter().enumerate() {
+                if !v.is_finite() {
+                    continue;
+                }
+                let val = (f64::from(v) - max_f).exp() * inv_sum * (1.0 + next_v[c]);
+                if val > best_v || (val == best_v && next_v[c] == next_v[best] && v > row[best]) {
+                    best_v = val;
+                    best = c;
+                }
+            }
+            choice[t * k + u] = best;
+            chosen_lp[t * k + u] = ((f64::from(row[best]) - max_f) - log_sum) as f32;
+            cur_v[u] = best_v;
+        }
+        std::mem::swap(&mut next_v, &mut cur_v);
+    }
+    let (mut out, mut lp, mut pred) = (Vec::with_capacity(n), Vec::with_capacity(n), 0usize);
+    for t in 0..n {
+        let best = choice[t * k + pred];
+        out.push(cands[t * k + best]);
+        lp.push(chosen_lp[t * k + pred]);
+        pred = best;
+    }
+    (out, lp)
+}
+
+/// Walks a candidate lattice via Bellman DP or Gumbel-Max coupling.
 fn walk_lattice(
     cands: &[u32],
     scores: &[f32],
@@ -253,6 +324,9 @@ fn walk_lattice(
     k: usize,
     key: Option<GumbelKey>,
 ) -> (Vec<u32>, Vec<f32>) {
+    if key.is_none() {
+        return walk_lattice_dp(cands, scores, n, k);
+    }
     let mut out = Vec::with_capacity(n);
     let mut lp = Vec::with_capacity(n);
     let mut pred = 0usize;

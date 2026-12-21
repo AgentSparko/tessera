@@ -166,39 +166,32 @@ fn dual_with_growth_taps<P: KeptPeer>(
             }
             continue;
         }
-        let code = match &res {
-            Ok(()) => 3usize,
-            Err(Error::Kept(tessera_kv::Error::NoRoom(_))) => 2,
-            Err(Error::Kept(tessera_kv::Error::TierFull)) => 1,
-            Err(_) => 0,
-        };
-        match core.target.sync_min(code)? {
-            3 => return Ok(()),
-            1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
-            0 => {
-                return Err(match res {
-                    Err(e)
-                        if !matches!(
-                            e,
-                            Error::Kept(tessera_kv::Error::NoRoom(_) | tessera_kv::Error::TierFull)
-                        ) =>
-                    {
-                        e
-                    }
-                    _ => Error::RowPlace,
-                });
-            }
-            _ => {
-                let mine = match &res {
-                    Err(Error::Kept(tessera_kv::Error::NoRoom(e))) => (*e).min(u32::MAX as usize),
-                    _ => 0,
-                };
-                let extra = u32::MAX as usize - core.target.sync_min(u32::MAX as usize - mine)?;
+        let (status, need, err) = match res {
+            Ok(()) => (4usize, 0u32, None),
+            Err(Error::Kept(tessera_kv::Error::NoRoom(extra))) => {
                 let cur = core.kept.as_ref().map_or(0, Kept::pool_pages);
-                let target = core.grown(cur).max(cur + extra);
+                match cur
+                    .checked_add(extra.max(1))
+                    .and_then(|n| u32::try_from(n).ok())
+                {
+                    Some(n) => (3, n, None),
+                    None => (2, 0, None),
+                }
+            }
+            Err(Error::Kept(tessera_kv::Error::TierFull)) => (1, 0, None),
+            Err(e) => (0, 0, Some(e)),
+        };
+        match core.target.sync_min(status)? {
+            4 => return Ok(()),
+            0 => return Err(err.unwrap_or(Error::RowPlace)),
+            1 => return Err(Error::Kept(tessera_kv::Error::TierFull)),
+            2 => return Err(Error::Kept(tessera_kv::Error::NoRoom(1))),
+            _ => {
+                let inv = core.target.sync_min((u32::MAX - need) as usize)? as u32;
+                let min_pages = (u32::MAX - inv) as usize;
                 tessera_speculate_core::follow::preserve_taps(core.target, &mut live_taps)?;
-                if !dual_grow_kv_pool(core, peer, target, true)? {
-                    return Err(Error::Kept(tessera_kv::Error::NoRoom(extra)));
+                if !dual_grow_kv_pool(core, peer, min_pages, true)? {
+                    return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
                 }
             }
         }

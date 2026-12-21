@@ -31,6 +31,38 @@ fn pad_rows(src: &[u32], width: usize, filled: usize) -> Vec<u32> {
     out
 }
 
+/// Validates per-slot rooted tree masks, bases, and parent rows.
+fn validate_tree_parents(rows: &[Row], tree_meta: &[u32]) -> Result<Vec<u32>, Error> {
+    let mut masks = Vec::with_capacity(rows.len());
+    let mut parents = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        let base = tree_meta[i * 3];
+        if base.checked_add(i as u32) != Some(rows[i].position)
+            || (0..i).any(|j| rows[j].slot == rows[i].slot && tree_meta[j * 3] != base)
+        {
+            return Err(Error::Rows);
+        }
+        let mask = (u64::from(tree_meta[i * 3 + 2]) << 32) | u64::from(tree_meta[i * 3 + 1]);
+        let valid = if i >= 63 { u64::MAX } else { (1u64 << (i + 1)) - 1 };
+        if (mask & !valid) != 0 || (mask & (1u64 << i)) == 0 {
+            return Err(Error::Rows);
+        }
+        let strict = mask & !(1u64 << i);
+        let parent = if strict == 0 {
+            u32::MAX
+        } else {
+            let p = 63 - strict.leading_zeros();
+            if rows[p as usize].slot != rows[i].slot || strict != masks[p as usize] {
+                return Err(Error::Rows);
+            }
+            p
+        };
+        masks.push(mask);
+        parents.push(parent);
+    }
+    Ok(parents)
+}
+
 impl Engine {
     /// Plans an unembed pass and agrees plan/replan across ranks.
     pub(crate) fn plan_unembed(
@@ -279,7 +311,8 @@ impl Engine {
         self.require_synced()?;
         self.pending_copies.clear();
         self.grow_solo_pool(rows)?;
-        if rows.len() > MAX_TREE_NODES {
+        let max_nodes = if self.stateful { 32 } else { MAX_TREE_NODES };
+        if rows.len() > max_nodes {
             return Err(Error::Rows);
         }
         let all: Vec<u32> = (0..rows.len() as u32).collect();
@@ -295,7 +328,11 @@ impl Engine {
         if peek {
             sizes.push((PEEK, 1));
         }
-        let parents = parents_from_meta(tree_meta, rows.len());
+        let parents = if self.stateful {
+            self.agree_prep(validate_tree_parents(rows, tree_meta))?
+        } else {
+            parents_from_meta(tree_meta, rows.len())
+        };
         let row_at = |i: usize| rows[i.min(rows.len() - 1)];
         let column = |of: fn(&Row) -> u32| {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();

@@ -13,13 +13,13 @@ fn ctx_pre_matches_entry0() {
     let mut cfg = dflash::Config::toy(&spec(24, 16, 4, false), 4, 0, 1, 32);
     (cfg.causal, cfg.target_layers) = (true, vec![1, 2]);
     let g = dflash::stepper::<()>(&cfg);
-    let open = |graph: &tessera_graph::Graph| {
+    let open = |graph: &tessera_graph::Graph, causal: bool| {
         let mut d = loaded(graph, 32, 4, 77, &Settings::default());
-        d.set_causal(true);
+        d.set_causal(causal);
         d
     };
     let (tw, wants) = {
-        let d = open(&g);
+        let d = open(&g, true);
         (d.tap_width(), d.draft_wants())
     };
     let seed: Vec<f32> = (0..4 * tw)
@@ -28,8 +28,13 @@ fn ctx_pre_matches_entry0() {
     let mut fcfg = cfg.clone();
     fcfg.sample_from_anchor = true;
     let fg = dflash::stepper::<()>(&fcfg);
-    for (graph, cap, commit) in [(&g, 4usize, 2usize), (&fg, 5, 5), (&fg, 5, 1)] {
-        let (mut r, mut o) = (open(graph), open(graph));
+    let mut bcfg = cfg.clone();
+    (bcfg.causal, bcfg.conv) = (false, Some(dflash::ConvConfig { taps: 2, group_size: 4 }));
+    let bg = dflash::stepper::<()>(&bcfg);
+    assert_eq!(bg.entries.len(), 3);
+    assert!(tessera_models::dflash_shard::shard(&bg, &tessera_graph::Parts::even(4), &|_, _, _, _| true).is_ok());
+    for (graph, causal, cap, commit) in [(&g, true, 4usize, 2usize), (&fg, true, 5, 5), (&fg, true, 5, 1), (&bg, false, 4, 2)] {
+        let (mut r, mut o) = (open(graph, causal), open(graph, causal));
         assert_eq!(o.overlap_rows(), cap);
         let r0 = r.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
         let o0 = o.run_taps(0, 3, 4, 0, TapsIn::Host(&seed), wants).unwrap();
@@ -60,7 +65,7 @@ fn ctx_pre_matches_entry0() {
     }
 
     // Intermediate prefill ingestion uses Entry-2 and matches Entry-0 KV.
-    let (mut pr, mut po) = (open(&g), open(&g));
+    let (mut pr, mut po) = (open(&g, true), open(&g, true));
     let chunk: Vec<f32> = (0..6 * tw)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.04)
         .collect();
