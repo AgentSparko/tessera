@@ -34,7 +34,8 @@ fn families_register() {
     let img_in = tessera_overlay::mapped_targets("lora_unet_img_in");
     assert_eq!(img_in[0].0, "x_embedder.weight");
     assert!(rules(include_str!("../names/qwen3_vl.json")).unwrap().len() >= 40);
-    let renderers: Vec<_> = RENDERERS.iter().map(|r| r.name()).collect();
+    let renderers: Vec<_> = RENDERERS.iter().map(|r| r.keys[0]).collect();
+    assert!(RENDERERS.iter().all(|r| r.keys[0] == r.name()));
     assert_eq!(renderers, ["kimi_k3", "mistral5"]);
     let mut formats: Vec<_> = FORMATS.iter().map(|f| f.name).collect();
     formats.sort_unstable();
