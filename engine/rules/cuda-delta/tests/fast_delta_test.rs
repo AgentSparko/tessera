@@ -198,11 +198,14 @@ fn fast_delta_wy_knob() {
         assert_ne!(st.kernel.load_key(), d0.kernel.load_key());
     }
     let gs = ragged_delta(2, [8, 4, 128, 128], 128);
-    common::assert_bad_knobs(&dev, &["fast_delta_rows:scalar_wy=2"]);
-    let (on, pon) = (
-        with_knob(&dev, "scalar_wy=1"),
-        low(&gs, 64, &with_knob(&dev, "scalar_wy=1")),
+    common::assert_bad_knobs(
+        &dev,
+        &[
+            "fast_delta_rows:scalar_wy=2",
+            "fast_delta_rows:prep_stream=2",
+        ],
     );
+    let pon = low(&gs, 64, &dev);
     let pa = &step_of(&pon, "fast_delta_prep")
         .kernel
         .launches(step_of(&pon, "fast_delta_prep"))[0]
@@ -211,16 +214,27 @@ fn fast_delta_wy_knob() {
         (&pa[pa.len() - 3], &pa[pa.len() - 2]),
         (&Arg::count(1), &Arg::count(0))
     );
+    let d90 = bf_dev("sm_90", 96);
     assert!(
         common::has_step(&pon, "fast_delta_rec")
-            && !common::has_step(&low(&gs, 64, &dev), "fast_delta_prep")
-            && !common::has_step(&low(&gs, 4, &on), "fast_delta_rows")
+            && !common::has_step(&low(&gs, 64, &d90), "fast_delta_prep")
+            && !common::has_step(&low(&gs, 4, &dev), "fast_delta_rows")
+            && !common::has_step(
+                &low(&gs, 64, &with_knob(&dev, "scalar_wy=0")),
+                "fast_delta_prep"
+            )
     );
     let d120 = bf_dev("sm_120", 96);
     let off = with_knob(&d120, "scalar_wy=0");
     assert!(
         common::has_step(&low(&gs, 64, &d120), "fast_delta_prep")
             && !common::has_step(&low(&gs, 64, &off), "fast_delta_prep")
+    );
+    let gs1k = ragged_delta(2, [8, 4, 128, 128], 1024);
+    let p_st = step_of(&low(&gs1k, 1024, &dev), "fast_delta_prep").clone();
+    assert!(
+        !src_of(step_of(&p0, "fast_delta_prep")).starts_with("#define FAST_DELTA_PREP_STREAM")
+            && src_of(&p_st).starts_with("#define FAST_DELTA_PREP_STREAM 1\n")
     );
     let sm75 = Device::default().on(common::test_platform("cuda", "sm_75", 48 * 1024));
     assert!(!common::has_step(&low(&g, 4, &sm75), "fast_delta_rows"));
