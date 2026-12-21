@@ -690,10 +690,8 @@ fn ds41_mxfp4p_parity() {
     let dev = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, false));
     let has_e = |d: &Device, g: &Graph, r, e| has_entry(&lower(g, 0, &[(Rows, r)], d).unwrap(), e);
     assert!(has_e(&dev, &g_lo, 1, "ds41_pmx4_gu") && has_e(&dev, &g_lo, 5, "ds41_pmx4_grp"));
-    assert!(
-        has_e(&dev, &g_lo, 640, "ds41_mx4_guq_bn96p")
-            && has_e(&dev, &g_lo, 640, "ds41_mx4_dmres_sq_bf16")
-    );
+    assert!(has_e(&dev, &g_lo, 640, "ds41_mx4_guq_bn96p"));
+    assert!(has_e(&dev, &g_lo, 640, "ds41_mx4_dmres_sq_bf16"));
     let dev_d = mx_dev("sm_121", mx4, Compute::Bf16).pinned(mk_pins(BF16_FORM, true));
     let g_add = with_bias_out(g_lo.clone(), 512);
     let mut dev_d3 = dev_d.clone();
@@ -703,26 +701,24 @@ fn ds41_mxfp4p_parity() {
             && has_e(&dev_d, &g_lo, 5, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 24, "ds41_pmx4_dgrp")
             && has_e(&dev_d, &g_lo, 640, "ds41_mx4_dmr256p_sq")
-            && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmr256p_sq")
+            && has_e(&dev_d, &g_add, 64, "ds41_mx4_dmhq64p_sq")
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")
             && has_e(&dev_d3, &g_add, 64, "ds41_mx4_dmr128p_sq")
     );
-    let p_bn128 = lower(&g_lo, 0, &[(Rows, 5)], &dev_d).unwrap();
-    let d_bn128 = p_bn128.steps.last().unwrap();
-    assert_eq!(d_bn128.launches()[1].shape, Shape::grid((4, 30), 256));
     let mut dev_bn64 = dev_d.clone();
     dev_bn64.knobs.parse("cuda_ds41_pmx4:dgrp_bn128=0").unwrap();
-    let p_bn64 = lower(&g_lo, 0, &[(Rows, 5)], &dev_bn64).unwrap();
-    let d_bn64 = p_bn64.steps.last().unwrap();
-    assert_eq!(d_bn64.launches()[1].shape, Shape::grid((8, 30), 128));
+    for (d, g, th) in [(&dev_d, (4, 30), 256), (&dev_bn64, (8, 30), 128)] {
+        let p = lower(&g_lo, 0, &[(Rows, 5)], d).unwrap();
+        assert_eq!(
+            p.steps.last().unwrap().launches()[1].shape,
+            Shape::grid(g, th)
+        );
+    }
     let mut p_d3u = Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM);
     p_d3u.named.push(("wd".into(), mx4p));
     let mut dev_d3u = mx_dev("sm_121", mx4, Compute::Bf16).pinned(p_d3u);
     dev_d3u.knobs.parse("cuda_grouped_mx4:dmix_res=3").unwrap();
-    dev_d3u
-        .knobs
-        .parse("cuda_grouped_mx4:routed_ffn=0")
-        .unwrap();
+    dev_d3u.knobs.set("cuda_grouped_mx4:routed_ffn", 0).unwrap();
     assert!(has_e(&dev_d3u, &g_add, 64, "ds41_mx4_dmr128p_bf16"));
 
     let Some((plat, s)) = cuda_env() else {
@@ -991,12 +987,10 @@ fn wide_parity() {
             assert_eq!(has("ds41_mx4_dm256ks"), enabled && bm == 128);
             run_on(p, &settings, &weights, &inputs)
         };
-        let reference = eval(&d, false);
+        let r0 = eval(&d, false);
         d.knobs.set("cuda_grouped_mx4:w4a8_wide", 3).unwrap();
-        let result = eval(&d, true);
-        assert_eq!(
-            tessera_testkit::max_abs_diff(reference.floats().unwrap(), result.floats().unwrap()),
-            0.0
-        );
+        let r1 = eval(&d, true);
+        let diff = tessera_testkit::max_abs_diff(r0.floats().unwrap(), r1.floats().unwrap());
+        assert_eq!(diff, 0.0);
     }
 }
