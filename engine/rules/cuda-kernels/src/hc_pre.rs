@@ -1,6 +1,6 @@
 //! Fused CUDA iHC pre-mix/head-mix and RMSNorm lowering rule.
 
-use crate::{
+use crate::kit::{
     bf16_mask, flag_bf16, flag_bytes, form_bf16, kernel_file, plan_target, with_cuda_define,
 };
 use tessera_device::{Backend, needs};

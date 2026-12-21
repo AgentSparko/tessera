@@ -8,16 +8,18 @@ description = "CUDA Gated DeltaNet, Mamba-2 SSM and conv kernels, registered as 
 
 [dependencies]
 tessera-automod = { workspace = true }
+tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
+tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
 tessera-attention = { workspace = true }
 tessera-cuda-rocm-qsa = { workspace = true }
+tessera-fused = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
-tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }

@@ -1,6 +1,6 @@
 //! Fused CUDA iHC pre-mix/head-mix and RMSNorm lowering and parity checks.
 
-use tessera_cuda_mhc as _;
+use tessera_cuda_kernels as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{DimName::Rows, Graph};
 use tessera_interp::{Tensor, run};

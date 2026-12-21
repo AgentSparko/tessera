@@ -1,6 +1,5 @@
 //! CUDA multi-stream mHC and wide-residual lowering rules.
 
-mod hc_pre;
 mod mhc;
 mod mhc_post_rms;
 mod wide_residual;
