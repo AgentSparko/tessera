@@ -502,7 +502,7 @@ impl Drafter {
                 (block_tokens, block_pos, block_slots, attend_pos),
                 jobs.iter().map(|&(_, anchor, _)| anchor),
                 None,
-                (jobs.len(), wants),
+                (1, wants),
                 gumbels,
             )?;
             let picks = jobs.len() as u64;

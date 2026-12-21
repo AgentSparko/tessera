@@ -90,6 +90,63 @@ fn ctx_pre_matches_entry0() {
 }
 
 #[test]
+fn cached_batch_gumbel_entry1() {
+    use tessera_engine_hooks::gumbel::GumbelKey;
+    use tessera_engine_hooks::sample::Sampling;
+    use tessera_graph::{DType, Port, TensorType};
+    use tessera_models::dflash::MarkovConfig;
+
+    let mut cfg = dflash::Config::toy(&spec(64, 32, 2, false), 4, 0, 4, 32);
+    (cfg.causal, cfg.sample_from_anchor, cfg.markov_shortlist) = (true, true, 16);
+    cfg.markov = Some(MarkovConfig {
+        rank: 8,
+        confidence: Some(true),
+    });
+    let g = dflash::stepper::<()>(&cfg);
+    let mut dr = open_graph(&g, 77);
+    // attach_shortlist_gumbel fails verify on main. Wire the Keys port.
+    if !dr.gumbel_port {
+        dr.core.graph.entries[1].inputs.push(Port {
+            role: Role::Keys,
+            ty: TensorType::new(vec![Picks.into(), 8u64.into()], DType::U32),
+        });
+        dr.gumbel_port = true;
+    }
+    dr.has_shortlist_gumbel = true;
+    let mut sc = Sampling::default();
+    (sc.temperature, sc.top_p, sc.seed) = (0.9, 0.95, Some(77));
+    let key = GumbelKey {
+        sampling: sc,
+        think_phase: None,
+        seed: 77,
+        pos: 5,
+        draft_temp_cap: None,
+    };
+    let gumbels = [Some(key), Some(key)];
+    assert!(dr.device_gumbel_ok(&gumbels));
+    let graph = dr.core.graph.clone();
+    let host_wants = Wants::roles(&graph, 1, &[Role::Tokens, Role::Taps, Role::Logits]);
+    let dev_wants = Wants::roles(&graph, 1, &[Role::Tokens, Role::Taps]);
+    assert!(dr.entry_wants_role(1, host_wants, Role::Logits));
+    assert!(!dr.entry_wants_role(2, host_wants, Role::Logits));
+    let jobs = [(0u32, 3u32, 6usize), (2, 5, 7)];
+    let params = |dr: &mut crate::Drafter, wants: Wants| -> Vec<u32> {
+        let outs = dr.run_cached_batch_coupled(&jobs, &gumbels, wants).unwrap();
+        assert!(!outs.is_empty());
+        let slot = *dr.core.runner.plan().inputs.last().unwrap();
+        dr.core.runner.ids(slot).unwrap()
+    };
+    // Host logits wanted: params stay zeroed for a multi-job batch.
+    let host = params(&mut dr, host_wants);
+    assert_eq!(host.len(), 2 * 8);
+    assert!(host.iter().all(|&v| v == 0), "host logits wanted: {host:?}");
+    // Device Gumbel wanted: the same batch fills the params.
+    let dev = params(&mut dr, dev_wants);
+    assert_eq!(dev.len(), 2 * 8);
+    assert!(dev.iter().any(|&v| v != 0), "device Gumbel wanted: {dev:?}");
+}
+
+#[test]
 fn ctx_pre_batch_parity() {
     let mut cfg = dflash::Config::toy(&spec(24, 16, 4, false), 4, 0, 4, 32);
     (cfg.causal, cfg.target_layers) = (true, vec![1, 2]);
