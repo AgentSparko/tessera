@@ -8,7 +8,7 @@ use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
 use tessera_lower::{PEEK, Slot, Wants};
-use tessera_speculate_tree::{MAX_TREE_NODES, parents_from_meta};
+use tessera_speculate::{MAX_TREE_NODES, parents_from_meta};
 
 /// Prepared unembed plan and slot bindings awaiting input upload.
 pub(crate) struct UnembedPlan {
