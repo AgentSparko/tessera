@@ -661,4 +661,4 @@ fn open_fitq(path: &Path, _: Option<&str>, _: Reads) -> Opened {
     is_release(path).then(|| Ok(Box::new(open(path)?) as Box<dyn Offer>))
 }
 
-tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_fitq);
+tessera_checkpoint::loader!("fitq", 3, open_fitq);

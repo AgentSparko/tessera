@@ -522,4 +522,4 @@ fn open_torch(
     is_pt.then(|| Ok(Box::new(Torch::open(path)?) as Box<dyn Offer>))
 }
 
-crate::loader!(crate::SPECIFIC, open_torch);
+crate::loader!("torch", 1, open_torch);

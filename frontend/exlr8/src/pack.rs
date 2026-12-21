@@ -409,7 +409,7 @@ fn open_exlr8(path: &Path, manifest: Option<&str>, reads: Reads) -> tessera_chec
     })
 }
 
-tessera_checkpoint::loader!(tessera_checkpoint::SPECIFIC, open_exlr8);
+tessera_checkpoint::loader!("exlr8", 2, open_exlr8);
 
 const SCALE_BLOCK: usize = 128;
 

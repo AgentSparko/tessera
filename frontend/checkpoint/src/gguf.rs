@@ -624,4 +624,4 @@ fn open_gguf(
         .then(|| Ok(Box::new(Gguf::open(path)?) as Box<dyn Offer>))
 }
 
-crate::loader!(crate::FALLBACK, open_gguf);
+crate::loader!("gguf", 11, open_gguf);

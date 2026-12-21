@@ -682,5 +682,5 @@ fn open_shards(
     })
 }
 
-crate::loader!(crate::SPECIFIC, open_file);
-crate::loader!(crate::FALLBACK, open_shards);
+crate::loader!("safetensors", 0, open_file);
+crate::loader!("shards", 10, open_shards);
