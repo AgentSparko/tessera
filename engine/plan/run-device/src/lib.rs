@@ -3,6 +3,11 @@
 tessera_automod::dir!("src", private, skip = ["testing"]);
 pub mod testing;
 
+pub(crate) type Grid<'a> = Option<&'a mut (dyn tessera_run::Sum + 'static)>;
+pub(crate) fn pause_grid(sum: &mut Grid<'_>) -> Result<(), tessera_run::Error> {
+    sum.as_deref_mut().map_or(Ok(()), tessera_run::Sum::pause)
+}
+
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;

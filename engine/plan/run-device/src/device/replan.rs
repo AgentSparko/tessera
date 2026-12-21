@@ -13,6 +13,7 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
 use tessera_mem::Buffer;
 use tessera_run::cache::Prepared;
+use tessera_run::held::is_var_weight;
 use tessera_run::kernels::{self, Pending};
 use tessera_run::overrides;
 use tessera_run::rank::Sum;
@@ -20,17 +21,23 @@ use tessera_run::{Error, marks};
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Uploads packed bytes into `slot`, reallocating variable-size buffers.
-    pub(super) fn upload_weight_impl(
+    pub(crate) fn upload_weight_impl(
         &mut self,
         weight: u32,
         slot: tessera_lower::Slot,
         bytes: &[u8],
+        mut sum: crate::Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        self.base.held.mark_weights_loaded();
         let desc_ptr = self.slot_ptr(slot);
         let span = self.base.held.span(slot).max(bytes.len());
-        self.invalidate_mx4_kn(Some((desc_ptr, span)))?;
+        // Pause grid before pager upload or variable-weight reallocation.
+        if self.pager.is_some() || (is_var_weight(slot.form.name()) && slot.start() == 0) {
+            crate::pause_grid(&mut sum)?;
+            sum = None;
+        }
+        self.invalidate_mx4_kn(Some((desc_ptr, span)), &mut sum)?;
+        self.base.held.mark_weights_loaded();
         if let Some(pager) = &mut self.pager {
             let done = pager.upload(self.ctx, weight, slot, desc_ptr, bytes, &mut self.base.held);
             self.sync_beside();
@@ -38,7 +45,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 return Ok(());
             }
         }
-        if tessera_run::held::is_var_weight(slot.form.name()) && slot.start() == 0 {
+        if is_var_weight(slot.form.name()) && slot.start() == 0 {
             let res = (|| -> Result<(), Error> {
                 let need = bytes.len().max(4);
                 let cur = self.base.held.get(slot).bytes();
@@ -79,19 +86,25 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     /// Uploads packed bytes into held places of `(weight, part)`.
-    pub(super) fn upload_held_weight_impl(
+    pub(crate) fn upload_held_weight_impl(
         &mut self,
         weight: u32,
         part: Option<u8>,
         slot: tessera_lower::Slot,
         slot_bytes: usize,
         bytes: &[u8],
+        mut sum: crate::Grid<'_>,
     ) -> Result<(), Error> {
-        self.base.held.mark_weights_loaded();
-        if slot.form.name() == "mxfp4" {
-            self.invalidate_mx4_kn(None)?;
+        // Pause grid before pager upload or variable-weight reallocation.
+        if self.pager.is_some() || (part.is_none() && is_var_weight(slot.form.name())) {
+            crate::pause_grid(&mut sum)?;
+            sum = None;
         }
-        if part.is_none() && tessera_run::held::is_var_weight(slot.form.name()) {
+        if slot.form.name() == "mxfp4" {
+            self.invalidate_mx4_kn(None, &mut sum)?;
+        }
+        self.base.held.mark_weights_loaded();
+        if part.is_none() && is_var_weight(slot.form.name()) {
             let res = (|| -> Result<(), Error> {
                 let need = bytes.len().max(4);
                 let delta = self.base.held.var_delta(weight, slot_bytes, need);
@@ -403,15 +416,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage);
         let stage = |r: &Self| stage_alloc + r.mx4_kn.bytes();
         let reserve = |r: &Self| stage(r) + r.tap_stage.alloc_bytes() + r.stash.alloc_bytes();
-        let reclaim = |r: &mut Self, sum: Option<&mut (dyn Sum + 'static)>| {
-            if !r.mx4_kn.entries.is_empty() {
-                if let Some(g) = sum {
-                    g.pause()?;
-                }
-                r.invalidate_mx4_kn(None)?;
-            }
-            Ok::<_, Error>(())
-        };
         let plan_bytes: u64 = min_plan.buffers.iter().map(|&b| b as u64).sum();
         let trigger_bytes: u64 = if self.base.streams {
             plan.buffers.iter().map(|&b| b as u64).sum()
@@ -420,7 +424,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let avail = self.base.avail_budget();
         if avail.is_some_and(|l| trigger_bytes + reserve(self) > l) {
-            reclaim(self, sum.as_deref_mut())?;
+            self.invalidate_mx4_kn(None, &mut sum)?;
             self.stash.drop_idle();
             self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
         }
@@ -480,7 +484,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         };
         let mut pre = pre_of(self, expanded);
         if avail.is_some_and(|l| pre + pager_min + reserve(self) > l)
-            && let Err(e) = reclaim(self, sum.as_deref_mut())
+            && let Err(e) = self.invalidate_mx4_kn(None, &mut sum)
         {
             drop_new_pager(self);
             return Err(e);
@@ -682,7 +686,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.stash.clear();
                 self.tap_stage.drop_idle(self.ctx, sum.as_deref_mut())?;
                 self.retire(sum.as_deref_mut(), true)?;
-                self.invalidate_mx4_kn(None)?;
+                self.invalidate_mx4_kn(None, &mut sum)?;
                 bind_once(self, &mut sum)
             }
             Err(e) => Err(e),
@@ -702,7 +706,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if let Some(limit) = avail {
             let over = |r: &Self| r.base.held.total() + extra + reserve(r) > limit;
             if !self.mx4_kn.entries.is_empty() && over(self) {
-                reclaim(self, sum.as_deref_mut())?;
+                self.invalidate_mx4_kn(None, &mut sum)?;
             }
             if (self.stash.alloc_bytes() > 0 || self.tap_stage.alloc_bytes() > 0) && over(self) {
                 self.stash.clear();

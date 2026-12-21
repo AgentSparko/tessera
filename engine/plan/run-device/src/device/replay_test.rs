@@ -10,8 +10,12 @@ use tessera_gpukit::device::Device;
 use tessera_lower::{
     Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
 };
+use tessera_mem::DType;
 use tessera_run::cache::{CRITICAL_FLOOR_MAX, PRESSURE_FLOOR_MAX};
-use tessera_run::{Backed, CacheTrim, Error as RunError, HostPool, Run};
+use tessera_run::{
+    AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, Run, SplitSum, Sum,
+};
+use tessera_steps::mx4_kn::req_of;
 
 #[test]
 fn replay_knobs_scoped() {
@@ -46,7 +50,7 @@ fn pressure_levels() {
 }
 
 /// The locked mock in queue mode.
-fn lanes_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
+pub(crate) fn lanes_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
     let (guard, ctx) = lock_ctx();
     ctx.state().lanes = true;
     (guard, ctx)
@@ -92,7 +96,7 @@ impl Kernel for OneLaunch {
             .chain(step.table.iter())
             .chain(std::iter::once(&step.write))
             .map(|&s| {
-                if self.0 == "kn" {
+                if self.0 == "kn" && req_of(s).is_some() {
                     Arg::Mx4Kn(s)
                 } else {
                     Arg::at(s, 0)
@@ -119,7 +123,7 @@ fn lane_plan() -> Plan {
 }
 
 /// Weight 0, loaded whole into `slot`.
-fn weight0(slot: Slot) -> Loaded {
+pub(crate) fn weight0(slot: Slot) -> Loaded {
     Loaded {
         weight: 0,
         slot,
@@ -151,11 +155,8 @@ fn multilane_failure_drains() {
     assert!(r.submit(0..3).is_err() && finishes(ctx) == 1);
     assert!(matches!(r.check_ready(), Err(RunError::Inconsistent)));
     assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
-    assert!(
-        r.held_mut()
-            .upload_at(p.steps[0].write, 0, &[1; 4])
-            .is_err()
-    );
+    let slot = p.steps[0].write;
+    assert!(r.held_mut().upload_at(slot, 0, &[1; 4]).is_err());
 
     // Same-plan replan cannot clear poison while finish still fails.
     assert!(r.replan(&p).is_err());
@@ -377,53 +378,45 @@ struct SplitMockSum {
     ctx: &'static TinyDevice,
     allow_split: bool,
     allow_norm: bool,
-    direct: Option<tessera_run::DirectStage>,
+    direct: Option<DirectStage>,
     events: Vec<(&'static str, u8, u64)>,
 }
+impl SplitMockSum {
+    fn push(&mut self, k: &'static str, from: u64) {
+        self.events.push((k, self.ctx.active_lane(), from));
+    }
+}
 
-impl tessera_run::Sum for SplitMockSum {
-    fn sum(&mut self, from: u64, _: u64, _: usize, _: tessera_mem::DType) -> Result<(), RunError> {
-        self.events.push(("sum", self.ctx.active_lane(), from));
+impl Sum for SplitMockSum {
+    fn sum(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        self.push("sum", from);
         Ok(())
     }
-    fn sum_bf16(
-        &mut self,
-        from: u64,
-        _: u64,
-        _: usize,
-        _: tessera_mem::DType,
-    ) -> Result<bool, RunError> {
-        self.events.push(("sum_bf16", self.ctx.active_lane(), from));
+    fn sum_bf16(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<bool, RunError> {
+        self.push("sum_bf16", from);
         Ok(true)
     }
-    fn direct_stage(
-        &self,
-        bytes: usize,
-        wire: tessera_mem::DType,
-        bf16: bool,
-    ) -> Option<tessera_run::DirectStage> {
+    fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let d = self.direct?;
-        (bf16 && wire == tessera_mem::DType::Bf16 && bytes <= d.max_bytes).then_some(d)
+        (bf16 && wire == DType::Bf16 && bytes <= d.max_bytes).then_some(d)
     }
-    fn supports_split_sum(&self, _: usize, _: tessera_mem::DType, _: bool) -> bool {
+    fn supports_split_sum(&self, _: usize, _: DType, _: bool) -> bool {
         self.allow_split
     }
-    fn sum_send(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_send", self.ctx.active_lane(), op.from));
+    fn sum_send(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_send", op.from);
         Ok(true)
     }
-    fn sum_wait(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_wait", self.ctx.active_lane(), op.from));
+    fn sum_wait(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_wait", op.from);
         Ok(true)
     }
-    fn sum_wait_add_norm(&mut self, a: tessera_run::AddNorm) -> Result<bool, RunError> {
+    fn sum_wait_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
         if !self.allow_norm {
             return Ok(false);
         }
         let kind = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
-        self.events.push((kind, self.ctx.active_lane(), a.from));
+        self.push(kind, a.from);
         Ok(true)
     }
 }
@@ -432,7 +425,6 @@ impl tessera_run::Sum for SplitMockSum {
 fn split_phase_overlap() {
     use tessera_lower::form::BF16_FORM;
     use tessera_lower::kernels::AllReduce;
-    use tessera_mem::DType;
     use tessera_steps::hazard::COMM_LANE;
 
     let (_guard, ctx) = lanes_ctx();
@@ -442,13 +434,8 @@ fn split_phase_overlap() {
     };
     let n = 4 * 3584;
     let q = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| bf(i, if i == 3 { 3584 } else { n }));
-    let ar_k = || {
-        KernelRef::new(AllReduce {
-            len: n,
-            wire: DType::Bf16,
-            bf16: true,
-        })
-    };
+    let (len, wire, bf16) = (n, DType::Bf16, true);
+    let ar_k = || KernelRef::new(AllReduce { len, wire, bf16 });
     let norm = |name| KernelRef::new(NormLaunch(name, 4, 3584, 1e-5f32.to_bits()));
     let ol = |s| KernelRef::new(OneLaunch(s));
     // MoE diamond: routed, AR, shared, norm, up+add, final AR.
@@ -558,7 +545,7 @@ fn stage_upload_download() {
     assert_eq!(ctx.state().pins, 1);
 }
 
-fn kn_plan() -> (Plan, Slot) {
+pub(crate) fn kn_plan() -> (Plan, Slot) {
     let form = tessera_lower::form::named("mxfp4").unwrap();
     let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
     let w = Slot {
@@ -606,18 +593,16 @@ fn mx4_kn_cache() {
     assert_eq!(r.mx4_kn.bytes(), 0);
     r.base.budget = None;
     r.ensure_mx4_kn(None).unwrap();
-    r.trim_mx4_kn().unwrap();
+    r.trim_mx4_kn(&mut None).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     r.mx4_kn.bind_plan(&Plan::default());
-    r.trim_caches_with(None, tessera_run::CacheTrim::Partial)
-        .unwrap();
+    r.trim_caches_with(None, CacheTrim::Partial).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     arm(ctx, 0, usize::MAX);
-    assert!(r.trim_mx4_kn().is_err());
+    assert!(r.trim_mx4_kn(&mut None).is_err());
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     arm(ctx, 0, 0);
-    r.trim_caches_with(None, tessera_run::CacheTrim::Full)
-        .unwrap();
+    r.trim_caches_with(None, CacheTrim::Full).unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
 
@@ -657,10 +642,9 @@ fn mx4_kn_bind_budget() {
 
 fn tap_seed(r: &mut Runner<TinyDevice>) {
     use tessera_run::{TapStageOp, TapStageOut};
-    let TapStageOut::Addr { epoch, .. } = r
-        .tap_stage(TapStageOp::Alloc { slot: 0, bytes: 8 })
-        .unwrap()
-    else {
+    let alloc_op = TapStageOp::Alloc { slot: 0, bytes: 8 };
+    let alloc = r.tap_stage(alloc_op).unwrap();
+    let TapStageOut::Addr { epoch, .. } = alloc else {
         panic!("tap not allocated");
     };
     r.tap_stage(TapStageOp::Write {

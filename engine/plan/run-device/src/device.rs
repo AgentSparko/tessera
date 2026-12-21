@@ -34,13 +34,13 @@ mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
-mod io_stage;
+pub(crate) mod io_stage;
 mod kv_shift;
 mod l2;
 mod pager;
 mod replan;
 #[cfg(test)]
-mod replay_test;
+pub(crate) mod replay_test;
 mod sample;
 mod split_ar;
 mod tally;
@@ -704,15 +704,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn write(&mut self, slot: Slot, src: View) -> Result<(), Error> {
-        self.write_staged(slot, src)
+        self.write_staged(slot, src, None)
     }
 
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {
-        self.read_staged(slot)
+        self.read_staged(slot, None)
     }
 
     fn read_many(&self, slots: &[Slot]) -> Result<Vec<Tensor>, Error> {
-        self.read_many_staged(slots)
+        self.read_many_staged(slots, None)
     }
 
     fn step_attrs(&self, step: usize) -> Option<KernelAttrs> {
@@ -776,20 +776,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         src_addr: u64,
         bytes: usize,
     ) -> Result<(), Error> {
-        self.check_ready()?;
-        let span = self.base.held.span(dst);
-        assert!(
-            dst_byte_off.checked_add(bytes).is_some_and(|e| e <= span),
-            "copy_from past slot"
-        );
-        let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_mx4_kn(Some((at, bytes)))?;
-        self.base.held.mark_slot_written(dst);
-        self.ctx.copy_d2d(at, src_addr, bytes)?;
-        if bytes > 0 && at != src_addr {
-            self.fence.mark(self.ctx, self.ctx.note_queued());
-        }
-        Ok(())
+        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, None)
     }
 
     fn repeat(&mut self, step: usize, times: usize) -> Result<f64, Error> {
@@ -865,7 +852,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     }
 
     fn upload_weight(&mut self, weight: u32, slot: Slot, bytes: &[u8]) -> Result<(), Error> {
-        self.upload_weight_impl(weight, slot, bytes)
+        self.upload_weight_impl(weight, slot, bytes, None)
     }
 
     fn upload_held_weight(
@@ -876,7 +863,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         slot_bytes: usize,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes)
+        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, None)
     }
 
     fn download_kept_pages(&mut self, p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error> {
@@ -926,7 +913,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.run_tap_stage(op)
     }
     fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
-        self.run_kv_bulk(op)
+        self.run_kv_bulk(op, None)
     }
     fn stash_spans(&mut self, spans: &[(u32, usize, usize)]) -> Result<Option<u64>, Error> {
         self.stash_frame(spans)

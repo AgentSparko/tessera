@@ -1,6 +1,7 @@
 //! On-device KV row shift, delta-RoPE, and batched compaction DMA.
 
 use super::{Runner, device_buf};
+use crate::{Grid, pause_grid};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_gpukit::{Error as GpuError, backend::Backend};
@@ -27,15 +28,27 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
         })
     }
 
-    fn ensure(ctx: &D, slot: &mut Option<DeviceBuffer<D>>, need: usize) -> Result<u64, GpuError> {
+    fn ensure(
+        ctx: &D,
+        slot: &mut Option<DeviceBuffer<D>>,
+        need: usize,
+        sum: &mut Grid<'_>,
+    ) -> Result<u64, Error> {
         if slot.as_ref().is_none_or(|b| b.size() < need.max(16)) {
+            pause_grid(sum)?;
             ctx.finish()?;
             *slot = Some(DeviceBuffer::alloc(ctx, need.max(16).next_power_of_two())?);
         }
         Ok(slot.as_ref().expect("allocated").device_ptr())
     }
 
-    fn run(&mut self, ctx: &D, held: &Held, ops: &[KvShiftOp<'_>]) -> Result<bool, Error> {
+    fn run(
+        &mut self,
+        ctx: &D,
+        held: &Held,
+        ops: &[KvShiftOp<'_>],
+        mut sum: Grid<'_>,
+    ) -> Result<bool, Error> {
         let (mut meta, mut offs, mut max_sc) = (Vec::new(), Vec::with_capacity(ops.len()), 0usize);
         let push = |m: &mut Vec<u8>, s: &[u32]| {
             let at = m.len();
@@ -81,8 +94,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
         if max_sc == 0 {
             return Ok(true);
         }
-        let mp = Self::ensure(ctx, &mut self.meta, meta.len())?;
-        let sp = Self::ensure(ctx, &mut self.scratch, max_sc)?;
+        let mp = Self::ensure(ctx, &mut self.meta, meta.len(), &mut sum)?;
+        let sp = Self::ensure(ctx, &mut self.scratch, max_sc, &mut sum)?;
         self.meta.as_ref().expect("meta").write_bytes(&meta)?;
         for (&(_, _, dims, _, src_rows, _), (base, dt, rb, so, do_, co)) in ops.iter().zip(offs) {
             if src_rows.is_empty() {
@@ -111,15 +124,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
 }
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
-    pub(super) fn run_kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, Error> {
+    pub(crate) fn run_kv_bulk(
+        &mut self,
+        op: KvBulkOp<'_, '_>,
+        mut sum: Grid<'_>,
+    ) -> Result<bool, Error> {
         self.check_ready()?;
         let can = matches!(D::BACKEND, Backend::Cuda | Backend::Rocm) && !self.ctx.capturing();
         let (held, io) = (&mut self.base.held, &self.io_stage);
         match op {
             KvBulkOp::ProbeShift => Ok(can && !matches!(self.kv_shift, Some(None))),
-            KvBulkOp::Download(s) => io.borrow_mut().download_spans(held, s),
+            KvBulkOp::Download(s) => io.borrow_mut().download_spans(held, s, sum),
             KvBulkOp::Upload(s) => {
-                let ok = io.borrow_mut().upload_spans(held, s)?;
+                let ok = io.borrow_mut().upload_spans(held, s, sum)?;
                 if ok {
                     s.iter().for_each(|&(sl, _, _)| held.mark_slot_written(sl));
                     self.fence.mark(self.ctx, self.ctx.note_queued());
@@ -132,15 +149,18 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if io.borrow().has_pending() {
                     io.borrow_mut().drain()?;
                 }
-                let sh = self.kv_shift.get_or_insert_with(|| {
-                    KvShifter::open()
-                        .inspect_err(|e| eprintln!("tessera: kv shift on host: {e}"))
-                        .ok()
-                });
-                let Some(sh) = sh.as_mut() else {
+                if self.kv_shift.is_none() {
+                    pause_grid(&mut sum)?;
+                    self.kv_shift = Some(
+                        KvShifter::open()
+                            .inspect_err(|e| eprintln!("tessera: kv shift on host: {e}"))
+                            .ok(),
+                    );
+                }
+                let Some(sh) = self.kv_shift.as_mut().and_then(|s| s.as_mut()) else {
                     return Ok(false);
                 };
-                let ok = sh.run(self.ctx, held, ops)?;
+                let ok = sh.run(self.ctx, held, ops, sum)?;
                 if ok {
                     ops.iter().for_each(|o| held.mark_slot_written(o.0));
                     self.fence.mark(self.ctx, self.ctx.note_queued());
