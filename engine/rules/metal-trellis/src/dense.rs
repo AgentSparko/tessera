@@ -26,6 +26,10 @@ tessera_lower::knob_table! {
     pf_split_min_k = 512, knob 256..=8192;
     tx_min_rows = 9, knob 9..=65536;
     tx_tile_goal = 64, knob 1..=512;
+    tx_split_goal = 1, knob 1..=1024;
+    tx_split_goal = 320, chip "applegpu_g17d";
+    tx_split_max_rows = 32, knob 1..=256;
+    tx_split_min_blocks = 2, knob 1..=16;
     a8_scale = 0, knob 0..=1;
     geglu = 1, knob 0..=1;
     geglu_chain_tgs = 1024, knob 1..=8192;
@@ -69,6 +73,23 @@ fn split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize) -> usize {
         }
     }
     1
+}
+
+fn tx_split_k(tune: TrellisTune<'_>, m: usize, n: usize, k: usize, bm: usize) -> usize {
+    let ibs = k / BLOCK;
+    if bm == 0 || ibs <= 1 || m > tune.tx_split_max_rows() || k < tune.pf_split_min_k() {
+        return 1;
+    }
+    let base = (n / BLOCK) * m.div_ceil(bm);
+    let goal = tune.tx_split_goal();
+    if base == 0 || base >= goal {
+        return 1;
+    }
+    let cap = tune
+        .split_cap()
+        .min((ibs / tune.tx_split_min_blocks()).max(1));
+    let s = goal.div_ceil(base).clamp(1, cap).min(ibs);
+    trim_splits(ibs, s)
 }
 
 fn tile_rows(m: usize, n: usize, mid_rows: usize, pf32_max_rows: usize, tile_goal: usize) -> usize {
@@ -455,13 +476,14 @@ impl TrellisMetal {
 
 fn build_drafts(
     t: TrellisMetal,
-    tx_bm: usize,
+    tx_plan: (usize, usize, usize),
     [x, w]: [T; 2],
     [suh, svh]: [Option<T>; 2],
     bias: Option<T>,
     geglu: Option<([T; 2], [bool; 2])>,
 ) -> Vec<Draft> {
     let [m, n, k] = t.shape;
+    let (tx_bm, tx_splits, tx_goal) = tx_plan;
     let splits = t.splits;
     let (plain_reads, in_reads, g_flags) = turn_in_reads(x, suh, geglu.filter(|_| m > t.mid_rows));
     let tail: Vec<Read> = [svh, bias].into_iter().flatten().map(Read::Node).collect();
@@ -473,7 +495,7 @@ fn build_drafts(
         let swiz = m <= 8;
         let d0 = Draft::new(t.turn_in(swiz, 0, g_flags), in_reads.clone(), (m * k) / 2);
         if splits > 1 {
-            let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
+            let r_reads = std::iter::once(Read::Draft(1)).chain(tail.iter().copied());
             vec![
                 d0,
                 Draft::new(
@@ -491,7 +513,7 @@ fn build_drafts(
             .into_iter()
             .flatten()
             .map(Read::Node);
-        let r_reads = std::iter::once(Read::Draft(0)).chain(tail);
+        let r_reads = std::iter::once(Read::Draft(0)).chain(tail.iter().copied());
         vec![
             Draft::new(t.partial_inline(), p_reads, splits * m * n),
             Draft::new(t.reduce(), r_reads, m * n),
@@ -504,18 +526,37 @@ fn build_drafts(
         vec![Draft::new(t, reads, m * n)]
     };
     if t.epi == 0 && !t.y_bf16 && tx_bm > 0 && i32::try_from(tx_bm * k).is_ok() {
-        let tx_mm = TrellisMetal {
-            tx: tx_bm,
-            splits: 1,
-            ..t.after_turn(true)
-        };
         let (tx_in, tx_fl) = if t.a8 != 0 {
             (plain_reads, None)
         } else {
             (in_reads, g_flags)
         };
         out.push(tx_rows(t.turn_in(false, tx_bm, tx_fl), tx_in, t.a8));
-        out.push(Draft::new(tx_mm, m_reads, m * n).choice(1));
+        if tx_splits > 1 && t.a8 == 0 {
+            let tx_mm = TrellisMetal {
+                tx: tx_bm,
+                splits: tx_splits,
+                ..t.partial(true)
+            };
+            let tx_red = TrellisMetal {
+                splits: tx_splits,
+                pf_split_goal: tx_goal,
+                ..t
+            }
+            .reduce();
+            let r_reads = std::iter::once(Read::Draft(1)).chain(tail);
+            out.push(
+                Draft::new(tx_mm, [Read::Draft(0), Read::Node(w)], tx_splits * m * n).choice(1),
+            );
+            out.push(Draft::new(tx_red, r_reads, m * n).choice(1));
+        } else {
+            let tx_mm = TrellisMetal {
+                tx: tx_bm,
+                splits: 1,
+                ..t.after_turn(true)
+            };
+            out.push(Draft::new(tx_mm, m_reads, m * n).choice(1));
+        }
     }
     out
 }
@@ -534,6 +575,11 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     ];
     let a8 = tessera_metal_trellis_a8::mode(on, [s.bits, s.book], turned, k);
     let tx_bm = dense_tx_bm(m, n, tune, a8);
+    let tx_splits = if a8 == 0 {
+        tx_split_k(tune, m, n, k, tx_bm)
+    } else {
+        1
+    };
     let kernel = TrellisMetal {
         a8,
         ..TrellisMetal::new(&s, tune, split_k(tune, m, n, k))
@@ -541,7 +587,14 @@ fn dense_drafts(tree: &Tree, s: MetalSite) -> Vec<Draft> {
     let geglu = (tune.geglu() != 0)
         .then(|| find_geglu(tree, s.xw[0]))
         .flatten();
-    build_drafts(kernel, tx_bm, s.xw, s.turn, s.bias, geglu)
+    build_drafts(
+        kernel,
+        (tx_bm, tx_splits, tune.tx_split_goal()),
+        s.xw,
+        s.turn,
+        s.bias,
+        geglu,
+    )
 }
 
 /// Chains two prefill trellis matmuls via rotated half4 handoff.

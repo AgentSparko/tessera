@@ -121,6 +121,7 @@ macro_rules! fixed_dense_row {
 fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
     const SET: &[(u32, u32, [&str; 3])] = &[
         (5, 12, fixed_dense_row!("mul1f16", "k6")),
+        (2, 8, fixed_dense_row!("pmcgx", "k4")),
         (3, 4, fixed_dense_row!("pmul1xf16", "k2")),
         (3, 6, fixed_dense_row!("pmul1xf16", "k3")),
         (3, 8, fixed_dense_row!("pmul1xf16", "k4")),

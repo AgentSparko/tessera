@@ -179,6 +179,25 @@ fn knobs_override_dense_schedule() {
     let dev = metal_dev("apple9", RULE, &[]);
     let plan = lower(&g_res, 0, &[(Rows, 1)], &dev).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "map"));
+    // Dense tx split-K activates on g17d, not g17s.
+    let g_tx = dense_graph_shape(1, 2048, 4096);
+    let pins = Pins::default().pin("w", named("trellis_k4_pmcgx").unwrap());
+    for (arch, want_sk) in [("applegpu_g17d", true), ("applegpu_g17s", false)] {
+        let mut p = mock_platform("metal", arch, arch);
+        p.limits.tensor_ops = true;
+        let plan = lower(
+            &g_tx,
+            0,
+            &[(Rows, 16)],
+            &Device::guess(&host())
+                .on(p)
+                .favoring(RULE)
+                .pinned(pins.clone()),
+        )
+        .unwrap();
+        assert_eq!(entries(&plan, |r| r == RULE)[1], "tm_densetx16_pmcgx_k4");
+        assert_eq!(dense_splits(&plan) > 1, want_sk);
+    }
 }
 
 #[test]
@@ -243,25 +262,21 @@ fn knobs_tuned_parity() {
             let min = if bf16 { 0.998 } else { 0.999 };
             assert_cos(got, want, min, &format!("{form_name} {specs:?} m={rows}"));
         };
-    let (p3, m3) = ("trellis_k3_pmcgx", "trellis_k3_mul1");
+    let (p3, m3, p4) = ("trellis_k3_pmcgx", "trellis_k3_mul1", "trellis_k4_pmcgx");
     let mid = ["mid_rows=24", "tx_min_rows=128"];
     let k64 = ["pf32_max_rows=64", "tx_min_rows=128"];
     let t32 = ["pf32_max_rows=64", "tx_tile_goal=1"];
     let sk = ["split_goal=128", "split_cap=16"];
+    let tsk = ["tx_split_goal=16"];
     check(p3, 1, 24, INP, &mid, &["tm_pmcgx_k3_pf16"]);
     check(p3, 1, 40, INP, &k64, &[pf, "tm_pmcgx_k3_pf32"]);
     if Device::guess(&settings).platform.limits.tensor_ops {
         check(p3, 1, 40, INP, &t32, &[pf, "tm_densetx32_pmcgx"]);
+        check(p4, 1, 32, 1024, &tsk, &[pf, "tm_densetx16_pmcgx_k4", red]);
     }
+    let no_in = ["splits=2", "inline_in=0"];
     check(p3, 1, 1, 2048, &sk, &["tm_pmcgx_k3_d1", red]);
-    check(
-        p3,
-        1,
-        1,
-        2048,
-        &["splits=2", "inline_in=0"],
-        &[sw, "tm_gen_any_d1", red],
-    );
+    check(p3, 1, 1, 2048, &no_in, &[sw, "tm_gen_any_d1", red]);
     check(m3, 1, 1, 640, &["splits=3"], &["tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &["tm_pmcgx_k3_d1", red]);
     check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
