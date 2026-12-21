@@ -438,9 +438,11 @@ fn run_hc_case(
         [DType::F32, DType::Bf16][bf16 as usize],
     );
     let g = hc_up_graph_batch(4, h as u64, k as u64, false, None, dt);
+    // Small shapes may route to lanes, so pin the kernel.
     let dev = Device::guess(s)
         .pinned(Pins::all(act).pin("up", mx8))
-        .with_compute(Compute::Bf16);
+        .with_compute(Compute::Bf16)
+        .favoring("cuda_hc_up_mix_mxfp8");
     let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).expect("lower hc");
     let st = &plan.steps[0];
     assert_eq!(
