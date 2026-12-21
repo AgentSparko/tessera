@@ -7,13 +7,12 @@ use crate::sample::Target as SampleTarget;
 use crate::{Engine, Error, Event, Reason, Row, TokenLogprob};
 use tessera_engine_hooks::sample::{PromptLpPlan, prompt_lp_chunk};
 use tessera_engine_hooks::{
-    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, snap_need, state_ops_fit,
+    EXACT_SPLIT_MIN_PROMPT, EXACT_TAIL_SPLIT, Hooks, StateOp, state_ops_fit,
     yoco_tail_split,
 };
 use tessera_lower::Device;
 use tessera_lower::module::Target;
 use tessera_run::run::stage_bytes;
-use tessera_run::sizer;
 
 tessera_lower::knob_table! {
     kernel "batch" as BatchKnobs;
@@ -71,7 +70,7 @@ impl Batch<'_> {
 const BAND_SNAP: u32 = 3;
 
 impl Engine {
-    fn target(&self, decoding: usize) -> Target<'_> {
+    pub(super) fn target(&self, decoding: usize) -> Target<'_> {
         Target {
             rows: decoding as u64,
             chip: &self.device.platform.arch,
@@ -514,7 +513,12 @@ impl Batch<'_> {
         }
         let e = &mut *self.engine;
         match self.kept.as_mut() {
-            Some(k) => k.release(e, slot, |e, n| e.snap_room(n), Engine::clear_state_snaps),
+            Some(k) => k.release(
+                e,
+                slot,
+                |e, n| e.host_snap_fits(n),
+                Engine::clear_state_snaps,
+            ),
             None => e.clear_state_snaps(slot, &[]),
         }
     }
@@ -525,65 +529,10 @@ impl Engine {
         self.control.as_ref().is_some_and(|c| c.rank() == 0)
     }
 
-    fn queue_op(&mut self, q: bool, op: StateOp) {
+    pub(super) fn queue_op(&mut self, q: bool, op: StateOp) {
         if let (true, true, Some(ops)) = (q, self.is_lead(), &mut self.pending_state_ops) {
             ops.push(op);
         }
-    }
-
-    pub(crate) fn state_copy(&mut self, s: u32, id: u32, sv: bool, q: bool) -> Result<bool, Error> {
-        if !sv {
-            return self.state_load(s, s, id, q);
-        }
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if id == u32::MAX || s as usize >= self.slots {
-            return Ok(false);
-        }
-        self.ensure_kept_plan()?;
-        let need = snap_need(id, self.slots);
-        if need > 0 && !self.snap_room(need) {
-            return Ok(false);
-        }
-        let ok = self.runner.copy_state(s, id, true)?;
-        self.queue_op(ok && q, StateOp::Save(s, id));
-        Ok(ok)
-    }
-
-    /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    pub fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
-        self.state_copy(slot, snap, save, true)
-    }
-
-    /// Whether `n` more host state snapshots fit above the floor.
-    pub fn snap_room(&self, n: usize) -> bool {
-        let snap = stage_bytes(self.kept_source()) as u64;
-        // Ranks judge memory apart and could diverge: no floor there.
-        let ranked = self.control.as_ref().is_some_and(|c| c.ranks() > 1);
-        if snap == 0 || ranked || self.device.ranks() > 1 {
-            return true;
-        }
-        // Host-wide available memory, device buffers too on unified memory.
-        let [total, free] = sizer::host();
-        let quarter = || (8 << 30).min(total / 4) as usize >> 20;
-        let floor = KvKnobs::at(&self.device.knobs, self.target(0)).snap_floor_mib(quarter);
-        let need = (floor as u64).saturating_mul(1 << 20);
-        total == 0 || free >= need.saturating_add((n as u64).saturating_mul(snap))
-    }
-
-    pub(crate) fn state_load(&mut self, d: u32, s: u32, id: u32, q: bool) -> Result<bool, Error> {
-        self.pending_state_ops.as_ref().ok_or(Error::Wire)?;
-        if id == u32::MAX || d as usize >= self.slots || s as usize >= self.slots {
-            return Ok(false);
-        }
-        self.ensure_kept_plan()?;
-        let ok = self.runner.restore_state(d, s, id)?;
-        self.queue_op(ok && q, StateOp::Restore(d, s, id));
-        Ok(ok)
-    }
-
-    /// Restores `src`'s `snap` recurrent kept state into `dst`.
-    pub fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
-        self.state_load(dst, src, snap, true)
     }
 
     pub(crate) fn clear_state_at(&mut self, slot: u32, keep: &[u32], queue: bool) {

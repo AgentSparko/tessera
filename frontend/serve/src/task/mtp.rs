@@ -753,6 +753,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let served = (served.with_recall(recall), live);
     if let Some(t) = served.0.tuner() {
         t.mark_draft(draft_custom);
+        t.set_draft_k(load.count("--spec-len", depth).min(depth));
     }
     serve_mtp(load, s, (engine, drafter), served, (depth, max_mtp), kept)
 }

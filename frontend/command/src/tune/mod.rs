@@ -676,7 +676,18 @@ fn dispatch(
 ) -> Result<Value, String> {
     match name {
         "schema" => {
-            let out = backend.schema()?;
+            let mut out = backend.schema()?;
+            if let Some(knobs) = out.get_mut("knobs").and_then(Value::as_array_mut) {
+                for knob in knobs {
+                    let lossy = knob
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(tessera_engine::Knobs::is_lossy_knob);
+                    if lossy && let Some(obj) = knob.as_object_mut() {
+                        obj.insert("lossy".into(), Value::Bool(true));
+                    }
+                }
+            }
             explain_spots.set(
                 out.get("explain_spots")
                     .and_then(Value::as_bool)

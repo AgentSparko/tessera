@@ -79,6 +79,19 @@ fn evicted_tails() {
         tr.record(fed, id);
         assert!(tr.snaps.iter().filter(|&&(_, s)| s >= 6).count() <= 4);
     }
+    let landmarks: Vec<usize> = tr
+        .snaps
+        .iter()
+        .filter_map(|&(p, s)| (s >= 6).then_some(p))
+        .collect();
+    assert!(
+        landmarks.iter().any(|&p| (4096..=57_344).contains(&p)),
+        "expected 4K-56K landmark retained across 128K sweep, got {landmarks:?}"
+    );
+    assert!(
+        landmarks.contains(&4096),
+        "expected earliest 4K landmark retained, got {landmarks:?}"
+    );
     let s = crate::SnapTrack::adopted(vec![(4096, 6), (8192, 7), (12288, 8), (16384, 9)], Some(6));
     assert_eq!(s.next_landmark(), 7);
 }

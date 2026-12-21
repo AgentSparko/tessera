@@ -529,7 +529,7 @@ impl<'a> Batch<'a> {
     fn place_coalesced(&mut self) -> Result<Option<(usize, ExactAdopt, usize)>, Error> {
         let (exact, st) = (self.exact_reuse(), self.engine.stateful());
         let on = !self.waiting.is_empty()
-            && self.engine.rank().is_none()
+            && self.engine.rank().is_none_or(|r| r == 0)
             && self.engine.bounded_plan().is_none()
             && (exact || (!st && self.reuse_exact));
         for pregrow in [true, false] {
