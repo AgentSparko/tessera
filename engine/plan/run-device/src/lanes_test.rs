@@ -1,10 +1,9 @@
 use crate::lanes::{LaneSync, Lending, Source as LaneSource};
-use crate::paged_test::dl;
+use crate::paged_test::{ar_step, dl};
 use crate::tiny_test::{kept_info, lock_ctx, step_of};
 use tessera_gpukit::device::Device;
-use tessera_graph::DType;
 use tessera_lower::form::F32_FORM;
-use tessera_lower::kernels::{AllReduce, Map, Stage};
+use tessera_lower::kernels::{Map, Stage};
 use tessera_lower::{
     ByBackend, Home, Keeping, Kernel, KernelRef, Launch, Op, Selected, Slot, Source, Step, Val,
     Value, assign,
@@ -39,12 +38,9 @@ fn leading_comm_forks() {
 #[test]
 fn collectives_serialize() {
     let ar = |lane, r, w| {
-        let k = AllReduce {
-            len: 4,
-            wire: DType::F32,
-            bf16: false,
-        };
-        step_of(lane, KernelRef::new(k), vec![r], w)
+        let mut s = ar_step(r, w);
+        s.lane = lane;
+        s
     };
     let [s0, s1, s2, s3] = [0, 1, 2, 3].map(|b| Slot::floats(b, 4));
     let steps = vec![ar(1, s0, s1), ar(0, s2, s3)];

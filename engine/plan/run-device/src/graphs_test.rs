@@ -1,26 +1,19 @@
 //! Multi-plan graph retention and scratch buffer stability on device runners.
 
-use crate::paged_test::{rd, step};
+use crate::paged_test::{ag_step, ar_step, rd, step};
 use crate::testing::device;
 use crate::tiny_test::{
     CountTransport, MockSum, SumLog, TinyDevice, graphed, kept_info, lock_ctx, make_plan,
     open_runner, rank_on, settings,
 };
-use std::{
-    cell::RefCell,
-    rc::Rc,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
-use tessera_lower::kernels::{AllGather, AllReduce};
-use tessera_lower::{
-    Cache, Device as LowerDevice, Draft, KernelRef, Knobs, Plan, Slot, Step, T, Tree, Wants,
-};
-use tessera_mem::{DType, Tensor};
-use tessera_run::{Error as RunError, Rank, Run, Sum, sizer, testing::host};
+use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
+use tessera_mem::Tensor;
+use tessera_run::{Error as RunError, Rank, Run, sizer, testing::host};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -80,52 +73,18 @@ fn capture_oom_retries() {
     assert!(ev.iter().any(|e| e.starts_with("drop_graph:")), "{ev:?}");
     assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
 }
-/// One [`MockSum`] grid driven by ranks sharing a device.
-struct Share(Rc<RefCell<MockSum>>);
-impl Sum for Share {
-    fn sum(&mut self, f: u64, t: u64, n: usize, w: DType) -> Result<(), RunError> {
-        self.0.borrow_mut().sum(f, t, n, w)
-    }
-    fn gather(&mut self, f: u64, t: u64, p: usize, k: usize, r: usize) -> Result<bool, RunError> {
-        self.0.borrow_mut().gather(f, t, p, k, r)
-    }
-    fn capturable(&self) -> bool {
-        self.0.borrow().capturable()
-    }
-    fn pause(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().pause()
-    }
-    fn check(&mut self) -> Result<(), RunError> {
-        self.0.borrow_mut().check()
-    }
-}
 fn ranked_plan(scratch_bytes: usize) -> Plan {
     let (a, b, c) = (Slot::floats(0, 4), Slot::floats(1, 4), Slot::floats(2, 8));
-    let st = |k: KernelRef, rule, reads, write| {
-        let mut s = Step::new(k, rule, reads, write);
-        s.lane = u8::from(s.kernel.crosses());
+    let st = |mut s: Step, r: &'static str| {
+        (s.rule, s.lane) = (r, 1);
         s
     };
-    let ar = |r, w| {
-        let k = KernelRef::new(AllReduce {
-            len: 4,
-            wire: DType::F32,
-            bf16: false,
-        });
-        st(k, "all_reduce", vec![r], w)
-    };
-    let ag = KernelRef::new(AllGather {
-        len: 8,
-        rows: 1,
-        bf16: false,
-        widths: vec![],
-    });
     let steps = vec![
         step(vec![a], a),
-        ar(a, b),
+        st(ar_step(a, b), "all_reduce"),
         step(vec![b], b),
-        ar(b, a),
-        st(ag, "all_gather", vec![a], c),
+        st(ar_step(b, a), "all_reduce"),
+        st(ag_step(a, c), "all_gather"),
         step(vec![c], c),
     ];
     let mut p = make_plan(
@@ -140,17 +99,14 @@ type RankFixture = (
     Rank<CountTransport>,
     &'static TinyDevice,
     Arc<Mutex<usize>>,
-    Option<(Arc<Mutex<SumLog>>, u64)>,
+    (Arc<Mutex<SumLog>>, u64),
 );
-fn open_rank(plan: Plan, grid: Option<(bool, bool)>) -> RankFixture {
+fn open_rank(plan: Plan, cap: bool, gath: bool) -> RankFixture {
     let (guard, ctx) = lock_ctx();
     ctx.state().fixed_stats = Some((40, 2048, 4));
-    let (sum, meta) = grid.map_or((None, None), |(cap, gath)| {
-        let (s, log, job) = MockSum::new(ctx, cap, gath);
-        (Some(Box::new(s) as Box<dyn Sum>), Some((log, job)))
-    });
-    let (rank, exchanges) = rank_on(plan, None, sum);
-    (guard, rank, ctx, exchanges, meta)
+    let (s, log, job) = MockSum::new(ctx, cap, gath);
+    let (rank, exchanges) = rank_on(plan, None, Some(Box::new(s)));
+    (guard, rank, ctx, exchanges, (log, job))
 }
 fn sum_counts(log: &Arc<Mutex<SumLog>>) -> (usize, usize, usize) {
     let l = log.lock().unwrap();
@@ -159,8 +115,7 @@ fn sum_counts(log: &Arc<Mutex<SumLog>>) -> (usize, usize, usize) {
 #[test]
 fn sums_capture_once() {
     let plan = ranked_plan(256);
-    let (_guard, mut rank, ctx, _, meta) = open_rank(plan.clone(), Some((true, true)));
-    let (log, job) = meta.unwrap();
+    let (_guard, mut rank, ctx, _, (log, job)) = open_rank(plan.clone(), true, true);
     let cr = || (ctx.counts().3, ctx.counts().4);
     let input = Tensor::f32(vec![4], vec![1.0, 2.0, 3.0, 4.0]);
     let want = [4.0, 8.0, 12.0, 16.0, 4.0, 8.0, 12.0, 16.0];
@@ -208,8 +163,7 @@ fn sums_split_fallbacks() {
     let cr = |c: &TinyDevice| (c.counts().3, c.counts().4);
     // Non-capturable Sum splits and pauses on cold capture.
     {
-        let (_g, mut rank, ctx, _, meta) = open_rank(plan.clone(), Some((false, true)));
-        let (log, job) = meta.unwrap();
+        let (_g, mut rank, ctx, _, (log, job)) = open_rank(plan.clone(), false, true);
         rank.submit(0..n).unwrap();
         assert!(cr(ctx) == (3, 3) && rd(ctx, job) == 5 && sum_counts(&log) == (2, 2, 1));
         // Second pass hits all 3 graphs with zero pauses.
@@ -218,8 +172,7 @@ fn sums_split_fallbacks() {
     }
     // Profiling captures a stamped graph and keeps the grid warm.
     {
-        let (_g, mut rank, ctx, _, meta) = open_rank(plan.clone(), Some((true, true)));
-        let (log, _) = meta.unwrap();
+        let (_g, mut rank, ctx, _, (log, _)) = open_rank(plan.clone(), true, true);
         rank.submit(0..n).unwrap();
         assert!(cr(ctx) == (1, 1) && sum_counts(&log) == (1, 0, 1));
         rank.profiling(true);
@@ -249,8 +202,7 @@ fn sums_split_fallbacks() {
     }
     // Host-fallback AllGather splits while AllReduces capture together.
     {
-        let (_g, mut rank, ctx, ex, meta) = open_rank(plan.clone(), Some((true, false)));
-        let (log, job) = meta.unwrap();
+        let (_g, mut rank, ctx, ex, (log, job)) = open_rank(plan.clone(), true, false);
         rank.write(plan.steps[0].write, input.view()).unwrap();
         rank.submit(0..n).unwrap();
         assert!(cr(ctx) == (2, 2) && *ex.lock().unwrap() == 1 && rd(ctx, job) == 3);
@@ -267,8 +219,8 @@ fn rank_oom_evicts() {
     let (_guard, ctx) = lock_ctx();
     ctx.state().fixed_stats = Some((40, 2048, 4));
     let (mock_sum, log, job) = MockSum::new(ctx, true, true);
-    let shared = Rc::new(RefCell::new(mock_sum));
-    let make = |p: Plan| rank_on(p, None, Some(Box::new(Share(shared.clone())))).0;
+    let mut grids = tessera_run::SharedSum::share::<2>(Box::new(mock_sum)).into_iter();
+    let mut make = |p: Plan| rank_on(p, None, Some(grids.next().unwrap())).0;
     let plan = ranked_plan(256);
     let steps = plan.steps.len();
     let (mut peer, mut tight) = (make(plan.clone()), make(plan.clone()));

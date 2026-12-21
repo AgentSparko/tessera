@@ -2,7 +2,9 @@ use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
 use super::timing::unified_pressure_level;
 use super::{Runner, replay_chunks_for};
-use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
+use crate::tiny_test::{
+    CountTransport, MockSum, TinyDevice, kept_info, lock_ctx, make_plan, step_of,
+};
 use std::sync::{Arc, MutexGuard};
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::Backend;
@@ -10,8 +12,13 @@ use tessera_gpukit::device::Device;
 use tessera_lower::{
     Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
 };
+use tessera_mem::{DType, Tensor};
 use tessera_run::cache::{CRITICAL_FLOOR_MAX, PRESSURE_FLOOR_MAX};
-use tessera_run::{Backed, CacheTrim, Error as RunError, HostPool, Run};
+use tessera_run::{
+    AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, KvBulkOp, KvShiftOp,
+    Rank, Run, SharedSum, SplitSum, Sum,
+};
+use tessera_steps::mx4_kn::req_of;
 
 #[test]
 fn replay_knobs_scoped() {
@@ -92,7 +99,7 @@ impl Kernel for OneLaunch {
             .chain(step.table.iter())
             .chain(std::iter::once(&step.write))
             .map(|&s| {
-                if self.0 == "kn" {
+                if self.0 == "kn" && req_of(s).is_some() {
                     Arg::Mx4Kn(s)
                 } else {
                     Arg::at(s, 0)
@@ -151,11 +158,8 @@ fn multilane_failure_drains() {
     assert!(r.submit(0..3).is_err() && finishes(ctx) == 1);
     assert!(matches!(r.check_ready(), Err(RunError::Inconsistent)));
     assert!(matches!(r.queue(0..3), Err(RunError::Inconsistent)));
-    assert!(
-        r.held_mut()
-            .upload_at(p.steps[0].write, 0, &[1; 4])
-            .is_err()
-    );
+    let slot = p.steps[0].write;
+    assert!(r.held_mut().upload_at(slot, 0, &[1; 4]).is_err());
 
     // Same-plan replan cannot clear poison while finish still fails.
     assert!(r.replan(&p).is_err());
@@ -368,53 +372,45 @@ struct SplitMockSum {
     ctx: &'static TinyDevice,
     allow_split: bool,
     allow_norm: bool,
-    direct: Option<tessera_run::DirectStage>,
+    direct: Option<DirectStage>,
     events: Vec<(&'static str, u8, u64)>,
 }
+impl SplitMockSum {
+    fn push(&mut self, k: &'static str, from: u64) {
+        self.events.push((k, self.ctx.active_lane(), from));
+    }
+}
 
-impl tessera_run::Sum for SplitMockSum {
-    fn sum(&mut self, from: u64, _: u64, _: usize, _: tessera_mem::DType) -> Result<(), RunError> {
-        self.events.push(("sum", self.ctx.active_lane(), from));
+impl Sum for SplitMockSum {
+    fn sum(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<(), RunError> {
+        self.push("sum", from);
         Ok(())
     }
-    fn sum_bf16(
-        &mut self,
-        from: u64,
-        _: u64,
-        _: usize,
-        _: tessera_mem::DType,
-    ) -> Result<bool, RunError> {
-        self.events.push(("sum_bf16", self.ctx.active_lane(), from));
+    fn sum_bf16(&mut self, from: u64, _: u64, _: usize, _: DType) -> Result<bool, RunError> {
+        self.push("sum_bf16", from);
         Ok(true)
     }
-    fn direct_stage(
-        &self,
-        bytes: usize,
-        wire: tessera_mem::DType,
-        bf16: bool,
-    ) -> Option<tessera_run::DirectStage> {
+    fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let d = self.direct?;
-        (bf16 && wire == tessera_mem::DType::Bf16 && bytes <= d.max_bytes).then_some(d)
+        (bf16 && wire == DType::Bf16 && bytes <= d.max_bytes).then_some(d)
     }
-    fn supports_split_sum(&self, _: usize, _: tessera_mem::DType, _: bool) -> bool {
+    fn supports_split_sum(&self, _: usize, _: DType, _: bool) -> bool {
         self.allow_split
     }
-    fn sum_send(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_send", self.ctx.active_lane(), op.from));
+    fn sum_send(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_send", op.from);
         Ok(true)
     }
-    fn sum_wait(&mut self, op: tessera_run::SplitSum) -> Result<bool, RunError> {
-        self.events
-            .push(("sum_wait", self.ctx.active_lane(), op.from));
+    fn sum_wait(&mut self, op: SplitSum) -> Result<bool, RunError> {
+        self.push("sum_wait", op.from);
         Ok(true)
     }
-    fn sum_wait_add_norm(&mut self, a: tessera_run::AddNorm) -> Result<bool, RunError> {
+    fn sum_wait_add_norm(&mut self, a: AddNorm) -> Result<bool, RunError> {
         if !self.allow_norm {
             return Ok(false);
         }
         let kind = ["sum_wait_norm", "sum_wait_norm1"][usize::from(a.plus_one)];
-        self.events.push((kind, self.ctx.active_lane(), a.from));
+        self.push(kind, a.from);
         Ok(true)
     }
 }
@@ -423,7 +419,6 @@ impl tessera_run::Sum for SplitMockSum {
 fn split_phase_overlap() {
     use tessera_lower::form::BF16_FORM;
     use tessera_lower::kernels::AllReduce;
-    use tessera_mem::DType;
     use tessera_steps::hazard::COMM_LANE;
 
     let (_guard, ctx) = lanes_ctx();
@@ -433,13 +428,8 @@ fn split_phase_overlap() {
     };
     let n = 4 * 3584;
     let q = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| bf(i, if i == 3 { 3584 } else { n }));
-    let ar_k = || {
-        KernelRef::new(AllReduce {
-            len: n,
-            wire: DType::Bf16,
-            bf16: true,
-        })
-    };
+    let (len, wire, bf16) = (n, DType::Bf16, true);
+    let ar_k = || KernelRef::new(AllReduce { len, wire, bf16 });
     let norm = |name| KernelRef::new(NormLaunch(name, 4, 3584, 1e-5f32.to_bits()));
     let ol = |s| KernelRef::new(OneLaunch(s));
     // MoE diamond: routed, AR, shared, norm, up+add, final AR.
@@ -597,18 +587,16 @@ fn mx4_kn_cache() {
     assert_eq!(r.mx4_kn.bytes(), 0);
     r.base.budget = None;
     r.ensure_mx4_kn(None).unwrap();
-    r.trim_mx4_kn().unwrap();
+    r.trim_mx4_kn(&mut None).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     r.mx4_kn.bind_plan(&Plan::default());
-    r.trim_caches_with(None, tessera_run::CacheTrim::Partial)
-        .unwrap();
+    r.trim_caches_with(None, CacheTrim::Partial).unwrap();
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     arm(ctx, 0, usize::MAX);
-    assert!(r.trim_mx4_kn().is_err());
+    assert!(r.trim_mx4_kn(&mut None).is_err());
     assert_eq!(r.mx4_kn.bytes(), w.bytes() as u64);
     arm(ctx, 0, 0);
-    r.trim_caches_with(None, tessera_run::CacheTrim::Full)
-        .unwrap();
+    r.trim_caches_with(None, CacheTrim::Full).unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
 
@@ -648,10 +636,9 @@ fn mx4_kn_bind_budget() {
 
 fn tap_seed(r: &mut Runner<TinyDevice>) {
     use tessera_run::{TapStageOp, TapStageOut};
-    let TapStageOut::Addr { epoch, .. } = r
-        .tap_stage(TapStageOp::Alloc { slot: 0, bytes: 8 })
-        .unwrap()
-    else {
+    let alloc_op = TapStageOp::Alloc { slot: 0, bytes: 8 };
+    let alloc = r.tap_stage(alloc_op).unwrap();
+    let TapStageOut::Addr { epoch, .. } = alloc else {
         panic!("tap not allocated");
     };
     r.tap_stage(TapStageOp::Write {
@@ -817,4 +804,162 @@ fn validate_plan_parity() {
             assert_eq!(r.base.held.total() + before.1, fixed);
         }
     }
+}
+#[test]
+fn rank_io_kv_pause() {
+    let (_guard, ctx) = lanes_ctx();
+    let n = MIN_STAGE_BYTES / 4;
+    let slots = [Slot::floats(0, n), Slot::floats(1, n)];
+    let live = || ctx.state().grid_running;
+    let boot = |g: &mut dyn Sum| g.sum(0, 0, 0, DType::F32).unwrap();
+    let eq = |t: &Tensor, w: &Tensor| t.floats().unwrap() == w.floats().unwrap();
+    let ranked_grid = |mut plan: Plan| {
+        plan.ranks = 2;
+        let dev = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+        let (sum, _, _) = MockSum::new(ctx, false, false);
+        let fail = sum.fail_pause.clone();
+        let [grid, mut restart] = SharedSum::share::<2>(Box::new(sum));
+        let r = Rank::with_runner(Box::new(dev), CountTransport(Arc::default()));
+        let rank = r.unwrap().with_grid(Some(grid)).unwrap();
+        boot(&mut *restart);
+        (rank, restart, fail)
+    };
+    // Phase 1: IoStage cold fail_pause + retry + steady write/read + read_many growth.
+    let (mut rank, mut restart, fail) =
+        ranked_grid(make_plan(vec![(n + 1) * 4, n * 4], Vec::new()));
+    fail.lock().unwrap().push_back(true);
+    assert!(rank.read(slots[0]).is_err());
+    assert!(live() && ctx.state().pins == 0 && ctx.state().queued_uploads == 0);
+    let zero = rank.read(slots[0]).unwrap();
+    assert!(!live() && ctx.state().pins == 1 && zero.floats().unwrap().iter().all(|&v| v == 0.0));
+    boot(&mut *restart);
+    let a = Tensor::f32(vec![n], vec![3.0; n]);
+    let b = Tensor::f32(vec![n], vec![5.0; n]);
+    assert!(rank.write(Slot::floats(0, n + 1), a.view()).is_err());
+    let pair = |got: &[Tensor], a: &Tensor, b: &Tensor| assert!(eq(&got[0], b) && eq(&got[1], a));
+    rank.write(slots[0], b.view()).unwrap();
+    assert!(live() && ctx.state().queued_uploads == 1);
+    let got = rank.read(slots[0]).unwrap();
+    assert!(live() && eq(&got, &b));
+    rank.write(slots[1], a.view()).unwrap();
+    assert!(live());
+    ctx.state().fail_finish = 1;
+    assert!(rank.read_many(&slots).is_err());
+    boot(&mut *restart);
+    let got = rank.read_many(&slots).unwrap();
+    assert!(!live());
+    pair(&got, &a, &b);
+    boot(&mut *restart);
+    let got = rank.read_many(&slots).unwrap();
+    assert!(live());
+    pair(&got, &a, &b);
+    drop((rank, restart));
+    // Phase 2: kv_bulk ProbeShift/Shift + cold Download + steady Upload/Download + Shift fail_pause.
+    let slot = slots[0];
+    let seed = vec![7u8; MIN_STAGE_BYTES];
+    let (mut rank, mut restart, fail) = ranked_grid(make_plan(vec![n * 4], Vec::new()));
+    rank.held_mut().upload(slot, &seed).unwrap();
+    assert!(rank.kv_bulk(KvBulkOp::ProbeShift).unwrap());
+    assert!(rank.kv_bulk(KvBulkOp::Shift(&[])).unwrap() && live());
+    let mut out = vec![0u8; MIN_STAGE_BYTES];
+    let dl = |rank: &mut Rank<CountTransport>, out: &mut [u8]| {
+        rank.kv_bulk(KvBulkOp::Download(&mut [(slot, 0, out)]))
+    };
+    let downloads = ctx.state().downloads;
+    assert!(dl(&mut rank, &mut out).unwrap() && !live() && out == seed);
+    assert_eq!(ctx.state().downloads, downloads + 1);
+    boot(&mut *restart);
+    let (rep, q) = (vec![11u8; MIN_STAGE_BYTES], ctx.state().queued_uploads);
+    assert!(rank.kv_bulk(KvBulkOp::Upload(&[(slot, 0, &rep)])).unwrap());
+    assert!(live() && ctx.state().queued_uploads == q + 1);
+    out.fill(0);
+    assert!(dl(&mut rank, &mut out).unwrap() && live() && out == rep);
+    fail.lock().unwrap().push_back(true);
+    let ops: [KvShiftOp<'_>; 1] = [(slot, DType::F32, [1, 0, 0, 0, 0, 0, 0], &[], &[0], &[0])];
+    assert!(rank.kv_bulk(KvBulkOp::Shift(&ops)).is_err() && live());
+    assert!(rank.kv_bulk(KvBulkOp::ProbeShift).unwrap());
+    assert!(rank.kv_bulk(KvBulkOp::Shift(&ops)).unwrap() && !live());
+    for k in ["kv_shift_gather", "kv_shift_scatter"] {
+        assert!(ctx.state().compiled.iter().any(|(n, ..)| n == k));
+    }
+    boot(&mut *restart);
+    let launched = ctx.state().launched.len();
+    assert!(rank.kv_bulk(KvBulkOp::Shift(&ops)).unwrap());
+    assert!(live() && ctx.state().launched.len() >= launched + 2);
+    fail.lock().unwrap().push_back(true);
+    drop((rank, restart));
+    ctx.state().grid_running = false;
+    // Phase 3: budgeted MX4 repack pauses before free.
+    let (mut plan, w) = kn_plan();
+    plan.ranks = 2;
+    plan.weights.push(weight0(w));
+    let mut grow = plan.clone();
+    grow.buffers[1] += 4096;
+    grow.weights.push(Loaded {
+        weight: 1,
+        slot: Slot {
+            offset: w.start() + w.bytes(),
+            ..Slot::floats(1, 1)
+        },
+        share: None,
+        part: None,
+        bytes: None,
+    });
+    let mut dev = Runner::<TinyDevice>::new(plan, &Settings::default()).unwrap();
+    let _ = dev
+        .tap_stage(tessera_run::TapStageOp::Alloc { slot: 0, bytes: 8 })
+        .unwrap();
+    dev.base.budget = Some(dev.base.held.total() + dev.base.stage + w.bytes() as u64);
+    let (sum, _, _) = MockSum::new(ctx, false, false);
+    let fail = sum.fail_pause.clone();
+    let [grid, mut restart] = SharedSum::share::<2>(Box::new(sum));
+    let r = Rank::with_runner(Box::new(dev), CountTransport(Arc::default()));
+    let mut rank = r.unwrap().with_grid(Some(grid)).unwrap();
+    boot(&mut *restart);
+    let frees = ctx.state().frees;
+    rank.submit(0..1).unwrap();
+    assert!(!live() && ctx.state().frees > frees);
+    let raw = vec![7u8; w.bytes()];
+    let before = (rank.held().weights_loaded(), rank.held().stage_delta(&grow));
+    assert_eq!(before, (false, 4096));
+    boot(&mut *restart);
+    fail.lock().unwrap().push_back(true);
+    assert!(rank.upload_weight(0, w, &raw).is_err());
+    fail.lock().unwrap().push_back(true);
+    assert!(rank.upload_held_weight(0, None, w, w.bytes(), &raw).is_err());
+    assert_eq!(
+        (rank.held().weights_loaded(), rank.held().stage_delta(&grow)),
+        before
+    );
+    // Pause grid before allocating src.
+    let _ = restart.pause();
+    let src = ctx.alloc(64).unwrap();
+    // Live-grid uploads invalidate warm MX4.
+    for op in 0..3 {
+        boot(&mut *restart);
+        let frees = ctx.state().frees;
+        match op {
+            0 => rank.upload_weight(0, w, &raw).unwrap(),
+            1 => rank
+                .upload_held_weight(0, None, w, w.bytes(), &raw)
+                .unwrap(),
+            _ => rank.copy_from(w, 0, src, 64).unwrap(),
+        }
+        if op == 0 {
+            assert!(rank.held().weights_loaded() && rank.held().stage_delta(&grow) > 4096);
+        }
+        assert!(!live() && ctx.state().frees > frees);
+        rank.submit(0..1).unwrap();
+    }
+    // mx4_kn pause_ok < free: on Rank::write.
+    let data = Tensor::zeros(vec![4, 768, 1024], DType::F32);
+    let frees = ctx.state().frees;
+    boot(&mut *restart);
+    assert!(live());
+    ctx.state().events.clear();
+    rank.write(w, data.view()).unwrap();
+    assert!(!live() && ctx.state().frees > frees);
+    let events = ctx.state().events.clone();
+    let at = |p: &str| events.iter().position(|e| e.starts_with(p)).unwrap();
+    assert!(at("pause_ok") < at("free:"));
 }

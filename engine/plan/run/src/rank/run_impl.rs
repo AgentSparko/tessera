@@ -1,5 +1,5 @@
 //! `Run` trait implementation forwarding through `Rank`.
-use super::{Inner, Rank, carried, gathered, gathered_rows, summed, summed_slice, wire};
+use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
 use crate::{Backed, Base, Error, HostPool, Run, SavedKv, TapStageOp, TapStageOut};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
@@ -49,7 +49,7 @@ impl<T: Transport> Rank<T> {
         }
     }
     fn read_or_abort(&mut self, step: &Step) -> Result<Tensor, Error> {
-        let res = self.runner.run().read(step.reads[0]);
+        let res = self.read(step.reads[0]);
         res.inspect_err(|_| self.abort_host_cross(step))
     }
     /// Runs one crossing step over host transport.
@@ -126,7 +126,7 @@ impl<T: Transport> Rank<T> {
             }
             _ => Tensor::f32(vec![step.write.len], sum),
         };
-        self.runner.run_mut().write(step.write, sum.view())?;
+        self.write(step.write, sum.view())?;
         self.lap(&format!("{tag}: sum"), at);
         self.lap(tag, start);
         Ok(())
@@ -161,7 +161,7 @@ impl<T: Transport> Rank<T> {
         } else {
             gathered(&parts, step.kernel.sizes()[0])
         };
-        self.runner.run_mut().write(
+        self.write(
             step.write,
             Tensor::from_bytes(vec![step.write.len], part.dtype(), &bytes).view(),
         )?;
@@ -185,17 +185,22 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut base_mut() -> &mut Base);
     fwd_run!(ref validate_plan(plan: &Plan) -> Result<(), Error>);
     fn replan(&mut self, plan: &Plan) -> Result<(), Error> {
-        let res = carried(plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
-            Inner::Device(dev) => dev.replan_with(plan, self.grid.as_deref_mut()),
+        let res = carried(plan, grid_mut(&mut self.grid).as_deref()).and_then(|()| match &mut self
+            .runner
+        {
+            Inner::Device(dev) => dev.replan_with(plan, grid_mut(&mut self.grid)),
             Inner::Plain(r) => r.replan(plan),
         });
         self.agree_replan(res)
     }
     fn replan_shared(&mut self, plan: Arc<Plan>) -> Result<(), Error> {
-        let res = carried(&plan, self.grid.as_deref()).and_then(|()| match &mut self.runner {
-            Inner::Device(dev) => dev.replan_shared_with(plan, self.grid.as_deref_mut()),
-            Inner::Plain(r) => r.replan_shared(plan),
-        });
+        let res =
+            carried(&plan, grid_mut(&mut self.grid).as_deref()).and_then(|()| {
+                match &mut self.runner {
+                    Inner::Device(dev) => dev.replan_shared_with(plan, grid_mut(&mut self.grid)),
+                    Inner::Plain(r) => r.replan_shared(plan),
+                }
+            });
         self.agree_replan(res)
     }
     fn abort_replan(&mut self) -> Result<(), Error> {
@@ -209,8 +214,17 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(pause stage_weights(plan: &Plan) -> Result<(), Error>);
     fwd_run!(pause drop_extra_weights(base: &Plan) -> Result<(), Error>);
     fn upload_weight(&mut self, w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), Error> {
-        self.pause_if(crate::held::is_var_weight(s.form.name()) || self.has_pager())?;
-        self.runner.run_mut().upload_weight(w, s, b)
+        match &mut self.runner {
+            Inner::Device(dev) => dev.upload_weight_with(w, s, b, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => {
+                if crate::held::is_var_weight(s.form.name())
+                    && let Some(g) = grid_mut(&mut self.grid)
+                {
+                    g.pause()?;
+                }
+                r.upload_weight(w, s, b)
+            }
+        }
     }
     fn upload_held_weight(
         &mut self,
@@ -220,10 +234,19 @@ impl<T: Transport> Run for Rank<T> {
         n: usize,
         b: &[u8],
     ) -> Result<(), Error> {
-        self.pause_if(
-            (p.is_none() && crate::held::is_var_weight(s.form.name())) || self.has_pager(),
-        )?;
-        self.runner.run_mut().upload_held_weight(w, p, s, n, b)
+        match &mut self.runner {
+            Inner::Device(dev) => {
+                dev.upload_held_weight_with(w, p, s, n, b, grid_mut(&mut self.grid))
+            }
+            Inner::Plain(r) => {
+                if (p.is_none() && crate::held::is_var_weight(s.form.name()))
+                    && let Some(g) = grid_mut(&mut self.grid)
+                {
+                    g.pause()?;
+                }
+                r.upload_held_weight(w, p, s, n, b)
+            }
+        }
     }
     fwd_run!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, Error>);
     fwd_run!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error>);
@@ -241,10 +264,40 @@ impl<T: Transport> Run for Rank<T> {
     fwd_run!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error>);
     fwd_run!(ref has_state_snap(dst: u32, src: u32, snap: u32) -> bool);
     fwd_run!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
+    fn write(&mut self, slot: tessera_lower::Slot, src: tessera_mem::View) -> Result<(), Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.write_with(slot, src, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => r.write(slot, src),
+        }
+    }
+    fn read(&self, slot: tessera_lower::Slot) -> Result<Tensor, Error> {
+        match &self.runner {
+            Inner::Device(dev) => {
+                let mut grid = self.grid_ref();
+                dev.read_with(slot, grid.as_deref_mut())
+            }
+            Inner::Plain(r) => r.read(slot),
+        }
+    }
+    fn read_many(&self, slots: &[tessera_lower::Slot]) -> Result<Vec<Tensor>, Error> {
+        match &self.runner {
+            Inner::Device(dev) => {
+                let mut grid = self.grid_ref();
+                dev.read_many_with(slots, grid.as_deref_mut())
+            }
+            Inner::Plain(r) => r.read_many(slots),
+        }
+    }
+    fn kv_bulk(&mut self, op: crate::KvBulkOp<'_, '_>) -> Result<bool, Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.kv_bulk_with(op, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => r.kv_bulk(op),
+        }
+    }
     fn trim_caches(&mut self) -> Result<(), Error> {
         match &mut self.runner {
             Inner::Device(dev) => {
-                dev.trim_caches_with(self.grid.as_deref_mut(), crate::CacheTrim::Full)
+                dev.trim_caches_with(grid_mut(&mut self.grid), crate::CacheTrim::Full)
             }
             Inner::Plain(r) => r.trim_caches(),
         }
@@ -307,7 +360,7 @@ impl<T: Transport> Run for Rank<T> {
             return Ok(CacheTrim::None);
         }
         let res = match &mut self.runner {
-            Inner::Device(dev) => dev.trim_caches_with(self.grid.as_deref_mut(), trim),
+            Inner::Device(dev) => dev.trim_caches_with(grid_mut(&mut self.grid), trim),
             Inner::Plain(r) if trim == CacheTrim::Full => r.trim_caches(),
             Inner::Plain(_) => Ok(()),
         };
@@ -339,14 +392,25 @@ impl<T: Transport> Run for Rank<T> {
     }
     fn supports_overlap(&self) -> bool {
         self.runner.run().supports_overlap()
-            && (self.transport.ranks() <= 1 || self.grid.as_ref().is_some_and(|g| g.capturable()))
+            && (self.transport.ranks() <= 1 || self.grid_read().is_some_and(|g| g.capturable()))
     }
     fwd_run!(mut set_lane(lane: u8) -> ());
     fwd_run!(mut record_lane(lane: u8, slot: usize) -> Result<(), Error>);
     fwd_run!(mut wait_lane(lane: u8, slot: usize) -> Result<(), Error>);
     fwd_run!(ref check_ready() -> Result<(), Error>);
     fwd_run!(ref address(slot: tessera_lower::Slot) -> Option<u64>);
-    fwd_run!(mut copy_from(dst: tessera_lower::Slot, off: usize, src: u64, n: usize) -> Result<(), Error>);
+    fn copy_from(
+        &mut self,
+        dst: tessera_lower::Slot,
+        off: usize,
+        src: u64,
+        n: usize,
+    ) -> Result<(), Error> {
+        match &mut self.runner {
+            Inner::Device(dev) => dev.copy_from_with(dst, off, src, n, grid_mut(&mut self.grid)),
+            Inner::Plain(r) => r.copy_from(dst, off, src, n),
+        }
+    }
     fn tap_stage(&mut self, op: TapStageOp<'_>) -> Result<TapStageOut, Error> {
         match op {
             TapStageOp::Alloc { slot, bytes } => {
@@ -374,7 +438,7 @@ impl<T: Transport> Run for Rank<T> {
                     return local;
                 }
                 if tag == 1 {
-                    let _ = self.grid.as_mut().map(|g| g.pause());
+                    let _ = grid_mut(&mut self.grid).map(|g| g.pause());
                     let _ = self.runner.run_mut().tap_stage(TapStageOp::Drop { slot });
                 }
                 if votes.iter().any(|v| !matches!(v.as_slice(), [0] | [1])) {
@@ -421,7 +485,7 @@ impl<T: Transport> Run for Rank<T> {
     }
     fn launching(&mut self, how: Launching) {
         self.pdl = how.pdl;
-        if let Some(grid) = &mut self.grid {
+        if let Some(grid) = grid_mut(&mut self.grid) {
             let _ = grid.pause();
             grid.set_pdl(how.pdl);
         }

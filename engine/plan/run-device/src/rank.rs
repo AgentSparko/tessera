@@ -6,8 +6,9 @@ use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::OnGpu;
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
-use tessera_lower::Plan;
-use tessera_run::{Error, RankRun, Sum};
+use tessera_lower::{Plan, Slot};
+use tessera_mem::{Tensor, View};
+use tessera_run::{Error, KvBulkOp, RankRun, Sum};
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::device::Runner<D> {
     fn can_graph(&self, steps: Range<usize>) -> bool {
@@ -18,8 +19,60 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> RankRun for crate::devi
         self.pager.is_some()
     }
 
+    fn write_with(&mut self, slot: Slot, src: View, sum: crate::Grid<'_>) -> Result<(), Error> {
+        self.write_staged(slot, src, sum)
+    }
+
+    fn read_with(&self, slot: Slot, sum: crate::Grid<'_>) -> Result<Tensor, Error> {
+        self.read_staged(slot, sum)
+    }
+
+    fn read_many_with(&self, slots: &[Slot], sum: crate::Grid<'_>) -> Result<Vec<Tensor>, Error> {
+        self.read_many_staged(slots, sum)
+    }
+
+    fn kv_bulk_with(&mut self, op: KvBulkOp<'_, '_>, sum: crate::Grid<'_>) -> Result<bool, Error> {
+        self.run_kv_bulk(op, sum)
+    }
+
+    /// Uploads weight bytes, pausing the grid before MX4 invalidation.
+    fn upload_weight_with(
+        &mut self,
+        weight: u32,
+        slot: Slot,
+        bytes: &[u8],
+        sum: crate::Grid<'_>,
+    ) -> Result<(), Error> {
+        self.upload_weight_impl(weight, slot, bytes, sum)
+    }
+
+    /// Uploads held weight bytes, pausing the grid before MX4 invalidation.
+    fn upload_held_weight_with(
+        &mut self,
+        weight: u32,
+        part: Option<u8>,
+        slot: Slot,
+        slot_bytes: usize,
+        bytes: &[u8],
+        sum: crate::Grid<'_>,
+    ) -> Result<(), Error> {
+        self.upload_held_weight_impl(weight, part, slot, slot_bytes, bytes, sum)
+    }
+
     fn refresh_with(&mut self, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> {
         self.reread_with(sum)
+    }
+
+    /// Copies device bytes, pausing the grid before MX4 invalidation.
+    fn copy_from_with(
+        &mut self,
+        dst: Slot,
+        dst_byte_off: usize,
+        src_addr: u64,
+        bytes: usize,
+        sum: crate::Grid<'_>,
+    ) -> Result<(), Error> {
+        self.copy_from_impl(dst, dst_byte_off, src_addr, bytes, sum)
     }
 
     fn replan_with(
