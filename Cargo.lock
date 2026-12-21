@@ -3581,8 +3581,14 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tessera-cuda-head",
  "tessera-graph",
+ "tessera-lower",
+ "tessera-mem",
  "tessera-registry",
+ "tessera-rules",
+ "tessera-run",
+ "tessera-testkit",
  "tessera-trace",
 ]
 

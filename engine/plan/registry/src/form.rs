@@ -157,7 +157,12 @@ impl Pins {
         move |w, shape, axis, count| {
             let path = &g.weights[w as usize].path;
             let form = self.form(path);
-            if form.screen().is_some() || !form.shares(shape, axis, count) {
+            let ok = if form.screen().is_some() {
+                shape.len() == 2 && axis == 0 && form.shares(shape, axis, count)
+            } else {
+                form.shares(shape, axis, count)
+            };
+            if !ok {
                 return false;
             }
             if self.share_align.is_empty() {

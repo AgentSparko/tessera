@@ -35,18 +35,50 @@ pub use crate::api::ContextConfig;
 pub type Context = api::Context<Driver>;
 pub type Kernel = api::Kernel<Driver>;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct L2Window {
-    base_ptr: u64,
-    window_bytes: usize,
-    persist_bytes: usize,
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct L2Window {
+    pub(super) base_ptr: u64,
+    pub(super) window_bytes: usize,
+    pub(super) persist_bytes: usize,
+}
+
+impl L2Window {
+    pub(super) const fn new(base_ptr: u64, window_bytes: usize, persist_bytes: usize) -> Self {
+        Self {
+            base_ptr,
+            window_bytes,
+            persist_bytes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
-struct L2PersistState {
+pub(super) struct L2PersistState {
     limit_bytes: Option<usize>,
     window: L2Window,
     lines_active: bool,
+}
+
+impl L2PersistState {
+    /// Returns `(set_limit, reset_lines)` needed before applying `want`.
+    pub(super) fn transition(&self, want: L2Window) -> (bool, bool) {
+        (
+            self.limit_bytes != Some(want.persist_bytes),
+            self.lines_active && want.persist_bytes == 0,
+        )
+    }
+
+    pub(super) fn unchanged(&self, want: L2Window) -> bool {
+        self.limit_bytes == Some(want.persist_bytes)
+            && self.window == want
+            && (want.persist_bytes != 0 || !self.lines_active)
+    }
+
+    pub(super) fn commit(&mut self, want: L2Window) {
+        self.limit_bytes = Some(want.persist_bytes);
+        self.window = want;
+        self.lines_active = want.persist_bytes > 0;
+    }
 }
 
 fn l2_stream_attr(w: L2Window) -> StreamAttrValue {
@@ -319,22 +351,23 @@ impl Driver {
         {
             return L2Window::default();
         }
-        L2Window {
-            base_ptr: l2.0,
-            window_bytes: l2.1.min(own.max_access_window),
-            persist_bytes: l2.2.min(own.max_persisting_l2),
-        }
+        L2Window::new(
+            l2.0,
+            l2.1.min(own.max_access_window),
+            l2.2.min(own.max_persisting_l2),
+        )
     }
 
     fn sync_l2_limit(&self, cur: &mut L2PersistState, want: L2Window) -> Result<(), Error> {
-        if cur.limit_bytes != Some(want.persist_bytes) {
+        let (set_limit, reset_lines) = cur.transition(want);
+        if set_limit {
             let code = unsafe {
                 (self.cu_ctx_set_limit)(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, want.persist_bytes)
             };
             self.check(code, "cuCtxSetLimit")?;
             cur.limit_bytes = Some(want.persist_bytes);
         }
-        if cur.lines_active && (want.persist_bytes == 0 || want.base_ptr != cur.window.base_ptr) {
+        if reset_lines {
             let code = unsafe { (self.cu_ctx_reset_persisting_l2_cache)() };
             self.check(code, "cuCtxResetPersistingL2Cache")?;
             cur.lines_active = false;
@@ -639,9 +672,7 @@ impl Api for Driver {
         }
         let want = self.clamp_l2(own, l2);
         let cur = own.l2_persist.lock().unwrap_or_else(|e| e.into_inner());
-        cur.limit_bytes == Some(want.persist_bytes)
-            && cur.window == want
-            && (want.persist_bytes != 0 || !cur.lines_active)
+        cur.unchanged(want)
     }
 
     fn set_l2_persist(&self, own: &Own, l2: (u64, usize, usize)) -> Result<(), Error> {
@@ -650,10 +681,7 @@ impl Api for Driver {
         }
         let want = self.clamp_l2(own, l2);
         let mut cur = own.l2_persist.lock().unwrap_or_else(|e| e.into_inner());
-        if cur.limit_bytes == Some(want.persist_bytes)
-            && cur.window == want
-            && (want.persist_bytes != 0 || !cur.lines_active)
-        {
+        if cur.unchanged(want) {
             return Ok(());
         }
         self.sync_l2_limit(&mut cur, want)?;
@@ -666,10 +694,7 @@ impl Api for Driver {
             )
         };
         self.check(code, "cuStreamSetAttribute")?;
-        cur.window = want;
-        if want.persist_bytes > 0 {
-            cur.lines_active = true;
-        }
+        cur.commit(want);
         Ok(())
     }
 

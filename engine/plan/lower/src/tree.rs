@@ -676,6 +676,16 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Number of TP ranks in this lowering (`>= 1`).
+    pub fn ranks(&self) -> usize {
+        self.parts.ranks()
+    }
+
+    /// Whether every rank owns an equal share.
+    pub fn even_parts(&self) -> bool {
+        self.parts.0.windows(2).all(|w| w[0] == w[1])
+    }
+
     /// This rank's part of a split weight.
     pub fn share(&self, t: T) -> Option<Share> {
         self.shares[t.0 as usize]

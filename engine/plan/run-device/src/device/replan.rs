@@ -294,42 +294,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         cached.swaps != self.swaps
     }
 
-    /// Gives each step its file's kernel, else the plan's.
-    pub(super) fn apply(&mut self) {
-        self.waits.clone_from(&self.planned_waits);
-        self.step_marked.clone_from(&self.planned_marked);
-        let Some(files) = &self.overrides else {
-            return;
-        };
-        let can_mark = tessera_lower::Dialect::of(D::BACKEND) == tessera_lower::Dialect::Cuda;
-        for (i, kernel) in self.kernels.iter_mut().enumerate() {
-            let entry = &self.entries[self.uses[i]].0;
-            let overridden = files.kernel(entry);
-            *kernel = overridden.unwrap_or(&self.planned[i]).clone();
-            if overridden.is_some() {
-                self.waits[i] = false;
-            }
-            if can_mark
-                && !self.resident[i]
-                && let Some(text) = files.text(entry)
-            {
-                self.step_marked[i] = text.contains("TS_MARK");
-            }
-        }
-    }
-
-    /// Reads each step's compiled resource counts.
-    fn read_attrs(&mut self, plan: &Plan, ids: Option<&[usize]>) {
-        self.attrs = kernels::step_attrs(
-            self.ctx,
-            plan,
-            &self.kernels,
-            &self.resident,
-            self.overrides.as_ref(),
-            ids,
-        );
-    }
-
     /// Finishes switching to a plan whose kernels are already built.
     fn rebind(&mut self, plan: &Plan, stale: bool) -> Result<(), Error> {
         if self.base.plan.buffers != plan.buffers {
@@ -398,6 +362,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 c.bound_gen == Some(self.base.held.generation()) && c.beside == self.base.beside
             })
         {
+            // Stay dirty until cached grid setup succeeds.
+            self.dirty = true;
             let cached = self.plans.remove(&plan.id).expect("cached plan present");
             let prev_bound = self.base.held.bound_indices().to_vec();
             let prev_ptrs = std::mem::take(&mut self.ptrs);
@@ -406,19 +372,26 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let prev = (prev_bound, prev_ptrs, prev_gen, prev_beside);
             self.stash_for_cached(cached.plan.id, prev, sum.as_deref_mut())?;
             let stale = self.restore_plan(cached, true);
-            self.kv.bind(&self.base.plan);
+            if !self.base.plan.kept.is_empty() {
+                self.kv.bind(&self.base.plan);
+            }
             self.mx4_kn.bind_plan(&self.base.plan);
             if stale {
                 self.apply();
-            }
-            if (stale && self.overrides.is_some()) || self.grid.get_mut().is_some() {
-                let active = Arc::clone(&self.base.plan);
-                if stale && self.overrides.is_some() {
+                if self.overrides.is_some() {
+                    let active = Arc::clone(&self.base.plan);
                     self.read_attrs(&active, None);
                 }
-                self.ready(&active)?;
             }
-            self.sync_grid();
+            if self.grid.get_mut().is_some() && self.resident.contains(&true) {
+                let active = Arc::clone(&self.base.plan);
+                let key = (active.id, self.swaps, self.base.profile.is_some());
+                if stale || active.id == 0 || self.grid_plan != Some(key) {
+                    self.sync_grid();
+                    self.ready(&active)?;
+                }
+            }
+            self.dirty = false;
             return Ok(());
         }
         if plan.zoned() {

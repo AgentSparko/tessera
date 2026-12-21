@@ -168,11 +168,9 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
             continue;
         }
         let cands_id = NodeId(i as u32);
-        if out
-            .regions
-            .iter()
-            .any(|r| r.start <= cands_id && r.end > cands_id)
-        {
+        if out.regions.iter().any(|r| {
+            r.start <= cands_id && r.end > cands_id && r.named.is_some() && local_id < r.start
+        }) {
             continue;
         }
         let val = |d: &DimExpr| d.value(&out.dims, &|_| None);
@@ -333,13 +331,17 @@ fn shard_topk_from(out: &mut Graph, parts: &Parts, shares: &Shares, start: usize
                 }
             }
         }
-        if r.start.0 >= pos as u32 {
+        if r.start.0 > pos as u32 {
             r.start.0 += shift;
         }
-        if r.end.0 >= pos as u32 {
+        if r.end.0 > pos as u32 {
             r.end.0 += shift;
         }
-        r.inputs.iter_mut().chain(&mut r.outputs).for_each(remap);
+        r.outputs.iter_mut().for_each(remap);
+    }
+    for idx in 0..tried.regions.len() {
+        let (s, e) = (tried.regions[idx].start, tried.regions[idx].end);
+        tried.regions[idx].inputs = tried.reads(s, e);
     }
     let next = if adopt_split(out, tried, parts, shares) {
         pos + shift as usize + 1

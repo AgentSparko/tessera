@@ -117,3 +117,4 @@ fn top_above_weights() {
     let w = sam.weights(&mut b, None, &ed);
     assert_eq!(w, sam.weights(&mut v, Some(&all), &ed));
 }
+

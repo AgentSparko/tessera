@@ -405,23 +405,23 @@ impl<'a> Tree<'a> {
         screen: &'static dyn Load,
         from: NodeId,
     ) -> Result<T, Unsupported> {
-        if share.is_some() {
-            return Err(Unsupported::Turned {
-                node: from.0 as usize,
-            });
+        let r = tessera_mem::screen::RECORD;
+        let ok = share.is_none_or(|s| {
+            let ns = [s.first, s.count, s.whole];
+            shape.len() == 2
+                && s.axis == 0
+                && s.outer_axis.is_none()
+                && ns.iter().all(|&n| (n * s.inner).is_multiple_of(r))
+        });
+        if !ok {
+            return Err(Unsupported::Turned { node: from.0 as _ });
         }
-        let leaf = |part: u8, f: &'static dyn Load| {
-            let dims = (shape.to_vec(), extents.to_vec());
-            Node::new(
-                Term::Leaf(Home::Part(weight, part)),
-                Vec::new(),
-                dims,
-                f,
-                from,
-            )
+        let mut add = |p, f| {
+            let d = (shape.to_vec(), extents.to_vec());
+            let t = Term::Leaf(Home::Part(weight, p));
+            self.add(Node::new(t, Vec::new(), d, f, from), share)
         };
-        let rows = self.add(leaf(0, BF16_FORM), None);
-        let records = self.add(leaf(1, screen), None);
+        let (rows, records) = (add(0, BF16_FORM), add(1, screen));
         self.screens.push((rows, records));
         Ok(rows)
     }

@@ -229,4 +229,38 @@ fn check_bpe_drift_gain() {
             "T={temp}: g={rg:.3} c={rc:.3} m={rm:.3} p={rp:.3}"
         );
     }
+    let ks = gumbel::shard_max_keys(&[-0.0, 2.5, 2.5, 1.0], 1, gumbel::ShardMap::Range(0)).unwrap();
+    assert_eq!(gumbel::reduce_max_id(&ks, 0), 1);
+    let gk = gumbel::shard_gumbel_keys(
+        &[1.0, 2.0],
+        1,
+        gumbel::ShardMap::Cyclic {
+            rank: 0,
+            ranks: 1,
+            stripe: 2,
+        },
+        &[2.0],
+        2,
+        (1.0, 0, 0),
+    )
+    .unwrap();
+    let _ = tessera_engine::comm::maxed([gk.as_slice()].into_iter());
+    assert_eq!(gumbel::reduce_gumbel_id(&gk, 0), 1);
+    let regs = tessera_engine::comm::exchange_regions(1, 32);
+    let link = tessera_engine::comm::Memory::ranks(1, &regs).pop().unwrap();
+    let mut tr = tessera_engine::comm::Blocking::new(link, 32, std::time::Duration::from_secs(5));
+    assert_eq!(
+        gumbel::exchange_shard_pick(&mut tr, &[-0.0, 2.5], 1, gumbel::ShardMap::Range(0), None)
+            .unwrap(),
+        vec![1]
+    );
+    use tessera_speculate_core::draft_vocab as dv;
+    let st = dv::DraftVocabState::new(&[1, 2, 3], Some(157_184));
+    assert_eq!(st.rank_limit(0, 4), Some(16_384));
+    let (r, l) = dv::cyclic_owner(1025, 4, dv::CYCLIC_STRIPE).unwrap();
+    assert_eq!(dv::cyclic_global(r, l, 4, dv::CYCLIC_STRIPE), Some(1025));
+    assert_eq!(
+        dv::cyclic_d2t_shard(&[10; 1024], 3, 4, dv::CYCLIC_STRIPE).len(),
+        dv::cyclic_rank_rows(1024, 3, 4, dv::CYCLIC_STRIPE)
+    );
 }

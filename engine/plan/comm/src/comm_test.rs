@@ -328,3 +328,59 @@ fn control_inline_spill() {
         }
     });
 }
+
+#[test]
+fn max_u64_exchange() {
+    use crate::{
+        exchange_max_u64 as ex, maxed, pack_max_key as pk, unpack_max_id as id,
+        unpack_max_val as val,
+    };
+    assert!(pk(f32::NAN, 0) == 0 && pk(f32::NEG_INFINITY, 0) == 0 && val(0).is_none());
+    for v in [-f32::MAX, -1.5, -0.0, 0.0, 1.5, f32::MAX, f32::INFINITY] {
+        assert_eq!(val(pk(v, 3)), Some(if v == 0.0 { 0.0 } else { v }));
+    }
+    assert!(pk(-0.0, 5) > pk(0.0, 9) && pk(0.0, 5) > pk(-0.0, 9));
+    assert!(pk(f32::INFINITY, 2) > pk(f32::MAX, 0) && pk(-1.0, 1) > pk(-2.0, 0));
+    let keys = [
+        [pk(-0.0, 100), pk(f32::NAN, 1)],
+        [pk(0.0, 42), pk(-3.5, 200)],
+        [pk(0.0, 77), pk(-3.5, 150)],
+        [pk(-1e-6, 0), pk(f32::NEG_INFINITY, 0)],
+    ];
+    let want = maxed(keys.iter().map(|k| &k[..]));
+    assert!((id(want[0], 9), id(want[1], 9), id(0, 77)) == (42, 150, 77));
+    assert_eq!(maxed(keys.iter().rev().map(|k| &k[..])), want);
+    let regs = exchange_regions(4, 32);
+    std::thread::scope(|s| {
+        for (r, l) in Memory::ranks(4, &regs).into_iter().enumerate() {
+            let (mine, want) = (keys[r], &want);
+            s.spawn(move || {
+                let mut tr = Blocking::new(l, 32, Duration::from_secs(10));
+                assert_eq!(&ex(&mut tr, &mine).unwrap(), want);
+            });
+        }
+    });
+    use crate::{exchange_max_u128 as ex64, pack_max_f64 as pk64, unpack_max_f64 as id64};
+    let big = f64::from(1u32 << 28);
+    assert!(pk64(f64::NAN, 0) == 0 && pk64(f64::NEG_INFINITY, 0) == 0);
+    assert!(pk64(big + 3.570159769554866, 1) > pk64(big + 0.08482025135306255, 0));
+    assert!(pk64(-0.0, 5) > pk64(0.0, 9) && pk64(-1.0, 1) > pk64(-2.0, 0));
+    let k64 = [
+        [pk64(big + 0.08482025135306255, 0), pk64(f64::NAN, 3)],
+        [pk64(big + 3.570159769554866, 1), pk64(-0.0, 11)],
+        [pk64(big + 3.570159769554866, 2), pk64(0.0, 7)],
+        [pk64(f64::NEG_INFINITY, 0), pk64(-1.0, 0)],
+    ];
+    let want64 = maxed(k64.iter().map(|k| &k[..]));
+    assert!((id64(want64[0], 9), id64(want64[1], 9), id64(0, 77)) == (1, 7, 77));
+    let regs64 = exchange_regions(4, 64);
+    std::thread::scope(|s| {
+        for (r, l) in Memory::ranks(4, &regs64).into_iter().enumerate() {
+            let (mine, want) = (k64[r], &want64);
+            s.spawn(move || {
+                let mut tr = Blocking::new(l, 64, Duration::from_secs(10));
+                assert_eq!(&ex64(&mut tr, &mine).unwrap(), want);
+            });
+        }
+    });
+}

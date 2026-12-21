@@ -136,3 +136,65 @@ pub(super) fn all<D: Device>(
     let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok(done.into_iter().flatten().collect())
 }
+
+impl<D: tessera_gpukit::device::Device + tessera_gpukit::launch::Launch<Kernel = <D as tessera_gpukit::device::Device>::Kernel>> super::Runner<D> {
+    /// Gives each step its file's kernel, else the plan's.
+    pub(super) fn apply(&mut self) {
+        self.waits.clone_from(&self.planned_waits);
+        self.step_marked.clone_from(&self.planned_marked);
+        let Some(files) = &self.overrides else {
+            return;
+        };
+        let can_mark = tessera_lower::Dialect::of(D::BACKEND) == tessera_lower::Dialect::Cuda;
+        for (i, kernel) in self.kernels.iter_mut().enumerate() {
+            let entry = &self.entries[self.uses[i]].0;
+            let overridden = files.kernel(entry);
+            *kernel = overridden.unwrap_or(&self.planned[i]).clone();
+            if overridden.is_some() {
+                self.waits[i] = false;
+            }
+            if can_mark
+                && !self.resident[i]
+                && let Some(text) = files.text(entry)
+            {
+                self.step_marked[i] = text.contains("TS_MARK");
+            }
+        }
+    }
+
+    /// Reads each step's compiled resource counts.
+    pub(super) fn read_attrs(&mut self, plan: &tessera_lower::Plan, ids: Option<&[usize]>) {
+        self.attrs = tessera_run::kernels::step_attrs(
+            self.ctx,
+            plan,
+            &self.kernels,
+            &self.resident,
+            self.overrides.as_ref(),
+            ids,
+        );
+    }
+
+    /// Opens the grid for each resident step of `plan`.
+    pub(super) fn ready(&mut self, plan: &tessera_lower::Plan) -> Result<(), tessera_run::Error> {
+        let Some(grid) = self.grid.get_mut().as_mut() else {
+            return Ok(());
+        };
+        if !self.resident.contains(&true) {
+            return Ok(());
+        }
+        let key = (plan.id, self.swaps, self.base.profile.is_some());
+        if plan.id != 0 && self.grid_plan == Some(key) {
+            return Ok(());
+        }
+        // Invalidate before mutating grid state on multi-step opens.
+        self.grid_plan = None;
+        for (i, step) in plan.steps.iter().enumerate() {
+            if self.resident[i] {
+                grid.open(&step.kernel, tessera_run::grid::step_layout(plan, step))?;
+            }
+        }
+        self.grid_plan = (plan.id != 0).then_some(key);
+        Ok(())
+    }
+
+}

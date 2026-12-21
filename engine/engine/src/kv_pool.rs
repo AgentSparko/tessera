@@ -272,7 +272,6 @@ impl Engine {
         if self.lanes.is_none() {
             return Ok(());
         }
-        self.ensure_kept_plan()?;
         let framed = self.bounded_frame_rows(rows);
         let Some(mut lanes) = self.lanes.take() else {
             return Ok(());
@@ -292,6 +291,9 @@ impl Engine {
         let copies = kept.grow_rows_tiered(rows, lanes, &mut |kind, pairs| {
             self.sync_kv_move(kind, pairs, queue)
         })?;
+        if !copies.is_empty() {
+            self.ensure_kept_plan()?;
+        }
         let lead = queue && self.is_lead();
         for &(page, copy, sparse) in &copies {
             if !self.runner.copy_kept_pages(page, &[copy], sparse)? {
@@ -310,6 +312,7 @@ impl Engine {
         pairs: &[(u32, u32)],
         queue: bool,
     ) -> Result<bool, Error> {
+        self.ensure_kept_plan()?;
         if !self.runner.move_kv_pages(kind, pairs)? {
             return Ok(false);
         }
