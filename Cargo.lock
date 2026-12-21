@@ -2130,7 +2130,7 @@ checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 [[package]]
 name = "tern-sdk"
 version = "0.2.0"
-source = "git+https://github.com/stencil-hq/tern-sdk?rev=ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab#ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab"
+source = "git+https://github.com/stencil-hq/tern?rev=2ec06484c0b9725d66f35dcbe80d810ebb56375d#2ec06484c0b9725d66f35dcbe80d810ebb56375d"
 dependencies = [
  "base64 0.23.1",
  "libc",

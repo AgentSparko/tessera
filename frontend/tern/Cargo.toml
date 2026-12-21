@@ -10,6 +10,6 @@ description = "Tern views for the tesserax command"
 tessera-automod = { workspace = true }
 base64 = "0.23"
 serde_json = { version = "1", features = ["preserve_order"] }
-tern-sdk = { version = "0.2", git = "https://github.com/stencil-hq/tern-sdk", rev = "ee7f1fd6c7f55243327909ac8ad8fbbe02f22fab" }
+tern-sdk = { version = "0.2", git = "https://github.com/stencil-hq/tern", rev = "2ec06484c0b9725d66f35dcbe80d810ebb56375d" }
 tessera-engine = { workspace = true }
 tessera-tasks = { workspace = true }
