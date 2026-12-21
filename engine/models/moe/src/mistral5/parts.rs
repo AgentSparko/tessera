@@ -333,6 +333,8 @@ impl Gdp {
             conv(h.matmul(&self.wv), &self.v_conv1d, 2),
         );
         let r = c.gdp.householder;
+        let b_raw = h.matmul(&self.w_beta).act(Act::Sigmoid);
+        let decay_raw = h.matmul(&self.w_decay);
         let (k, v, rate) = if r > 1 {
             let k = k_raw.reshape(cat(
                 lead,
@@ -342,25 +344,19 @@ impl Gdp {
                 lead,
                 [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DV.into()],
             ));
-            let b = h
-                .matmul(&self.w_beta)
-                .act(Act::Sigmoid)
-                .reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
+            let b = b_raw.reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
             (k, v, b)
         } else {
             let k = k_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
             let v = v_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
-            let b = h.matmul(&self.w_beta).act(Act::Sigmoid);
+            let b = b_raw;
             (k, v, b)
         };
         let dk = c.gdp.qk_dim as f32;
         let q = q.rms(L2_EPS / dk);
         let k = k.rms(L2_EPS / dk).scale(dk.sqrt().recip());
         let a_neg = Vector::of(self.a_log.stored().act(Act::Exp).scale(-1.0));
-        let soft = h
-            .matmul(&self.w_decay)
-            .add_vector(&self.dt_bias)
-            .act(Act::Softplus);
+        let soft = decay_raw.add_vector(&self.dt_bias).act(Act::Softplus);
         let decay = soft.mul_vector(&a_neg);
         let decay = match c.gdp.decay_lower {
             Some(lb) => decay.shift(-lb).act(Act::Relu).shift(lb),
