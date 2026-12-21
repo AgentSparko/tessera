@@ -1,6 +1,7 @@
 //! Seconds spent per kernel or phase, summed over launches.
 
-tessera_automod::dir!("src", skip = ["watch"]);
+tessera_automod::dir!("src", skip = ["tally", "watch"]);
+mod tally;
 mod watch;
 
 use std::collections::BTreeMap;

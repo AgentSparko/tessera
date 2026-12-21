@@ -28,9 +28,9 @@ pub(crate) const UNIFIED_PREPARED_STEPS: usize = (256 * 1024 * 1024) / 2048;
 /// Upper headroom-scaled plan step budget when host RAM permits.
 pub(crate) const MAX_UNIFIED_PLAN_STEPS: usize = 4 * 1024 * 1024;
 /// Max host headroom floor triggering unified-memory cache eviction (2 GiB).
-pub const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
+pub(crate) const PRESSURE_FLOOR_MAX: u64 = 2 << 30;
 /// Critical host headroom floor for full cache wipe (1 GiB).
-pub const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
+pub(crate) const CRITICAL_FLOOR_MAX: u64 = 1 << 30;
 
 /// Graph cache `(cap, max_steps)` scaled for device memory.
 pub fn graph_budget(memory: u64, unified: bool) -> (usize, usize) {
@@ -53,7 +53,7 @@ pub fn prepared_budget(unified: bool) -> usize {
 }
 
 /// Host headroom floor triggering unified-memory cache eviction.
-pub fn pressure_floor(total: u64) -> u64 {
+pub(crate) fn pressure_floor(total: u64) -> u64 {
     (total / 64).min(PRESSURE_FLOOR_MAX)
 }
 
@@ -94,8 +94,41 @@ pub fn unified_budget(excess: u64) -> (usize, usize, usize) {
 }
 
 /// Host headroom floor triggering full unified-memory cache wipe.
-pub fn critical_floor(total: u64) -> u64 {
+pub(crate) fn critical_floor(total: u64) -> u64 {
     (total / 128).min(CRITICAL_FLOOR_MAX)
+}
+
+/// Cache eviction scope agreed across ranks under pressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CacheTrim {
+    #[default]
+    None = 0,
+    Partial = 1,
+    Full = 2,
+}
+
+impl CacheTrim {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::None,
+            1 => Self::Partial,
+            _ => Self::Full,
+        }
+    }
+
+    /// Unified-memory trim level from current host headroom.
+    pub fn unified(total: u64, avail: Option<u64>) -> Self {
+        let Some(avail) = avail else {
+            return Self::None;
+        };
+        if total == 0 || avail >= pressure_floor(total) {
+            Self::None
+        } else if avail < critical_floor(total) {
+            Self::Full
+        } else {
+            Self::Partial
+        }
+    }
 }
 
 /// Plan id and bound dims sharing one graph set.

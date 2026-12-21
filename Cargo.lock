@@ -3788,6 +3788,7 @@ dependencies = [
  "libc",
  "serde",
  "tessera-automod",
+ "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-lower",

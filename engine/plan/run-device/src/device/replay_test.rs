@@ -1,6 +1,5 @@
 use super::io_stage::{IoStage, MIN_STAGE_BYTES};
 use super::l2::l2_persist_bytes_for;
-use super::timing::unified_pressure_level;
 use super::{Runner, replay_chunks_for};
 use crate::tiny_test::{TinyDevice, kept_info, lock_ctx, make_plan, step_of};
 use std::sync::{Arc, MutexGuard};
@@ -11,7 +10,6 @@ use tessera_lower::{
     Arg, ByBackend, Kernel, KernelRef, Knobs, Launch, Loaded, Plan, Shape, Slot, Source, Step,
 };
 use tessera_mem::DType;
-use tessera_run::cache::{CRITICAL_FLOOR_MAX, PRESSURE_FLOOR_MAX};
 use tessera_run::{
     AddNorm, Backed, CacheTrim, DirectStage, Error as RunError, HostPool, Run, SplitSum, Sum,
 };
@@ -30,23 +28,6 @@ fn replay_knobs_scoped() {
     assert_eq!(replay_chunks_for(&k, "apple9", 4096), (128, 1024));
     assert_eq!(replay_chunks_for(&k, "apple9", 16384), (64, 1024));
     assert_eq!(replay_chunks_for(&k, "apple8", 1), (8, 512));
-}
-
-#[test]
-fn pressure_levels() {
-    // Moderate pressure trims, critical headroom wipes caches.
-    for (tot, avail, want) in [
-        (0, Some(0), CacheTrim::None),
-        (128 << 30, None, CacheTrim::None),
-        (128 << 30, Some(PRESSURE_FLOOR_MAX), CacheTrim::None),
-        (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
-        (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
-        (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
-        (64 << 30, Some(512 << 20), CacheTrim::Partial),
-        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
-    ] {
-        assert_eq!(unified_pressure_level(tot, avail), want);
-    }
 }
 
 /// The locked mock in queue mode.

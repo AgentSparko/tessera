@@ -12,6 +12,7 @@ cuda = ["tessera-gpukit/cuda"]
 
 [dependencies]
 tessera-automod = { workspace = true }
+tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

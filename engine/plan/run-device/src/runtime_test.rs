@@ -1,12 +1,11 @@
 //! Occupancy attrs, scoped GraphKeys, targeted invalidation, overrides, caching and marks.
 
-use crate::testing::{device, host};
+use crate::testing::device;
 use crate::tiny_test::{
-    CountTransport, MockSum, SumLog, TinyDevice, graphed, kept_info, lock_ctx, make_plan,
+    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
     open_runner, open_runner_with, rank_on, settings, step_of,
 };
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tessera_engine_settings::ByBackend;
@@ -22,7 +21,6 @@ use tessera_lower::{
 use tessera_mem::DType;
 use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
-    sizer,
 };
 #[derive(Debug, Default)]
 struct FixedKernel {
@@ -329,29 +327,6 @@ fn override_pause_retry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
-fn sizer_guard_order() {
-    trait NotSend {
-        const IS_SEND: bool = false;
-    }
-    struct Check<T: ?Sized>(PhantomData<T>);
-    impl<T: ?Sized> NotSend for Check<T> {}
-    impl<T: Send + ?Sized> Check<T> {
-        const IS_SEND: bool = true;
-    }
-    const { assert!(!Check::<sizer::SizerGuard>::IS_SEND && Check::<sizer::Scope>::IS_SEND) };
-    // Out-of-order drop: dropping outer never clobbers or resurrects.
-    let (outer, inner) = (sizer::sizing(), sizer::sizing());
-    assert!(tessera_run::open(one_plan(2048, "s", "s_k", false), &host()).is_ok());
-    assert!(inner.sized().scratch >= 2048 && outer.sized().scratch == 0);
-    drop(outer);
-    assert!(
-        sizer::counting() && tessera_run::open(one_plan(4096, "s", "s_k", false), &host()).is_ok()
-    );
-    assert!(inner.sized().scratch >= 4096);
-    drop(inner);
-    assert!(!sizer::counting());
-}
-#[test]
 fn drop_retains_unquiesced() {
     let (_g, ctx) = lock_ctx();
     let live_mod = |id| ctx.state().modules.contains(&id);
@@ -514,11 +489,6 @@ fn kv_round_trip(r: &mut dyn Run) {
     assert!(r.move_kv_pages(Move::Demote, &[(0, 1)]).unwrap());
     assert!(r.move_kv_pages(Move::Promote, &[(1, 1)]).unwrap());
 }
-fn kv_bytes(r: &dyn Run, slot: Slot) -> Vec<u8> {
-    let mut got = vec![0u8; 256];
-    r.held().download(slot, 256, &mut got).unwrap();
-    got
-}
 #[test]
 fn host_kv_opens() {
     let (_guard, _ctx) = lock_ctx();
@@ -533,8 +503,8 @@ fn host_kv_opens() {
             r.held_mut().upload_at(s, 0, &pat).unwrap();
         }
         kv_round_trip(&mut *r);
-        assert_eq!(kv_bytes(&*r, k), pat);
-        assert_eq!(&kv_bytes(&*r, v), want_v);
+        assert_eq!(held(&*r, k, 256), pat);
+        assert_eq!(&held(&*r, v, 256), want_v);
     }
 }
 #[test]
@@ -551,7 +521,7 @@ fn host_kv_share_policy() {
             r.held_mut().upload_at(k, 0, pat).unwrap();
             kv_round_trip(&mut **r);
         }
-        assert_eq!([&kv_bytes(&*r0, k), &kv_bytes(&*r1, k)], [&pat0, &pat1]);
+        assert_eq!([&held(&*r0, k, 256), &held(&*r1, k, 256)], [&pat0, &pat1]);
     }
     #[cfg(target_os = "linux")]
     {
@@ -569,7 +539,7 @@ fn host_kv_share_policy() {
             for (mv, p) in [(Move::Demote, (0, 1)), (Move::Promote, (1, 1))] {
                 assert!(r0.move_kv_pages(mv, &[p]).unwrap() && r1.move_kv_pages(mv, &[p]).unwrap());
             }
-            assert_eq!([&kv_bytes(&*r0, k), &kv_bytes(&*r1, k)], [&pat0; 2]);
+            assert_eq!([&held(&*r0, k, 256), &held(&*r1, k, 256)], [&pat0; 2]);
         }
         // Stashed shared pool is never reused for a sharded plan.
         let mut rep = kv_runner([(false, true); 2]);

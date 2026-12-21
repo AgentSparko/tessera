@@ -18,20 +18,6 @@ use tessera_run::rank::{Capture, Sum};
 use tessera_run::run::{Reload, Run};
 use tessera_run::{CacheTrim, Error, Marks};
 
-/// Unified-memory cache trim level from current host headroom.
-pub(super) fn unified_pressure_level(total: u64, avail: Option<u64>) -> CacheTrim {
-    let Some(avail) = avail else {
-        return CacheTrim::None;
-    };
-    if total == 0 || avail >= cache::pressure_floor(total) {
-        CacheTrim::None
-    } else if avail < cache::critical_floor(total) {
-        CacheTrim::Full
-    } else {
-        CacheTrim::Partial
-    }
-}
-
 /// Compile flags of a launch override, if any.
 fn launch_flags(over: Option<&overrides::LaunchOverride>) -> Vec<&str> {
     over.map_or_else(Vec::new, overrides::LaunchOverride::flags)
@@ -547,7 +533,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if !self.ctx.platform().integrated {
             return CacheTrim::None;
         }
-        let level = unified_pressure_level(
+        let level = CacheTrim::unified(
             tessera_gpukit::platform::host_memory(),
             tessera_gpukit::platform::host_headroom_opt(),
         );

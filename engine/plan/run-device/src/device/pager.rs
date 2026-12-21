@@ -84,12 +84,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         self.sync_ledger();
     }
 
-    /// Rejects broken weights and repairs stale descriptors.
-    pub(super) fn ensure_pager_ready(&mut self) -> Result<(), Error> {
-        let res = match &mut self.pager {
-            Some(p) => p.ensure_ready(self.ctx),
-            None => Ok(false),
-        };
+    /// Syncs beside bytes, then clears graphs if `res` swapped weights.
+    fn after_swap(&mut self, res: Result<bool, Error>) -> Result<(), Error> {
         self.sync_beside();
         if res.as_ref().is_ok_and(|&r| r)
             && let Err(e) = self.clear_graphs()
@@ -98,6 +94,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Err(e);
         }
         res.map(|_| ())
+    }
+
+    /// Rejects broken weights and repairs stale descriptors.
+    pub(super) fn ensure_pager_ready(&mut self) -> Result<(), Error> {
+        let res = match &mut self.pager {
+            Some(p) => p.ensure_ready(self.ctx),
+            None => Ok(false),
+        };
+        self.after_swap(res)
     }
 
     /// Pauses any active grid if syncing, then enters staged paging.
@@ -119,14 +124,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             Some(pager) => pager.enter(self.ctx, plan, start, in_forward),
             None => Ok(false),
         };
-        self.sync_beside();
-        if res.as_ref().is_ok_and(|&r| r)
-            && let Err(e) = self.clear_graphs()
-        {
-            self.invalidate_pager();
-            return Err(e);
-        }
-        res.map(|_| ())
+        self.after_swap(res)
     }
 
     /// Updates queued-copy host-read busy tracking after a launch.
@@ -146,6 +144,21 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Runs `f`, then clears graphs if pages swapped or shrank.
+    fn with_pager(
+        &mut self,
+        f: impl FnOnce(&mut Pager<D>, &'static D, u64) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let (ctx, plan) = (self.ctx, self.base.plan.id);
+        let outcome = self.pager.as_mut().map(|p| {
+            let vram0 = p.vram_bytes();
+            Ok(f(p, ctx, plan)? || p.vram_bytes() < vram0)
+        });
+        let res = self.finish_maintain(outcome);
+        self.sync_beside();
+        res
     }
 
     /// Handles a maintenance result, clearing graphs or settling errors.
@@ -187,12 +200,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         {
             g.pause()?;
         }
-        let (ctx, plan, vram0) = (
-            self.ctx,
-            self.base.plan.id,
-            self.pager.as_ref().map_or(0, Pager::vram_bytes),
-        );
-        let outcome = self.pager.as_mut().map(|p| {
+        self.with_pager(|p, ctx, plan| {
             if crosses {
                 if p.needs_settle_on_close() {
                     match maintain {
@@ -203,15 +211,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     p.close();
                 }
             }
-            let flipped = match maintain && crosses {
-                true => p.maintain(ctx, plan)?,
-                false => false,
-            };
-            Ok(flipped || p.vram_bytes() < vram0)
-        });
-        let res = self.finish_maintain(outcome);
-        self.sync_beside();
-        res
+            match maintain && crosses {
+                true => p.maintain(ctx, plan),
+                false => Ok(false),
+            }
+        })
     }
 
     /// Finishes the forward pass after an external or unwaited crossing.
@@ -238,20 +242,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if let Err(e) = self.drain_ctx() {
             return self.settle_run(true, Err(e)).map(|_| ());
         }
-        let (ctx, plan, vram0) = (
-            self.ctx,
-            self.base.plan.id,
-            self.pager.as_ref().map_or(0, Pager::vram_bytes),
-        );
-        let outcome = self.pager.as_mut().map(|p| {
+        self.with_pager(|p, ctx, plan| {
             if restore_ring {
                 p.settle_open(ctx)?;
             }
-            Ok(p.maintain(ctx, plan)? || p.vram_bytes() < vram0)
-        });
-        let res = self.finish_maintain(outcome);
-        self.sync_beside();
-        res
+            p.maintain(ctx, plan)
+        })
     }
 
     /// Checks `plan` fits without changing runner state.

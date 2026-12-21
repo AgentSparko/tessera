@@ -1,8 +1,9 @@
 use crate::cache::{
-    GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS,
-    MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS, PRESSURE_FLOOR_MAX,
-    UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS, discrete_plan_budget,
-    graph_budget, host_excess, prepared_budget, store_graph, unified_budget, unified_excess,
+    CRITICAL_FLOOR_MAX, CacheTrim, GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS,
+    LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS,
+    PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS,
+    discrete_plan_budget, graph_budget, host_excess, prepared_budget, store_graph, unified_budget,
+    unified_excess,
 };
 use tessera_graph::DimName;
 
@@ -112,4 +113,21 @@ fn graph_step_eviction() {
     assert_eq!((hot.get(&1), hot.get(&4)), (Some(&10), Some(&40)));
     assert_eq!(hot.drain_if_key(|k| *k == 4), vec![40]);
     assert_eq!((hot.len(), hot.total_weight()), (1, 40));
+}
+
+#[test]
+fn pressure_levels() {
+    // Moderate pressure trims, critical headroom wipes caches.
+    for (tot, avail, want) in [
+        (0, Some(0), CacheTrim::None),
+        (128 << 30, None, CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX), CacheTrim::None),
+        (128 << 30, Some(PRESSURE_FLOOR_MAX - 1), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX), CacheTrim::Partial),
+        (128 << 30, Some(CRITICAL_FLOOR_MAX - 1), CacheTrim::Full),
+        (64 << 30, Some(512 << 20), CacheTrim::Partial),
+        (64 << 30, Some((512 << 20) - 1), CacheTrim::Full),
+    ] {
+        assert_eq!(CacheTrim::unified(tot, avail), want);
+    }
 }

@@ -1,4 +1,4 @@
-use super::build::Load;
+use crate::kernels::Load;
 
 #[test]
 fn builds_wait_memory() {

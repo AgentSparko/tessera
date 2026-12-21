@@ -29,13 +29,13 @@ struct Shared {
 }
 
 /// Shows a plan's compiles. Ready kernels are not counted.
-pub(super) struct Tally {
+pub(crate) struct Tally {
     shared: Option<Arc<Shared>>,
     watcher: Option<JoinHandle<()>>,
 }
 
 /// One compile that `begin` started.
-pub(super) struct Token(u64);
+pub(crate) struct Token(u64);
 
 impl Shared {
     fn label(&self) -> String {
@@ -72,7 +72,7 @@ impl Shared {
 
 impl Tally {
     /// `total` kernels compile and `ready` steps need none.
-    pub(super) fn new(progress: &Progress, total: usize, ready: usize) -> Self {
+    pub(crate) fn new(progress: &Progress, total: usize, ready: usize) -> Self {
         if total == 0 || !progress.listening() {
             return Self {
                 shared: None,
@@ -99,7 +99,7 @@ impl Tally {
     }
 
     /// Notes that the compile of `entry` starts.
-    pub(super) fn begin(&self, entry: &str) -> Token {
+    pub(crate) fn begin(&self, entry: &str) -> Token {
         let Some(shared) = &self.shared else {
             return Token(0);
         };
@@ -114,7 +114,7 @@ impl Tally {
     }
 
     /// Counts one finished compile.
-    pub(super) fn end(&self, token: Token) {
+    pub(crate) fn end(&self, token: Token) {
         let Some(shared) = &self.shared else {
             return;
         };
@@ -135,7 +135,7 @@ impl Tally {
         }
     }
 
-    pub(super) fn finish(mut self) {
+    pub(crate) fn finish(mut self) {
         self.stop();
         if let Some(shared) = self.shared.take()
             && let Ok(shared) = Arc::try_unwrap(shared)

@@ -717,6 +717,11 @@ pub fn settings(kernels: Option<PathBuf>) -> Settings {
     (s.memory, s.kernels) = (Memory::Off, kernels);
     s
 }
+pub fn held(r: &dyn Run, slot: Slot, at: usize) -> Vec<u8> {
+    let mut out = vec![0u8; 256];
+    r.held().download(slot, at, &mut out).unwrap();
+    out
+}
 pub fn graphed(graphs: bool) -> Launching {
     Launching { graphs, pdl: false }
 }

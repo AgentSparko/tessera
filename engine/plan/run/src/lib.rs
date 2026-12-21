@@ -44,24 +44,7 @@ pub const PRESSURE_KEEP_PLANS: usize = 96;
 pub const PRESSURE_KEEP_GRAPHS: usize = 128;
 pub const PRESSURE_KEEP_STEPS: usize = 131_072;
 
-/// Cache eviction scope agreed across ranks under pressure.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CacheTrim {
-    #[default]
-    None = 0,
-    Partial = 1,
-    Full = 2,
-}
-
-impl CacheTrim {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::None,
-            1 => Self::Partial,
-            _ => Self::Full,
-        }
-    }
-}
+pub use tessera_profile::cache::CacheTrim;
 
 pub use run::{Base, Outcome, Reload, Run};
 pub use slice::{SliceOut, SlicedPlan};

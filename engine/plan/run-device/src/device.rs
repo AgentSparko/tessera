@@ -29,8 +29,6 @@ use tessera_run::{
 use tessera_steps::hazard::Waves;
 
 mod build;
-#[cfg(test)]
-mod build_test;
 mod fuse_ar;
 #[cfg(test)]
 mod fuse_ar_test;
@@ -43,7 +41,6 @@ mod replan;
 pub(crate) mod replay_test;
 mod sample;
 mod split_ar;
-mod tally;
 mod timing;
 
 pub(crate) use l2::replay_chunks_for;
@@ -676,7 +673,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
 
     fn gather(&mut self, plan: &Plan, jobs: &mut Vec<kernels::Pending>) {
         let ctx = self.ctx;
-        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| build::ready(ctx, j)));
+        jobs.extend((self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j)));
     }
 
     fn build(&mut self, mut jobs: Vec<kernels::Pending>) -> Result<(), Error> {

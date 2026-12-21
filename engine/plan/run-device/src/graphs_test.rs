@@ -3,17 +3,17 @@
 use crate::paged_test::{ag_step, ar_step, rd, step};
 use crate::testing::device;
 use crate::tiny_test::{
-    CountTransport, MockSum, SumLog, TinyDevice, graphed, kept_info, lock_ctx, make_plan,
+    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
     open_runner, rank_on, settings,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
-use tessera_engine_settings::{Backend, Pick, Settings};
+use tessera_engine_settings::Settings;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
 use tessera_mem::Tensor;
-use tessera_run::{Error as RunError, Rank, Run, sizer, testing::host};
+use tessera_run::{Error as RunError, Rank, Run, testing::host};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -331,23 +331,6 @@ fn stage_budget_and_growth() {
     r.replan(&stateful_plan(128)).unwrap();
     assert_eq!(r.base().planned(), 256 + 1024 + 512);
 }
-/// Dry-run sizing counts the state stage on GPUs only.
-#[test]
-fn sizer_stage_gpu_only() {
-    let kept = |s: &Settings| {
-        let g = sizer::sizing();
-        assert!(tessera_run::open(stateful_plan(64), s).is_ok());
-        g.sized().kept
-    };
-    let mut gpu = host();
-    gpu.backend = Pick::Gpu(Backend::Cuda);
-    assert_eq!(kept(&gpu), kept(&host()) + 256);
-}
-fn dl256(r: &dyn Run, slot: Slot) -> Vec<u8> {
-    let mut out = vec![0u8; 256];
-    r.held().download(slot, 0, &mut out).unwrap();
-    out
-}
 #[test]
 fn unified_state_snaps() {
     let (_g, ctx) = lock_ctx();
@@ -369,7 +352,7 @@ fn unified_state_snaps() {
     let a1 = ctx.state().allocs;
     assert!(r.copy_state(0, 4, true).unwrap() && ctx.state().allocs == a1);
     assert!(r.restore_state(0, 0, 5).unwrap() && ctx.state().downloads == dl0);
-    assert_eq!(dl256(&*r, slot), base);
+    assert_eq!(held(&*r, slot, 0), base);
     r.clear_state_snaps(0, &[5]);
     assert!(ctx.state().frees == f0 + 1 && r.restore_state(0, 0, 0).unwrap());
     assert!(!r.restore_state(0, 0, 4).unwrap() && r.restore_state(0, 0, 5).unwrap());
@@ -388,7 +371,8 @@ fn discrete_state_snaps() {
     assert!(r.copy_state(0, 0, true).unwrap() && r.copy_state(0, 4, true).unwrap());
     r.held_mut().upload_at(slot, 0, &v2).unwrap();
     assert!(r.copy_state(0, 4, true).unwrap() && r.restore_state(0, 0, 0).unwrap());
-    assert!(dl256(&*r, slot) == v1 && r.restore_state(0, 0, 4).unwrap() && dl256(&*r, slot) == v2);
+    assert!(held(&*r, slot, 0) == v1 && r.restore_state(0, 0, 4).unwrap());
+    assert_eq!(held(&*r, slot, 0), v2);
     r.clear_state_snaps(0, &[]);
     assert!(ctx.state().frees == f0 && r.restore_state(0, 0, 0).unwrap());
     assert!(!r.restore_state(0, 0, 4).unwrap());

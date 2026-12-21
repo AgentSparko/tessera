@@ -1,7 +1,6 @@
 //! Plan switching: cached tables, binding, and kernel compilation.
 
 use super::Runner;
-use super::tally::Tally;
 use crate::tap_stage::is_alloc_oom;
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -786,8 +785,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let n = plan.steps.len();
         let (mut kernels, mut waits) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut ids, mut planned_marked) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let jobs =
-            (self.compiled).pending(&plan.steps, D::BACKEND, |j| super::build::ready(ctx, j));
+        let jobs = (self.compiled).pending(&plan.steps, D::BACKEND, |j| kernels::ready(ctx, j));
         let ready = plan.steps.len().saturating_sub(jobs.len());
         self.build_jobs(&jobs, ready)?;
         for (i, step) in plan.steps.iter().enumerate() {
@@ -845,9 +843,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
 
     /// Builds `jobs` and keeps each generated kernel by its keys.
     pub(super) fn build_jobs(&mut self, jobs: &[Pending], ready: usize) -> Result<(), Error> {
-        let tally = Tally::new(&self.base.building, jobs.len(), ready);
-        let built = super::build::all(self.ctx, jobs, &tally)?;
-        tally.finish();
+        let built = kernels::build(self.ctx, jobs, &self.base.building, ready)?;
         for (job, kernel) in jobs.iter().zip(built) {
             if let Pending::Made { at, .. } = job {
                 for key in at {
