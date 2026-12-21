@@ -773,7 +773,7 @@ fn ds41_mxfp4p_parity() {
         let plan = lower(&g, 0, &[(Rows, r as u64)], &d).unwrap();
         let entry = match (r, down_p, res) {
             (64.., true, 3) => "ds41_mx4_dmr128p_sq",
-            (64.., true, _) => "ds41_mx4_dmr256p_sq",
+            (64.., true, _) => "ds41_mx4_dmhq64p_sq",
             (64.., false, _) => "ds41_mx4_guq_bn96p",
             (24, true, _) => "ds41_pmx4_dgrp_tc",
             (5.., true, _) => "ds41_pmx4_dgrp",
