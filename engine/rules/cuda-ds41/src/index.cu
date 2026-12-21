@@ -16,16 +16,17 @@ struct alignas(16) DsIdxTcSmem {
 };
 
 // Tensor-Core scorer for id==128, ih%16==0 (4 warps per CTA).
-TESSERA_FN void dsi_score_tc(
+TESSERA_FN void dsi_score_tc_sm(
     const void* q, const void* w, const void* k_buf, const u32* cand,
     const u32* slots, const u32* positions, float* scores, const u32* pt,
     u32 m0, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols, u32 tile_cols,
     u32 ih, u32 ratio, u32 kd, u32 has_cand, u32 cand_stride, u32 cand_off, u32 cand_len,
-    u32 bs, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt) {
-    __shared__ DsIdxTcSmem sm;
+    u32 bs, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt,
+    DsIdxTcSmem& sm, u32 col_off = 0u, u32 sc_stride = 0u) {
+    u32 stride = (sc_stride != 0u) ? sc_stride : max_cols;
     u32 lm = blockIdx.y;
-    u32 c_begin = blockIdx.x * tile_cols;
-    u32 c_end = min(c_begin + tile_cols, max_cols);
+    u32 c_begin = col_off + blockIdx.x * tile_cols;
+    u32 c_end = min(c_begin + tile_cols, min(col_off + stride, max_cols));
     u32 m = m0 + lm;
     if (lm >= nm || m >= live_rows || c_begin >= c_end) return;
 
@@ -33,11 +34,11 @@ TESSERA_FN void dsi_score_tc(
     u32 s = (ragged != 0u) ? slots[m] : (m / live_ctx);
     u32 p = (ragged != 0u) ? positions[m] : (m % live_ctx);
     u32 klen = (s < seqs && p < live_ctx) ? ((p + 1u) / ratio) : 0u;
-    u64 sc_base = u64(lm) * u64(max_cols);
+    float* sc_dst = scores + u64(lm) * u64(stride);
     if (klen == 0u || (has_cand == 0u && c_begin >= klen)) {
         if (has_cand != 0u) {
             for (u32 c = c_begin + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
-                scores[sc_base + c] = attn_neg_inf();
+                sc_dst[c - col_off] = attn_neg_inf();
             }
         }
         return;
@@ -62,7 +63,7 @@ TESSERA_FN void dsi_score_tc(
                     max(__float_as_uint(sm.red[2][0]), __float_as_uint(sm.red[3][0])));
         if (c_lim < c_end) {
             for (u32 c = c_lim + tid; c < c_end; c += DS_IDX_SCORE_THREADS) {
-                scores[sc_base + c] = attn_neg_inf();
+                sc_dst[c - col_off] = attn_neg_inf();
             }
         }
         if (c_lim <= c_begin) return;
@@ -93,6 +94,7 @@ TESSERA_FN void dsi_score_tc(
     auto load_tile = [&](u32 st, u32 j0) {
         u32 kr = tid >> 3u;
         u32 c8 = tid & 7u;
+#pragma unroll 1
         for (u32 rep = 0u; rep < 2u; rep++) {
             u32 row_k = kr + rep * 16u;
             u32 cc = j0 + row_k;
@@ -133,18 +135,19 @@ TESSERA_FN void dsi_score_tc(
         dsi_relu_pair(acc + 0u, s0, w0, w8);
         dsi_relu_pair(acc + 2u, s1, w0, w8);
 
+#pragma unroll 1
         for (u32 h0 = h_step + h_part * 16u; h0 < ih; h0 += h_step) {
             u64 hb = u64(m) * u64(ih) * 128ull + u64(h0) * 128ull;
-            u64 hr0 = hb + u64(rg) * 128ull;
-            u64 hr8 = hb + u64(rg + 8u) * 128ull;
             float t0[4] = {}, t1[4] = {};
-#pragma unroll
+#pragma unroll 1
             for (u32 ks = 0u; ks < 8u; ks++) {
                 u32 k0 = ks * 16u + col;
                 u32 k8 = k0 + 8u;
                 u32 qh[4] = {
-                    dsi_ld_bf16x2(q, hr0 + k0, q_fmt), dsi_ld_bf16x2(q, hr8 + k0, q_fmt),
-                    dsi_ld_bf16x2(q, hr0 + k8, q_fmt), dsi_ld_bf16x2(q, hr8 + k8, q_fmt)
+                    dsi_ld_bf16x2(q, hb + u64(rg) * 128ull + k0, q_fmt),
+                    dsi_ld_bf16x2(q, hb + u64(rg + 8u) * 128ull + k0, q_fmt),
+                    dsi_ld_bf16x2(q, hb + u64(rg) * 128ull + k8, q_fmt),
+                    dsi_ld_bf16x2(q, hb + u64(rg + 8u) * 128ull + k8, q_fmt)
                 };
                 u32 b[4];
                 attn_ldm_x4(b, &sm.k[st][krow0][ks * 16u + kcol]);
@@ -153,11 +156,8 @@ TESSERA_FN void dsi_score_tc(
             }
             float hw0 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg, w_fmt);
             float hw8 = dsi_ld_f(w, u64(m) * u64(ih) + h0 + rg + 8u, w_fmt);
-            float part[4];
-            dsi_relu_pair(part + 0u, t0, hw0, hw8);
-            dsi_relu_pair(part + 2u, t1, hw0, hw8);
-#pragma unroll
-            for (u32 u = 0u; u < 4u; u++) acc[u] += part[u];
+            dsi_relu_pair_acc(acc + 0u, t0, hw0, hw8, false);
+            dsi_relu_pair_acc(acc + 2u, t1, hw0, hw8, false);
         }
 
         // Reduce across 8 row-groups within each warp.
@@ -182,9 +182,9 @@ TESSERA_FN void dsi_score_tc(
                     u32 ki = tid & 15u;
                     float v = sm.red[kh * 2u][ki];
                     if (ih >= 32u) v += sm.red[kh * 2u + 1u][ki];
-                    scores[sc_base + cc] = v;
+                    sc_dst[cc - col_off] = v;
                 } else {
-                    scores[sc_base + cc] = attn_neg_inf();
+                    sc_dst[cc - col_off] = attn_neg_inf();
                 }
             }
         }
@@ -193,16 +193,32 @@ TESSERA_FN void dsi_score_tc(
     }
 }
 
+TESSERA_FN void dsi_score_tc(
+    const void* q, const void* w, const void* k_buf, const u32* cand,
+    const u32* slots, const u32* positions, float* scores, const u32* pt,
+    u32 m0, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols, u32 tile_cols,
+    u32 ih, u32 ratio, u32 kd, u32 has_cand, u32 cand_stride, u32 cand_off, u32 cand_len,
+    u32 bs, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt,
+    u32 col_off = 0u, u32 sc_stride = 0u) {
+    __shared__ DsIdxTcSmem sm;
+    dsi_score_tc_sm(q, w, k_buf, cand, slots, positions, scores, pt, m0, nm, live_rows, seqs,
+                    live_ctx, max_cols, tile_cols, ih, ratio, kd, has_cand, cand_stride, cand_off,
+                    cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt, sm, col_off,
+                    sc_stride);
+}
+
 // Scalar scorer for arbitrary shapes.
 TESSERA_FN void dsi_score_gen(
     const void* q, const void* w, const void* k_buf, const u32* cand,
     const u32* slots, const u32* positions, float* scores, const u32* pt,
     u32 m0, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols,
     u32 ih, u32 id, u32 ratio, u32 kd, u32 has_cand, u32 cand_stride, u32 cand_off,
-    u32 cand_len, u32 bs, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt) {
-    u32 lm = blockIdx.y, c = blockIdx.x * DS_IDX_SCORE_THREADS + threadIdx.x, m = m0 + lm;
-    if (lm >= nm || m >= live_rows || c >= max_cols) return;
-    u64 out_off = u64(lm) * u64(max_cols) + u64(c);
+    u32 cand_len, u32 bs, u32 ragged, u32 ctx_param, u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt,
+    u32 col_off = 0u, u32 sc_stride = 0u) {
+    u32 stride = (sc_stride != 0u) ? sc_stride : max_cols;
+    u32 lm = blockIdx.y, c = col_off + blockIdx.x * DS_IDX_SCORE_THREADS + threadIdx.x, m = m0 + lm;
+    if (lm >= nm || m >= live_rows || c >= min(col_off + stride, max_cols)) return;
+    u64 out_off = u64(lm) * u64(stride) + u64(c - col_off);
     u32 s = ragged ? slots[m] : (m / live_ctx), p = ragged ? positions[m] : (m % live_ctx);
     if (s >= seqs || p >= live_ctx) { if (has_cand) scores[out_off] = attn_neg_inf(); return; }
     u32 klen = (p + 1u) / ratio, tok = 0u;
@@ -258,22 +274,7 @@ TESSERA_FN void dsi_radix_topk(
     if (n_valid == 0u) return;
     u32 take = min(n_valid, limit_k);
     auto compact_hit = [&](bool hit, u32 i, u32& cnt) {
-        if (!__syncthreads_or(hit)) return;
-        u32 bmask = __ballot_sync(0xFFFFFFFFu, hit);
-        u32 w_off = __popc(bmask & ((1u << lane) - 1u));
-        if (lane == 31u) s_scan[warp] = __popc(bmask);
-        prim::block_sync();
-        u32 wb = 0u, tot = 0u;
-        for (u32 w = 0u; w < 8u; w++) {
-            if (w < warp) wb += s_scan[w];
-            tot += s_scan[w];
-        }
-        if (hit) {
-            u32 slot_i = cnt + wb + w_off;
-            if (slot_i < take) s_pick[slot_i] = fetch_id(i);
-        }
-        cnt += tot;
-        prim::block_sync();
+        dsi_tile_compact(hit, hit ? fetch_id(i) : 0u, take, s_pick, s_scan, tid, cnt);
     };
     if (n_valid <= limit_k) {
         if (KNOWN_VALID) {
@@ -470,28 +471,7 @@ TESSERA_FN void dsi_select_sm(
                 [&](u32 b) { return sc[b]; }, [&](u32 b) { return b; });
         } else if (scores_mut != nullptr && bs >= 2u) {
             float* scm = scores_mut + u64(lm) * u64(max_cols);
-            for (u32 b0 = 0u; b0 < nblk; b0 += DS_IDX_SEL_THREADS) {
-                u32 b = b0 + tid;
-                float mx = attn_neg_inf();
-                if (b + 1u == nblk) {
-                    mx = __uint_as_float(0x7F800000u);
-                } else if (b < nblk) {
-                    u32 j0 = b * bs;
-                    if (j0 + 8u <= n_cols && bs == 8u && ((reinterpret_cast<u64>(sc + j0) & 15ull) == 0ull)) {
-                        const float4* sp4 = reinterpret_cast<const float4*>(sc + j0);
-                        float4 a = sp4[0], d = sp4[1];
-                        mx = fmaxf(fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)),
-                                   fmaxf(fmaxf(d.x, d.y), fmaxf(d.z, d.w)));
-                    } else {
-                        for (u32 o = 0u; o < bs; o++) {
-                            if (j0 + o < n_cols) mx = fmaxf(mx, sc[j0 + o]);
-                        }
-                    }
-                }
-                prim::block_sync();
-                if (b < nblk) scm[b] = mx;
-            }
-            prim::block_sync();
+            dsi_reduce_blk_max(sc, scm, n_cols, nblk, bs, true, tid);
             dsi_radix_topk<true>(
                 nblk, ctopk, cdst, tid, hist, s_scan, s_pick, s_prefix, s_rem, s_valid,
                 [&](u32 b) { return scm[b]; }, [&](u32 b) { return b; });
@@ -530,6 +510,22 @@ TESSERA_FN u32 dsi_run_sel11(
     return done;
 }
 
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+TESSERA_FN bool dsi_nvf4_need_full(
+    const u32* slots, const u32* positions, u32 m0, u32 nm, u32 live_rows,
+    u32 seqs, u32 live_ctx, u32 ratio, u32 ragged, u32 lm) {
+    u32 r0 = lm & ~7u, nr = (r0 < nm) ? min(nm - r0, 8u) : 0u, s0 = 0xFFFFFFFFu;
+    bool same = true;
+    for (u32 i = 0u; i < nr && (m0 + r0 + i) < live_rows; i++) {
+        u32 mi = m0 + r0 + i, si = ragged ? slots[mi] : (mi / live_ctx), pi = ragged ? positions[mi] : (mi % live_ctx);
+        if (si < seqs && pi < live_ctx && ((pi + 1u) / ratio) > 0u) {
+            if (s0 == 0xFFFFFFFFu) s0 = si; else if (si != s0) same = false;
+        }
+    }
+    return !same && lm < nm && (m0 + lm) < live_rows;
+}
+#endif
+
 }  // namespace
 
 #define DSI_BATCH_ARGS                                                                             \
@@ -540,11 +536,11 @@ TESSERA_FN u32 dsi_run_sel11(
     u32 cand_stride, u32 cand_off, u32 cand_len, u32 bs, u32 ragged, u32 ctx_param,                \
     u32 pshift, u32 q_fmt, u32 w_fmt, u32 k_fmt
 
-#define DSI_BATCH_GEN_BRANCH                                                                       \
+#define DSI_GEN_BRANCH(CAND, HC, CS, COF, CL, CO, SS)                                              \
     if (mode == 1u) {                                                                              \
-        dsi_score_gen(q, w, k_buf, cand, slots, positions, scores, pt, m0, nm, live_rows, seqs,    \
-                      live_ctx, max_cols, ih, id, ratio, kd, has_cand, cand_stride, cand_off,      \
-                      cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt);               \
+        dsi_score_gen(q, w, k_buf, CAND, slots, positions, scores, pt, m0, nm, live_rows, seqs,    \
+                      live_ctx, max_cols, ih, id, ratio, kd, HC, CS, COF, CL, bs, ragged,          \
+                      ctx_param, pshift, q_fmt, w_fmt, k_fmt, CO, SS);                             \
         return;                                                                                    \
     }
 
@@ -565,56 +561,90 @@ TESSERA_FN u32 dsi_run_sel11(
                    max_cols, ratio, topk, ctopk, has_cand, cand_stride, cand_off, bs, ragged, done);\
     }
 
-#define DSI_BATCH_ENTRY(NAME, SCORE_CALL) DSI_BATCH_DEF(NAME, SCORE_CALL, DSI_BATCH_GEN_BRANCH, false)
-#define DSI_BATCH_MX8_ENTRY(NAME, SCORE_CALL) DSI_BATCH_DEF(NAME, SCORE_CALL, , true)
+constexpr u32 DSI_MIN_BLK = 2u;
 
-#define DSI_TC_CALL(M0)                                                                            \
+#define DSI_TILED_DEF(NAME, SCORE_CALL, GEN_BRANCH)                                                \
+    extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void NAME(            \
+        DSI_BATCH_ARGS, u32 col_off, u32 sc_stride) {                                              \
+        (void)id; (void)cand; (void)has_cand; (void)cand_stride; (void)cand_off; (void)cand_len;   \
+        extern __shared__ uint4 dsi_raw_smem[];                                                    \
+        static_assert(sizeof(DsIdxTcSmem) <= DSI_SEL11_SMEM, "tc smem");                           \
+        if (mode == 0u) { SCORE_CALL; return; }                                                    \
+        GEN_BRANCH                                                                                 \
+        dsi_select_tiled(scores, slots, positions, out, m0, nm, live_rows, seqs, live_ctx,         \
+            max_cols, col_off, sc_stride, ratio, topk, ctopk, bs, ragged,                          \
+            *reinterpret_cast<DsIdxSel11Smem*>(dsi_raw_smem));                                     \
+    }
+
+#define DSI_BATCH_ENTRY(NAME, SCORE_CALL)                                                          \
+    DSI_BATCH_DEF(NAME, SCORE_CALL, DSI_GEN_BRANCH(cand, has_cand, cand_stride, cand_off, cand_len, 0u, 0u), false)
+#define DSI_BATCH_MX8_ENTRY(NAME, SCORE_CALL) DSI_BATCH_DEF(NAME, SCORE_CALL, , true)
+#define DSI_TILED_ENTRY(NAME, SCORE_CALL)                                                          \
+    DSI_TILED_DEF(NAME, SCORE_CALL, DSI_GEN_BRANCH(nullptr, 0u, 0u, 0u, 0u, col_off, sc_stride))
+#define DSI_TILED_MX8_ENTRY(NAME, SCORE_CALL) DSI_TILED_DEF(NAME, SCORE_CALL, )
+
+#define DSI_TC_CALL(M0, CO, SS)                                                                    \
     dsi_score_tc(q, w, k_buf, cand, slots, positions, scores, pt, M0, nm, live_rows, seqs,         \
                  live_ctx, max_cols, tile_cols, ih, ratio, kd, has_cand, cand_stride, cand_off,    \
-                 cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
+                 cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt, CO, SS)
+
+#define DSI_TILED_TC_CALL(M0, CO, SS)                                                              \
+    dsi_score_tc_sm(q, w, k_buf, nullptr, slots, positions, scores, pt, M0, nm, live_rows, seqs,   \
+                    live_ctx, max_cols, tile_cols, ih, ratio, kd, 0u, 0u, 0u, 0u, bs, ragged,      \
+                    ctx_param, pshift, q_fmt, w_fmt, k_fmt,                                        \
+                    *reinterpret_cast<DsIdxTcSmem*>(dsi_raw_smem), CO, SS)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#define DSI_MX8_CALL(M0)                                                                           \
+#define DSI_MX8_CALL(M0, CO, SS)                                                                   \
     dsi_score_mx8(q, w, k_buf, slots, positions, scores, pt, M0, nm, live_rows, seqs, live_ctx,    \
-                  max_cols, tile_cols, ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
+                  max_cols, tile_cols, ih, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt,     \
+                  k_fmt, CO, SS)
+#define DSI_TILED_MX8_CALL(M0, CO, SS) DSI_MX8_CALL(M0, CO, SS)
 #define DSI_CAND_MX8_CALL(M0)                                                                      \
     dsi_score_cand_mx8(q, w, k_buf, cand, slots, positions, scores, pt, M0, nm, live_rows, seqs,   \
                        live_ctx, max_cols, tile_cols, ih, ratio, kd, cand_stride, cand_off,        \
                        cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt)
 #define DSI_BATCH_MX8_DEF DSI_BATCH_MX8_ENTRY
+#define DSI_TILED_MX8_DEF DSI_TILED_MX8_ENTRY
 #else
-#define DSI_MX8_CALL(M0) DSI_TC_CALL(M0)
-#define DSI_CAND_MX8_CALL(M0) DSI_TC_CALL(M0)
+#define DSI_MX8_CALL(M0, CO, SS) DSI_TC_CALL(M0, CO, SS)
+#define DSI_TILED_MX8_CALL(M0, CO, SS) DSI_TILED_TC_CALL(M0, CO, SS)
+#define DSI_CAND_MX8_CALL(M0) DSI_TC_CALL(M0, 0u, 0u)
 #define DSI_BATCH_MX8_DEF DSI_BATCH_ENTRY
+#define DSI_TILED_MX8_DEF DSI_TILED_ENTRY
 #endif
 
-DSI_BATCH_ENTRY(tessera_ds41_idx_batch, DSI_TC_CALL(m0))
-DSI_BATCH_MX8_DEF(tessera_ds41_idx_batch_mx8, DSI_MX8_CALL(m0))
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_BATCH_TC)
+DSI_BATCH_ENTRY(tessera_ds41_idx_batch, DSI_TC_CALL(m0, 0u, 0u))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_BATCH_MX8)
+DSI_BATCH_MX8_DEF(tessera_ds41_idx_batch_mx8, DSI_MX8_CALL(m0, 0u, 0u))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_BATCH_CAND_MX8)
 DSI_BATCH_MX8_DEF(tessera_ds41_idx_batch_cand_mx8, DSI_CAND_MX8_CALL(m0))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_TILED_TC)
+DSI_TILED_ENTRY(tessera_dsi_tiled_tc, DSI_TILED_TC_CALL(m0, col_off, sc_stride))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_TILED_MX8)
+DSI_TILED_MX8_DEF(tessera_dsi_tiled_mx8, DSI_TILED_MX8_CALL(m0, col_off, sc_stride))
+#endif
 
-constexpr u32 DSI_NVF4_MIN_BLK = 2u;
-extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_NVF4_MIN_BLK) void tessera_dsi_batch_nvf4(DSI_BATCH_ARGS) {
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_BATCH_NVF4)
+extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void tessera_dsi_batch_nvf4(DSI_BATCH_ARGS) {
     (void)ih; (void)id; (void)cand_len; (void)k_fmt;
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
     extern __shared__ uint4 dsi_raw[];
     if (mode == 0u || mode == 4u) {
-        dsi_score_nvf4(q, w, k_buf, slots, positions, scores, pt, m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, mode == 4u, *reinterpret_cast<DsIdxNvf4Smem*>(dsi_raw));
+        dsi_score_nvf4<false>(q, w, k_buf, slots, positions, scores, pt, m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, mode == 4u, *reinterpret_cast<DsIdxNvf4Smem*>(dsi_raw));
         return;
     }
     static_assert(DSI_SEL11_SMEM + sizeof(DsIdxNvf4Stage) <= DSI_NVF4_SMEM, "nvf4 sel+stage");
     static_assert(sizeof(DsIdxNvf4Smem) <= DSI_NVF4_SMEM && sizeof(DsIdxSel8Smem) <= DSI_NVF4_SMEM, "nvf4 smem");
     auto& s11 = *reinterpret_cast<DsIdxSel11Smem*>(dsi_raw);
     auto& st = *reinterpret_cast<DsIdxNvf4Stage*>(reinterpret_cast<u8*>(dsi_raw) + DSI_SEL11_SMEM);
-    u32 lm = blockIdx.x, r0 = lm & ~7u, nr = (r0 < nm) ? min(nm - r0, 8u) : 0u, s0 = 0xFFFFFFFFu;
-    bool same = true;
-    for (u32 i = 0u; i < nr && (m0 + r0 + i) < live_rows; i++) {
-        u32 mi = m0 + r0 + i, si = ragged ? slots[mi] : (mi / live_ctx), pi = ragged ? positions[mi] : (mi % live_ctx);
-        if (si < seqs && pi < live_ctx && ((pi + 1u) / ratio) > 0u) {
-            if (s0 == 0xFFFFFFFFu) s0 = si; else if (si != s0) same = false;
-        }
-    }
-    u32 done = 0u;
-    bool need_full = !same && lm < nm && (m0 + lm) < live_rows;
+    u32 lm = blockIdx.x, done = 0u;
+    bool need_full = dsi_nvf4_need_full(slots, positions, m0, nm, live_rows, seqs, live_ctx, ratio, ragged, lm);
     if (!need_full && mode == 6u) {
         if (dsi_select_o16_nvf4(q, w, k_buf, pt, scores, slots, positions, out, m0, nm, live_rows, seqs, live_ctx, max_cols, ratio, kd, topk, ctopk, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, s11, st)) return;
         need_full = true;
@@ -635,6 +665,36 @@ extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_NVF4_MIN_BLK) vo
     (void)q; (void)w; (void)k_buf; (void)cand; (void)slots; (void)positions; (void)out; (void)scores; (void)pt; (void)mode; (void)m0; (void)nm; (void)live_rows; (void)seqs; (void)live_ctx; (void)max_cols; (void)tile_cols; (void)ratio; (void)kd; (void)topk; (void)ctopk; (void)has_cand; (void)cand_stride; (void)cand_off; (void)bs; (void)ragged; (void)ctx_param; (void)pshift; (void)q_fmt; (void)w_fmt;
 #endif
 }
+#endif
+
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_TILED_NVF4)
+extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_MIN_BLK) void tessera_dsi_tiled_nvf4(DSI_BATCH_ARGS, u32 col_off, u32 sc_stride) {
+    (void)ih; (void)id; (void)cand; (void)has_cand; (void)cand_stride; (void)cand_off; (void)cand_len; (void)k_fmt;
+#if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ >= 1200)
+    extern __shared__ uint4 dsi_raw[];
+    if (mode == 0u) {
+        dsi_score_nvf4<true>(q, w, k_buf, slots, positions, scores, pt, m0, nm, live_rows, seqs, live_ctx, max_cols, tile_cols, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, false, *reinterpret_cast<DsIdxNvf4Smem*>(dsi_raw), col_off, sc_stride);
+        return;
+    }
+    auto& s11 = *reinterpret_cast<DsIdxSel11Smem*>(dsi_raw);
+    auto& st = *reinterpret_cast<DsIdxNvf4Stage*>(reinterpret_cast<u8*>(dsi_raw) + DSI_SEL11_SMEM);
+    u32 lm = blockIdx.x;
+    if (dsi_nvf4_need_full(slots, positions, m0, nm, live_rows, seqs, live_ctx, ratio, ragged, lm)) {
+        prim::block_sync();
+        u32 m = m0 + lm, sl = ragged ? slots[m] : (m / live_ctx), pm = ragged ? positions[m] : (m % live_ctx);
+        u32 kl = (sl < seqs && pm < live_ctx) ? min((pm + 1u) / ratio, max_cols) : 0u;
+        if (kl > col_off) {
+            u32 tlen = min(kl - col_off, sc_stride);
+            dsi_nvf4_rescore(q, w, k_buf, pt, m, sl, kl, ratio, kd, ragged, ctx_param, pshift, q_fmt, w_fmt, st, nullptr, scores + u64(lm) * u64(sc_stride), tlen, 2u, col_off);
+        }
+    }
+    prim::block_sync();
+    dsi_select_tiled(scores, slots, positions, out, m0, nm, live_rows, seqs, live_ctx, max_cols, col_off, sc_stride, ratio, topk, ctopk, bs, ragged, s11);
+#else
+    (void)q; (void)w; (void)k_buf; (void)slots; (void)positions; (void)out; (void)scores; (void)pt; (void)mode; (void)m0; (void)nm; (void)live_rows; (void)seqs; (void)live_ctx; (void)max_cols; (void)tile_cols; (void)ratio; (void)kd; (void)topk; (void)ctopk; (void)bs; (void)ragged; (void)ctx_param; (void)pshift; (void)q_fmt; (void)w_fmt; (void)col_off; (void)sc_stride;
+#endif
+}
+#endif
 
 #define DSI_SCORE_ENTRY(NAME, THREADS, CALL)                                                       \
     extern "C" __global__ __launch_bounds__(THREADS) void NAME(                                    \
@@ -647,13 +707,23 @@ extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS, DSI_NVF4_MIN_BLK) vo
         CALL;                                                                                      \
     }
 
-DSI_SCORE_ENTRY(tessera_ds41_idx_score_tc, DS_IDX_SCORE_THREADS, DSI_TC_CALL(0u))
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_SCORE_TC)
+DSI_SCORE_ENTRY(tessera_ds41_idx_score_tc, DS_IDX_SCORE_THREADS, DSI_TC_CALL(0u, 0u, 0u))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_SCORE_GEN)
 DSI_SCORE_ENTRY(tessera_ds41_idx_score_gen, DS_IDX_SCORE_THREADS, dsi_score_gen(q, w, k_buf, cand, slots, positions, scores, pt, 0u, nm, live_rows, seqs, live_ctx, max_cols, ih, id, ratio, kd, has_cand, cand_stride, cand_off, cand_len, bs, ragged, ctx_param, pshift, q_fmt, w_fmt, k_fmt))
-DSI_SCORE_ENTRY(tessera_ds41_idx_score_mx8, DS_IDX_MX8_THREADS, DSI_MX8_CALL(0u))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_SCORE_MX8)
+DSI_SCORE_ENTRY(tessera_ds41_idx_score_mx8, DS_IDX_MX8_THREADS, DSI_MX8_CALL(0u, 0u, 0u))
+#endif
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_SCORE_CAND_MX8)
 DSI_SCORE_ENTRY(tessera_ds41_idx_score_cand_mx8, DS_IDX_MX8_THREADS, DSI_CAND_MX8_CALL(0u))
+#endif
 
+#if !defined(DSI_ONLY) || defined(DSI_ONLY_SELECT)
 extern "C" __global__ __launch_bounds__(DS_IDX_SEL_THREADS) void tessera_ds41_idx_select(const float* scores, const u32* cand, const u32* slots, const u32* positions, u32* out, u32 nm, u32 live_rows, u32 seqs, u32 live_ctx, u32 max_cols, u32 ratio, u32 topk, u32 ctopk, u32 has_cand, u32 cand_stride, u32 cand_off, u32 bs, u32 ragged) {
     dsi_select(scores, nullptr, cand, slots, positions, out, 0u, nm, live_rows, seqs, live_ctx, max_cols, ratio, topk, ctopk, has_cand, cand_stride, cand_off, bs, ragged);
 }
+#endif
 
 #endif

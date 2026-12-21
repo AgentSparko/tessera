@@ -1,7 +1,10 @@
 //! Blackwell high-occupancy MXFP8 prefill prep and matmul rules.
 
+mod fused;
 mod multi;
 mod swiglu;
+
+pub use fused::fused_prep_mm;
 
 #[cfg(test)]
 pub(crate) use multi::check_multi_bounds;
@@ -305,7 +308,7 @@ pub fn prefill_knobs(tree: &Tree, rows: usize) -> PrefillKnobs {
     }
 }
 
-pub(crate) fn pre_len(m: usize, k: usize) -> usize {
+pub fn pre_len(m: usize, k: usize) -> usize {
     m.div_ceil(128) * (k.div_ceil(128) * 128) * 33
 }
 
@@ -323,7 +326,6 @@ pub struct FlatGather {
     pub x_own: T,
     pub local_m: usize,
     pub start_words: usize,
-    pub local_words: usize,
     pub total_words: usize,
 }
 
@@ -421,7 +423,6 @@ pub fn flat_gather_info(
         x_own,
         local_m,
         start_words,
-        local_words,
         total_words,
     })
 }

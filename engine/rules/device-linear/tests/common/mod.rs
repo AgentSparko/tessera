@@ -208,6 +208,7 @@ pub fn parity(
             wf.to_vec()
         };
         let gf = g.floats().unwrap();
+        assert!(gf.iter().all(|v| v.is_finite()), "non-finite output");
         cos = cos.min(cosine_f32(gf, &wv));
         gap = gap.max(max_abs_diff(gf, &wv));
     }

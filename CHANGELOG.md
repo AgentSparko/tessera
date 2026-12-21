@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.8.16](https://github.com/kindlingai/tessera/compare/v0.8.15...v0.8.16) (2026-12-21)
+
+
+### Features
+
+* **routes:** advertise transcribe capability on streaming ASR and live model cards ([#4024](https://github.com/kindlingai/tessera/issues/4024)) ([b9bc10e](https://github.com/kindlingai/tessera/commit/b9bc10e5a44b99cf2ee97ac62cbadd33a30c2b80))
+* **tree-kda,cuda-delta:** rebase KDA lazy commit and ordered vector-decay tree-WY onto main ([#3385](https://github.com/kindlingai/tessera/issues/3385)) ([9606a79](https://github.com/kindlingai/tessera/commit/9606a79edca5522d9e88cc47cb8f2f626e226abb))
+
+
+### Bug Fixes
+
+* **cuda-linear:** pin the HyperConn rule in check_hc_bf16_rows ([#4019](https://github.com/kindlingai/tessera/issues/4019)) ([333a5ae](https://github.com/kindlingai/tessera/commit/333a5ae8eab77986692c485567a5920bc7e9d7fc))
+* **cuda:** fix mxint8 decode in shared_mlp, unlock down_add M&lt;=8, fix load_key/smem, add K%32 tail ([#3360](https://github.com/kindlingai/tessera/issues/3360)) ([8b7fa49](https://github.com/kindlingai/tessera/commit/8b7fa49e73543574fbcb133253c8bf684a60cb4d))
+* **parity:** favor the glm53 rule and check its exact path ([#4022](https://github.com/kindlingai/tessera/issues/4022)) ([92109be](https://github.com/kindlingai/tessera/commit/92109be186a83a2d52956f51b87de7ae6494a0b2))
+
+
+### Performance
+
+* **cuda-attention,topk,stacked:** lossless DSA streaming/dynamic bounds and MLA 32h/int4/gate ([#3362](https://github.com/kindlingai/tessera/issues/3362)) ([4c3127c](https://github.com/kindlingai/tessera/commit/4c3127c9d8e5fae2ee0b06b67ecd3c4353151b38))
+* **cuda-ds41:** fuse DeepSeek-V4.1 Engram gating and injection ([#4027](https://github.com/kindlingai/tessera/issues/4027)) ([272950f](https://github.com/kindlingai/tessera/commit/272950fdf2718837ba722af3c0872223e85f80a8))
+* **cuda-trellis:** optimize sm_120+ dense k4 pmcgx decode and MX8 prefill ([#4026](https://github.com/kindlingai/tessera/issues/4026)) ([1840000](https://github.com/kindlingai/tessera/commit/1840000574709b7977bef43a065e39fcdbb8d457))
+* **metal-trellis:** enable CSE sharing and applegpu_g17d decode split-K goal ([#4017](https://github.com/kindlingai/tessera/issues/4017)) ([f74ad24](https://github.com/kindlingai/tessera/commit/f74ad2408d7eacd95dcd2e7a8158acd6e982cb99))
+
 ## [0.8.15](https://github.com/kindlingai/tessera/compare/v0.8.14...v0.8.15) (2026-12-21)
 
 

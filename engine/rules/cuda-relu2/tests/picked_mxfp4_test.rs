@@ -22,6 +22,7 @@ const NAR4: &str = "cuda_picked_mxfp4_dec_nar4";
 const NAR8: &str = "cuda_picked_mxfp4_dec_nar8";
 const GROUP: &str = "cuda_picked_mxfp4_group";
 const GRP4: &str = "cuda_picked_mxfp4_grp4";
+const GRP4_K768: &str = "cuda_picked_mxfp4_grp4_k768";
 
 /// MXFP4 weights with BF16 or F32 activations.
 fn mx4_pins(bf16: bool) -> Pins {
@@ -351,7 +352,8 @@ fn picked_mxfp4_cuda_parity() {
 #[test]
 fn picked_mxfp4_k768_cancellation() {
     let plat = cuda_sized("sm_121a", "NVIDIA GB10", 48, 273e9, None);
-    let gpu = cuda_settings();
+    let gpu = cuda_settings()
+        .filter(|s| tessera_run::sizer::platform(s).backend == tessera_lower::Backend::Cuda.name());
     // Tail columns isolate the last activation.
     let mut w = vec![0u8; 4 * 34 * 408];
     for (i, row) in w.as_chunks_mut::<408>().0.iter_mut().enumerate() {
@@ -369,7 +371,7 @@ fn picked_mxfp4_k768_cancellation() {
     ids_sm[14..17].fill(1);
     ids_sm[17..19].fill(2);
     ids_sm[19] = 3;
-    for (rows, entry) in [(1, WIDE), (5, GRP4)] {
+    for (rows, entry) in [(1, WIDE), (5, GRP4_K768)] {
         let mut ids = vec![0; rows * 4];
         ids[rows * 4 - 1] = 1;
         for bf16 in [false, true] {
@@ -379,10 +381,10 @@ fn picked_mxfp4_k768_cancellation() {
             let step = plan.steps.last().unwrap();
             assert_eq!(step_entry(step), entry);
             assert!(step_text(step).contains("#define MX4_K768 1"));
-            if entry == GRP4 {
+            if entry == GRP4_K768 {
                 assert_eq!(
                     step.kernel.needs().group_bytes,
-                    if bf16 { 9520 } else { 15664 }
+                    if bf16 { 12736 } else { 18880 }
                 );
                 let mut mb_dev = mxfp4_dev(&plat, bf16, Compute::Exact);
                 mb_dev
@@ -412,7 +414,7 @@ fn picked_mxfp4_k768_cancellation() {
                     assert_eq!(&row[32..], &[2.0; 2]);
                 }
             }
-            if entry == GRP4 {
+            if entry == GRP4_K768 {
                 let s_sm = PickSpec::new(4, 4, 34, 768).fl(u8::from(bf16) | 8);
                 let mut x = vec![0.0; 20 * 768];
                 for (p, r) in x.as_chunks_mut::<768>().0.iter_mut().enumerate() {
@@ -422,7 +424,7 @@ fn picked_mxfp4_k768_cancellation() {
                     r[512] = 1.0;
                     r[767] = 2.0 + p as f32;
                 }
-                let got = run_cuda_picked(settings, s_sm, (5, None), &w, &x, &ids_sm, GRP4);
+                let got = run_cuda_picked(settings, s_sm, (5, None), &w, &x, &ids_sm, GRP4_K768);
                 for (p, r) in got.as_chunks::<34>().0.iter().enumerate() {
                     assert_eq!(&r[..32], &[(p + 2) as f32; 32], "pick {p}");
                     assert_eq!(&r[32..], &[2.0 + p as f32; 2], "pick {p} tail");
@@ -430,11 +432,70 @@ fn picked_mxfp4_k768_cancellation() {
             }
         }
     }
+    // Versioned K=768 grouped entry covers all 64 columns.
+    let dev = mxfp4_dev(&plat, true, Compute::Bf16);
+    let spec64 = PickSpec::new(4, 4, 64, 768).fl(1);
+    let plan64 = lower(&picked_graph(spec64, None), 0, &[(Rows, 5)], &dev).unwrap();
+    let step64 = plan64.steps.last().unwrap();
+    assert_eq!(step_entry(step64), GRP4_K768);
+    assert_ne!(step_entry(step64), GRP4);
+    assert!(matches!(
+        step64.kernel.shape(),
+        Some(Shape::Grid {
+            across: 1,
+            threads: 128,
+            ..
+        })
+    ));
+    let spec_gen = PickSpec::new(4, 4, 64, 576).fl(1);
+    let plan_gen = lower(&picked_graph(spec_gen, None), 0, &[(Rows, 5)], &dev).unwrap();
+    assert_eq!(step_entry(plan_gen.steps.last().unwrap()), GRP4);
+    // TP=2 (N=2048) and TP=1 (N=4096) K=768 lowering.
+    for n in [2048u64, 4096] {
+        for bf16 in [false, true] {
+            let d = mxfp4_dev(&plat, bf16, Compute::Bf16);
+            let g = picked_graph(PickSpec::new(512, 10, n, 768).fl(u8::from(bf16) | 2), None);
+            for (rows, want, cols) in [(1u64, WIDE, 32usize), (4, GRP4_K768, 64)] {
+                let st = lower(&g, 0, &[(Rows, rows)], &d).unwrap().steps;
+                let s = st.last().unwrap();
+                assert_eq!(step_entry(s), want, "n={n} bf16={bf16} rows={rows}");
+                assert!(step_text(s).contains("#define MX4_K768 1"));
+                assert!(matches!(
+                    s.kernel.shape(),
+                    Some(Shape::Grid { across, threads: 128, .. }) if across == (n as usize) / cols
+                ));
+            }
+        }
+    }
+    if let Some(settings) = &gpu {
+        let mut w64 = vec![0u8; 4 * 64 * 408];
+        for (i, row) in w64.as_chunks_mut::<408>().0.iter_mut().enumerate() {
+            row[0] = 127;
+            row[1] = if (i % 64) < 32 { 0x02 } else { 0x04 };
+        }
+        let mut x64 = vec![0.0f32; 5 * 768];
+        for r in x64.as_chunks_mut::<768>().0 {
+            r[0] = 1.0;
+        }
+        let mut ids64 = vec![0u32; 20];
+        ids64[19] = 9;
+        let got = run_cuda_picked(settings, spec64, (5, None), &w64, &x64, &ids64, GRP4_K768);
+        for (r, row) in got.as_chunks::<64>().0.iter().enumerate() {
+            if r == 19 {
+                assert_eq!(row, &[0.0; 64]);
+            } else {
+                assert_eq!(&row[..32], &[1.0; 32]);
+                assert_eq!(&row[32..], &[2.0; 32]);
+            }
+        }
+    }
 }
 
 #[test]
 fn picked_mxfp4_codes_scale() {
-    let Some(settings) = cuda_settings() else {
+    let Some(settings) = cuda_settings()
+        .filter(|s| tessera_run::sizer::platform(s).backend == tessera_lower::Backend::Cuda.name())
+    else {
         return;
     };
     let mx4 = named("mxfp4").expect("mxfp4 form");
@@ -453,7 +514,7 @@ fn picked_mxfp4_codes_scale() {
         (6, 4, 300, 576, GRP4),
         (6, 4, 300, 2048, GRP4),
         (1, 4, 34, 768, WIDE),
-        (6, 4, 34, 768, GRP4),
+        (6, 4, 34, 768, GRP4_K768),
     ];
     let blk = |eb: u8, nibs: u8| {
         let mut b = [nibs; 17];

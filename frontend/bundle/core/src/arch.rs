@@ -12,9 +12,6 @@ use tessera_engine::hf::MODEL_TYPE;
 use tessera_engine::{Graph, Pins, PleConfig, Steps};
 use tessera_tokenize::hf::Hf;
 
-use tessera_frontend_registry::adopt;
-pub use tessera_frontend_registry::scatter;
-
 #[doc(hidden)]
 pub use tessera_frontend_registry::register;
 
@@ -150,7 +147,7 @@ pub struct FileOpener {
     pub load: OpenFile,
 }
 
-adopt! {
+tessera_frontend_registry::registry! {
     pub static FILE_OPENERS: Detect<FileOpener>;
 }
 

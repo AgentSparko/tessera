@@ -5,6 +5,7 @@
 #include "grouped_mx4_dm256.cuh"
 #include "grouped_mx4_planar.cuh"
 #include "grouped_mx4_wide.cuh"
+#include "grouped_mx4_t3_res.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -818,25 +819,25 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
         mx4_grouped_body<false, true, BM, false, true>(xq, xs, wg, wu, o, p, tm, out, n, k, s, 0u, \
                                                        r, lim, sm, nullptr, 0u, 1u, out_s);        \
     }
-#define DS41_MX4_DMIX_DEF(NAME, OF, BM, SQ)                                                        \
-    extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
+#define DS41_MX4_DM_KERNEL(NAME, THR, MB)                                                          \
+    extern "C" __global__ __launch_bounds__(THR, MB) void NAME(                                    \
         const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
         const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
-        const void* bias, u32 bmode) {                                                             \
+        const void* bias, u32 bmode)
+#define DS41_MX4_DMIX_DEF(NAME, OF, BM, SQ)                                                        \
+    DS41_MX4_DM_KERNEL(NAME, DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) {                              \
         __shared__ mx4_smem<BM> sm;                                                                \
         mx4_grouped_body<OF, false, BM, true, false, SQ>(                                          \
             xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, 0.0f, sm, gates, gb, tk, nullptr,   \
             bias, bmode);                                                                          \
     }
-#define DS41_MX4_DM256_DEF(NAME, OF, TM, SQ)                                                       \
-    extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) void NAME(      \
-        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
-        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
-        const void* bias, u32 bmode) {                                                             \
-        __shared__ mx4_smem_256 sm;                                                                \
-        mx4_dmix_bn256_body<OF, SQ, TM>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk,   \
-                                        bias, bmode, sm);                                          \
+#define DS41_MX4_DM_BODY(NAME, SMEM, ...)                                                          \
+    DS41_MX4_DM_KERNEL(NAME, DS41_MX4_THREADS, DS41_MX4_MIN_BLOCKS) {                              \
+        __shared__ SMEM sm;                                                                        \
+        __VA_ARGS__(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk, bias, bmode, sm);     \
     }
+#define DS41_MX4_DM256_DEF(NAME, OF, TM, SQ)                                                       \
+    DS41_MX4_DM_BODY(NAME, mx4_smem_256, mx4_dmix_bn256_body<OF, SQ, TM>)
 #define DS41_MX4_R2_DEF(NAME, OF, BM)                                                              \
     DS41_MX4_GEMM_KERNEL(NAME, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap, u32 flags) {         \
         __shared__ mx4_smem<BM> sm;                                                                \
@@ -851,11 +852,16 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
             xq, xs, w, nullptr, o, p, tm, out, n, k, s, wo, r, cap, sm, nullptr, flags, 1u,        \
             out_s);                                                                                \
     }
+#define DS41_MX4_DM256_RES_F32_DEF(NAME)                                                           \
+    DS41_MX4_DM_BODY(NAME, mx4_smem_dm256_res, mx4_dm256_sqm64_f32_res_body)
+#define DS41_MX4_R2Q_BM64_DEF(NAME)                                                                \
+    DS41_MX4_GEMM_KERNEL(NAME, void* out_s, u32 n, u32 k, u32 s, u32 wo, u32 r, float cap,         \
+                         u32 flags) {                                                              \
+        __shared__ mx4_smem_r2q_res sm;                                                            \
+        mx4_r2q_bm64_res_body(xq, xs, w, o, p, tm, out, out_s, n, k, s, wo, r, cap, flags, sm);    \
+    }
 #define DS41_MX4_DMR_DEF(NAME, BN, THR, MB, SQ, PL)                                                \
-    extern "C" __global__ __launch_bounds__(THR, MB) void NAME(                                    \
-        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
-        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
-        const void* bias, u32 bmode) {                                                             \
+    DS41_MX4_DM_KERNEL(NAME, THR, MB) {                                                            \
         extern __shared__ uint4 raw_sm[];                                                          \
         auto& sm = *reinterpret_cast<mx4_smem_dmr<BN>*>(raw_sm);                                   \
         mx4_dmr_body<BN, SQ, PL>(xq, xs, w, gates, o, p, tm, out, n, k, s, wo, r, gb, tk, bias,    \
@@ -870,10 +876,7 @@ extern "C" __global__ __launch_bounds__(DS41_MX4_THREADS, DS41_MX4_QUANT_BLK) vo
         mx4_r2q_wide<BM>(xq, xs, w, o, p, tm, out, out_s, n, k, s, wo, r, cap, flags, sm);         \
     }
 #define DS41_MX4_DMW_DEF(NAME, OF, SQ, BM, BN)                                                     \
-    extern "C" __global__ __launch_bounds__(DS41_MX4_THR_WIDE, DS41_MX4_MIN_BLK_96) void NAME(     \
-        const u8* xq, const u8* xs, const u8* w, const void* gates, const u32* o, const u32* p,    \
-        const u32* tm, void* out, u32 n, u32 k, u32 s, u32 wo, u32 r, u32 gb, u32 tk,              \
-        const void* bias, u32 bmode) {                                                             \
+    DS41_MX4_DM_KERNEL(NAME, DS41_MX4_THR_WIDE, DS41_MX4_MIN_BLK_96) {                             \
         if (r == 0u) return mx4_init_out<OF>(out, bias, bmode, k, n);                              \
         extern __shared__ uint4 raw_sm[];                                                          \
         auto& sm = *reinterpret_cast<mx4_smem_wide<BM, BN>*>(raw_sm);                              \
@@ -908,6 +911,8 @@ extern "C" __global__ void ds41_mx4_quant_f32(const void*, u32*, u32, u32) {}
     extern "C" __global__ void NAME(const u8*, const u8*, const u8*, const u32*, const u32*,       \
                                     const u32*, void*, void*, u32, u32, u32, u32, u32, float,      \
                                     u32) {}
+#define DS41_MX4_DM256_RES_F32_DEF(NAME) DS41_MX4_DM256_DEF(NAME, true, 64u, true)
+#define DS41_MX4_R2Q_BM64_DEF(NAME) DS41_MX4_R2Q_DEF(NAME, 64u)
 #define DS41_MX4_DMR_DEF(NAME, BN, THR, MB, SQ, PL) DS41_MX4_DM256_DEF(NAME, false, 64u, SQ)
 #define DS41_MX4_R2W_DEF(NAME, BM) DS41_MX4_R2Q_DEF(NAME, BM)
 #define DS41_MX4_DMW_DEF(NAME, OF, SQ, BM, BN) DS41_MX4_DM256_DEF(NAME, OF, BM, SQ)
@@ -938,13 +943,13 @@ DS41_MX4_DM256_DEF(ds41_mx4_dm256_m64_f32, true, 64u, false)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sq_bf16, false, DS41_MX4_TILE, true)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sq_f32, true, DS41_MX4_TILE, true)
 DS41_MX4_DM256_DEF(ds41_mx4_dm256_sqm64_bf16, false, 64u, true)
-DS41_MX4_DM256_DEF(ds41_mx4_dm256_sqm64_f32, true, 64u, true)
+DS41_MX4_DM256_RES_F32_DEF(ds41_mx4_dm256_sqm64_f32)
 DS41_MX4_R2_DEF(ds41_mx4_r2_bf16, false, DS41_MX4_TILE)
 DS41_MX4_R2_DEF(ds41_mx4_r2_f32, true, DS41_MX4_TILE)
 DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_bf16, false, 64u)
 DS41_MX4_R2_DEF(ds41_mx4_r2_bm64_f32, true, 64u)
 DS41_MX4_R2Q_DEF(ds41_mx4_r2q, DS41_MX4_TILE)
-DS41_MX4_R2Q_DEF(ds41_mx4_r2q_bm64, 64u)
+DS41_MX4_R2Q_BM64_DEF(ds41_mx4_r2q_bm64)
 #define DS41_MX4_DMR_FAMILY(STEM, BN, THR, MB)                                                     \
     DS41_MX4_DMR_DEF(STEM##_bf16, BN, THR, MB, false, false)                                       \
     DS41_MX4_DMR_DEF(STEM##_sq, BN, THR, MB, true, false)                                          \

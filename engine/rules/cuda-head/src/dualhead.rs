@@ -1,6 +1,6 @@
 //! Exact BF16 head argmax over an INT4 screen, on CUDA.
 
-use tessera_graph::{Op, Order, Role};
+use tessera_graph::{Act, Op, Order, Role, Stage as GraphStage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -75,6 +75,36 @@ enum Stage {
     Rescore,
 }
 
+/// Monotone post-matmul scaling and optional clamped `Tanh` softcap.
+#[derive(Clone, Copy, Debug, Hash, PartialEq)]
+struct Post {
+    s0: u32,
+    s1: u32,
+    tanh: bool,
+    s2: u32,
+}
+
+impl Post {
+    fn none() -> Self {
+        let one = 1.0f32.to_bits();
+        Self {
+            s0: one,
+            s1: one,
+            tanh: false,
+            s2: one,
+        }
+    }
+
+    fn args(self) -> [Arg; 4] {
+        [
+            Arg::value(&f32::from_bits(self.s0)),
+            Arg::value(&f32::from_bits(self.s1)),
+            Arg::count(usize::from(self.tanh)),
+            Arg::value(&f32::from_bits(self.s2)),
+        ]
+    }
+}
+
 /// A stage at the sizes every stage shares.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Kernel)]
 #[launch(
@@ -102,6 +132,7 @@ struct Head {
     k: usize,
     x_bf16: bool,
     exact: bool,
+    post: Post,
     /// Expected candidate share per row, per mille.
     share: usize,
     tune: base::Tune,
@@ -265,6 +296,7 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
                 Arg::value(&(on * dot_slack(h.k))),
             ]);
             a.push(Arg::count(usize::from(pairs)));
+            a.extend(h.post.args());
             (a, (h.tiles(), 1))
         }
         Stage::ScreenAb => {
@@ -279,6 +311,7 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.out()];
             a.extend(sizes);
             a.extend(counts(&[h.tiles(), skip]));
+            a.extend(h.post.args());
             (a, (h.rows, 1))
         }
         Stage::Fold(floors, values) => {
@@ -290,6 +323,7 @@ fn head_launches(h: &Head, s: &Step) -> Vec<Launch> {
         Stage::Rescore => {
             let mut a = vec![s.read(0), s.read(1), s.read(2), s.read(3), s.out()];
             a.extend(sizes);
+            a.extend(h.post.args());
             (a, (h.tiles(), 1))
         }
     };
@@ -323,10 +357,81 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
         k,
         x_bf16,
         exact,
+        post: Post::none(),
         share,
         tune,
     };
     Some(([x, w, records], head))
+}
+
+/// Positive finite `Scale` stage at `t`, when unshared and f32.
+fn scale_of(tree: &Tree, t: T) -> Option<(T, f32)> {
+    if tree.root(t) || tree.node(t).form.name() != "f32" {
+        return None;
+    }
+    match tree.node(t).term {
+        Term::Stage(GraphStage::Scale(s)) if s > 0.0 && s.is_finite() => {
+            Some((tree.node(t).args[0], s))
+        }
+        _ => None,
+    }
+}
+
+/// Peels pre-scales, optional `Tanh`, and optional post-scale.
+fn peel_post(tree: &Tree, cur: T) -> (T, Post) {
+    let one = 1.0f32.to_bits();
+    let is_tanh = |t: T| {
+        !tree.root(t)
+            && tree.node(t).form.name() == "f32"
+            && tree.node(t).term == Term::Stage(GraphStage::Act(Act::Tanh))
+    };
+    let pre_scales = |t: T| match scale_of(tree, t) {
+        Some((p1, b)) => match scale_of(tree, p1) {
+            Some((p0, a)) => (p0, a.to_bits(), b.to_bits()),
+            None => (p1, b.to_bits(), one),
+        },
+        None => (t, one, one),
+    };
+    if let Some((prev, s2)) = scale_of(tree, cur) {
+        if is_tanh(prev) {
+            let (mat, s0, s1) = pre_scales(tree.node(prev).args[0]);
+            return (
+                mat,
+                Post {
+                    s0,
+                    s1,
+                    tanh: true,
+                    s2: s2.to_bits(),
+                },
+            );
+        }
+        let (mat, s0, s1) = match scale_of(tree, prev) {
+            Some((p0, a)) => (p0, a.to_bits(), s2.to_bits()),
+            None => (prev, s2.to_bits(), one),
+        };
+        return (
+            mat,
+            Post {
+                s0,
+                s1,
+                tanh: false,
+                s2: one,
+            },
+        );
+    }
+    if is_tanh(cur) {
+        let (mat, s0, s1) = pre_scales(tree.node(cur).args[0]);
+        return (
+            mat,
+            Post {
+                s0,
+                s1,
+                tanh: true,
+                s2: one,
+            },
+        );
+    }
+    (cur, Post::none())
 }
 
 fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<Draft>, String>> {
@@ -348,19 +453,21 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         return None;
     }
     let sites::Top {
-        x: mat,
+        x,
         rows,
         width,
         k: top_k,
         first,
         whole,
     } = tree.site(at)?;
+    let (mat, post) = peel_post(tree, x);
     // BF16 logits would round ties that the f32 rescore separates.
     let f32 = tree.node(mat).form.name() == "f32";
     if top_k != 1 || tree.root(mat) || tree.node(mat).term != Term::Op(Op::Matmul) || !f32 {
         return None;
     }
-    let ([x, w, records], h) = screened(tree, mat, port)?;
+    let ([x, w, records], mut h) = screened(tree, mat, port)?;
+    h.post = post;
     if h.rows != rows || h.n != width || first != 0 || whole != width || rows > LANES {
         return Some(Err(format!(
             "{rows} rows of {width} need a whole head, {LANES} rows at most"

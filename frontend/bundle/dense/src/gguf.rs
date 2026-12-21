@@ -123,9 +123,9 @@ fn reads(path: &Path) -> bool {
     })
 }
 
-tessera_bundle_core::arch::scatter! {
-    #[scatter(tessera_bundle_core::arch::FILE_OPENERS)]
-    static OPENER: tessera_bundle_core::arch::FileOpener = tessera_bundle_core::arch::FileOpener { reads, load };
+tessera_bundle_core::arch::register! {
+    [tessera_bundle_core::arch::FILE_OPENERS]: Detect<tessera_bundle_core::arch::FileOpener>,
+    "gguf" => tessera_bundle_core::arch::FileOpener { reads, load }
 }
 
 fn load(

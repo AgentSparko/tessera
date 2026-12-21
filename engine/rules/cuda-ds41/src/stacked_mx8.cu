@@ -253,8 +253,12 @@ DS41_SMX8_DEF(DS41_SMX8_NAME(r4), 4u)
 DS41_SMX8_DEF(DS41_SMX8_NAME(r8), 8u)
 #undef DS41_SMX8_DEF
 
-#if defined(DS41_SMX8_X_MX8)
+#if defined(DS41_SMX8_X_MX8) && defined(DS41_SMX8_PREP)
+#define DS41_SMX8_TC128_ENTRY DS41_SMX8_NAME(tc128_xmx8_prep)
+#elif defined(DS41_SMX8_X_MX8)
 #define DS41_SMX8_TC128_ENTRY DS41_SMX8_NAME(tc128_xmx8)
+#elif defined(DS41_SMX8_PREP)
+#define DS41_SMX8_TC128_ENTRY DS41_SMX8_NAME(tc128_prep)
 #else
 #define DS41_SMX8_TC128_ENTRY DS41_SMX8_NAME(tc128)
 #endif
@@ -609,7 +613,7 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
 #else
         struct { u32 sx[2][128][16]; u32 sw[2][128][20]; u32 sxs[2][128]; } k;
 #endif
-        float out[64][132];
+        struct { float out[64][132]; alignas(16) u32 xs[64]; } ep;
     };
     __shared__ sm_mx128_t sm;
     __shared__ Smx128Epi epi;
@@ -637,23 +641,30 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
         const mma::x_t* xb = x + u64(batch) * x_bs + u64(r0) * x_rs;
         u32 epi_xrs = x_rs;
 #endif
+#if defined(DS41_SMX8_PREP)
+        mma::y_t* dst = out;
+        u32 epi_bs = batch * (n >> 7u) + blockIdx.x;
+#else
+        mma::y_t* dst = out + u64(batch) * o_bs;
+        u32 epi_bs = o_bs;
+#endif
 #if defined(DS41_SMX8_PLANAR)
         u64 row0 = u64(batch) * block + first + n0;
         const u8* wb = w + 128ull + row0 * step;
         const u8* wsb = w + 128ull + __ldg(reinterpret_cast<const unsigned long long*>(w))
             + row0 * (step >> 5u);
 #if defined(DS41_SMX8_X_MX8)
-        epi = {xb, xsb, wb, wsb, out + u64(batch) * o_bs, rows, n0, r0, k >> 6u, 0u, step, epi_xrs, o_rs, o_bs};
+        epi = {xb, xsb, wb, wsb, dst, rows, n0, r0, k >> 6u, 0u, step, epi_xrs, o_rs, epi_bs};
 #else
-        epi = {xb, wb, wsb, out + u64(batch) * o_bs, rows, n0, r0, k >> 6u, 0u, step, epi_xrs, o_rs, o_bs};
+        epi = {xb, wb, wsb, dst, rows, n0, r0, k >> 6u, 0u, step, epi_xrs, o_rs, epi_bs};
 #endif
 #else
         const u8* wb = w + u64(batch) * block + first + u64(n0) * step;
         u32 w_rem = static_cast<u32>(reinterpret_cast<u64>(wb) & 15ull);
 #if defined(DS41_SMX8_X_MX8)
-        epi = {xb, xsb, wb, out + u64(batch) * o_bs, rows, n0, r0, k >> 6u, w_rem, step, epi_xrs, o_rs, o_bs};
+        epi = {xb, xsb, wb, dst, rows, n0, r0, k >> 6u, w_rem, step, epi_xrs, o_rs, epi_bs};
 #else
-        epi = {xb, wb, out + u64(batch) * o_bs, rows, n0, r0, k >> 6u, w_rem, step, epi_xrs, o_rs, o_bs};
+        epi = {xb, wb, dst, rows, n0, r0, k >> 6u, w_rem, step, epi_xrs, o_rs, epi_bs};
 #endif
 #endif
     }
@@ -781,11 +792,13 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
     }
 #endif
     mma::y_t* ob = ep->ob;
-    u32 erows = ep->rows, en0 = ep->n0, er0 = ep->r0, eors = ep->o_rs, eobs = ep->o_bs;
+    u32 erows = ep->rows, er0 = ep->r0, eors = ep->o_rs, eobs = ep->o_bs;
     u32 warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
     u32 wm = warp >> 2u, n_base = (warp & 3u) << 5u;
-    u32 sr = warp, sc4 = lane << 2u;
+#if !defined(DS41_SMX8_PREP)
+    u32 en0 = ep->n0, sr = warp, sc4 = lane << 2u;
     bool aligned4 = (((eors | eobs) & 3u) == 0u);
+#endif
 #pragma unroll 1
     for (u32 pass = 0u; pass < 2u; pass++) {
         prim::block_sync();
@@ -796,19 +809,60 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
 #pragma unroll
                 for (u32 mi = 0u; mi < 8u; mi++) {
                     u32 lr = (mi << 3u) + (t << 1u);
-                    sm.out[lr][c0] = acc[ni][mi][0];
-                    sm.out[lr][c1] = acc[ni][mi][2];
-                    sm.out[lr + 1u][c0] = acc[ni][mi][1];
-                    sm.out[lr + 1u][c1] = acc[ni][mi][3];
+                    sm.ep.out[lr][c0] = acc[ni][mi][0];
+                    sm.ep.out[lr][c1] = acc[ni][mi][2];
+                    sm.ep.out[lr + 1u][c0] = acc[ni][mi][1];
+                    sm.ep.out[lr + 1u][c1] = acc[ni][mi][3];
                 }
             }
         }
         prim::block_sync();
+#if defined(DS41_SMX8_PREP)
+        u32 by = er0 >> 7u, ek_out = eors, epair = eobs, sub8 = tid & 7u;
+        u32 ns = ek_out >> 6u, s = (epair << 1u) | (sub8 >> 2u), c16 = sub8 & 3u;
+        u32* dst_tile = reinterpret_cast<u32*>(ob) + (u64(by) * ns + s) * 2048ull;
+#pragma unroll 1
+        for (u32 dr = 0u; dr < 64u; dr += 32u) {
+            u32 lr = (tid >> 3u) + dr, r_in_128 = (pass << 6u) + lr;
+            bool ok = (er0 + r_in_128) < erows;
+            float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0, v2 = v0, v3 = v0;
+            if (ok) {
+                const float* sp = &sm.ep.out[lr][sub8 << 4u];
+                v0 = *reinterpret_cast<const float4*>(sp);
+                v1 = *reinterpret_cast<const float4*>(sp + 4u);
+                v2 = *reinterpret_cast<const float4*>(sp + 8u);
+                v3 = *reinterpret_cast<const float4*>(sp + 12u);
+            }
+            u32 uam = max(max(smx8_f4_umax(v0), smx8_f4_umax(v1)),
+                          max(smx8_f4_umax(v2), smx8_f4_umax(v3)));
+            uam = max(uam, __shfl_xor_sync(0xFFFFFFFFu, uam, 1u));
+            u32 e = 127u;
+            uint4 q = make_uint4(0u, 0u, 0u, 0u);
+            if (ok) {
+                float inv = 1.0f;
+                e = (uam > 0x7F800000u) ? 0xFFu : mma::mx_scale(__uint_as_float(uam), inv);
+                q = make_uint4(smx8_f4_e4m3(v0, inv), smx8_f4_e4m3(v1, inv),
+                               smx8_f4_e4m3(v2, inv), smx8_f4_e4m3(v3, inv));
+            }
+            *reinterpret_cast<uint4*>(
+                &dst_tile[(r_in_128 << 4u) + smx8_swiz16(r_in_128, c16)]) = q;
+            u32 sc4 = mma::pack_sc4<2u>(e);
+            if (sub8 == 0u) sm.ep.xs[lr] = sc4;
+        }
+        prim::block_sync();
+        if (tid < 16u) {
+            u32* xs_t = reinterpret_cast<u32*>(
+                reinterpret_cast<u8*>(ob) + u64((erows + 127u) & ~127u) * u64(ek_out));
+            *reinterpret_cast<uint4*>(
+                xs_t + (u64(by) * (ek_out >> 7u) + epair) * 128ull
+                + (pass << 6u) + (tid << 2u)) = *reinterpret_cast<const uint4*>(&sm.ep.xs[tid << 2u]);
+        }
+#else
 #pragma unroll 1
         for (u32 dr = 0u; dr < 64u; dr += 8u) {
             u32 row = er0 + (pass << 6u) + sr + dr;
             if (row >= erows) continue;
-            float4 v = *reinterpret_cast<const float4*>(&sm.out[sr + dr][sc4]);
+            float4 v = *reinterpret_cast<const float4*>(&sm.ep.out[sr + dr][sc4]);
             mma::y_t* d = ob + u64(row) * eors + en0 + sc4;
             if (aligned4) smx8_st_cs4(d, v);
             else {
@@ -816,6 +870,7 @@ extern "C" __global__ __launch_bounds__(DS41_SMX8_THREADS, DS41_SMX8_TC128_BLK) 
                 mma::store_y(d, 2u, v.z); mma::store_y(d, 3u, v.w);
             }
         }
+#endif
     }
 }
 #else
