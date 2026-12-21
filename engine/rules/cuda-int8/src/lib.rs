@@ -47,6 +47,7 @@ tessera_lower::knob_table! {
     mv_sk_wave_ctas = 1536, rows 1..=1, chip "sm_120";
     mv_sk_wave_ctas = 1024, rows 2..=8, chip "sm_120";
     mv_max_splits = 8, knob 1..=16;
+    mv_stream, knob 0..=1, unset;
     g128_rn, knob 1..=8, unset;
     g128_rn = 2, rows 7..=8, chip "sm_121";
     min_rows = 9, knob 2..=4096;
@@ -57,6 +58,7 @@ tessera_lower::knob_table! {
     tall_min_ctas = 0, knob 0..=4096;
     tall_min_ctas = 96, chip "sm_120";
     small_warps = 4, knob 1..=4;
+    small_narrow_n, knob 0..=8192, unset;
     small_splits = 0, knob 0..=16;
     small_wave_ctas = 96, knob 0..=2048;
     small_wave_ctas = 144, rows 17..=48, chip "sm_121";
@@ -73,6 +75,7 @@ tessera_lower::knob_table! {
     small_half_x = 0, knob 0..=2;
     small_half_x = 2, rows 49..=64, chip "sm_121";
     swizzle = 8, knob 1..=64;
+    swizzle = 4, rows 65..=4096, chip "sm_121";
     swizzle = 16, chip "sm_120";
     fast_pipe = 1, knob 0..=1;
     pipe_min_rows = 129, knob 1..=4096;
@@ -156,7 +159,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream))),
 )]
 struct Int8G {
     m: usize,
@@ -176,6 +179,7 @@ struct Int8G {
     sm_cs: usize,
     sm_mt48: bool,
     sm_half_x: bool,
+    mv_stream: bool,
     form: &'static dyn Stored,
 }
 
@@ -255,6 +259,8 @@ fn kernel_source(k: &Int8G) -> Source {
         if k.sm_half_x {
             defs.push(("I8G_SM_HALF_X", 1));
         }
+    } else if k.mode == Mode::Mv && k.mv_stream {
+        defs.push(("I8G_MV_STREAM", 1));
     }
     let tail_align = if k.mode == Mode::Mv {
         8 * k.group
@@ -384,7 +390,7 @@ fn pick_small_splits(
     k: usize,
     warps: usize,
     stage: usize,
-    mt48: bool,
+    mt: usize,
     tune: Tune,
 ) -> usize {
     let chunks = k.div_ceil(stage);
@@ -399,7 +405,7 @@ fn pick_small_splits(
     if wave == 0 {
         return 1;
     }
-    let base = n.div_ceil(warps * 16) * m.div_ceil(small_mt(m, mt48));
+    let base = n.div_ceil(warps * 16) * m.div_ceil(mt);
     (wave / base).clamp(1, tune.small_max_splits().min(chunks))
 }
 
@@ -468,8 +474,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         if !fits {
             return None;
         }
+        let sm_cs = pick_small_cs(site.k, group, mode, tune);
+        let sm121 = tree.chip.starts_with("sm_121");
+        let narrow_n =
+            tune.small_narrow_n()
+                .unwrap_or(if sm121 && sm_cs == 2 && (5..=8).contains(&site.m) {
+                    3072
+                } else {
+                    0
+                });
         let warps = match mode {
-            Mode::Small => tune.small_warps(),
+            Mode::Small => {
+                if narrow_n > 0 && site.n <= narrow_n {
+                    2
+                } else {
+                    tune.small_warps()
+                }
+            }
             Mode::Tall | Mode::Mv => tune.warps(),
         };
         let base_rn = if group == 128 {
@@ -482,14 +503,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         } else {
             base_rn
         };
-        let sm_cs = pick_small_cs(site.k, group, mode, tune);
         let sm_stage = if sm_cs == 2 { 2 * STAGE } else { STAGE };
         let sm_mt48 = mode == Mode::Small && tune.small_mt48() != 0;
         let mt = small_mt(site.m, sm_mt48);
         let ks = match mode {
-            Mode::Small => {
-                pick_small_splits(site.m, site.n, site.k, warps, sm_stage, sm_mt48, tune)
-            }
+            Mode::Small => pick_small_splits(site.m, site.n, site.k, warps, sm_stage, mt, tune),
             Mode::Mv => pick_mv_splits(site.n, site.k, group, warps, rn, tune),
             Mode::Tall => 1,
         };
@@ -525,6 +543,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             sm_cs,
             sm_mt48,
             sm_half_x,
+            mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
             form: site.form,
         };
         let mut draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);

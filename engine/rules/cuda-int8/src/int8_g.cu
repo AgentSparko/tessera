@@ -30,6 +30,10 @@
 #define I8G_FAST_PIPE 1u
 #endif
 
+#ifndef I8G_MV_STREAM
+#define I8G_MV_STREAM 0u
+#endif
+
 #ifndef I8G_SM_WARPS
 #define I8G_SM_WARPS 4u
 #endif
@@ -137,6 +141,8 @@ TESSERA_FN void i8g_mv(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             const u8* src = w + u64(row) * row_bytes + u64(ch) * CHB + (idx % CHV) * 16u;
 #if I8G_TAIL
             cur[i] = aligned ? __ldg(reinterpret_cast<const uint4*>(src)) : i8g_load_u4(src);
+#elif I8G_MV_STREAM
+            cur[i] = lu_ld_cs4(src);
 #else
             cur[i] = __ldg(reinterpret_cast<const uint4*>(src));
 #endif

@@ -119,10 +119,19 @@ fn int8_g_parity() {
             ),
         }
     }
-    for (r, n, entry, half) in [
-        (48u64, 7168usize, "tessera_i8g_sm48", false),
-        (64, 7168, "tessera_i8g_sm64", true),
-        (64, 3072, "tessera_i8g_sm64_sk", false),
+    for (r, n, entry, def) in [
+        (
+            1u64,
+            3072usize,
+            "tessera_i8g_mv_r1",
+            "#define I8G_MV_STREAM 1",
+        ),
+        (7, 3072, "tessera_i8g_sm16", "#define I8G_SM_WARPS 2"),
+        (7, 7168, "tessera_i8g_sm16", "#define I8G_SM_WARPS 4"),
+        (48, 7168, "tessera_i8g_sm48", "#define I8G_SW 8"),
+        (64, 7168, "tessera_i8g_sm64", "#define I8G_SM_HALF_X 1"),
+        (64, 3072, "tessera_i8g_sm64_sk", "#define I8G_SM_CS 2"),
+        (512, 3072, "tessera_i8g_mm", "#define I8G_SW 4"),
     ] {
         let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
         let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
@@ -134,7 +143,7 @@ fn int8_g_parity() {
         };
         let src = text.0[Backend::Cuda as usize];
         assert_eq!(got, entry, "r={r} n={n}");
-        assert_eq!(src.contains("#define I8G_SM_HALF_X 1"), half, "r={r} n={n}");
+        assert!(src.contains(def), "r={r} n={n} missing {def}");
     }
     let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
     let Some(set) = runs().into_iter().find(cuda) else {
