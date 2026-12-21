@@ -50,7 +50,7 @@ fn row_trips(tune: Tune, width: usize) -> f64 {
     }
 }
 
-pub(crate) fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
+pub fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
     form.name() == F32_FORM.name()
 }
 
@@ -264,7 +264,7 @@ fn gate_launches(k: &Gate, step: &Step) -> Vec<Launch> {
 }
 
 /// Peels unshared `Reshape(Slice(src, axis, start, 1))` into stride/offset.
-pub(crate) fn peel_slice(tree: &Tree, t: T, rows: usize, width: usize) -> (T, usize, usize) {
+pub fn peel_slice(tree: &Tree, t: T, rows: usize, width: usize) -> (T, usize, usize) {
     let mut cur = t;
     if !tree.root(cur)
         && let Term::Op(Op::View(View::Reshape(_))) = &tree.node(cur).term
@@ -377,7 +377,7 @@ fn peel_add_scaled(tree: &Tree, t: T, len: usize) -> Option<(T, T, f32)> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct GateMatch {
+pub struct GateMatch {
     pub h: T,
     pub a: T,
     pub b: T,
@@ -407,7 +407,7 @@ pub(crate) fn match_gate_expr(tree: &Tree, at: T, len: usize) -> Option<GateMatc
     None
 }
 
-pub(crate) fn peel_mul_pair(tree: &Tree, node_id: T, len: usize) -> Option<(T, T)> {
+pub fn peel_mul_pair(tree: &Tree, node_id: T, len: usize) -> Option<(T, T)> {
     if tree.root(node_id) {
         return None;
     }
@@ -522,7 +522,7 @@ fn build_gate_drafts(
 }
 
 /// Rows and width of the f32 node `at`.
-pub(crate) fn row_dims(tree: &Tree, at: T) -> Option<(usize, usize)> {
+pub fn row_dims(tree: &Tree, at: T) -> Option<(usize, usize)> {
     let node = tree.node(at);
     if node.form.name() != F32_FORM.name() {
         return None;
@@ -536,14 +536,14 @@ pub(crate) fn row_dims(tree: &Tree, at: T) -> Option<(usize, usize)> {
 }
 
 /// A gate under a weighted RMS norm.
-pub(crate) struct Normed {
+pub struct Normed {
     pub gate: GateMatch,
     pub w: T,
     pub eps: f32,
     pub w_bf16: bool,
 }
 
-pub(crate) fn match_normed(tree: &Tree, at: T, rows: usize, width: usize) -> Option<Normed> {
+pub fn match_normed(tree: &Tree, at: T, rows: usize, width: usize) -> Option<Normed> {
     let node = tree.node(at);
     let Term::Stage(Stage::RmsNorm { eps }) = node.term else {
         return None;

@@ -1,7 +1,9 @@
 //! The fused low-rank gate, blend and norm site and kernel.
 
-use crate::gate::{GateMatch, f32_only, match_normed, peel_mul_pair, peel_slice, row_dims};
 use tessera_graph::{Act, Op, Order, Stage};
+use tessera_kernels::gate::{
+    GateMatch, f32_only, match_normed, peel_mul_pair, peel_slice, row_dims,
+};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::{LANES, Ported};
 use tessera_lower::{

@@ -1,8 +1,8 @@
 //! Fused dual-RMS concat and MXFP8 `Gate::down` site and kernel.
 
-use crate::gate::{f32_only, peel_slice};
-use crate::norm::RowCfg;
 use tessera_graph::{Op, Order, Stage, View};
+use tessera_kernels::RowCfg;
+use tessera_kernels::gate::{f32_only, peel_slice};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::module::{LANES, Ported, Target};
 use tessera_lower::{

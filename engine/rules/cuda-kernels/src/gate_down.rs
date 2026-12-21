@@ -2,7 +2,7 @@
 
 tessera_lower::kernel_module! {
     file = "gate_down.cu",
-    base = tessera_kernels::gate_down,
+    base = tessera_fused::gate_down,
     rule = "cuda_gate_down_mxfp8",
     needs = [mxfp8_tile],
     name = "cuda_gate_down_mxfp8",

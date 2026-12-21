@@ -8,8 +8,6 @@ tessera_automod::dir!(
         "attn_res",
         "batched",
         "gate",
-        "gate_down",
-        "gate_mm",
         "gate_norm",
         "mean",
         "neighbours",
@@ -22,8 +20,6 @@ pub mod argmax;
 pub mod attn_res;
 pub mod batched;
 pub mod gate;
-pub mod gate_down;
-pub mod gate_mm;
 pub mod gate_norm;
 pub mod mean;
 pub mod neighbours;
@@ -32,6 +28,7 @@ pub mod route;
 pub mod ssm;
 
 pub use hadamard::{BLOCK, spin, spin_inline, spin_pair, spin_pair_inline};
+pub use norm::RowCfg;
 pub use norm::rms_norm::RmsNorm;
 
 use tessera_lower::form::{Load as Stored, plain, plan_entry, writable};

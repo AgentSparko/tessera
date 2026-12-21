@@ -36,7 +36,7 @@ pub(crate) const CACHE_TRIPS: u32 = 8;
 
 /// Tunable shape parameters for row RMS norm kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RowCfg {
+pub struct RowCfg {
     pub warps: u32,
     pub wide_warps: u32,
     pub block_min: usize,
@@ -104,7 +104,7 @@ macro_rules! read_row_cfg {
 
 impl RowCfg {
     /// Reads shape knobs for `kernel` at `target`.
-    pub(crate) fn at(knobs: &Knobs, kernel: &str, target: Target<'_>) -> Self {
+    pub fn at(knobs: &Knobs, kernel: &str, target: Target<'_>) -> Self {
         match kernel {
             "lane_norm" => read_row_cfg!(LaneNormTune::at(knobs, target)),
             "add_rms_norm" => read_row_cfg!(AddRmsTune::at(knobs, target)),
@@ -114,7 +114,7 @@ impl RowCfg {
         }
     }
 
-    pub(crate) fn warps(self, width: usize) -> u32 {
+    pub fn warps(self, width: usize) -> u32 {
         if width >= self.wide_warps_min {
             self.wide_warps
         } else {
@@ -122,7 +122,7 @@ impl RowCfg {
         }
     }
 
-    pub(crate) fn use_block(self, rows: usize, width: usize) -> bool {
+    pub fn use_block(self, rows: usize, width: usize) -> bool {
         (rows <= self.block_rows && width >= self.block_min)
             || (width >= self.wide_block_min && self.wide_block_rows.is_none_or(|cap| rows <= cap))
     }
