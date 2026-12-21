@@ -6,7 +6,7 @@ use tessera_graph::{Act, DType::F32, Dim, DimName::Rows, Graph, PathSeg::Field, 
 use tessera_interp::Tensor;
 use tessera_lower::Compute::{Bf16, Exact};
 use tessera_lower::form::{BF16_FORM, Weight, named};
-use tessera_lower::{Device, Pins, Platform, Source, lower};
+use tessera_lower::{Device, Pins, Platform, Shape, Source, lower};
 use tessera_mem::trellis::{INPUT_SIDE, packed};
 use tessera_rules as _;
 use tessera_run::open;
@@ -59,7 +59,7 @@ fn trellis_multi_evict_knobs() {
         };
         assert_eq!(entry, w);
         let hdr = text[Cuda].split("#line 1 ").next().unwrap();
-        (hdr, s.kernel.load_key())
+        (hdr, s.kernel.load_key(), s.kernel.launches(s)[0].shape)
     };
     let (g1, _) = graph(&[256], 512, true);
     let (g3, _) = graph(&[256, 256, 512], 512, false);
@@ -67,12 +67,12 @@ fn trellis_multi_evict_knobs() {
         for (ks, dir) in [(2u64, 0u8), (4, 1)] {
             let mut d = base.clone();
             d.knobs.set(&format!("{RULE}:splits"), ks).unwrap();
-            let (pu, ku) = probe(g, 1, &d, w);
+            let (pu, ku, _) = probe(g, 1, &d, w);
             let mut ev = |v| {
                 d.knobs.set(&format!("{RULE}:evict"), v).unwrap();
                 probe(g, 1, &d, w)
             };
-            let ((p0, k0), (p1, k1)) = (ev(0), ev(1));
+            let ((p0, k0, _), (p1, k1, _)) = (ev(0), ev(1));
             assert!(pu.contains(&format!("#define TM_DIRECT {dir}")) && !pu.contains("TM_EVICT"));
             assert!(p0.contains("#define TM_EVICT 0") && p1.contains("#define TM_EVICT 1"));
             assert!(k0 != ku && k1 != ku && k1 != k0);
@@ -86,6 +86,20 @@ fn trellis_multi_evict_knobs() {
     }
     let p25 = lower(&g3, 0, &[(Rows, 25)], &base).unwrap();
     assert!(!p25.steps.iter().any(|s| s.rule == RULE));
+    let sm120 = base.clone().on(Platform::preset("cuda", "sm_120").unwrap());
+    for (n, r, a) in [(12_288, 1, 768), (12_288, 16, 768), (2048, 16, 256)] {
+        let (h, _, sh) = probe(&graph(&[n], 4096, true).0, r, &sm120, "tm_swiglu");
+        assert!(!h.contains("#define TM_MIN_BLK "));
+        assert!(matches!(sh, Shape::Grid { across, .. } if across == a));
+    }
+    for (ns, k, r, a) in [
+        (&[256u64, 512][..], 7168, 16, 168),
+        (&[6144u64, 2048, 2048][..], 4096, 1, 320),
+    ] {
+        let (h, _, sh) = probe(&graph(ns, k, false).0, r, &sm120, "tm_multi");
+        assert!(!h.contains("#define TM_MIN_BLK "));
+        assert!(matches!(sh, Shape::Grid { across, .. } if across == a));
+    }
 }
 
 #[test]
@@ -126,16 +140,16 @@ fn trellis_multi_cuda() {
         if let Some(n) = evict {
             dev.knobs.set(&format!("{RULE}:evict"), n).unwrap();
         }
-        let max_r = if rows > 24 && !swi { 40 } else { 24 };
-        if rows > 24 && !swi {
+        let def_max = [16u64, 24][usize::from(!swi && dev.platform.arch == "sm_121")];
+        let max_r = (rows as u64).max(def_max);
+        if max_r > def_max {
             dev.knobs.set(&format!("{RULE}:max_rows"), max_r).unwrap();
         }
         let (base_dev, mut off) = (dev.clone().without(RULE), dev.clone());
         off.knobs.set(&format!("{RULE}:max_rows"), 0).unwrap();
         let low = |r, d| lower(&g, 0, &[(Rows, r)], d).unwrap();
         let has = |r, d| low(r, d).steps.iter().any(|x| x.rule == RULE);
-        let over = [17, max_r + 1][usize::from(!swi && dev.platform.arch == "sm_121")];
-        assert!(!has(rows as u64, &off) && !has(over, &dev) && has(rows as u64, &dev));
+        assert!(!has(rows as u64, &off) && !has(max_r + 1, &dev) && has(rows as u64, &dev));
         let mut rs = [&dev, &base_dev].map(|d| open(low(rows as u64, d), &s).unwrap());
         for (pi, &nu) in pns.iter().enumerate() {
             let (n, bi) = (nu as usize, (pi * 3) as u32);

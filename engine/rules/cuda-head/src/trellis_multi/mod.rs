@@ -26,6 +26,9 @@ tessera_lower::knob_table! {
     target_groups = 288, knob 1..=1024;
     target_groups = 96, chip "sm_121";
     target_groups = 188, rows 9..=16, chip "sm_120";
+    deep_groups = 0, knob 0..=1024;
+    deep_groups = 752, chip "sm_120";
+    min_k_blocks = 4, knob 1..=64;
     max_rows = 16, knob 0..=64;
     max_rows = 24, chip "sm_121";
     splits, knob 1..=64, unset;
@@ -289,7 +292,7 @@ fn trellis_site(tree: &Tree, at: T, max_rows: usize) -> Option<(Dense, [T; 2], T
     Some((d, turn, mat))
 }
 
-fn pick_ks(n_total: usize, k: usize, tune: MultiTune<'_>) -> usize {
+fn pick_ks(n_total: usize, k: usize, swiglu: bool, tune: MultiTune<'_>) -> usize {
     let ibs = k / BLOCK;
     if ibs <= 1 {
         return 1;
@@ -300,7 +303,33 @@ fn pick_ks(n_total: usize, k: usize, tune: MultiTune<'_>) -> usize {
     let cap = ibs.min(tune.max_splits());
     let ob = n_total / BLOCK;
     let want = tune.target_groups().div_ceil(ob).clamp(1, cap);
-    pick_divisor(ibs, want, cap)
+    let base = pick_divisor(ibs, want, cap);
+    let deep_cap = (ibs / tune.min_k_blocks()).min(cap);
+    if tune.deep_groups() <= tune.target_groups() || deep_cap <= base {
+        return base;
+    }
+    let deep_want = tune.deep_groups().div_ceil(ob).clamp(base, deep_cap);
+    let deep = pick_divisor(ibs, deep_want, deep_cap);
+    let sm = tune.deep_groups().div_ceil(4);
+    let peak = |ks: usize| {
+        let (groups, work) = if swiglu && ks == 1 {
+            (ob / 2, 2 * ibs)
+        } else {
+            (ob * ks, ibs / ks)
+        };
+        groups.div_ceil(sm) * work
+    };
+    let (mut best, mut best_peak) = (base, peak(base));
+    for d in (base + 1)..=deep {
+        if ibs.is_multiple_of(d) {
+            let p = peak(d);
+            if p < best_peak {
+                best = d;
+                best_peak = p;
+            }
+        }
+    }
+    best
 }
 
 fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Option<Draft> {
@@ -346,7 +375,7 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
             continue;
         }
         let tile = pick_tile(gd.m, true);
-        let ks = pick_ks(2 * gd.n, gd.k, tune);
+        let ks = pick_ks(2 * gd.n, gd.k, true, tune);
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
@@ -430,7 +459,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let total_n: usize = group.iter().map(|(_, d, _, _)| d.n).sum();
     let (_, first, _, _) = group[0];
     let tile = pick_tile(first.m, false);
-    let ks = pick_ks(total_n, first.k, tune);
+    let ks = pick_ks(total_n, first.k, false, tune);
     let mut ns = [0; MAX_OUTS];
     let mut reads = Vec::with_capacity(1 + 3 * group.len());
     reads.push(Read::Node(first.x));
