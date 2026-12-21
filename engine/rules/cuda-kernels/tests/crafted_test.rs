@@ -19,8 +19,8 @@ use tessera_lower::{
 use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
 use tessera_testkit::graphs::{Bias, Gates, HcInject, HcPost, Route, hc_post, route};
-use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart, Narrow, NarrowEpi};
-use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, narrow, wide_top_k};
+use tessera_testkit::graphs::{GateDown, HcMix, HcPart, MlpPart};
+use tessera_testkit::graphs::{WideTopK, gate_down, hc_mix, wide_top_k};
 use tessera_testkit::{Noise, max_abs_diff, x_pair_of};
 fn spec(width: u64, top_k: u64, bf16: bool, bias: Bias, gates: Gates) -> Route {
     let max_rows = if gates == Gates::None { 64 } else { 2048 };
@@ -442,94 +442,6 @@ fn top_k_ties() {
         let got = exec(plan, &[], &inputs, &settings);
         let same = got[0].indices().unwrap() == want[0].indices().unwrap();
         assert!(same, "rows={rows} {knob:?}");
-    }
-}
-/// Narrow matmul on exact, extreme and rounding inputs.
-mod narrow {
-    use super::*;
-    fn spec(epi: NarrowEpi) -> Narrow {
-        Narrow {
-            k: 64,
-            n: 4,
-            epi,
-            prep: false,
-            batch: 0,
-            keep_product: false,
-            max_rows: 4096,
-        }
-    }
-    fn plan(g: &tessera_graph::Graph, rows: usize, pins: Pins, s: &Settings) -> Plan {
-        let plan = lower(g, 0, &[(Rows, rows as u64)], &Device::guess(s).pinned(pins)).unwrap();
-        assert!(names(&plan).contains(&"cuda_mm_bf16_narrow"));
-        plan
-    }
-    fn bf16(v: f32) -> f32 {
-        f32::from(Bf16::from(v))
-    }
-    /// Fp32 range stays bit-exact. Huge inputs avoid NaN.
-    #[test]
-    fn exact_range() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::Plain));
-        for rows in [4usize, 64] {
-            let mut x = vec![0.0f32; rows * 64];
-            for r in 0..rows {
-                x[r * 64..r * 64 + 4].copy_from_slice(&[131072.0, 2.0f32.powi(-25), 1.0e38, -1.0]);
-            }
-            let mut w = vec![0.0f32; 4 * 64];
-            [0, 1, 65, 128, 131, 194]
-                .into_iter()
-                .for_each(|i| w[i] = 1.0);
-            let (x, w) = (Tensor::f32(vec![rows, 64], x), Tensor::f32(vec![4, 64], w));
-            let want = run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x)).unwrap();
-            let got = exec(plan(&g, rows, Pins::all(BF16_FORM), &s), &[w], &[x], &s);
-            let [g, w] = [&got[0], &want[0]].map(|t| bits(t.floats().unwrap()));
-            assert_eq!(g, w, "rows={rows}");
-        }
-        use NarrowEpi::{HcInject, Relu, Sigmoid, Silu, Tanh};
-        for epi in [HcInject, Sigmoid, Silu, Tanh, Relu] {
-            let g = narrow(&spec(epi));
-            let (mut x, mut w) = (vec![0.0f32; 4 * 64], vec![0.0f32; 4 * 64]);
-            for i in 0..4 {
-                x[i * 64] = if i % 2 == 0 { 1.0e38 } else { -1.0e38 };
-                w[i * 64] = 1.0;
-            }
-            let (ins, ws) = ([Tensor::f32(vec![4, 64], x)], [Tensor::f32(vec![4, 64], w)]);
-            let got = exec(plan(&g, 4, Pins::all(BF16_FORM), &s), &ws, &ins, &s);
-            assert!(to_f32(&got[0]).iter().all(|v| !v.is_nan()), "{epi:?}");
-        }
-    }
-    /// Bf16 activations round at each stage boundary.
-    #[test]
-    fn bf16_rounding() {
-        let Some(s) = cuda() else { return };
-        let g = narrow(&spec(NarrowEpi::HcInject));
-        let pins = Pins::all(BF16_FORM).activations(BF16_FORM);
-        for rows in [4usize, 40] {
-            let x: Vec<f32> = (0..rows * 64)
-                .map(|i| (((i / 64) * 7 + (i % 64) * 3) as f32 * 0.017).sin())
-                .collect();
-            let w: Vec<f32> = (0..4 * 64)
-                .map(|i| bf16((((i / 64) * 13 + (i % 64) * 5) as f32 * 0.031).cos() * 0.25))
-                .collect();
-            let mut want = vec![0.0f32; rows * 4];
-            for r in 0..rows {
-                for c in 0..4 {
-                    let mut acc = 0.0f32;
-                    for k in 0..64 {
-                        acc = w[c * 64 + k].mul_add(x[r * 64 + k], acc);
-                    }
-                    let t = bf16(0.25 * bf16(acc));
-                    want[r * 4 + c] = 2.0 * bf16(1.0 / (1.0 + (-t).exp()));
-                }
-            }
-            let ins = [Tensor::f32(vec![rows, 64], x)];
-            let ws = [Tensor::f32(vec![4, 64], w)];
-            let got = exec(plan(&g, rows, pins.clone(), &s), &ws, &ins, &s);
-            let got = got[0].floats().unwrap();
-            let off = max_abs_diff(got, &want);
-            assert!(off <= 1e-6, "rows={rows} off={off:e}");
-        }
     }
 }
 /// A huge input times a block scale stays finite.

@@ -10,7 +10,6 @@ description = "CUDA kernel files and their lowering rules"
 tessera-automod = { workspace = true }
 tessera-composites = { workspace = true }
 tessera-device = { workspace = true }
-tessera-fused = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-lower = { workspace = true }
@@ -18,6 +17,7 @@ tessera-lower = { workspace = true }
 [dev-dependencies]
 tessera-attention = { workspace = true }
 tessera-cuda-mhc = { workspace = true }
+tessera-fused = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-linear = { workspace = true }
