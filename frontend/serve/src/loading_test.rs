@@ -76,23 +76,18 @@ fn warm_rows_buckets() {
             1, 2, 4, 8, 16, 32, 3, 5, 6, 7, 9, 12, 24, 40, 48, 56, 64, 96, 128, 160, 192, 224, 256
         ]
     );
-    assert_eq!(warm_prefill_rows(1), Vec::<usize>::new());
-    assert_eq!(warm_prefill_rows(4), vec![4]);
-    assert_eq!(warm_prefill_rows(64), vec![64, 56, 48, 40, 32, 24, 16]);
-    assert_eq!(
-        warm_prefill_rows(2048),
-        vec![
-            2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40,
-            32, 24, 16,
-        ]
-    );
-    assert_eq!(
-        warm_prefill_rows(16384),
-        vec![
-            16384, 12288, 8192, 6144, 4096, 3072, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224,
-            192, 160, 128, 96, 64, 56, 48, 40, 32, 24, 16,
-        ]
-    );
+    let wp = warm_prefill_rows;
+    assert!(wp(1, false).is_empty() && wp(4, false) == [4]);
+    assert_eq!(wp(64, false), [64, 56, 48, 40, 32, 24, 16]);
+    let base = [
+        2048, 1792, 1536, 1280, 1024, 768, 512, 256, 224, 192, 160, 128, 96, 64, 56, 48, 40, 32,
+        24, 16,
+    ];
+    let hi = [16384, 12288, 8192, 6144, 4096, 3072];
+    assert!(wp(2048, false) == base && wp(16384, false) == [&hi[..], &base].concat());
+    let fine = wp(2048, true);
+    assert!(fine.len() == base.len() + 7 && fine.windows(2).all(|w| w[0] > w[1]));
+    assert!([1920, 1664, 1408, 1152, 896, 640, 384].iter().all(|r| fine.contains(r)));
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 0, 256), 8);
     assert_eq!(crate::task::spec_warm_rows(1, 7, 64, 15, 256), 16);
     assert_eq!(crate::task::spec_warm_rows(4, 15, 64, 15, 256), 64);

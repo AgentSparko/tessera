@@ -29,6 +29,11 @@ pub(super) struct HeadCheck {
 const PREBUILD_BATCH: usize = 32;
 
 impl Engine {
+    /// Whether prompt rows use 128-row fine buckets above 256.
+    pub fn fine_prompt_rows(&self) -> bool {
+        self.row_bucket_ctx().fine
+    }
+
     /// Max decode verify rows per slot warmed for sub-slot batches.
     pub(super) fn warm_per_slot(&self) -> usize {
         let knob = self.knob_reader();
@@ -194,7 +199,7 @@ impl Engine {
         entries: &mut Vec<WarmEntry>,
     ) {
         let fold = self.fold_cap();
-        let floor = EXACT_TAIL_SPLIT / 2;
+        let floor = EXACT_TAIL_SPLIT / 4;
         if self.slots <= 1 || rows < floor * 2 || rows > fold || context > fold {
             return;
         }
@@ -212,6 +217,25 @@ impl Engine {
             });
             segs = segs.saturating_mul(2);
         }
+    }
+
+    /// Collects `(filled, segs, picks)` warmed for multi-slot prefill.
+    #[cfg(test)]
+    pub(crate) fn multi_prefill_dims(&self, rows: usize, context: usize) -> Vec<(usize, u64, u64)> {
+        let mut entries = Vec::new();
+        self.warm_multi_prefill(rows, context, self.wants_full(), &mut entries);
+        entries
+            .into_iter()
+            .map(|e| {
+                let dim = |d| {
+                    e.sizes
+                        .iter()
+                        .find(|&&(k, _)| k == d)
+                        .map_or(0, |&(_, v)| v)
+                };
+                (e.filled, dim(Segments), dim(DimName::Picks))
+            })
+            .collect()
     }
 
     fn lower_warm_entries(
