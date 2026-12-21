@@ -158,6 +158,7 @@ fn bf_dev(arch: &str, smem: usize) -> Device {
 fn fast_delta_wy_knob() {
     let src = include_str!("../src/fast_delta.cu");
     assert_eq!(tessera_lower::module::bare_bounds(src, Backend::Cuda), 0);
+    assert!(!src.contains("__ldcs(") && src.contains("L2::evict_last"));
     assert!(tessera_lower::knob_faults().is_empty());
 
     let g = delta_graph(2, [4, 2, 128, 128], 1, DType::F32, false);
@@ -538,10 +539,11 @@ fn fast_delta_multislot_selection() {
         for rows in [1u64, 4, 8, 12, 16, 32, 64] {
             let p = lower(&g, 0, &[(Rows, rows)], &dev).expect("lower");
             let ks: Vec<_> = p.steps.iter().map(|x| x.kernel.name()).collect();
-            let ok = ks
-                .iter()
-                .any(|n| n.starts_with("fast_delta_") || *n == "cuda_delta_dec_fast")
-                && !ks.contains(&"delta_rows");
+            let ok = ks.iter().any(|n| {
+                n.starts_with("fast_delta_")
+                    || *n == "cuda_delta_dec_fast"
+                    || n.starts_with("cuda_delta_tree_wy")
+            }) && !ks.contains(&"delta_rows");
             assert!(ok, "s={s} h={h} {dt:?} rows={rows}: got {ks:?}");
         }
     }

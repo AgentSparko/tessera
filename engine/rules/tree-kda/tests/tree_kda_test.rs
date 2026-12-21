@@ -1,5 +1,4 @@
 //! Tree KDA and conv parity, commit rollback, and CUDA tests.
-
 use tessera_graph::DimName::{
     HeadDim as D, Heads as H, Hidden as V, KvHeads as K, Rows as R, Seqs as S,
 };
@@ -13,7 +12,6 @@ use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_trace::Model;
 use tessera_tree_kda::RULES;
-
 const ROOT: u32 = u32::MAX;
 const PA: [u32; 16] = [ROOT, 0, 1, 2, 0, 4, 4, 6, 0, 8, 9, 8, 11, 12, 11, 14];
 const DP: [u32; 16] = [0, 1, 2, 3, 1, 2, 2, 3, 1, 2, 3, 2, 3, 4, 3, 4];
@@ -26,14 +24,12 @@ const PATHS: [&[usize]; 6] = [
     &ACC,
     &[0, 8, 11, 14, 15],
 ];
-
 fn pt<const N: usize>(ds: [DimName; N], dt: DType) -> Port {
     Port {
         role: Tokens,
         ty: TensorType::new(ds, dt),
     }
 }
-
 fn dims(xs: &[(DimName, u64)]) -> Vec<Dim> {
     let mut ds = vec![Dim::bounded(R, 64)];
     ds.extend(xs.iter().map(|&(n, v)| Dim::fixed(n, v)));
@@ -57,7 +53,6 @@ fn kda_g(h: u64, dk: u64, dv: u64, hh: u32) -> Graph {
     let o = m.delta_tree_hh(sc, hh, &st, [&q, &k, &v], [&dc, &r], [&sl, &po, &pa]);
     m.finish([(Logits, &o)])
 }
-
 fn conv_g(seqs: u64, w: u64, dt: DType) -> Graph {
     let (hi, tp) = (DimName::named("Hist"), DimName::named("Taps"));
     let m = Model::new(dims(&[(S, seqs), (V, w), (tp, 4), (hi, 3)]));
@@ -68,7 +63,6 @@ fn conv_g(seqs: u64, w: u64, dt: DType) -> Graph {
     let o = x.conv_tree_rows_raw(&wt, 1, &st, [&sl, &po, &pa]);
     m.finish([(Logits, &o)])
 }
-
 fn det(n: usize, mut s: u64) -> Vec<f32> {
     (0..n)
         .map(|_| {
@@ -77,7 +71,6 @@ fn det(n: usize, mut s: u64) -> Vec<f32> {
         })
         .collect()
 }
-
 fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
     let mut dec = det(m * h * d, s + 3);
     dec.iter_mut().for_each(|x| *x = -x.abs() - 0.05);
@@ -89,17 +82,14 @@ fn kins_w(m: usize, h: usize, d: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> 
     let u = |v| Tensor::u32(vec![m], v);
     [a(0), a(1), a(2), b, c, u(vec![0; m]), u(pos), u(pa)]
 }
-
 fn kins(m: usize, pos: Vec<u32>, pa: Vec<u32>, s: u64) -> [Tensor; 8] {
     kins_w(m, 4, 16, pos, pa, s)
 }
-
 fn cins(d: Vec<f32>, pos: Vec<u32>, pa: Vec<u32>) -> [Tensor; 4] {
     let m = pos.len();
     let u = |v| Tensor::u32(vec![m], v);
     [Tensor::f32(vec![m, 32], d), u(vec![0; m]), u(pos), u(pa)]
 }
-
 fn run_pair(
     s: &Settings,
     g: &Graph,
@@ -129,7 +119,6 @@ fn run_pair(
     r.submit(r.plan().commit()).unwrap();
     (o1, go(&mut *r, ab.1))
 }
-
 #[test]
 fn tree_kda_and_conv() {
     assert_eq!(RULES.len(), 6);
@@ -191,7 +180,7 @@ fn tree_kda_and_conv() {
         }
     }
     let cpa = vec![ROOT, 0, 1, 2, 3, 4, 5, 5, 0, 1, 2, 3, 4, 5, 13, 14];
-    let comb_in = kins(16, vec![1; 16], cpa, 500);
+    let comb_in = kins(16, vec![1; 16], cpa.clone(), 500);
     let comb_ref = run_kept(&gk, &[], &mut Store::default(), 0, &comb_in).unwrap();
     let mut orph = kins(16, vec![1; 16], PA.to_vec(), 600);
     orph[5] = Tensor::u32(vec![16], [ROOT, 0].into_iter().cycle().take(16).collect());
@@ -263,7 +252,6 @@ fn tree_kda_and_conv() {
             }
         }
     }
-
     let pa40: Vec<u32> = (0..40)
         .map(|i| match i {
             0 => ROOT,

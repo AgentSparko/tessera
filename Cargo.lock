@@ -2517,6 +2517,7 @@ dependencies = [
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
+ "tessera-tree-kda",
 ]
 
 [[package]]

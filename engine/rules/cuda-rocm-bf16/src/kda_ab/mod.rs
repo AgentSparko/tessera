@@ -1,6 +1,8 @@
 //! Fused CUDA KDA vector-decay and `b + f_a` decode kernels.
 
 use crate::plan_target;
+use tessera_device::mx8_code;
+use tessera_device::trellis_form::io::mx8_weight;
 use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, plain, writable};
@@ -41,12 +43,8 @@ fn is_bf16(form: &dyn Stored) -> Option<bool> {
     let n = form.name();
     (n == BF16_FORM.name() || n == F32_FORM.name()).then(|| n == BF16_FORM.name())
 }
-fn w_kind(form: &dyn Stored) -> Option<bool> {
-    match form.name() {
-        "mxfp8" => Some(true),
-        n if n == BF16_FORM.name() => Some(false),
-        _ => None,
-    }
+fn w_kind(form: &'static dyn Stored) -> Option<&'static dyn Stored> {
+    (mx8_weight(form) || form.name() == BF16_FORM.name()).then_some(form)
 }
 fn bf16_flag(form: &dyn Stored, flags: u32, mask: u32) -> bool {
     is_bf16(form) == Some((flags & mask) != 0)
@@ -78,14 +76,14 @@ fn sm_threads(chip: &str) -> usize {
     launches = dec_launches,
     shape = decay_grid(self.m, self.n, self.warps),
     load = dec_load,
-    load_key = load_key((self.m, self.n, self.k, self.head_dim, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.m, self.n, self.k, self.head_dim, self.w_form.name(), self.flags, self.warps, self.min_blocks)),
 )]
 struct KdaDecay {
     m: usize,
     n: usize,
     k: usize,
     head_dim: usize,
-    w_mxfp8: bool,
+    w_form: &'static dyn Stored,
     flags: u32,
     scale: f32,
     warps: usize,
@@ -95,7 +93,7 @@ struct KdaDecay {
 fn dec_accepts(k: &KdaDecay, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => bf16_flag(form, k.flags, KD_X_BF16),
-        1 => w_kind(form) == Some(k.w_mxfp8),
+        1 => form.name() == k.w_form.name(),
         2 => bf16_flag(form, k.flags, KD_BIAS_BF16),
         3 => bf16_flag(form, k.flags, KD_ALOG_BF16),
         _ => false,
@@ -105,7 +103,7 @@ fn dec_emits(k: &KdaDecay, form: &dyn Stored) -> bool {
     bf16_flag(form, k.flags, KD_OUT_BF16)
 }
 fn dec_source(k: &KdaDecay) -> tessera_lower::Source {
-    let entry = match (k.w_mxfp8, decay_rm(k.m)) {
+    let entry = match (mx8_weight(k.w_form), decay_rm(k.m)) {
         (true, 1) => "cuda_kda_dec_mx8_m1",
         (true, 4) => "cuda_kda_dec_mx8_m4",
         (true, _) => "cuda_kda_dec_mx8_m8",
@@ -113,7 +111,9 @@ fn dec_source(k: &KdaDecay) -> tessera_lower::Source {
         (false, 4) => "cuda_kda_dec_bf16_m4",
         (false, _) => "cuda_kda_dec_bf16_m8",
     };
-    let defs = [("KDA_DEC_WARPS", k.warps), ("KDA_DEC_BLK", k.min_blocks)];
+    let defs = [("KDA_DEC_WARPS", k.warps), ("KDA_DEC_BLK", k.min_blocks)]
+        .into_iter()
+        .chain(mx8_code(k.w_form));
     kda_source_with(entry, defs)
 }
 fn dec_launches(k: &KdaDecay, s: &Step) -> Vec<Launch> {
@@ -157,8 +157,9 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
     );
     let eb = |mask| if (k.flags & mask) != 0 { 2 } else { 4 };
     let x_ld = (r * 32.0) / (threads as f64);
+    let w_mx8 = mx8_weight(k.w_form);
     let reads = vec![
-        (k.n * if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k }) as f64,
+        (k.n * if w_mx8 { (k.k / 32) * 33 } else { 2 * k.k }) as f64,
         (k.m * k.k * eb(KD_X_BF16)) as f64,
         (k.n * eb(KD_BIAS_BF16)) as f64,
         ((k.n / k.head_dim) * eb(KD_ALOG_BF16)) as f64,
@@ -176,7 +177,7 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
         threads: gx * gy * threads,
         group: threads,
         trips,
-        trip: kda_ops(k.w_mxfp8, x_bf, 4.0, x_ld, counts),
+        trip: kda_ops(w_mx8, x_bf, 4.0, x_ld, counts),
         reads,
         written: (k.m * k.n * eb(KD_OUT_BF16)) as f64,
         flight: 256.0,
@@ -200,7 +201,7 @@ fn dec_load(k: &KdaDecay, _: usize) -> Option<Load> {
     launches = bfa_launches,
     shape = Shape::grid((self.n_fa + self.n_b, 1), self.warps * 32),
     load = bfa_load,
-    load_key = load_key((self.rows, self.n_fa, self.n_b, self.k, self.x_bf16, self.w_mxfp8, self.flags, self.warps, self.min_blocks)),
+    load_key = load_key((self.rows, self.n_fa, self.n_b, self.k, self.x_bf16, self.w_form.name(), self.flags, self.warps, self.min_blocks)),
 )]
 struct KdaBfa {
     rows: usize,
@@ -208,7 +209,7 @@ struct KdaBfa {
     n_b: usize,
     k: usize,
     x_bf16: bool,
-    w_mxfp8: bool,
+    w_form: &'static dyn Stored,
     flags: u32,
     warps: usize,
     min_blocks: usize,
@@ -217,7 +218,7 @@ struct KdaBfa {
 fn bfa_accepts(k: &KdaBfa, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => is_bf16(form) == Some(k.x_bf16),
-        1 | 2 => w_kind(form) == Some(k.w_mxfp8),
+        1 | 2 => form.name() == k.w_form.name(),
         _ => false,
     }
 }
@@ -230,7 +231,7 @@ fn bfa_emits_at(k: &KdaBfa, output: usize, form: &dyn Stored) -> bool {
         || (output == 1 && bf16_flag(form, k.flags, KB_RATE_BF16))
 }
 fn bfa_source(k: &KdaBfa) -> tessera_lower::Source {
-    let entry = match (k.w_mxfp8, k.x_bf16) {
+    let entry = match (mx8_weight(k.w_form), k.x_bf16) {
         (true, true) => "cuda_kda_bfa_mx8_bf16",
         (true, false) => "cuda_kda_bfa_mx8_f32",
         (false, true) => "cuda_kda_bfa_bf16_bf16",
@@ -240,6 +241,7 @@ fn bfa_source(k: &KdaBfa) -> tessera_lower::Source {
     if k.rows != 1 {
         defs.push(("KDA_BFA_ROWS", k.rows));
     }
+    defs.extend(mx8_code(k.w_form));
     kda_source_with(entry, defs)
 }
 fn bfa_launches(k: &KdaBfa, s: &Step) -> Vec<Launch> {
@@ -252,9 +254,10 @@ fn bfa_launches(k: &KdaBfa, s: &Step) -> Vec<Launch> {
 fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
     let (cols, group, r) = (k.n_fa + k.n_b, k.warps * 32, k.rows as f64);
     let trips = (k.k as f64 / (k.warps * 256) as f64).max(0.25);
-    let w_stride = if k.w_mxfp8 { (k.k / 32) * 33 } else { 2 * k.k };
+    let w_mx8 = mx8_weight(k.w_form);
+    let w_stride = if w_mx8 { (k.k / 32) * 33 } else { 2 * k.k };
     let rate_w = if (k.flags & KB_RATE_BF16) != 0 { 2 } else { 4 };
-    let held = match (k.x_bf16, k.w_mxfp8, k.rows) {
+    let held = match (k.x_bf16, w_mx8, k.rows) {
         (true, true, 1) => 40.0,
         (true, false, 1) => 48.0,
         (true, _, 2..=4) => 64.0,
@@ -286,7 +289,7 @@ fn bfa_load(k: &KdaBfa, _: usize) -> Option<Load> {
         threads: cols * group,
         group,
         trips,
-        trip: kda_ops(k.w_mxfp8, k.x_bf16, 1.0, 0.03125 * r, counts),
+        trip: kda_ops(w_mx8, k.x_bf16, 1.0, 0.03125 * r, counts),
         reads,
         written: (k.rows * (k.n_fa * 4 + k.n_b * rate_w)) as f64,
         flight: 512.0,
@@ -316,12 +319,13 @@ pub(crate) fn check_bfa_bounds(rows: usize, n_fa: usize, n_b: usize, k: usize) -
     Some(())
 }
 
-fn leaf_w(tree: &Tree, w: T) -> Option<(bool, usize, usize)> {
-    let w_mxfp8 = tree.leaf(w).then(|| w_kind(tree.node(w).form)).flatten()?;
+fn leaf_w(tree: &Tree, w: T) -> Option<(&'static dyn Stored, usize, usize)> {
+    let w_form = tree.leaf(w).then(|| w_kind(tree.node(w).form)).flatten()?;
     let [n, k] = tree.node(w).shape[..] else {
         return None;
     };
-    (n > 0 && k > 0 && k.is_multiple_of(if w_mxfp8 { 32 } else { 8 })).then_some((w_mxfp8, n, k))
+    let mult = if mx8_weight(w_form) { 32 } else { 8 };
+    (n > 0 && k > 0 && k.is_multiple_of(mult)).then_some((w_form, n, k))
 }
 
 tessera_composites::want! {
@@ -362,7 +366,7 @@ fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
     let out_bf16 = scale
         .is_finite()
         .then(|| is_bf16(writable(tree.node(at).form)))??;
-    let (w_mxfp8, n, k) = leaf_w(tree, w_fb)?;
+    let (w_form, n, k) = leaf_w(tree, w_fb)?;
     let (x_bf16, total_x) = (is_bf16(tree.node(x).form)?, tree.elements(x));
     let m = total_x.checked_div(k)?;
     (m > 0 && total_x == m * k && tree.elements(at) == m.checked_mul(n)?).then_some(())?;
@@ -387,7 +391,7 @@ fn match_decay(tree: &Tree, at: T) -> Option<DecayMatch> {
         n,
         k,
         head_dim,
-        w_mxfp8,
+        w_form,
         flags,
         scale,
         warps,
@@ -413,8 +417,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } = tessera_composites::Named::find(tree, at, &AB)?;
     compute?;
     let rate_bf16 = is_bf16(writable(tree.node(at).form))?;
-    let (w_mxfp8, n_b, k) = leaf_w(tree, w_b)?;
-    let w_form = tree.node(w_b).form.name();
+    let (w_form, n_b, k) = leaf_w(tree, w_b)?;
     let (x_bf16, rows) = (
         is_bf16(tree.node(h).form)?,
         tree.elements(h).checked_div(k)?,
@@ -440,7 +443,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fa_bf16 = is_bf16(tree.node(d.reads[0]).form)?;
     let (_, n_fa, fa_k) = leaf_w(tree, w_fa)?;
     let fa_ok = d.kernel.m == rows
-        && tree.node(w_fa).form.name() == w_form
+        && tree.node(w_fa).form.name() == w_form.name()
         && n_fa == d.kernel.k
         && fa_k == k;
     fa_ok.then_some(())?;
@@ -452,7 +455,7 @@ fn propose_ab(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         n_b,
         k,
         x_bf16,
-        w_mxfp8,
+        w_form,
         flags,
         warps,
         min_blocks,
