@@ -32,9 +32,11 @@ fn exact_wire(g: &Graph, mut id: NodeId) -> bool {
         return true;
     }
     loop {
-        match &g.node(id).op {
+        let node = g.node(id);
+        match &node.op {
+            _ if node.numerics.is_some_and(|n| n.wire == Some(DType::F32)) => return true,
             Op::Select(Select::Take) => return true,
-            Op::Row(_) | Op::View(_) if !g.node(id).args.is_empty() => id = g.node(id).args[0],
+            Op::Row(_) | Op::View(_) if !node.args.is_empty() => id = node.args[0],
             _ => return false,
         }
     }

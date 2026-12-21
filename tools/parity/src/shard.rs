@@ -1,14 +1,17 @@
 //! The small graph over two ranks matches one rank.
 
 use super::{Spec, host, runs};
-use tessera_graph::{Graph, Parts, Placement};
-use tessera_graph_passes::{MoeShard, Sharded, own_rows, shard, shard_mode};
+use tessera_graph::{
+    DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts, PathSeg,
+    Placement, Port, Role, Row, Stage, View as GraphView, Weight as GraphWeight, infer, verify,
+};
+use tessera_graph_passes::{MoeShard, Sharded, own_rows, shard, shard_mode, shard_with};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
-use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Cluster, Device, Link, View, Weight, lower};
+use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::{Cluster, Device, Link, Pins, Platform, Settings, View, Weight, lower};
 use tessera_run::Loopback;
-use tessera_testkit::{Noise, fill, max_abs_diff};
-use tessera_trace::DimName::{Context, Rows, Seqs};
+use tessera_testkit::{Noise, fill, max_abs_diff, weights};
+use tessera_trace::DimName::{Context, Hidden, Rows, Seqs, Vocab};
 use tessera_trace::{DimName, TensorType};
 
 const SIZES: [(DimName, u64); 2] = [(Seqs, 1), (Context, 8)];
@@ -169,4 +172,109 @@ pub fn step_ranks_moe(g: &Graph, parts: &Parts, moe: MoeShard) -> Sharded {
     check_plans("step", &sharded.graph, parts, &weights, &inputs, &want[1]);
     check_plans("owned", &owned, parts, &weights, &inputs, &want[1]);
     sharded
+}
+
+/// Checks K-sharding of an axis-0-sliced unembed head on TP=2.
+pub fn sliced_k_head(target: &Graph, hid: usize) {
+    verify(target).unwrap();
+    let tws = weights(target, &mut Noise(23));
+    let h_in = Tensor::f32(
+        vec![2, hid],
+        (0..2 * hid)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+            .collect(),
+    );
+    let unembed = run(target, &tws, 1, std::slice::from_ref(&h_in)).unwrap();
+    let parts2 = Parts::even(2);
+    let sh_k = shard_with(target, &parts2, &|_, _, _, _| true, MoeShard::Ep, 1).unwrap();
+    verify(&sh_k.graph).unwrap();
+    let hw = sh_k
+        .graph
+        .weights
+        .iter()
+        .find(|w| PathSeg::dotted(&w.path) == "head");
+    assert_eq!(hw.unwrap().ty.placement, Placement::split(1));
+    let got_k = run_parts(&sh_k.graph, &tws, 1, std::slice::from_ref(&h_in), &parts2).unwrap();
+    assert!(max_abs_diff(got_k[1].floats().unwrap(), unembed[1].floats().unwrap()) < 1e-4);
+    let i4 = named("int4_g32").unwrap();
+    let pins = Pins::default().activations(BF16_FORM).pin("head", i4);
+    let dev = Device::guess(&Settings::default())
+        .on(Platform::preset("cuda", "sm_121").unwrap())
+        .zoned(Cluster::two("gpu0", "gpu1"))
+        .ranked(vec![0, 1])
+        .as_rank(1)
+        .pinned(pins);
+    let wired = sh_k.graph.wired(DType::Fp8);
+    let ar_f32 = |n: &Node| {
+        n.op == Op::Row(Row(vec![Stage::AllReduce]))
+            && n.numerics == Some(Numerics::pinned(DType::F32))
+    };
+    assert_eq!(wired.nodes.iter().filter(|n| ar_f32(n)).count(), 2);
+    let draft = DimName::named("DraftVocab");
+    let d0 = [(Rows, 3), (Context, 4), (Seqs, 1), (draft, 16)];
+    let p0 = lower(&wired, 0, &d0, &dev).unwrap();
+    let p1 = lower(&wired, 1, &[(Rows, 1), (draft, 16)], &dev).unwrap();
+    let has_head = |p: &tessera_lower::Plan| {
+        p.steps.iter().any(|s| {
+            s.kernel.name().contains("int4") && s.kernel.sizes().last() == Some(&(hid / 2))
+        }) && p.steps.iter().any(|s| {
+            s.kernel.name() == "all_reduce" && s.covers.iter().any(|&id| ar_f32(wired.node(id)))
+        })
+    };
+    assert!(has_head(&p0) && has_head(&p1));
+}
+
+/// Checks synthetic `shard_sliced_k` axis and size guards.
+pub fn sliced_k_rules() {
+    let sh = |ax: Option<u32>, mg| {
+        let d = [(Rows, 8), (Hidden, 4), (Vocab, 16)].map(|(n, v)| Dim::fixed(n, v));
+        let ty = TensorType::new([Vocab, Hidden], DType::F32);
+        let mut g = Graph::new(d.into());
+        g.weights = vec![GraphWeight { path: vec![], ty }];
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![Port {
+                role: Role::Logits,
+                ty: TensorType::new([Rows, Hidden], DType::F32),
+            }],
+            outputs: vec![],
+        });
+        let push = |g: &mut Graph, op: Op, args: &[NodeId]| {
+            let tys: Vec<&TensorType> = args.iter().map(|a| &g.node(*a).ty).collect();
+            let ty = infer(g, &op, &tys).unwrap();
+            let numerics = op.reduces().then(Numerics::default);
+            g.nodes.push(Node {
+                op,
+                args: args.to_vec(),
+                ty,
+                numerics,
+            });
+            NodeId(g.nodes.len() as u32 - 1)
+        };
+        push(&mut g, Op::Input { entry: 0, port: 0 }, &[]);
+        push(&mut g, Op::Weight(0), &[]);
+        let y = push(&mut g, Op::Matmul, &[NodeId(0), NodeId(1)]);
+        if let Some(axis) = ax {
+            let (start, len) = (0u64.into(), (8u64 >> axis).into());
+            let op = Op::View(GraphView::Slice { axis, start, len });
+            let s = push(&mut g, op, &[NodeId(1)]);
+            push(&mut g, Op::Matmul, &[NodeId(0), s]);
+        }
+        g.entries[0].outputs.push(Output {
+            role: Role::Logits,
+            node: y,
+        });
+        let p = Parts::even(2);
+        shard_with(&g, &p, &|_, _, _, _| true, MoeShard::Ep, mg)
+            .unwrap()
+            .graph
+    };
+    let (s, a) = (sh(Some(0), 1), Op::Row(Row(vec![Stage::AllReduce])));
+    let p = Some(Numerics::pinned(DType::F32));
+    assert_eq!(s.weights[0].ty.placement, Placement::split(1));
+    let ok = |n: &&Node| n.op == a && n.numerics == p;
+    assert_eq!(s.nodes.iter().filter(ok).count(), 2);
+    let pl = |ax, mg| sh(ax, mg).weights[0].ty.placement;
+    let (r, s0) = (Placement::Replicated, Placement::split(0));
+    assert_eq!([pl(None, 1), pl(Some(1), 1), pl(Some(0), 999)], [s0, r, r]);
 }

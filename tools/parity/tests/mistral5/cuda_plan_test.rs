@@ -7,7 +7,8 @@ use tessera_lower::form::BF16_FORM;
 use tessera_lower::{
     Cluster, Compute, Device, Pins, Platform, Recipe, Settings, Source, ZoneKind, lower,
 };
-use tessera_models::mistral5::{Config, Moe, stepper};
+use tessera_models::mistral5::{Config, Moe, mtp_tap_layer, stepper};
+use tessera_parity::{sliced_k_head, sliced_k_rules};
 
 fn entry_count(plan: &tessera_lower::Plan, want: &str) -> usize {
     plan.steps
@@ -75,4 +76,13 @@ fn check_cuda_plan(cfg: &Config, want_gdp: usize, want_dsa: usize, want_moe: usi
 fn cuda_fast_paths() {
     check_cuda_plan(&Config::nano(1, 4096), 32, 8, 28, 2);
     check_cuda_plan(&Config::flash(1, 4096), 40, 12, 36, 4);
+}
+
+#[test]
+fn sliced_k_shard() {
+    let mut base = Config::mistral5_small();
+    base.stack.ffn = 512;
+    base.stack.taps = vec![mtp_tap_layer(&base)];
+    sliced_k_head(&stepper::<Moe>(&base), base.stack.hidden as usize);
+    sliced_k_rules();
 }

@@ -21,7 +21,7 @@ pub use golden::{pulled, tensor, turn, unit};
 pub use gpu::gpu;
 pub use live::live_sequences;
 pub use resident::{check_l2_strip, check_l2_strip_live, launches, rank_plan, taken};
-pub use shard::{pair, shards, step_ranks, step_ranks_moe};
+pub use shard::{pair, shards, sliced_k_head, sliced_k_rules, step_ranks, step_ranks_moe};
 pub use step::steps;
 
 use tessera_bundle::names::{repo, resolve};

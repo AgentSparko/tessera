@@ -1,6 +1,7 @@
 //! Coalesces two independent MoE `AllReduce` sums into one.
 
-use super::Fit;
+use super::summed_k::is_boundary;
+use super::{Fit, Whole, adopt, insert_sum, overlay_weight, whole_weight};
 use tessera_graph::{
     Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Numerics, Op, Order, Placement, Region,
     Role, Row, Select, Shape, Stage, TensorType, View, poly, same,
@@ -785,4 +786,52 @@ fn shard_argmax_from(out: &mut Graph, fit: &Fit, start: usize) -> Option<usize> 
         pos + 1
     };
     Some(next)
+}
+
+/// K-shard sliced weights read by matmul and axis-0 slice.
+pub(super) fn shard_sliced_k(out: &mut Graph, fit: &Fit, whole: &mut Vec<Whole>) {
+    if fit.parts.ranks() <= 1 {
+        return;
+    }
+    for wi in 0..out.weights.len() as u32 {
+        let wop = Op::Weight(wi);
+        let all = || (0..out.nodes.len() as u32).map(NodeId);
+        let mut ids = all().filter(|&n| out.node(n).op == wop);
+        let Some(id) = ids.next() else { continue };
+        let c = |d| Some(poly(&out.dims, d).ok()?.as_const()? as usize);
+        let s = &out.weights[wi as usize].ty.shape.0;
+        let elems = s.iter().try_fold(1usize, |p, d| p.checked_mul(c(d)?));
+        let skip = !whole_weight(out, id, 2) || overlay_weight(out, id) || is_boundary(out, id);
+        if skip || ids.any(|n| is_boundary(out, n)) || elems.is_none_or(|e| e < fit.min_gather) {
+            continue;
+        }
+        let (mut slices, mut mms) = (Vec::new(), Vec::new());
+        for n in all() {
+            let (op, args) = (&out.node(n).op, &out.node(n).args);
+            let is_w = |a: NodeId| out.node(a).op == wop;
+            let is_sl = matches!(op, Op::View(View::Slice { axis: 0, .. }));
+            if is_sl && args.first().is_some_and(|&a| is_w(a)) && !is_boundary(out, n) {
+                slices.push(n);
+            } else if args.iter().any(|&a| is_w(a) || slices.contains(&a)) {
+                let r = |a: NodeId| is_w(a) || slices.contains(&a);
+                let ok = matches!(args.as_slice(), [x, w] if *op == Op::Matmul
+                    && out.node(*x).ty.placement == Placement::Replicated && !r(*x) && r(*w));
+                if !ok {
+                    mms.clear();
+                    break;
+                }
+                mms.push(n);
+            }
+        }
+        if mms.iter().any(|&m| slices.contains(&out.node(m).args[1])) {
+            let mut tried = out.clone();
+            tried.weights[wi as usize].ty.placement = Placement::split(1);
+            for &mm in mms.iter().rev() {
+                insert_sum(&mut tried, mm, Some(Numerics::pinned(DType::F32)));
+                leave_region(&mut tried, mm, false);
+            }
+            adopt(out, tried, fit, 0, Some(whole));
+        }
+    }
+    whole.retain(|w| out.weights[w.weight as usize].ty.placement == Placement::Replicated);
 }
