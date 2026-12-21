@@ -879,7 +879,8 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
             .ranked(!o.ranks.alone())
             .world_size(o.ranks.count())
             .slots(o.slots)
-            .build(&o.build);
+            .build(&o.build)
+            .sums(load.given("--sums"));
         tuner.attach(&mut engine);
         Arc::new(tuner)
     });

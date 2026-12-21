@@ -5,7 +5,10 @@ use super::generate::{
     open_towers, ready_ranks, repack_target, user_rules, wants_paged, warm_spec_cap,
 };
 use super::intake::Feed;
-use super::tune::{Asked, DraftInit, ReloadMode, Served, Tuner};
+use super::tune::{
+    Asked, DraftInit, ReloadMode, Served, Tuner, check_retune, follow_retune, sync_retune,
+};
+pub(in crate::task) use super::tune::retune_step;
 use super::{Flag, Load, phase};
 use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
@@ -681,6 +684,9 @@ pub(super) fn open_dflash(
         s,
         (batched, Some(ReloadMode::Retune)),
     )?;
+    if let Some(t) = &tuner {
+        t.set_draft_k(load.count("--spec-len", max_k).min(max_k));
+    }
     let (exp, cost) = (
         load.given("--spec-len").is_some() || mtp_cap.is_some(),
         CostModel::dual_dflash(),
@@ -728,12 +734,17 @@ fn serve_dflash(
     let modes = (batched && sl.is_adaptive()).then(|| super::mtp::mode_tokens(&served.generate));
     if o.ranks.follows() {
         load.ready();
-        return if batched {
-            dflash_batch(o, (engine, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
-        } else {
-            dflash_solo(o, (engine, &mut drafter), &sl)?.follow()
-        }
-        .map_err(|e| e.to_string());
+        let run = |eng: &mut Engine| {
+            if batched {
+                dflash_batch(o, (eng, &mut drafter), &sl, modes.as_ref(), reuse)?.follow()
+            } else {
+                dflash_solo(o, (eng, &mut drafter), &sl)?.follow()
+            }
+            .map_err(|e| e.to_string())
+        };
+        return follow_retune(engine, &mut current, o.max_batch_rows, run, |e, r| {
+            check_retune((o, settings), e, r, caps)
+        });
     }
     let _abort = tuner.map(Tuner::guard);
     let mut jobs = served.queue(load);
@@ -760,6 +771,10 @@ fn serve_dflash(
             })?
         };
         let (Some(asked), Some(tuner)) = (slow, tuner) else {
+            if !o.ranks.alone() {
+                // Exit followers' `follow()`. Caller's `dismiss()` exits `heed()`.
+                let _ = engine.dismiss();
+            }
             break;
         };
         drafter = apply_slow_dflash(
@@ -788,9 +803,24 @@ fn apply_slow_dflash(
     let (mut fatal, mut target_done, mut draft_done) = (None, false, false);
     let err = match plan {
         ReloadPlan::TargetOnly => {
-            let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
-            (fatal, target_done) = (tf, true);
-            te
+            if o.ranks.alone() {
+                let (te, tf) = retune_step((o, settings), (engine, current), asked.recipe, caps);
+                (fatal, target_done) = (tf, true);
+                te
+            } else {
+                engine.dismiss().map_err(|e| e.to_string())?;
+                engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
+                match engine.agree(Ok(())).map_err(|e| e.to_string())? {
+                    Err(e) => Some(e),
+                    Ok(()) => {
+                        let (te, tf) = sync_retune(engine, current, asked.recipe, |e, r| {
+                            check_retune((o, settings), e, r, caps)
+                        })?;
+                        (fatal, target_done) = (tf, true);
+                        te
+                    }
+                }
+            }
         }
         ReloadPlan::Both => Some(
             "cannot combine target retune and drafter reload: apply target and draft separately"
@@ -887,49 +917,6 @@ fn dflash_solo<'a>(
     Ok(s)
 }
 
-pub(in crate::task) fn retune_step(
-    (o, settings): (&Options, &Settings),
-    (engine, current): (&mut Engine, &mut Recipe),
-    recipe: Recipe,
-    (draft_k, tree_budget): (usize, usize),
-) -> (Option<String>, Option<String>) {
-    match engine.retune(&recipe) {
-        Ok(true) => {
-            let own = own_rows(&recipe, settings);
-            let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
-            let Err(e) = check_lowering(o, engine, Some(max_rows)) else {
-                *current = recipe;
-                return (None, None);
-            };
-            // Roll back, so the engine never serves the failed recipe.
-            let fatal = match engine.retune(current) {
-                Ok(true) => None,
-                Ok(false) => Some(format!("{e}: rollback needs a full reload")),
-                Err(r) => Some(format!("{e}: rollback failed: {r}")),
-            };
-            (Some(e), fatal)
-        }
-        Ok(false) => (
-            Some("recipe requires a full reload: restart with the recipe".into()),
-            None,
-        ),
-        Err(e) => (Some(e.to_string()), Some(e.to_string())),
-    }
-}
-
-/// Rows the target runs on one rank under `recipe`.
-pub(super) fn own_rows(recipe: &Recipe, settings: &Settings) -> usize {
-    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
-    shape.rank_thresholds().0
-}
-
-fn apply_live(tuner: Option<&Tuner>, recipe: &Recipe, apply: impl FnOnce()) {
-    let t0 = Instant::now();
-    apply();
-    if let Some(t) = tuner {
-        t.loaded_live(recipe, t0.elapsed().as_secs_f64());
-    }
-}
 
 /// Serves speculative decode jobs over one target and drafter.
 pub(super) fn serve(
@@ -994,4 +981,18 @@ pub(super) fn serve_tuned(
         }
     };
     Tuner::track(tuner, step())
+}
+
+/// Rows the target runs on one rank under `recipe`.
+pub(super) fn own_rows(recipe: &Recipe, settings: &Settings) -> usize {
+    let shape = recipe.shape.with_legacy(&settings.legacy_knobs);
+    shape.rank_thresholds().0
+}
+
+fn apply_live(tuner: Option<&Tuner>, recipe: &Recipe, apply: impl FnOnce()) {
+    let t0 = Instant::now();
+    apply();
+    if let Some(t) = tuner {
+        t.loaded_live(recipe, t0.elapsed().as_secs_f64());
+    }
 }

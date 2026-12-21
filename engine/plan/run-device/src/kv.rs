@@ -388,7 +388,11 @@ pub(crate) fn save_dev_state<D: Device>(
                 if let Some(HostSnap::Unified(old)) = snaps.host.remove(&(slot, snap)) {
                     retire_dev_bufs(ctx, vec![old]);
                 }
-                let buf = DeviceBuffer::alloc(ctx, total)?;
+                let buf = match DeviceBuffer::alloc(ctx, total) {
+                    Ok(buf) => buf,
+                    Err(e) if crate::tap_stage::is_alloc_oom(&e) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                };
                 snaps.host.insert((slot, snap), HostSnap::Unified(buf));
             }
             let Some(HostSnap::Unified(buf)) = snaps.host.get(&(slot, snap)) else {

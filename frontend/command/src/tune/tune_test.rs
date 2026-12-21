@@ -644,22 +644,16 @@ fn mcp_tune_routes() {
         args[key] = value;
         assert!(call("tune_quality_gate", args).is_null(), "{key}");
     }
-    let reset = json!({"recipe": {}, "draft_reset": true});
-    for (name, args) in [
-        ("tune_measure", m(reset, "decode")),
-        ("tune_measure", m(json!(null), "x")),
-        ("tune_explain", json!({"ask": "x"})),
-    ] {
-        assert!(call(name, args).is_null(), "{name}");
+    for (n, a) in [("tune_measure", m(json!({"recipe": {}, "draft_reset": true}), "decode")), ("tune_measure", m(json!(null), "x")), ("tune_explain", json!({"ask": "x"}))] {
+        assert!(call(n, a).is_null(), "{n}");
     }
-    let params = json!({"name": "tune_schema", "arguments": {"handle": "x"}});
-    let unknown = ask(
-        &mut servers,
-        json!({"id": 2, "method": "tools/call", "params": params}),
-    );
-    assert_eq!(unknown["result"]["isError"], true);
-    let bogus = json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}});
-    assert_eq!(ask(&mut servers, bogus)["error"]["code"], -32602);
-    let b = RemoteBackend::new(&url).with_api_key(Some("k1".into()));
-    assert_eq!(b.schema().unwrap()["auth"], "Bearer k1");
+    assert_eq!(ask(&mut servers, json!({"id": 2, "method": "tools/call", "params": {"name": "tune_schema", "arguments": {"handle": "x"}}}) )["result"]["isError"], true);
+    assert_eq!(ask(&mut servers, json!({"id": 3, "method": "tools/call", "params": {"name": "tune_bogus"}}))["error"]["code"], -32602);
+    assert_eq!(RemoteBackend::new(&url).with_api_key(Some("k1".into())).schema().unwrap()["auth"], "Bearer k1");
+}
+#[test]
+fn blind_spots() {
+    let body = r#"const s={ranked:true,slots:8,prefill_rows:512,draft:{block:7},knobs:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",least:1,most:16,default:2},{kernel:"metal",name:"x",least:0,most:4,default:1},{kernel:"lanes",name:"router",least:0,most:1,default:null},{kernel:"arx_sum",name:"two_shot_bytes",least:0,most:67108864,default:null},{kernel:"grid_sum",name:"min_bytes",least:0,most:67108864,default:8192},{kernel:"spec",name:"conf_stop",least:0,most:100,default:50,live:true},{kernel:"spec",name:"tree_budget",least:0,most:64,default:0,live:false},{kernel:"batch",name:"reserve_mib",least:0,most:4096,default:0},{kernel:"tree_attn",name:"mla_mx8",least:0,most:1,default:1}]};const regs=regimesOf({prompt_tokens:128,tokens:32,streams:1,target:"decode",regimes:[1,4,8].map((n)=>({prompt_tokens:128,tokens:32,streams:n,target:"decode"})).concat([{prompt_tokens:512,tokens:1,streams:1,target:"prefill"}])},s);const capRegs=regimesOf({regimes_auto:true,prompt_tokens:32,tokens:32,streams:1,target:"decode"},{slots:8,prefill_rows:32,draft:{block:7,draft_k:7}});const sc={prefill_rows:512,draft:{block:7,draft_k:2}};const lr=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},regs.all,s);const cl=lowerRows({prompt_tokens:128,tokens:32,streams:1,guards:[]},[{prompt_tokens:128,tokens:32,streams:1,target:"decode"}],sc);const ex={decode:[{target:{rows:64},values:[{kernel:"picked_trellis_moe_prefill",name:"min_rows_per_expert",rule:"picked_trellis_moe_prefill",value:2,chosen:false},{kernel:"metal",name:"x",rule:"metal",value:1,chosen:false}]}]};const ctx={schema:s,best:{shape:[]},drafted:true,sums:null,config:{args:{}},metrics:{spent:{tessera_arx_reduce:{seconds:0.01,count:1},lane_sum:{seconds:0.002,count:1},cuda_dh_screen:{seconds:0.005,count:1}}}};const ed=engineKnobs(ctx,[]).map((k)=>k.key),es=engineKnobs(ctx,["spec:tree_budget"]).map((k)=>k.key);return{ok:same(lr.rows,[1,4,8,32,64])&&same(regs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[65,512]])&&same(capRegs.all.map((r)=>r.rows),[[1,8],[9,32],[33,64],[9,32]])&&verifyRowsOf(1,sc)===3&&spotKey("k:n",{scope_rows:true,target:"decode",streams:1},sc)==="k:n,rows=3..3"&&same(cl.rows,[1,3])&&same(activeKnobs(s,ex,[],"decode",8).map((k)=>k.key),["picked_trellis_moe_prefill:min_rows_per_expert"])&&ed.includes("lanes:router")&&ed.includes("arx_sum:two_shot_bytes")&&ed.includes("spec:conf_stop")&&!ed.includes("spec:tree_budget")&&!ed.includes("batch:reserve_mib")&&same(es,["spec:tree_budget"])&&commActive(ctx,"arx_sum")&&!commActive(ctx,"grid_sum")&&familyMatches("cuda_dh_screen","dualhead")&&familyMatches("cuda_dh_screen","cuda_screened_head")&&engineKnobSpec(s.knobs[3],null).most===16777216&&regimeAsk({prompt_tokens:128,tokens:32,streams:8,target:"decode"},ctx,null).prompts.length===8&&isLossyKnob({name:"mla_mx8"})};"#;
+    let src = format!("{}\nexport function run(c) {{ {body} }}", BUILTIN.replace("export function run(", "function tuneRun("));
+    assert_eq!(run_src(Mock::of(0), Args::default(), &src).unwrap().0["ok"], json!(true));
 }

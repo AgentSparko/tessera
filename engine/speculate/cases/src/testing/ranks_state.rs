@@ -299,7 +299,8 @@ pub fn ranks_replay_paged() {
             assert!(Hooks::restore_state(&mut e, 0, 0, 4).unwrap());
         }
     });
-    assert!(bads.iter().all(|b| c0.exchange(b).is_ok()) && bad_f.join().is_ok());
+    let ack = [vec![1], vec![1]];
+    assert!(ack.iter().chain(&bads).all(|b| c0.exchange(b).is_ok()) && bad_f.join().is_ok());
 }
 
 /// Verifies 2-rank ERNIE-5.5 paged warm prefix replay parity.

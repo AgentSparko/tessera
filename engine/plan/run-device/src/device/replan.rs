@@ -411,8 +411,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         self.io_stage.borrow_mut().drain()?;
         let min_plan = self.base.held.split_var_weights(plan, false);
-        let stage_alloc =
-            (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage);
+        let stage_alloc = if self.ctx.unified() {
+            0
+        } else {
+            (tessera_run::run::stage_bytes(min_plan.as_ref()) as u64).max(self.base.stage)
+        };
         let stage = |r: &Self| stage_alloc + r.mx4_kn.bytes();
         let reserve = |r: &Self| stage(r) + r.tap_stage.alloc_bytes() + r.stash.alloc_bytes();
         let plan_bytes: u64 = min_plan.buffers.iter().map(|&b| b as u64).sum();

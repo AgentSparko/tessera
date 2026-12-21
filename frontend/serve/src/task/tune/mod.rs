@@ -119,7 +119,8 @@ fn build_tuner(
         .ranked(!o.ranks.alone())
         .world_size(o.ranks.count())
         .slots(slots)
-        .build(&o.build);
+        .build(&o.build)
+        .sums(load.given("--sums"));
     if let Some((probe, dr)) = draft {
         tuner = tuner.with_draft(probe, dr);
     }
@@ -144,9 +145,8 @@ impl Served {
                 let tuner = build_tuner(load, engine, at, draft, &wake, batched);
                 let active = match (mode, load.options.ranks.alone()) {
                     (Some(mode), true) => Some(mode),
-                    (Some(ReloadMode::Retune | ReloadMode::SpecFull), false) if batched => {
-                        Some(ReloadMode::LiveOnly)
-                    }
+                    (Some(ReloadMode::Retune), false) => Some(ReloadMode::Retune),
+                    (Some(ReloadMode::SpecFull), false) if batched => Some(ReloadMode::LiveOnly),
                     _ => None,
                 };
                 match active {
@@ -203,3 +203,110 @@ impl Served {
         )
     }
 }
+
+/// Runs rank-coordinated `retune`, check, and shared rollback.
+pub(crate) fn sync_retune(
+    engine: &mut Engine,
+    current: &mut Recipe,
+    recipe: Recipe,
+    check: impl FnOnce(&mut Engine, &Recipe) -> Result<(), String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    match engine.retune(&recipe) {
+        Ok(true) => {}
+        Ok(false) => {
+            let msg = "recipe requires a full reload: restart with the recipe".into();
+            return Ok((Some(msg), None));
+        }
+        Err(e) => return Ok((Some(e.to_string()), Some(e.to_string()))),
+    }
+    let mine = check(engine, &recipe);
+    let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+    if agreed.is_ok() {
+        *current = recipe;
+        return Ok((None, None));
+    }
+    let err = agreed.unwrap_err();
+    // Roll back together so collectives stay synced.
+    let fatal = match engine.retune(current) {
+        Ok(true) => None,
+        Ok(false) => Some(format!("{err}: rollback needs a full reload")),
+        Err(r) => Some(format!("{err}: rollback failed: {r}")),
+    };
+    let my_fatal = fatal.as_ref().map_or(Ok(()), |e| Err(e.clone()));
+    let fatal = match engine.agree(my_fatal).map_err(|e| e.to_string())? {
+        Ok(()) => fatal,
+        Err(e) => fatal.or(Some(e)),
+    };
+    Ok((Some(err), fatal))
+}
+
+/// Follows a ranked retune loop until `heed()` ends.
+pub(crate) fn follow_retune(
+    engine: &mut Engine,
+    current: &mut Recipe,
+    max_rows: Option<usize>,
+    mut follow_once: impl FnMut(&mut Engine) -> Result<(), String>,
+    mut check: impl FnMut(&mut Engine, &Recipe) -> Result<(), String>,
+) -> Result<(), String> {
+    loop {
+        follow_once(engine)?;
+        let Some(ask) = engine.heed().map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let chunk = engine.chunk(max_rows);
+        let tried = prepare(engine, current, &ask, chunk);
+        let mine = tried.as_ref().map(drop).map_err(String::clone);
+        let agreed = engine.agree(mine).map_err(|e| e.to_string())?;
+        let (Ok(recipe), Ok(())) = (tried, agreed) else {
+            continue;
+        };
+        let (_, fatal) = sync_retune(engine, current, recipe, &mut check)?;
+        if let Some(f) = fatal {
+            return Err(f);
+        }
+    }
+}
+
+use super::generate::{check_lowering, warm_spec_cap};
+use crate::start::Options;
+use tessera_engine::Settings;
+
+pub(in crate::task) fn check_retune(
+    (o, settings): (&Options, &Settings),
+    engine: &mut Engine,
+    recipe: &Recipe,
+    (draft_k, tree_budget): (usize, usize),
+) -> Result<(), String> {
+    let own = super::draft::own_rows(recipe, settings);
+    let max_rows = warm_spec_cap(o, engine, draft_k, own).max(tree_budget.min(own));
+    check_lowering(o, engine, Some(max_rows))
+}
+
+pub(in crate::task) fn retune_step(
+    (o, settings): (&Options, &Settings),
+    (engine, current): (&mut Engine, &mut Recipe),
+    recipe: Recipe,
+    caps: (usize, usize),
+) -> (Option<String>, Option<String>) {
+    match engine.retune(&recipe) {
+        Ok(true) => {
+            let Err(e) = check_retune((o, settings), engine, &recipe, caps) else {
+                *current = recipe;
+                return (None, None);
+            };
+            // Roll back, so the engine never serves the failed recipe.
+            let fatal = match engine.retune(current) {
+                Ok(true) => None,
+                Ok(false) => Some(format!("{e}: rollback needs a full reload")),
+                Err(r) => Some(format!("{e}: rollback failed: {r}")),
+            };
+            (Some(e), fatal)
+        }
+        Ok(false) => (
+            Some("recipe requires a full reload: restart with the recipe".into()),
+            None,
+        ),
+        Err(e) => (Some(e.to_string()), Some(e.to_string())),
+    }
+}
+

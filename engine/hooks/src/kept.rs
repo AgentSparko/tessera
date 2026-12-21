@@ -145,13 +145,13 @@ impl SnapTrack {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next_landmark(&self) -> u32 {
-        let bs = self.snaps.iter().filter(|&&(_, id)| id >= FIRST_BUCKET);
-        if bs.clone().count() >= 4
-            && let Some(&(_, id)) = bs
-                .filter(|&&(_, id)| self.pinned != Some(id))
-                .min_by_key(|&&(p, id)| (p, id))
-        {
+        self.next_landmark_at(None)
+    }
+
+    pub(crate) fn next_landmark_at(&self, incoming: Option<usize>) -> u32 {
+        if let Some(id) = self.evict_landmark(incoming) {
             return id;
         }
         let next = self
@@ -160,11 +160,11 @@ impl SnapTrack {
             .filter_map(|&(_, id)| (id >= FIRST_BUCKET).then_some(id + 1))
             .max()
             .unwrap_or(FIRST_BUCKET);
-        if self.pinned == Some(next) {
-            next + 1
-        } else {
-            next
-        }
+        next + u32::from(self.pinned == Some(next))
+    }
+
+    pub(crate) fn pinned(&self) -> Option<u32> {
+        self.pinned
     }
 
     /// The older free host ID for a long prompt end.
@@ -202,7 +202,7 @@ impl SnapTrack {
                     .iter()
                     .any(|&(p, id)| id >= FIRST_BUCKET && Self::landmark_bucket(p) == bucket)
             {
-                self.next_landmark()
+                self.next_landmark_at(Some(end))
             } else {
                 self.chunk_id()
             }

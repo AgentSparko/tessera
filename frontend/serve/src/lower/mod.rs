@@ -208,6 +208,11 @@ fn plain_entries<'a>(
         .collect()
 }
 
+/// Whether `name` trades precision or determinism for speed.
+pub fn is_lossy_knob(name: &str) -> bool {
+    Knobs::is_lossy_knob(name)
+}
+
 /// A knob as JSON, with any kernel base values.
 fn knob_row(
     kernel: &str,
@@ -217,8 +222,9 @@ fn knob_row(
     legacy_env: Option<&str>,
 ) -> Value {
     let live = kernel == "spec" && tessera_engine::is_live_spec(name);
+    let lossy = is_lossy_knob(name);
     let mut row = json!({
-        "kernel": kernel, "name": name, "least": range.0, "most": range.1, "live": live,
+        "kernel": kernel, "name": name, "least": range.0, "most": range.1, "live": live, "lossy": lossy,
     });
     if let Some(env) = legacy_env {
         row["legacy_env"] = json!(env);

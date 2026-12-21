@@ -8,10 +8,11 @@ const COMPUTE = ["exact", "bf16"];
 const DRAFT_TOKENS = 256;
 // Kept row forms for `--kv-dtype`.
 const KEPT_FORMS = ["f32", "bf16", "fp8", "int4", "nvfp4"];
-const ENGINE = ["batch", "kv", "spec", "cuda_l2_persist", "l2_strip", "metal_replay"];
+const ENGINE = ["batch", "kv", "spec", "cuda_l2_persist", "marks", "l2_strip", "metal_replay"];
 // Exact engine keys whose family name collides with a linear kernel (`lanes`).
 const ENGINE_KEYS = ["lanes:router"];
 const RANKED = ["ranks", "arx_sum", "grid_sum", "p2p_sum", "shard"];
+const ENGINE_UNSAFE = new Set(["batch:reserve_mib", "batch:held_mib"]);
 const BUNDLE_MAX_ROUNDS = 6;
 const BUNDLE_KERNEL_GAIN = 0.02;
 const DEFAULT_MIN_KERNEL_PCT = 1.0;
@@ -20,7 +21,10 @@ const REF_HISTORY_MAX = 5;
 const PAIR_LOGS_MAX = 8;
 const TWINS = [["trellis_turned", "trellis_mma"], ["lane_norm", "layer_norm", "add_rms_norm"]];
 const SKIP_NOTE_EVERY = 10;
-const ENGINE_BYTES_GRID = [0, 8192, 12288, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288, 1048576];
+const ENGINE_BYTES_GRID = [
+  0, 8192, 12288, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288, 1048576, 2097152, 4194304, 8388608,
+  16777216,
+];
 const ENGINE_MIB_GRID = [0, 128, 256, 512, 1024, 2048, 4096];
 const ENGINE_L2_MIB_GRID = [0, 4, 8, 12, 16, 24, 32, 48, 64];
 const ENGINE_L2_STRIP_MIB_GRID = [0, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
@@ -124,28 +128,33 @@ function sortedRegimes(config, schema) {
   return { list, decode, prefill, top: schema.prefill_rows || config.prompt_tokens };
 }
 
-// Splits rows 1..top so each regime owns one span.
+function regimeRows(r, schema) {
+  return Math.max(1, r.target === "prefill" ? r.prompt_tokens : verifyRowsOf(r.streams, schema));
+}
+
+// Splits 1..top across distinct target rows, sharing ties.
 function regimesOf(config, schema) {
   const { list, decode, prefill, top } = sortedRegimes(config, schema);
-  let lo = 1;
-  for (let i = 0; i < decode.length; i++) {
-    const last = i === decode.length - 1 && prefill.length === 0;
-    decode[i].rows = [lo, last ? top : decode[i].streams];
-    lo = decode[i].streams + 1;
-  }
-  for (let i = 0; i < prefill.length; i++) {
-    const last = i === prefill.length - 1;
-    prefill[i].rows = [lo, last ? top : prefill[i].prompt_tokens];
-    lo = prefill[i].prompt_tokens + 1;
-  }
   const all = decode.concat(prefill);
-  for (const r of all) r.label = guardLabel(r);
+  const targets = Array.from(new Set(all.map((r) => regimeRows(r, schema)))).sort((a, b) => a - b);
+  const cap = Math.max(1, top, targets[targets.length - 1] || 1);
+  const spans = new Map();
+  let lo = 1;
+  for (let i = 0; i < targets.length; i++) {
+    const hi = i === targets.length - 1 ? cap : targets[i];
+    spans.set(targets[i], [lo, hi]);
+    lo = hi + 1;
+  }
+  for (const r of all) {
+    r.rows = spans.get(regimeRows(r, schema)).slice();
+    r.label = guardLabel(r);
+  }
   return { all, primary: all.indexOf(list[0]) };
 }
 
 function spanKey(key, regime, ctx) {
   if (ctx.regimes.length > 1) return `${key},rows=${regime.rows[0]}..${regime.rows[1]}`;
-  return spotKey(key, ctx.config);
+  return spotKey(key, ctx.config, ctx.schema);
 }
 
 // Natural prompts for drafted decode. Filler text drafts too easily.
@@ -161,7 +170,7 @@ function regimeAsk(regime, ctx, tokensOverride) {
   const reuse = Boolean(ctx.config.args && ctx.config.args.reuse_prefix);
   const own = ctx.config.args && ctx.config.args.prompts;
   const list = Array.isArray(own) && own.length ? own : PROMPTS;
-  if (!ctx.drafted || regime.target !== "decode" || regime.streams > 4) {
+  if (!ctx.drafted || regime.target !== "decode") {
     return makeWorkloadAsk(regime, reuse, tokensOverride);
   }
   // Enough verify steps for a steady step rate.
@@ -1475,7 +1484,7 @@ function engineKnobSpec(k, current) {
   let most = k.most;
   let candidates = null;
   if (/_bytes$/.test(name) || name === "crossover" || name === "scatter_crossover") {
-    most = Math.min(k.most, hasDef ? Math.max(k.default * 16, 1048576) : 1048576);
+    most = Math.min(k.most, hasDef ? Math.max(k.default * 16, 16777216) : 16777216);
     candidates = ENGINE_BYTES_GRID.slice();
   } else if (/_width$/.test(name)) {
     most = Math.min(k.most, hasDef ? Math.max(k.default * 4, 8192) : 8192);
@@ -1526,9 +1535,10 @@ function engineKnobs(ctx, filters) {
   for (const k of ctx.schema.knobs || []) {
     const key = knobKey(k.kernel, k.name);
     if (!kinds.includes(k.kernel) && !ENGINE_KEYS.includes(key)) continue;
-    // Step rate cannot score spec depth acceptance changes.
-    if (k.kernel === "spec") continue;
-    if (filters.length > 0 && !filters.some((f) => key === f || k.kernel === f)) continue;
+    const explicit = filters.length > 0 && filters.some((f) => key === f || k.kernel === f);
+    if (filters.length > 0 && !explicit) continue;
+    if (ENGINE_UNSAFE.has(key) && !explicit) continue;
+    if (k.kernel === "spec" && !explicit && (!ctx.drafted || !k.live)) continue;
     const current = set.has(key) ? set.get(key) : k.default;
     const spec = engineKnobSpec(k, current);
     out.push({
@@ -1552,8 +1562,11 @@ function commActive(ctx, kernel) {
   if (!/_sum$/.test(kernel)) return true;
   const fams = Array.from(spentByFamily(ctx.metrics && ctx.metrics.spent).byFamily.keys());
   if (fams.some((f) => familyMatches(f, kernel))) return true;
-  if (typeof ctx.sums === "string" && ctx.sums) return ctx.sums.startsWith(kernel.replace(/_sum$/, ""));
-  return !fams.some((f) => /_sum(_|:|$)/.test(f));
+  if (typeof ctx.sums === "string" && ctx.sums) {
+    const s = ctx.sums.toLowerCase();
+    if (s !== "auto") return s.startsWith(kernel.replace(/_sum$/, ""));
+  }
+  return !fams.some((f) => /^(arx|grid|p2p)_sum(_|:|$)|^tessera_arx(_|:|$)/.test(f));
 }
 
 // Whether a backend-specific engine family matches the server backend.
@@ -1719,7 +1732,7 @@ function newContext(config, schema, current, baseExplain, startedS) {
     bestDraftFallbacks: fallbackInfo(baseExplain && baseExplain.draft).count,
     hasDraft: start.draft_shape != null || Boolean(schema.draft),
     startExplain: baseExplain,
-    lowerAsk: lowerRows(config, all),
+    lowerAsk: lowerRows(config, all, schema),
     bestExplain: baseExplain,
     bestFallbacks: fallbackInfo(baseExplain).count,
     bestFullFallbacks: fallbackInfo(baseExplain).count,
@@ -1765,12 +1778,19 @@ function newContext(config, schema, current, baseExplain, startedS) {
   };
 }
 
-function lowerRows(config, regimes) {
+function lowerRows(config, regimes, schema) {
   const rows = new Set(explainRows(config));
+  const width = verifyWidth(schema);
+  if (width > 1) {
+    for (const r of Array.from(rows)) rows.add(r * width);
+  }
   let prefill = explainPrefillRows(config);
   for (const r of regimes) {
     if (r.target === "prefill") prefill = Math.max(prefill, r.prompt_tokens);
-    else rows.add(r.streams);
+    else {
+      rows.add(r.streams);
+      if (width > 1) rows.add(r.streams * width);
+    }
   }
   return { rows: Array.from(rows).sort((a, b) => a - b), prefill_rows: prefill };
 }
@@ -2579,7 +2599,12 @@ export function run(config) {
     ctx.regimeMetricsVer = before.map(() => 0);
     ctx.scores = cal.scores;
     if (force) notePenalty(ctx);
-    ctx.sums = (current && current.recipe && current.recipe.sums) || schema.sums || null;
+    ctx.sums =
+      typeof schema.sums === "string"
+        ? schema.sums
+        : typeof (current && current.recipe && current.recipe.sums) === "string"
+          ? current.recipe.sums
+          : null;
     knobs = activeKnobs(schema, baseExplain, filters, target, config.streams);
     const ranked = rankSpent(metrics.spent, 40);
     knobs.sort((a, b) => knobPriority(b, ranked) - knobPriority(a, ranked));

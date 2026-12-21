@@ -112,3 +112,24 @@ fn scoped_plain_knobs() {
     );
     assert!(Knobs::split_flag("k:n=42,cols=3").is_err());
 }
+
+#[test]
+fn lossy_knobs() {
+    for name in [
+        "fp8_q",
+        "mla_mx8",
+        "gqa_mx8",
+        "fast_exp2",
+        "qt_mx8",
+        "fast_tanh",
+        "mxint8_bf16_x",
+        "mx8_tc",
+        "mx8_tc_min_rpe",
+        "mx8_dual_ob",
+    ] {
+        assert!(crate::is_lossy_knob(name), "expected {name} to be lossy");
+    }
+    for name in ["tile", "min_rows_per_expert", "router", "two_shot_bytes"] {
+        assert!(!crate::is_lossy_knob(name), "expected {name} lossless");
+    }
+}

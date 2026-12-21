@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -358,6 +358,7 @@ struct DraftTune {
     layers: Value,
     recipe: Mutex<Recipe>,
     block: usize,
+    draft_k: AtomicUsize,
     /// False while the drafter inherits the target's spec.
     custom: AtomicBool,
     /// Set by MTP: the drafter can inherit the target.
@@ -393,6 +394,8 @@ pub(crate) struct Tuner {
     slots: usize,
     /// The version and commit `/tune/schema` reports.
     build: String,
+    /// Cross-rank sum transport flag (`--sums`), if given.
+    sums: Option<String>,
     /// Reload mode for `/tune/apply`.
     mode: ReloadMode,
     /// Recent explains, oldest first. A matching apply skips lowering.
@@ -435,6 +438,7 @@ impl Tuner {
             world_size: 1,
             slots: 1,
             build: env!("CARGO_PKG_VERSION").into(),
+            sums: None,
             mode: ReloadMode::Full,
             explained: Mutex::new(VecDeque::new()),
         }
@@ -449,6 +453,7 @@ impl Tuner {
             layers,
             recipe: Mutex::new(recipe.clone()),
             block,
+            draft_k: AtomicUsize::new(block),
             custom: AtomicBool::new(true),
             inherits: AtomicBool::new(false),
         });
@@ -460,6 +465,13 @@ impl Tuner {
         if let Some(d) = &self.draft {
             d.custom.store(custom, Ordering::Relaxed);
             d.inherits.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Sets effective draft token cap for `/tune/schema`.
+    pub(crate) fn set_draft_k(&self, k: usize) {
+        if let Some(d) = &self.draft {
+            d.draft_k.store(k, Ordering::Relaxed);
         }
     }
 
@@ -496,6 +508,12 @@ impl Tuner {
     /// The same tuner, reporting `build` as its version.
     pub(crate) fn build(mut self, build: &str) -> Self {
         self.build = build.into();
+        self
+    }
+
+    /// Records the `--sums` transport flag for `/tune/schema`.
+    pub(crate) fn sums(mut self, sums: Option<&str>) -> Self {
+        self.sums = sums.map(str::to_string);
         self
     }
 
@@ -707,6 +725,9 @@ impl Tune for Tuner {
         out["explain_spots"] = json!(true);
         out["explain_phase"] = json!(true);
         out["apply_force"] = json!(self.mode != ReloadMode::LiveOnly);
+        if let Some(sums) = &self.sums {
+            out["sums"] = json!(sums);
+        }
         out["reload_mode"] = json!(match self.mode {
             ReloadMode::Full => "full",
             ReloadMode::SpecFull => "spec_full",
@@ -721,6 +742,7 @@ impl Tune for Tuner {
                 "weights": schema_weights(dp.graph(), &dpins),
                 "layers": d.layers,
                 "block": d.block,
+                "draft_k": d.draft_k.load(Ordering::Relaxed),
             });
         }
         out

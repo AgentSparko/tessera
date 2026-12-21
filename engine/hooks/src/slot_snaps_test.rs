@@ -79,6 +79,12 @@ fn evicted_tails() {
         tr.record(fed, id);
         assert!(tr.snaps.iter().filter(|&&(_, s)| s >= 6).count() <= 4);
     }
+    assert!(tr.snaps.iter().any(|&(p, s)| s >= 6 && p == 4096));
+    assert!(
+        tr.snaps
+            .iter()
+            .any(|&(p, s)| s >= 6 && (8192..=57_344).contains(&p))
+    );
     let s = crate::SnapTrack::adopted(vec![(4096, 6), (8192, 7), (12288, 8), (16384, 9)], Some(6));
     assert_eq!(s.next_landmark(), 7);
 }
