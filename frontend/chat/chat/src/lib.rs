@@ -11,7 +11,9 @@ pub use marks::{EDGE_MARK, Marks, PLAIN_MARK};
 pub use native::{RENDERERS, Renderer, Signs};
 pub use parts::ContentFormat;
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
-pub use response::{Markers, ResponseEvent, ResponseParser, ResponseStream, repair_tool_args};
+pub use response::{
+    Markers, ResponseEvent, ResponseParser, ResponseStream, ToolBody, ToolGrammar, repair_tool_args,
+};
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};
 #[doc(hidden)]

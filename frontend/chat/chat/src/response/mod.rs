@@ -11,7 +11,7 @@ use spec::{BlockSpec, Body, ConfigFile, Opener};
 use std::error::Error;
 use std::sync::Arc;
 
-pub use formats::{FORMATS, Format, Markers, escape_attr, pick};
+pub use formats::{FORMATS, Format, Markers, ToolBody, ToolGrammar, escape_attr, pick};
 pub use json::repair_tool_args;
 pub use reply::ResponseStream;
 

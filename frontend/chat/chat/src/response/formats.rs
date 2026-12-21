@@ -92,6 +92,37 @@ pub struct Markers<T> {
     pub call_close: T,
 }
 
+/// Tool-call dialect metadata for a response parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolGrammar {
+    pub outer: Option<[String; 2]>,
+    pub open: Vec<String>,
+    pub close: Vec<String>,
+    pub call_prefix: Option<String>,
+    pub body: ToolBody,
+}
+
+/// Body syntax of a parsed tool-call block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolBody {
+    JsonObject,
+    JsonWrapped {
+        name_key: String,
+        args_key: String,
+    },
+    JsonCustom {
+        unquoted_keys: bool,
+        string_delims: Vec<[String; 2]>,
+    },
+    Tags {
+        pattern: String,
+        xtml_attrs: bool,
+        json_tag: Option<[String; 2]>,
+    },
+    Atem,
+    Text,
+}
+
 fn open(b: &Option<BlockSpec>) -> Vec<&str> {
     b.as_ref().map_or(Vec::new(), |b| b.open.triggers())
 }
@@ -127,6 +158,58 @@ impl ResponseParser {
             call_open: open(&self.tool_calls),
             call_close: close(&self.tool_calls),
         }
+    }
+
+    /// Tool-call dialect metadata, or `None` without tool support.
+    pub fn tool_grammar(&self) -> Option<ToolGrammar> {
+        let block = self.tool_calls.as_ref()?;
+        if self.atem {
+            return Some(ToolGrammar {
+                outer: None,
+                open: vec!["<atem:function_calls>".into()],
+                close: vec!["</atem:function_calls>".into()],
+                call_prefix: None,
+                body: ToolBody::Atem,
+            });
+        }
+        let body = match &block.body {
+            Body::Json(args) if args.unquoted_keys || !args.string_delims.is_empty() => {
+                ToolBody::JsonCustom {
+                    unquoted_keys: args.unquoted_keys,
+                    string_delims: args.string_delims.clone(),
+                }
+            }
+            Body::Json(_) => match json_wrapper_keys(block.transform.as_ref()) {
+                Some((name_key, args_key)) => ToolBody::JsonWrapped {
+                    name_key: name_key.into(),
+                    args_key: args_key.into(),
+                },
+                None => ToolBody::JsonObject,
+            },
+            Body::Tags {
+                regex,
+                xtml_attrs,
+                json_tag,
+                ..
+            } => ToolBody::Tags {
+                pattern: regex.as_str().into(),
+                xtml_attrs: *xtml_attrs,
+                json_tag: json_tag.clone(),
+            },
+            Body::Text => ToolBody::Text,
+        };
+        Some(ToolGrammar {
+            outer: block.outer.clone(),
+            open: block.open.triggers().into_iter().map(Into::into).collect(),
+            close: block
+                .close
+                .consuming()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            call_prefix: block.call_prefix.clone(),
+            body,
+        })
     }
 
     /// Copies `thinking_off`, its budget and `in_text` from a matching built-in.
