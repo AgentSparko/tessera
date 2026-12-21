@@ -1,5 +1,7 @@
 //! Host plans the CUDA and Metal group index rules share.
 
+pub use crate::group_index::{pool_load, pool_source_of, score_load};
+pub use crate::indexer::{Sizes as IndexerSizes, find_site as find_indexer_site};
 use tessera_lower::kept::Layout;
 use tessera_lower::{
     Arg, Draft, Extent, Keeping, Kernel, Launch, Load, Ops, Read, Shape, Step, T, ZoneKind, sites,

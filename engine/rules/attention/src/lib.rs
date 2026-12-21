@@ -3,31 +3,17 @@
 tessera_automod::dir!(
     "src",
     private,
-    skip = [
-        "conv",
-        "flash",
-        "group_index",
-        "group_plan",
-        "hand",
-        "indexer",
-        "listed",
-        "qsa"
-    ]
+    skip = ["group_plan", "hand", "listed", "qsa"]
 );
-pub mod conv;
-pub mod flash;
-pub mod group_index;
 pub mod group_plan;
 pub mod hand;
-pub mod indexer;
 pub mod listed;
 pub mod qsa;
 
-use tessera_graph::DimName;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
 use tessera_lower::kernels::Map;
-use tessera_lower::module::Target;
+pub(crate) use tessera_lower::plan_target;
 use tessera_lower::{Arg, Draft, T, Tree, sites};
 
 /// The scalars of `kept` over `seqs` and `context`, as counts.
@@ -38,14 +24,6 @@ pub(crate) fn kept_args(
 ) -> impl Iterator<Item = Arg> {
     let values = kept.values(seqs, context);
     values.into_iter().map(|v| Arg::count(v as usize))
-}
-
-/// Knob target resolved against plan `Rows`, falling back to `fallback`.
-pub fn plan_target<'a>(tree: &'a Tree<'_>, fallback: usize) -> Target<'a> {
-    Target {
-        rows: tree.size(DimName::Rows).unwrap_or(fallback as u64),
-        chip: &tree.chip,
-    }
 }
 
 /// Checks a two-float-input kernel's accepted input forms.

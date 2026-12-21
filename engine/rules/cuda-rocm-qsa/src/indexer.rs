@@ -1,6 +1,6 @@
 //! ROCm wave32 WMMA Lightning Indexer lowering rule.
 
-use tessera_attention::indexer::TiledIndexer;
+use tessera_lower::sites::TiledIndexer;
 use tessera_cuda_attention::{indexer_args, indexer_site};
 use tessera_device::{Backend, cuda_prefixed, io_defs, needs, rocm_rule};
 use tessera_graph::Order;

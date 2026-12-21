@@ -3,6 +3,7 @@
 mod passes;
 mod split;
 
+pub use crate::flash::sunk;
 use split::{load_tiered4, load_tiered4_inline};
 
 use tessera_codegen::kept::{self, Dense, Layout};

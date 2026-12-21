@@ -2,9 +2,10 @@
 
 tessera_automod::dir!("src/sites", private);
 
-pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm};
+pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm, TiledIndexer};
 pub use chain::Chain;
 pub use coded::{Coded, group_launch, group_load};
+pub use conv::match_conv_site;
 pub use gather::Gather;
 pub use matmul::{After, Finished, Matmul, Picked, Rotated, Unscaled};
 pub use near::Near;
