@@ -1,7 +1,7 @@
 //! CUDA BF16 stacked matmul with fused input/output view strides.
 
 use crate::{WARPS, cuda_rule, needs, one_launch};
-use tessera_graph::{Op, Order, View};
+use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
@@ -94,6 +94,9 @@ enum SfKind {
         self.min_blocks,
         self.x_form.name(),
         self.out_form.name(),
+        self.gate_form.map(<dyn Stored>::name),
+        self.gate_round_m,
+        self.gate_round_s,
     )),
     unproven,
 )]
@@ -117,6 +120,9 @@ struct StackedFused {
     form: &'static dyn Stored,
     x_form: &'static dyn Stored,
     out_form: &'static dyn Stored,
+    gate_form: Option<&'static dyn Stored>,
+    gate_round_m: bool,
+    gate_round_s: bool,
 }
 
 /// Kernel name, entry and block define.
@@ -154,6 +160,7 @@ fn sf_grid(k: &StackedFused) -> ((usize, usize), usize, usize) {
 fn sf_accepts(k: &StackedFused, input: usize, form: &dyn Stored) -> bool {
     match input {
         1 => form.name() == k.form.name(),
+        2 => k.gate_form.is_some_and(|g| form.name() == g.name()),
         _ => form.name() == k.x_form.name(),
     }
 }
@@ -172,7 +179,14 @@ fn sf_needs(k: &StackedFused) -> Needs {
 
 fn sf_source(k: &StackedFused) -> Source {
     let [_, entry, def] = sf_names(k);
-    fused_source_with(entry, k.min_blocks.map(|v| (def, v as usize)))
+    let defs = k
+        .min_blocks
+        .map(|v| (def, v as usize))
+        .into_iter()
+        .chain(k.gate_form.is_some().then_some(("SF_GATE", 1)))
+        .chain(k.gate_round_m.then_some(("SF_GATE_ROUND_M", 1)))
+        .chain(k.gate_round_s.then_some(("SF_GATE_ROUND_S", 1)));
+    fused_source_with(entry, defs)
 }
 
 fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
@@ -220,13 +234,17 @@ fn sf_load(k: &StackedFused, _: usize) -> Option<Load> {
         }
     };
     let w_bytes = 2.0 * k.batches as f64 * w_mult as f64 * k.n as f64 * k.k as f64;
+    let mut reads = vec![w_bytes, x_bytes];
+    if let Some(gf) = k.gate_form {
+        reads.push(gf.bytes(k.len) as f64);
+    }
     Some(Load {
         threads: across * down * threads,
         group: threads,
         group_bytes: group_bytes as f64,
         trips,
         trip,
-        reads: vec![w_bytes, x_bytes],
+        reads,
         written,
         flight,
     })
@@ -254,6 +272,10 @@ fn sf_launches(k: &StackedFused, step: &Step) -> Vec<Launch> {
         usize::from(k.out_form.name() == "bf16"),
     ];
     args.extend(tail.map(Arg::count));
+    if let Some(gf) = k.gate_form {
+        args.push(step.read(2));
+        args.push(Arg::count(usize::from(gf.name() == "bf16")));
+    }
     one_launch(args, Shape::grid(grid, threads))
 }
 
@@ -417,25 +439,59 @@ fn sf_min_blocks(kind: SfKind, swapped: bool, knobs: &Knobs, target: Target) -> 
     .map(|v| v as u32)
 }
 
+/// Unwraps `Sigmoid(Reshape?(raw_g))` matching `out_shape`.
+fn peel_sigmoid_gate(tree: &Tree, g: T, out_shape: &[usize]) -> Option<(T, bool)> {
+    let gn = tree.node(g);
+    if tree.root(g)
+        || gn.term != Term::Stage(Stage::Act(Act::Sigmoid))
+        || !float_form(gn.form)
+        || gn.shape != out_shape
+    {
+        return None;
+    }
+    let mut src = gn.args[0];
+    if !tree.root(src)
+        && matches!(tree.node(src).term, Term::Op(Op::View(View::Reshape(_))))
+        && preserves_rounding(tree, src, tree.node(src).args[0])
+    {
+        src = tree.node(src).args[0];
+    }
+    (plain_float(tree, src) && tree.elements(src) == out_shape.iter().product::<usize>())
+        .then_some((src, gn.form.name() == "bf16"))
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let root_node = tree.node(at);
-    let out_form = root_node.form;
+    let root = tree.node(at);
+    let out_form = root.form;
     if !float_form(out_form) {
         return None;
     }
-    let (mat, out_swap) = match &root_node.term {
+    let (inner_out, gate_src, gate_round_m, gate_round_s) = if root.term == Term::Stage(Stage::Mul)
+    {
+        let (a, b) = (root.args[0], *root.args.get(1)?);
+        [(a, b), (b, a)].into_iter().find_map(|(c, g)| {
+            (c != g && !tree.root(c) && float_form(tree.node(c).form)).then(|| {
+                let (s, rs) = peel_sigmoid_gate(tree, g, &root.shape)?;
+                Some((c, Some(s), tree.node(c).form.name() == "bf16", rs))
+            })?
+        })?
+    } else {
+        (at, None, false, false)
+    };
+    let inner_node = tree.node(inner_out);
+    let (mat, out_swap) = match &inner_node.term {
         Term::Op(Op::View(View::Permute(order)))
             if order[..] == [1, 0, 2]
-                && !tree.root(root_node.args[0])
-                && tree.node(root_node.args[0]).term == Term::Op(Op::Matmul) =>
+                && !tree.root(inner_node.args[0])
+                && tree.node(inner_node.args[0]).term == Term::Op(Op::Matmul) =>
         {
-            (root_node.args[0], true)
+            (inner_node.args[0], true)
         }
-        Term::Op(Op::Matmul) => (at, false),
+        Term::Op(Op::Matmul) => (inner_out, false),
         _ => return None,
     };
     let mnode = tree.node(mat);
-    if !float_form(mnode.form) || (out_swap && !preserves_rounding(tree, mat, at)) {
+    if !float_form(mnode.form) || (out_swap && !preserves_rounding(tree, mat, inner_out)) {
         return None;
     }
     let (x, w) = (mnode.args[0], mnode.args[1]);
@@ -466,7 +522,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let x_form = tree.node(x_src).form;
-    if !peeled_in && !out_swap {
+    if !peeled_in && !out_swap && gate_src.is_none() {
         return None;
     }
     if !x_bstep.is_multiple_of(4) || !x_rstep.is_multiple_of(4) || !x_off.is_multiple_of(4) {
@@ -531,6 +587,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if !scalar_ok && !can_mma64 && !can_mma16 {
         return None;
     }
+    let gate_form = gate_src.map(|g| tree.node(g).form);
     let len = batches.checked_mul(rows)?.checked_mul(n)?;
     let base = StackedFused {
         len,
@@ -552,7 +609,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         form,
         x_form,
         out_form,
+        gate_form,
+        gate_round_m,
+        gate_round_s,
     };
+    let mut reads = vec![x_src, leaf];
+    if let Some(g) = gate_src {
+        reads.push(g);
+    }
     let mut drafts = Vec::with_capacity(3);
     for (ok, kind, ch) in [
         (scalar_ok, SfKind::Scalar, 0),
@@ -566,7 +630,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 min_blocks,
                 ..base
             };
-            drafts.push(Draft::new(k, [x_src, leaf], len).choice(ch));
+            drafts.push(Draft::new(k, reads.clone(), len).choice(ch));
         }
     }
     Some(drafts)

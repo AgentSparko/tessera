@@ -6,7 +6,7 @@ use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
-    Arg, Draft, Kernel, Launch, Load, Needs, Source, Step, T, Term, Tree, load_key, sites,
+    Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
 
 const IDX_SM_WORDS: usize = 4608;
@@ -48,7 +48,7 @@ fn idx_entry(
         (self.idx.rows, self.idx.out_keys, self.idx.keys, self.idx.context, self.idx.kept.name()),
         (self.idx.heads, self.idx.dim, self.masked, self.qt, self.idx.tile_keys),
         (self.min_blocks, self.qt_min_blocks, self.idx.k_form.name(), self.entry),
-        (self.idx.q_bf16, self.idx.y_bf16, self.idx.w_bf16, self.store_cs),
+        (self.idx.q_bf16, self.idx.y_bf16, self.idx.w_bf16, self.store_cs, self.swap_grid, self.skip_tail),
     )),
     unproven,
 )]
@@ -59,6 +59,8 @@ struct FastIndexer {
     min_blocks: Option<u32>,
     qt_min_blocks: Option<u32>,
     store_cs: bool,
+    swap_grid: bool,
+    skip_tail: bool,
     entry: &'static str,
 }
 
@@ -85,7 +87,9 @@ fn idx_source(k: &FastIndexer) -> Source {
     let defs = val
         .map(|v| (key, v as usize))
         .into_iter()
-        .chain(k.store_cs.then_some(("IDX_STORE_CS", 1)));
+        .chain(k.store_cs.then_some(("IDX_STORE_CS", 1)))
+        .chain(k.swap_grid.then_some(("IDX_SWAP_GRID", 1)))
+        .chain(k.skip_tail.then_some(("IDX_SKIP_TAIL", 1)));
     let io = io_defs(defs, k.idx.q_bf16, k.idx.y_bf16, k.idx.w_bf16);
     attend_entry(k.entry, false, io)
 }
@@ -112,7 +116,18 @@ fn idx_load(k: &FastIndexer, _: usize) -> Option<Load> {
 }
 
 fn idx_launches(k: &FastIndexer, step: &Step) -> Vec<Launch> {
-    let shape = k.idx.grid(k.qt, k.threads());
+    let shape = match k.idx.grid(k.qt, k.threads()) {
+        Shape::Grid {
+            across,
+            down,
+            threads,
+        } if k.swap_grid => Shape::Grid {
+            across: down,
+            down: across,
+            threads,
+        },
+        s => s,
+    };
     vec![Launch {
         args: indexer_args(&k.idx, k.masked, step),
         shape,
@@ -286,6 +301,14 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
             (false, false) => tune.large_tile_keys(),
         });
     let entry = idx_entry(kf, qt, tune.fp8_q() != 0, (heads, dim));
+    let swap_grid = if qt { rows.div_ceil(8) } else { rows } >= 4;
+    let skip_tail = crate::indexer_topk::indexer_can_skip_tail(
+        tree,
+        at,
+        out_keys,
+        site.idx.y_bf16,
+        site.idx.keys.runtime(),
+    );
     let make = |idx: TiledIndexer, entry: &'static str| FastIndexer {
         idx,
         masked: site.masked,
@@ -293,6 +316,8 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         min_blocks: tune.min_blocks().map(|v| v as u32),
         qt_min_blocks: tune.qt_min_blocks().map(|v| v as u32),
         store_cs: tune.store_cs() != 0,
+        swap_grid,
+        skip_tail,
         entry,
     };
     Some(site.draft((tk, qt), entry, make))
