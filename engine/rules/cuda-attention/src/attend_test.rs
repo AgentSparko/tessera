@@ -441,6 +441,8 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     }
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_fp8_v512,"));
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
+    assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_int4_v512,"));
+    assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_nope_int4_v512,"));
     assert!(flat.contains("void tessera_mla_attend_32_512_int4("));
     assert!(super::indexer_topk::idxtk_source().contains("void tessera_indexer_topk_mx8("));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));

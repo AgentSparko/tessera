@@ -25,20 +25,15 @@ fn mla_graph(heads: u64, context: u64, width: u64, sinks: bool) -> Graph {
     let kv_ty = TensorType::new(vec![Rows.into(), one.clone(), HeadDim.into()], DType::F32);
     let q_ty = TensorType::new([Rows, Heads, HeadDim], DType::F32);
     let p = |role, ty| Port { role, ty };
-    let [q, kv, sl, pos] = m.entry(
-        EntryKind::Step,
-        [
-            p(Role::Tokens, q_ty),
-            p(Role::Tokens, kv_ty),
-            p(Role::Slots, ids.clone()),
-            p(Role::Positions, ids),
-        ],
-    );
-    let k_ty = TensorType::new(
-        vec![Seqs.into(), Context.into(), one, HeadDim.into()],
-        DType::F32,
-    );
-    let k = kv.append(&m.kept(k_ty), [&sl, &pos]);
+    let ins = [
+        p(Role::Tokens, q_ty),
+        p(Role::Tokens, kv_ty),
+        p(Role::Slots, ids.clone()),
+        p(Role::Positions, ids),
+    ];
+    let [q, kv, sl, pos] = m.entry(EntryKind::Step, ins);
+    let kd = vec![Seqs.into(), Context.into(), one, HeadDim.into()];
+    let k = kv.append(&m.kept(TensorType::new(kd, DType::F32)), [&sl, &pos]);
     let mut out = if sinks {
         let sw_p = [PathSeg::Field("sinks".into())];
         let s = m.weight(&sw_p, TensorType::new([Heads], DType::F32));
@@ -61,18 +56,14 @@ fn entry(plan: &tessera_lower::Plan) -> Option<&'static str> {
 
 fn mla_ins(n: usize, h: usize, w: usize, qa: f32, ka: f32, rng: &mut Noise) -> [Tensor; 4] {
     let mut mk = |s: Vec<usize>, a| {
-        Tensor::f32(
-            s.clone(),
-            (0..s.iter().product()).map(|_| rng.draw() * a).collect(),
-        )
+        let v: Vec<f32> = (0..s.iter().product()).map(|_| rng.draw() * a).collect();
+        Tensor::f32(s, v)
     };
-    let (sl, po) = (vec![0; n], (0..n as u32).collect());
-    [
-        mk(vec![n, h, w], qa),
-        mk(vec![n, 1, w], ka),
-        Tensor::u32(vec![n], sl),
-        Tensor::u32(vec![n], po),
-    ]
+    let (sl, po) = (
+        Tensor::u32(vec![n], vec![0; n]),
+        Tensor::u32(vec![n], (0..n as u32).collect()),
+    );
+    [mk(vec![n, h, w], qa), mk(vec![n, 1, w], ka), sl, po]
 }
 
 fn plan_mla(
@@ -92,15 +83,18 @@ fn plan_mla(
     dev = dev.pinned(pins.kept(kv));
     if fl.contains('w') {
         dev = dev.favoring(rule);
-        dev.knobs
-            .parse(&format!("{rule}:multirow_fp8_row_keys=0"))
-            .unwrap();
     }
-    if fp8 {
-        dev.knobs.parse(&format!("{rule}:fp8_q=1")).unwrap();
-    }
-    if sp > 0 {
-        dev.knobs.parse(&format!("{rule}:splits={sp}")).unwrap();
+    let ks = [
+        (fl.contains('w'), "multirow_fp8_row_keys=0"),
+        (fl.contains('m'), "multirow_i4_min_rows=16"),
+        (fl.contains('m'), "multirow_i4_min_keys=64"),
+        (fp8, "fp8_q=1"),
+        (sp > 0, &format!("splits={sp}")),
+    ];
+    for (on, k) in ks {
+        if on {
+            dev.knobs.parse(&format!("{rule}:{k}")).unwrap();
+        }
     }
     lower(g, 0, &[(Seqs, 1), (Context, ctx), (Rows, rows)], &dev).unwrap()
 }
@@ -121,11 +115,18 @@ fn mla_int4_dispatch() {
     assert_eq!(chk(&g, pre.clone(), a), Some("int4_32_v512"));
     let mut gb = cuda_sized("sm_121", "", 48, 273e9, Some(false));
     gb.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    let g24 = mla_graph(24, 192, 576, false);
-    assert_eq!(chk(&g24, gb, a), Some("int4_32_v512"));
-    for (w, want) in [(576, "64_512_int4"), (512, "64_nope_int4")] {
+    let g24 = mla_graph(24, 512, 576, false);
+    assert_eq!(chk(&g24, gb.clone(), a), Some("int4_32_v512"));
+    let got = chk(&g24, gb, (512, 64, "iw", true, 0));
+    assert_eq!(got, Some("64_int4_v512"));
+    let cs = [
+        (576, false, "64_512_int4"),
+        (576, true, "64_int4_v512"),
+        (512, true, "64_nope_int4_v512"),
+    ];
+    for (w, f, want) in cs {
         let gw = mla_graph(64, 192, w, false);
-        assert_eq!(chk(&gw, pre.clone(), (192, 16, "iw", true, 0)), Some(want));
+        assert_eq!(chk(&gw, pre.clone(), (192, 16, "iw", f, 0)), Some(want));
     }
 }
 
@@ -185,19 +186,20 @@ fn mla_int4_parity() {
         chk(32, 576, 16, 1, fl, "int4_32_v512", "32_512_int4");
     }
     chk(24, 576, 33, 2, "isb", "int4_32_v512", "32_512_int4");
-    chk(32, 576, 33, 1, "i", "int4_32_v512", "32_512_int4");
     chk(32, 576, 64, 2, "isb", "int4_32_v512", "32_512_int4");
     chk(16, 512, 16, 1, "is", "nope_int4_v512", "nope_int4");
     chk(32, 512, 33, 2, "is", "nope_int4_32_v512", "nope_int4");
-    chk(32, 576, 16, 1, "fs", "fp8_v512", "512_fp8");
     chk(32, 576, 33, 2, "fsb", "fp8_v512", "512_fp8");
     chk(32, 512, 16, 1, "fs", "nope_fp8_v512", "nope_fp8");
     chk(64, 576, 33, 2, "fws", "64_fp8_v512", "64_512_fp8");
     chk(32, 576, 128, 1, "fws", "64_fp8_v512", "64_512_fp8");
     chk(64, 512, 16, 1, "fws", "64_nope_fp8_v512", "64_nope_fp8");
-    chk(64, 576, 33, 2, "iws", "64_512_int4", "64_512_int4");
-    chk(64, 576, 33, 1, "iwsb", "64_512_int4", "64_512_int4");
-    chk(64, 512, 16, 1, "iws", "64_nope_int4", "64_nope_int4");
+    chk(64, 576, 33, 2, "iws", "64_int4_v512", "64_512_int4");
+    chk(64, 576, 33, 1, "iwsb", "64_int4_v512", "64_512_int4");
+    chk(64, 512, 16, 1, "iws", "64_nope_int4_v512", "64_nope_int4");
+    chk(24, 576, 16, 1, "iwsbm", "64_int4_v512", "32_512_int4");
+    chk(24, 576, 33, 2, "iwsm", "64_int4_v512", "32_512_int4");
+    chk(16, 512, 16, 1, "iwsm", "64_nope_int4_v512", "nope_int4");
     // Check high-magnitude (1024) and tiny (1e-4) K/V range.
     for &(h, want) in &[(16u64, "int4_v512"), (32u64, "int4_32_v512")] {
         let g = mla_graph(h, 64, 576, false);

@@ -1,6 +1,7 @@
 #include <tessera/1/core>
 #include <tessera/1/mma>
 #include "mla_common.cuh"
+#include "mla_i4.cuh"
 
 #if defined(TESSERA_CUDA)
 
@@ -121,46 +122,7 @@ struct alignas(16) mla_smem {
     u32 stop, valid_mask;
 };
 
-template <u32 K_DIM = 576u>
-static __device__ __forceinline__ void mla_prefetch_fp8(const u8* kv, const u8* kv_host,
-                                                        const void* stage_kv, const u32* pt,
-                                                        u32 slot, u32 j, u32 ctx, u32 sh, u32 l16,
-                                                        uint4 p[3]) {
-    if (j != 0xFFFFFFFFu) {
-        bool is_host = false;
-        const u8* r = kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, u64(K_DIM), is_host);
-        p[0] = *reinterpret_cast<const uint4*>(r + u64(l16) * 16ull);
-        p[1] = *reinterpret_cast<const uint4*>(r + u64(l16 + 16u) * 16ull);
-        if constexpr (K_DIM > 512u) if (l16 < 4u) p[2] = *reinterpret_cast<const uint4*>(r + u64(l16 + 32u) * 16ull);
-    } else {
-        p[0] = p[1] = p[2] = make_uint4(0u, 0u, 0u, 0u);
-    }
-}
 
-struct mla_pref_state {
-    uint4 p[3];
-    u16 scale;
-};
-
-template <u32 KV_FMT, u32 K_DIM = 576u>
-static __device__ __forceinline__ void mla_prefetch_row(const u8* kv, const u8* kv_host,
-                                                        const void* stage_kv, const u32* pt,
-                                                        u32 slot, u32 j, u32 ctx, u32 sh, u32 l16,
-                                                        mla_pref_state& s) {
-    if constexpr (KV_FMT == 0u) {
-        mla_prefetch_fp8<K_DIM>(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, l16, s.p);
-    } else if (j != 0xFFFFFFFFu) {
-        constexpr u64 ROW_BYTES = (K_DIM == 512u) ? 288ull : 416ull;
-        bool is_host = false;
-        const u8* r = kv_row_ptr(kv, kv_host, stage_kv, pt, slot, j, ctx, sh, ROW_BYTES, is_host);
-        s.p[0] = __ldg(reinterpret_cast<const uint4*>(r + u64(l16) * 16ull));
-        s.scale = __ldg(reinterpret_cast<const u16*>(r + 256ull + u64(l16) * 2ull));
-        if constexpr (K_DIM > 512u) if (l16 < 8u) s.p[1] = __ldg(reinterpret_cast<const uint4*>(r + 288ull + u64(l16) * 16ull));
-    } else {
-        s.p[0] = s.p[1] = make_uint4(0u, 0u, 0u, 0u);
-        s.scale = 0u;
-    }
-}
 
 template <u32 KV_FMT, u32 K_DIM = 576u>
 static __device__ __forceinline__ void mla_unpack_row(const mla_pref_state& s, u32 l16, u32 tk,
@@ -337,46 +299,6 @@ MLA_DEF(tessera_mla_attend_int4, tessera_mla_attend_512_int4, tessera_mla_attend
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-static __device__ __forceinline__ u16 h2_e4m3x2(u32 h2) {
-    u16 r;
-    asm("{.reg .b16 t; cvt.rn.satfinite.e4m3x2.f16x2 t, %1; mov.b16 %0, t;}" : "=h"(r) : "r"(h2));
-    return r;
-}
-static __device__ __forceinline__ u32 unpack_i4_mx8(u32 w, u32 sc2, u32& hi_out) {
-    u32 lo = w & 0x0F0F0F0Fu, hi = (w >> 4u) & 0x0F0F0F0Fu;
-    u32 h01 = mla_prmt(lo, hi, 0xC480u) | 0x64006400u;
-    u32 h23 = mla_prmt(lo, hi, 0xD591u) | 0x64006400u;
-    u32 h45 = mla_prmt(lo, hi, 0xE6A2u) | 0x64006400u;
-    u32 h67 = mla_prmt(lo, hi, 0xF7B3u) | 0x64006400u;
-    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(h01) : "r"(0x64086408u));
-    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(h23) : "r"(0x64086408u));
-    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(h45) : "r"(0x64086408u));
-    asm("sub.rn.f16x2 %0, %0, %1;" : "+r"(h67) : "r"(0x64086408u));
-    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h01) : "r"(sc2));
-    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h23) : "r"(sc2));
-    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h45) : "r"(sc2));
-    asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h67) : "r"(sc2));
-    hi_out = u32(h2_e4m3x2(h45)) | (u32(h2_e4m3x2(h67)) << 16u);
-    return u32(h2_e4m3x2(h01)) | (u32(h2_e4m3x2(h23)) << 16u);
-}
-static __device__ __forceinline__ void stage_rope_mx8(
-    uint4 p1, u32 r, u32 l16, u8 (*rope_dst)[64], u8 (*rope_sc)[2]) {
-    if (l16 < 8u) {
-        float4 a = make_float4(__uint_as_float((p1.x & 0xFFFFu) << 16u), __uint_as_float(p1.x & 0xFFFF0000u),
-                               __uint_as_float((p1.y & 0xFFFFu) << 16u), __uint_as_float(p1.y & 0xFFFF0000u));
-        float4 b = make_float4(__uint_as_float((p1.z & 0xFFFFu) << 16u), __uint_as_float(p1.z & 0xFFFF0000u),
-                               __uint_as_float((p1.w & 0xFFFFu) << 16u), __uint_as_float(p1.w & 0xFFFF0000u));
-        float mx = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
-        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
-        mx = fmaxf(mx, __shfl_xor_sync(0x00FF00FFu, mx, 1u, 4));
-        mx = fmaxf(mx, __shfl_xor_sync(0x00FF00FFu, mx, 2u, 4));
-        float inv;
-        u32 sc = mma::mx_scale(mx, inv);
-        *reinterpret_cast<uint2*>(&rope_dst[r][l16 << 3u]) = make_uint2(mla_pack4_fp8(a, inv), mla_pack4_fp8(b, inv));
-        if ((l16 & 3u) == 0u) rope_sc[r][l16 >> 2u] = u8(sc);
-    }
-}
-
 // SM120 MXFP8 MLA shared memory for FP8 or INT4 KV.
 template <u32 HG, u32 KV_FMT = 3u, u32 BUF = 1u>
 struct alignas(16) mla_mx8_smem {
@@ -397,23 +319,11 @@ struct alignas(16) mla_mx8_smem {
 
 template <u32 HG>
 static __device__ __forceinline__ float tile_i4_scale(mla_mx8_smem<HG, 3u>& sm, u32 r16, u32 l16, u32 lane, u32 amax16) {
-    amax16 = max(amax16, __shfl_xor_sync(0xFFFFFFFFu, amax16, 16u));
-    if (lane < 16u) atomicMax(&sm.nope_max[l16], amax16);
-    prim::block_sync();
-    float inv;
-    u32 sc = mma::mx_scale(8.0f * attn_f16_to_f32(u16(sm.nope_max[l16])), inv);
-    if (r16 == 0u) sm.nope_sc[l16] = u8(sc);
-    return inv;
+    return mla_i4_tile_scale(sm.nope_max, sm.nope_sc, r16, l16, lane, amax16);
 }
 template <u32 HG, u32 K_DIM = 576u>
 static __device__ __forceinline__ void unpack_i4_row(mla_mx8_smem<HG, 3u>& sm, u32 r, u32 l16, const mla_pref_state& pf, float inv) {
-    float sc = attn_f16_to_f32(pf.scale) * inv;
-    u32 sc2 = mma::f32x2_to_f16x2(sc, sc), ch0 = l16 << 1u, hi0, hi1;
-    u32 lo0 = unpack_i4_mx8(pf.p[0].x, sc2, hi0), lo1 = unpack_i4_mx8(pf.p[0].y, sc2, hi1);
-    *reinterpret_cast<uint4*>(&sm.nope[0][r][(ch0 ^ (r & 7u)) << 4u]) = make_uint4(lo0, hi0, lo1, hi1);
-    lo0 = unpack_i4_mx8(pf.p[0].z, sc2, hi0); lo1 = unpack_i4_mx8(pf.p[0].w, sc2, hi1);
-    *reinterpret_cast<uint4*>(&sm.nope[0][r][((ch0 | 1u) ^ (r & 7u)) << 4u]) = make_uint4(lo0, hi0, lo1, hi1);
-    if constexpr (K_DIM > 512u) stage_rope_mx8(pf.p[1], r, l16, sm.rope[0], sm.rope_sc);
+    mla_i4_unpack_row<K_DIM>(sm.nope[0], sm.rope[0], sm.rope_sc, r, l16, pf, inv);
 }
 
 template <u32 KV_FMT, u32 HG, u32 K_DIM = 576u, u32 BUF = 1u>
@@ -441,30 +351,7 @@ static __device__ __forceinline__ void mla_mx8_body(const mla_args& a, mla_mx8_s
     {
         u32 qt[5][4], q_sc_t[5];
 #if defined(MLA_ROT_Q)
-        bool ok0 = h0 + g < a.heads, ok8 = h0 + g + 8u < a.heads;
-        u64 n_off = u64(row) * a.q_nope_rs + u64(h0 + g) * a.q_nope_hs, r_off = u64(row) * a.q_rope_rs + u64(h0 + g) * a.q_rope_hs + a.q_rope_off;
-        const mma::x_t *q0 = ok0 ? (a.q + n_off) : nullptr, *q8 = ok8 ? (a.q + n_off + u64(8u) * a.q_nope_hs) : nullptr;
-        const mma::x_t *qr0 = ok0 ? (a.q_rope + r_off) : nullptr, *qr8 = ok8 ? (a.q_rope + r_off + u64(8u) * a.q_rope_hs) : nullptr;
-        auto pack_mx = [&](u32 s, float4 a0, float4 b0, u32 c0, u32 c1, bool pick) {
-            float inv; u32 sc = mla_max4_scale(a0, b0, inv);
-            if (pick) q_sc_t[s] = sc;
-            qt[s][c0] = mla_pack4_fp8(a0, inv); qt[s][c1] = mla_pack4_fp8(b0, inv);
-        };
-        auto load_mx = [&](bool ok, const mma::x_t* qp, u32 c0, u32 c1, bool pick) {
-            float v[8][4]; mma::wht_q4_load(ok, qp, wl, t, v);
-#pragma unroll
-            for (u32 s = 0u; s < 4u; s++) {
-                pack_mx(s, make_float4(v[s * 2u][0], v[s * 2u][1], v[s * 2u][2], v[s * 2u][3]),
-                        make_float4(v[s * 2u + 1u][0], v[s * 2u + 1u][1], v[s * 2u + 1u][2], v[s * 2u + 1u][3]), c0, c1, pick);
-            }
-        };
-        load_mx(ok0, q0, 0u, 2u, (lane & 1u) == 0u); load_mx(ok8, q8, 1u, 3u, (lane & 1u) != 0u);
-        if constexpr (K_DIM > 512u) {
-            float4 z = make_float4(0.f, 0.f, 0.f, 0.f), a0 = z, b0 = z, a1 = z, b1 = z; u32 off = wl * 32u + (t << 2);
-            if (wl < 2u && ok0) { a0 = mma::load_x4(qr0 + off); b0 = mma::load_x4(qr0 + off + 16u); }
-            if (wl < 2u && ok8) { a1 = mma::load_x4(qr8 + off); b1 = mma::load_x4(qr8 + off + 16u); }
-            pack_mx(4u, a0, b0, 0u, 2u, (lane & 1u) == 0u); pack_mx(4u, a1, b1, 1u, 3u, (lane & 1u) != 0u);
-        }
+        mla_mx8_load_q_rot<K_DIM>(a, row, h0, wl, g, t, lane, qt, q_sc_t);
 #else
         mla_mx8_load_q<K_DIM, true>(a, row, h0, wl, g, t, lane, qt, q_sc_t);
 #endif
