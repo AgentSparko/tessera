@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::api::{Diarization, DiarizeRequest, Params};
-use crate::vision::tower::{expand_prompt, open_stage, run_floats};
+use crate::vision::tower::{expand_prompt, open_stage, run_floats, warms_bounds};
 use crate::worker::spawn_ready;
 use std::path::Path;
 use std::sync::{Mutex, mpsc};
@@ -33,14 +33,18 @@ fn open_stages(
         tessera_bundle::load_audio(aud).map_err(|e| e.to_string())?;
     let mut loaded = stages.into_iter();
     let mut models = Vec::with_capacity(plan.stages.len());
-    for name in plan.stages {
+    let largest_stage = plan.largest.as_ref().map(|(stage, _)| *stage);
+    for (i, name) in plan.stages.iter().enumerate() {
         let stage = loaded
             .next()
             .ok_or_else(|| format!("missing {name} stage"))?;
         let parts = (stage.graph, stage.weights, stage.pins);
-        models.push(open_stage(parts, settings, plan.f32_operands)?);
+        let warm = largest_stage != Some(i);
+        models.push(open_stage(parts, settings, plan.f32_operands, warm)?);
     }
-    if let Some((stage, make)) = plan.largest {
+    if let Some((stage, make)) = plan.largest
+        && warms_bounds(settings)
+    {
         let model = models.get_mut(stage).ok_or("unknown audio stage")?;
         model.plan_for(&make()).map_err(|e| e.to_string())?;
     }
@@ -64,12 +68,9 @@ impl Host for Opening {
         Ok(Some(Box::new(move |text| tok.encode(text))))
     }
 
-    fn start(&mut self, mut plan: Plan) -> Result<HostTensors, Error> {
+    fn start(&mut self, plan: Plan) -> Result<HostTensors, Error> {
         let (tx, rx) = mpsc::channel::<Job>();
         let thread = plan.thread;
-        if !tessera_engine::sizer::counting() {
-            plan.largest = None;
-        }
         let (aud, settings) = (self.aud.clone(), self.settings.clone());
         // Sizing counts the tower: load in the caller's scopes.
         let open = crate::worker::scoped(move || open_stages(&aud, &settings, plan));

@@ -37,6 +37,16 @@ tessera_bundle_core::arch!(
     },
 );
 
+/// Default launch sizes for the embedding model in `dir`.
+pub fn default_shape(dir: &Path, overrides: &Overrides) -> Result<Shape> {
+    let (_, arch) = read(dir, overrides)?;
+    let embeds = arch
+        .embed
+        .as_ref()
+        .ok_or_else(|| format!("{} is not an embedding model", arch.name))?;
+    Ok(embeds.shape)
+}
+
 /// The embedding model in `dir` at its own launch sizes.
 pub fn open(
     dir: &Path,

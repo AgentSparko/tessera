@@ -100,6 +100,8 @@ pub struct Options {
     pub port_file: Option<PathBuf>,
     /// Tokens one answer holds, prompt included.
     pub max_model_len: usize,
+    /// Whether `--max-model-len` was set explicitly.
+    pub max_model_len_explicit: bool,
     /// Answers in flight at once.
     pub slots: usize,
     /// Optional row cap per batched step.
@@ -204,6 +206,7 @@ impl Default for Options {
             port: 8080,
             port_file: None,
             max_model_len: 4096,
+            max_model_len_explicit: false,
             slots: 4,
             max_batch_rows: None,
             kv_dtype: None,
@@ -348,7 +351,9 @@ impl Options {
             "--host" => self.host = value,
             "--port" => self.port = value.parse().ok()?,
             "--port-file" => self.port_file = Some(value.into()),
-            "--max-model-len" => self.max_model_len = value.parse().ok()?,
+            "--max-model-len" => {
+                (self.max_model_len, self.max_model_len_explicit) = (value.parse().ok()?, true);
+            }
             "--slots" => self.slots = value.parse().ok()?,
             "--max-batch-rows" => {
                 self.max_batch_rows = Some(value.parse().ok().filter(|&n| n > 0)?)
@@ -511,13 +516,11 @@ pub(crate) fn worker_name(index: usize, count: usize, ranks: &crate::ranks::Rank
 
 /// Extracts text from a panic payload.
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".into()
-    }
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".into())
 }
 
 /// Records `err` on `fault` and sends it to `failures`.
@@ -890,16 +893,12 @@ where
 fn write_port(path: &Path, port: u16) -> std::io::Result<()> {
     let mut part = path.as_os_str().to_owned();
     part.push(".part");
-    std::fs::write(&part, format!("{port}\n"))?;
-    std::fs::rename(&part, path)
+    std::fs::write(&part, format!("{port}\n")).and_then(|()| std::fs::rename(&part, path))
 }
 
 /// Constant-time equality over two byte slices.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 type Form = &'static dyn tessera_engine::form::Load;
@@ -911,11 +910,12 @@ fn head_form(form: Form) -> bool {
 
 /// A form name `ok` takes, or `native`.
 fn form_name(value: &str, ok: impl Fn(Form) -> bool) -> Option<String> {
-    if value == "native" {
-        return Some(value.into());
+    match value {
+        "native" => Some("native".into()),
+        _ => tessera_engine::form::named(value)
+            .filter(|&f| ok(f))
+            .map(|f| f.name().into()),
     }
-    let form = tessera_engine::form::named(value).filter(|&f| ok(f))?;
-    Some(form.name().into())
 }
 
 /// Checks `Authorization: Bearer` or `x-api-key` on non-health routes.

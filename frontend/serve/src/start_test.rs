@@ -222,3 +222,23 @@ fn sampling_sources() {
         assert!(warned && Model.read(&dir, &bad, |_| unreachable!()).is_err());
     }
 }
+
+#[test]
+fn embed_shape_bounds() {
+    use crate::task::embed::embed_shape;
+    use tessera_bundle::family::encoder::{Shape, default_shape};
+    let mut o = Options::default();
+    assert!(!o.max_model_len_explicit && o.flag("--max-model-len", "8192".into()).is_some());
+    assert!(o.max_model_len_explicit && o.max_model_len == 8192);
+    let dir = tessera_testkit::Scratch::new("embed-default-shape");
+    std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3_vl"}"#).unwrap();
+    let vl = default_shape(&dir, &Overrides::default()).unwrap();
+    let eg = Shape { max_tokens: 1024, seqs: 16, rows: 4096 };
+    for (b, l, r, want) in [
+        (vl, Some(8192), None, (8192, 8192)), (vl, None, Some(4096), (4096, 4096)),
+        (vl, Some(4096), Some(8192), (4096, 8192)), (eg, Some(512), None, (512, 4096)),
+    ] {
+        let s = embed_shape(b, l, r);
+        assert_eq!((s.max_tokens, s.rows), want);
+    }
+}

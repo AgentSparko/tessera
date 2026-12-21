@@ -895,3 +895,46 @@ fn over_budget_recovers() {
         "{m_evs:?}"
     );
 }
+
+#[test]
+fn lazy_open_bounds() {
+    use tessera_engine::progress::Progress;
+    use tessera_graph::{Dim, DimName::*, EntryKind, Port, TensorType};
+    use tessera_trace::{Linear, PathSeg, Weights};
+    let m = tessera_trace::Model::new(vec![Dim::bounded(Rows, 4096), Dim::fixed(Hidden, 256)]);
+    let w = Linear::declare(
+        &m,
+        &mut vec![PathSeg::Field("w".into())],
+        &[Hidden.into(), Hidden.into()],
+    );
+    let ty = TensorType::new(
+        tessera_graph::Shape(vec![Rows.into(), Hidden.into()]),
+        DType::F32,
+    );
+    let [x] = m.entry(
+        EntryKind::Forward,
+        [Port {
+            role: Role::Tokens,
+            ty,
+        }],
+    );
+    let y = x.matmul(&w).act(tessera_trace::Act::Gelu);
+    let g = m.finish([(Role::Logits, &y)]);
+    let ws = vec![Weight::Floats(Tensor::zeros(vec![256, 256], DType::F32))];
+    let (s, r, p) = (Settings::default(), Recipe::default(), Progress::default());
+    let eager = {
+        let guard = tessera_engine::sizer::sizing();
+        let _m = Model::open_loaded(g.clone(), &r, &s, &ws, &p).unwrap();
+        guard.sized().scratch
+    };
+    let guard = tessera_engine::sizer::sizing();
+    let mut lazy = Model::open_loaded_lazy(g, &r, &s, &ws, &p).unwrap();
+    let before = guard.sized().scratch;
+    lazy.plan_for(&[Tensor::zeros(vec![64, 256], DType::F32)])
+        .unwrap();
+    let planned = guard.sized().scratch;
+    assert!(
+        before < planned && planned < eager,
+        "{before} {planned} {eager}"
+    );
+}

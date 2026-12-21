@@ -38,7 +38,10 @@ fn encoder(
     manifest: Option<&str>,
     overrides: &Overrides,
 ) -> Result<Encoder> {
-    let max_rows = max_tokens.max(16_384);
+    let max_rows = match overrides.embed_shape() {
+        Some(s) => s.rows.max(s.max_tokens) as u64,
+        None => max_tokens.max(16_384),
+    };
     let cfg = overrides.config(dir, |k| Config::read(k, seqs, max_rows, MAX_MERGED))?;
     let (min_pixels, max_pixels) = pixel_bounds(dir, (DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS));
     let text_graph = text_program::<Linear>(&cfg.text);

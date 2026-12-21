@@ -306,8 +306,30 @@ impl Model {
         weights: &[Weight],
         progress: &Progress,
     ) -> Result<Self, Error> {
+        Self::open_loaded_with(graph, recipe, settings, weights, progress, true)
+    }
+
+    /// Opens `graph` lazily and loads `weights`, skipping max-bound warming.
+    pub fn open_loaded_lazy(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        weights: &[Weight],
+        progress: &Progress,
+    ) -> Result<Self, Error> {
+        Self::open_loaded_with(graph, recipe, settings, weights, progress, false)
+    }
+
+    fn open_loaded_with(
+        graph: Graph,
+        recipe: &Recipe,
+        settings: &Settings,
+        weights: &[Weight],
+        progress: &Progress,
+        warm: bool,
+    ) -> Result<Self, Error> {
         let compiling = progress.step("compile", Unit::Items, None);
-        let mut model = Self::open(graph, recipe, settings)?;
+        let mut model = Self::open_with(graph, recipe, settings, warm)?;
         compiling.finish();
         let step = progress.step("weights", Unit::Items, Some(weights.len() as u64));
         for (at, w) in weights.iter().enumerate() {
