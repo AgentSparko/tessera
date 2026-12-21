@@ -409,10 +409,7 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId], from_head: &
         .filter(|o| o.role == tessera_graph::Role::Logits)
         .map(|o| o.node)
         .collect();
-    let mut actions: Vec<(NodeId, u8)> = Vec::new();
-    for &g in w2_gathers {
-        actions.push((g, 0));
-    }
+    let mut srcs: Vec<NodeId> = Vec::new();
     for n in &tried.nodes {
         if let Op::Select(Select::TopK { .. }) = n.op
             && let Some(&src) = n.args.first()
@@ -420,28 +417,21 @@ fn split_shortlist_markov(tried: &mut Graph, w2_gathers: &[NodeId], from_head: &
             && !from_gather[src.0 as usize]
             && !logits_outs.contains(&src)
         {
-            actions.push((src, 1));
+            srcs.push(src);
         }
     }
-    for lo in logits_outs {
-        actions.push((lo, 2));
-    }
-    if actions.len() <= w2_gathers.len() {
+    if srcs.is_empty() {
         return false;
     }
-    actions.sort_unstable_by_key(|&(id, _)| std::cmp::Reverse(id.0));
-    actions.dedup_by_key(|a| a.0);
-    for (id, kind) in actions {
-        match kind {
-            0 => insert_stage(tried, id, Stage::AllReduce),
-            1 => insert_stage_topk(tried, id, Stage::AllGather),
-            _ => insert_stage(tried, id, Stage::AllGather),
-        }
+    srcs.sort_unstable_by_key(|&id| std::cmp::Reverse(id.0));
+    srcs.dedup();
+    for src in srcs {
+        insert_stage(tried, src, Stage::AllGather);
     }
     true
 }
 
-/// Splits vocab-sharded `head` + `markov_head.markov_w2` together for DSpark.
+/// Splits vocab-sharded `head` (and `markov_w2` on exact walk) for DSpark.
 fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     let Some(w2_idx) = tried.weights.iter().position(|wt| {
         matches!(
@@ -458,7 +448,6 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     if w2_ty.rank() != 2 || w2_ty.placement != Placement::Replicated {
         return false;
     }
-    w2_ty.placement = Placement::split(0);
     let Op::Weight(head_u32) = tried.node(head_w).op else {
         return false;
     };
@@ -476,6 +465,7 @@ fn split_markov_head(tried: &mut Graph, head_w: NodeId) -> bool {
     if !w2_gathers.is_empty() {
         return split_shortlist_markov(tried, &w2_gathers, &from_head);
     }
+    tried.weights[w2_idx].ty.placement = Placement::split(0);
     let mut ats: Vec<NodeId> = tried
         .nodes
         .iter()

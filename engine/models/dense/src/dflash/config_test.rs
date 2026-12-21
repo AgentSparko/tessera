@@ -176,7 +176,6 @@ fn speculators_dspark() {
             "layers.0.mlp.gate",
             "layers.0.mlp.down",
             "head",
-            "markov_head.markov_w2",
         ] {
             let w = sh
                 .weights
@@ -185,7 +184,13 @@ fn speculators_dspark() {
                 .unwrap();
             assert_ne!(w.ty.placement, Placement::Replicated, "{dot}");
         }
-        // Greedy decode keeps one top-k gather and one reduce.
+        let w2 = sh
+            .weights
+            .iter()
+            .find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2")
+            .unwrap();
+        assert_eq!(w2.ty.placement, Placement::Replicated);
+        // Greedy decode keeps one top-k gather and zero reduces.
         let head_w = sh
             .weights
             .iter()
@@ -217,7 +222,7 @@ fn speculators_dspark() {
                 .filter(|&(i, n)| live[i] && matches!(&n.op, Op::Row(r) if r.0.contains(&st)))
                 .count()
         };
-        assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 1));
+        assert_eq!((after(Stage::AllGather), after(Stage::AllReduce)), (1, 0));
     }
 }
 

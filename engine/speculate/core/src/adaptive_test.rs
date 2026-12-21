@@ -74,3 +74,55 @@ fn adaptive_budget() {
     hard.scan(ctl.tokens(), &[21]);
     assert_eq!(hard.mode(), Mode::Prose);
 }
+
+#[test]
+fn adaptive_c4_alloc() {
+    use tessera_engine_hooks::row_bucket;
+    let ask = |r, c| SlotAsk {
+        rates: r,
+        avail: 7,
+        cond: Some(c),
+    };
+    let (low, hi, med) = ([0.30; 7], [0.90; 7], [0.70; 7]);
+    // Low-p C=4 with 14ms draft jump picks k=0.
+    let mut ctl = BatchAdaptive::new(7, (24.0, 5.0, 14.0), Some((384, 8)));
+    let s = ctl.new_slot();
+    assert_eq!(
+        ctl.alloc_drafts(
+            (0, 0, 0.0),
+            &[ask(&s, &low), ask(&s, &low), ask(&s, &low), ask(&s, &low)]
+        ),
+        [0; 4]
+    );
+    assert!(ctl.step_cost_for(4, false) + 13.0 < ctl.step_cost_for(4, true));
+    // Heterogeneous C=4 allocates drafts to high-p slot only.
+    let mut ctl_h = BatchAdaptive::new(7, (24.0, 5.0, 6.0), Some((384, 8)));
+    let sh = ctl_h.new_slot();
+    let ks_h = ctl_h.alloc_drafts(
+        (0, 0, 0.0),
+        &[
+            ask(&sh, &hi),
+            ask(&sh, &low),
+            ask(&sh, &low),
+            ask(&sh, &low),
+        ],
+    );
+    assert!(ks_h[0] >= 4 && ks_h[1..] == [0, 0, 0], "got {ks_h:?}");
+    // Moderate C=4 aligns to a compact `row_bucket` at most 16.
+    let mut ctl_m = BatchAdaptive::new(7, (24.0, 5.0, 4.0), Some((384, 8)));
+    let sm = ctl_m.new_slot();
+    let ks_m = ctl_m.alloc_drafts(
+        (0, 0, 0.0),
+        &[
+            ask(&sm, &med),
+            ask(&sm, &med),
+            ask(&sm, &med),
+            ask(&sm, &med),
+        ],
+    );
+    let rows = 4 + ks_m.iter().sum::<usize>();
+    assert!(
+        rows == row_bucket(rows) && rows > 4 && rows <= 16,
+        "rows={rows} ks={ks_m:?}"
+    );
+}

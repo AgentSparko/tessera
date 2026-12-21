@@ -1,7 +1,7 @@
 //! Tree pattern matchers for `cuda_dspark_shortlist`.
 
 use crate::dflash_shortlist::{DS_THREADS, DSparkShortlist, Kind, ShortlistCfg};
-use crate::kit::{all_fixed, form_bf16, match_u32_leaves};
+use crate::kit::{all_fixed, form_bf16};
 use tessera_graph::{Act, DType, Op, Select, Stage, View};
 use tessera_lower::form::{plain, writable};
 use tessera_lower::{Compute, Draft, T, Term, Tree, sites};
@@ -166,13 +166,24 @@ fn split_add_mm(tree: &Tree, add_t: T) -> Option<(T, T)> {
     }
 }
 
-fn collect_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Option<()> {
+fn collect_leaves(
+    tree: &Tree,
+    t: T,
+    picks: usize,
+    allow_bf16: bool,
+    out: &mut Vec<T>,
+) -> Option<()> {
     if out.len() > MAX_DIM {
         return None;
     }
     let cur = peel_reshapes(tree, t);
     let n = tree.node(cur);
-    if n.form.name() != "f32" {
+    let form_ok = if allow_bf16 {
+        form_bf16(n.form).is_some()
+    } else {
+        n.form.name() == "f32"
+    };
+    if !form_ok {
         return None;
     }
     match &n.term {
@@ -183,8 +194,8 @@ fn collect_leaves(tree: &Tree, t: T, picks: usize, out: &mut Vec<T>) -> Option<(
             {
                 return None;
             }
-            collect_leaves(tree, n.args[0], picks, out)?;
-            collect_leaves(tree, n.args[1], picks, out)?;
+            collect_leaves(tree, n.args[0], picks, allow_bf16, out)?;
+            collect_leaves(tree, n.args[1], picks, allow_bf16, out)?;
             Some(())
         }
         Term::Op(Op::Select(Select::Take)) => {
@@ -365,12 +376,107 @@ fn parse_step(
     })
 }
 
+fn match_gumbel_add(tree: &Tree, t: T, picks: usize, steps: usize) -> Option<(T, T)> {
+    let cur = peel_reshapes(tree, t);
+    if tree.node(cur).term != Term::Stage(Stage::Add) || tree.node(cur).args.len() != 2 {
+        return None;
+    }
+    let check_zero = |z: T| -> Option<T> {
+        let exp = peel_reshapes(tree, z);
+        let Term::Op(Op::View(View::Expand { axis: 1, to })) = &tree.node(exp).term else {
+            return None;
+        };
+        if tree.eval(to)? != steps as u64 {
+            return None;
+        }
+        let sc = peel_reshapes(tree, tree.node(exp).args[0]);
+        let Term::Stage(Stage::Scale(s)) = tree.node(sc).term else {
+            return None;
+        };
+        if s != 0.0 {
+            return None;
+        }
+        let sl = match_slice1(tree, tree.node(sc).args[0], 0, 1)?;
+        let cf = peel_reshapes(tree, sl);
+        if tree.node(cf).term != Term::Op(Op::Cast(DType::F32)) {
+            return None;
+        }
+        let g = tree.node(cf).args[0];
+        let ok = tree.node(g).form.name() == "u32"
+            && tree.node(g).shape == [picks, 8]
+            && all_fixed(tree, g);
+        ok.then_some(g)
+    };
+    let [a0, a1] = tree.node(cur).args[..] else {
+        return None;
+    };
+    if let Some(g) = check_zero(a1) {
+        Some((a0, g))
+    } else {
+        check_zero(a0).map(|g| (a1, g))
+    }
+}
+
 /// Matches the full sequential Top-K shortlist Markov walk at `ids`.
 pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Draft>> {
-    let (picks, out_len, leaves) =
-        match_u32_leaves(tree, at, 1, MAX_DIM, false, peel_reshapes, collect_leaves)?;
+    let n = tree.node(at);
+    if n.term != Term::Op(Op::Cast(DType::U32)) || !all_fixed(tree, at) {
+        return None;
+    }
+    let raw_inner = peel_reshapes(tree, n.args[0]);
+    let (inner, gumbel_in) = if tree.node(raw_inner).term == Term::Stage(Stage::Add)
+        && tree.node(raw_inner).args.len() == 2
+    {
+        let [a0, a1] = tree.node(raw_inner).args[..] else {
+            return None;
+        };
+        let try_side = |ids_side: T| -> Option<(T, T)> {
+            let ids_inner = peel_reshapes(tree, ids_side);
+            let picks = match tree.node(ids_inner).shape.as_slice() {
+                [p, _] => *p,
+                [_] => 1,
+                _ => return None,
+            };
+            if picks == 0 {
+                return None;
+            }
+            let total = tree.elements(ids_inner);
+            if total == 0 || !total.is_multiple_of(picks) {
+                return None;
+            }
+            let steps = total / picks;
+            let (_, g) = match_gumbel_add(tree, raw_inner, picks, steps)?;
+            Some((ids_inner, g))
+        };
+        if let Some((i, g)) = try_side(a0) {
+            (i, Some(g))
+        } else if let Some((i, g)) = try_side(a1) {
+            (i, Some(g))
+        } else {
+            return None;
+        }
+    } else {
+        (raw_inner, None)
+    };
+    let picks = match tree.node(inner).shape.as_slice() {
+        [p, _] => *p,
+        [_] => 1,
+        _ => return None,
+    };
+    if picks == 0 {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    collect_leaves(tree, inner, picks, gumbel_in.is_some(), &mut leaves)?;
     let steps = leaves.len();
+    if steps == 0 || steps > MAX_DIM {
+        return None;
+    }
+    let out_len = picks.checked_mul(steps)?;
     let s0 = parse_step(tree, leaves[0], 0, picks, steps, None)?;
+    if gumbel_in.is_some() && s0.k > 512 {
+        return None;
+    }
     let (blk, block_size) = s0.block_tokens?;
     for (i, &leaf) in leaves.iter().enumerate().skip(1) {
         let si = parse_step(tree, leaf, i, picks, steps, Some(leaves[i - 1]))?;
@@ -403,19 +509,40 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
     {
         return None;
     }
-    let inputs = [blk, s0.w1, s0.w2, s0.base, s0.cands];
+    let (w2_in, fused_w2, w2_gather_bf16) = if tree.node(s0.w2).term
+        == Term::Op(Op::Select(Select::Gather))
+        && let [w2_tbl, idx] = tree.node(s0.w2).args[..]
+        && peel_reshapes(tree, idx) == s0.cands
+        && tree.share(w2_tbl).is_none()
+        && tree.node(w2_tbl).shape == [vocab, rank]
+        && all_fixed(tree, w2_tbl)
+        && form_bf16(plain(tree.node(w2_tbl).form)).is_some()
+    {
+        (w2_tbl, true, form_bf16(tree.node(s0.w2).form)?)
+    } else {
+        (s0.w2, false, false)
+    };
+    let mut inputs = vec![blk, s0.w1, w2_in, s0.base, s0.cands];
+    if let Some(g) = gumbel_in {
+        inputs.push(g);
+    }
+    let want_w2_elems = if fused_w2 {
+        vocab.checked_mul(rank)?
+    } else {
+        out_len.checked_mul(s0.k)?.checked_mul(rank)?
+    };
     if inputs.iter().any(|&t| !all_fixed(tree, t))
         || tree.node(blk).form.name() != "u32"
         || tree.node(s0.cands).form.name() != "u32"
         || tree.elements(blk) != picks.checked_mul(block_size)?
         || tree.elements(s0.cands) != out_len.checked_mul(s0.k)?
         || tree.elements(s0.base) != out_len.checked_mul(s0.k)?
-        || tree.elements(s0.w2) != out_len.checked_mul(s0.k)?.checked_mul(rank)?
+        || tree.elements(w2_in) != want_w2_elems
     {
         return None;
     }
     let w1_bf16 = form_bf16(plain(tree.node(s0.w1).form))?;
-    let w2_bf16 = form_bf16(plain(tree.node(s0.w2).form))?;
+    let w2_bf16 = form_bf16(plain(tree.node(w2_in).form))?;
     let base_bf16 = form_bf16(plain(tree.node(s0.base).form))?;
     let flags = pack_u16(&[
         w1_bf16,
@@ -424,9 +551,11 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         s0.dot_bf16,
         s0.out_bf16,
         s0.emb_bf16 && !w1_bf16,
-        s0.w2_use_bf16 && !w2_bf16,
+        (s0.w2_use_bf16 || w2_gather_bf16) && !w2_bf16,
         s0.base_use_bf16 && !base_bf16,
         s0.pad_vocab.is_some(),
+        fused_w2,
+        gumbel_in.is_some(),
     ]);
     let kernel = DSparkShortlist {
         kind: Kind::Walk,
@@ -437,12 +566,14 @@ pub(crate) fn match_walk(tree: &Tree, at: T, cfg: ShortlistCfg) -> Option<Vec<Dr
         cap_bits: s0.cap.unwrap_or(0.0).to_bits(),
         cfg,
     };
-    bounds_ok(
+    if !bounds_ok(
         picks,
         (cfg.warps as usize) * 32,
         &[picks, block_size, steps, s0.k, rank, vocab, out_len],
-    )
-    .then(|| vec![Draft::new(kernel, inputs, out_len)])
+    ) {
+        return None;
+    }
+    Some(vec![Draft::new(kernel, inputs, out_len)])
 }
 
 /// Matches shortlist confidence head reading `w1` via `[anchor, ids]`.

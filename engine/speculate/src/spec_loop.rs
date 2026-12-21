@@ -190,6 +190,7 @@ impl<'a> DFlashCtx<'a> {
         st: &mut DFlashState,
         tap_w: usize,
         (anchor, d_start): (u32, usize),
+        gumbel: Option<GumbelKey>,
         w: tessera_lower::Wants,
     ) -> Result<(Vec<Slot>, usize), Error> {
         let ctx_pos = st.taps.ctx_pos();
@@ -199,7 +200,20 @@ impl<'a> DFlashCtx<'a> {
         let flushed = agree_target_prep(t, pf)?;
         dr.note_stage(st.taps.take_stats());
         let taps_in = agree_target_prep(t, st.taps.flush_in(tap_w))?;
-        let first = agree_target_prep(t, dr.run_taps(0, anchor, d_start, ctx_pos, taps_in, w));
+        let first = agree_target_prep(
+            t,
+            dr.run_taps_batch(
+                &[tessera_speculate_draft::TapJob {
+                    slot: 0,
+                    anchor,
+                    start: d_start,
+                    ctx_pos,
+                    taps: taps_in,
+                    gumbel,
+                }],
+                w,
+            ),
+        );
         let out = match first {
             Ok(out) => out,
             Err(Error::Run(r))
@@ -210,7 +224,20 @@ impl<'a> DFlashCtx<'a> {
                 agree_target_prep(t, sp)?;
                 dr.note_stage(st.taps.take_stats());
                 let host_in = agree_target_prep(t, st.taps.flush_in(tap_w))?;
-                agree_target_prep(t, dr.run_taps(0, anchor, d_start, ctx_pos, host_in, w))?
+                agree_target_prep(
+                    t,
+                    dr.run_taps_batch(
+                        &[tessera_speculate_draft::TapJob {
+                            slot: 0,
+                            anchor,
+                            start: d_start,
+                            ctx_pos,
+                            taps: host_in,
+                            gumbel,
+                        }],
+                        w,
+                    ),
+                )?
             }
             Err(e) => return Err(e),
         };
@@ -279,7 +306,7 @@ impl<'a> DFlashCtx<'a> {
         gkey: Option<GumbelKey>,
     ) -> Result<Option<Vec<u32>>, Error> {
         let [block, tap_w, max_ctx, d_ctx, drop, max_rows] = self.dims;
-        let (d_start, w) = (start - drop, self.dr.draft_wants_beam(gkey.is_none()));
+        let (d_start, w) = (start - drop, self.dr.draft_wants_beam_for(gkey));
         let mut fits = !self.draft_off && start + block <= max_ctx && d_start + block <= d_ctx;
         if fits && !self.ensure_draft(t, d_start + block)? {
             fits = false;
@@ -288,7 +315,7 @@ impl<'a> DFlashCtx<'a> {
         if rem == 0 {
             if d_start > st.state.taps.ctx_pos() && fits {
                 let w0 = dr.draft_wants();
-                let _ = Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w0)?;
+                let _ = Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), None, w0)?;
             } else {
                 agree_target_prep(t, dr.drain_overlap())?;
                 if !fits {
@@ -325,11 +352,11 @@ impl<'a> DFlashCtx<'a> {
         let t0 = Instant::now();
         let (out, flushed) = if d_start == st.state.taps.ctx_pos() {
             (
-                agree_target_prep(t, dr.run_cached_query(0, anchor, d_start, w))?,
+                agree_target_prep(t, dr.run_cached_query_coupled(0, anchor, d_start, gkey, w))?,
                 0,
             )
         } else {
-            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
+            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), gkey, w)?
         };
         let read = dr.read_draft_coupled(&out, &[gkey]);
         let (mut drafts, mut lp) = agree_target_prep(t, read)?.pop().expect("one draft");
@@ -416,7 +443,7 @@ impl<'a> DFlashCtx<'a> {
                 0,
             )
         } else {
-            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), w)?
+            Self::flush_once(t, dr, &mut st.state, tap_w, (anchor, d_start), None, w)?
         };
         let depth_n = avail.min(dr.draft_k()).min(tcfg.max_depth);
         let cfg = TreeConfig {
@@ -538,6 +565,11 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn on_taps(&mut self, addr: u64, elem_bytes: usize) -> Result<(), Error> {
         self.dr.queue_ctx_pre(addr, elem_bytes)
+    }
+
+    fn needs_chunk_taps(&self, pos: usize, len: usize, prompt_len: usize) -> bool {
+        let [block, _, _, d_ctx, drop, _] = self.dims;
+        !self.draft_off && pos + len > drop && prompt_len.saturating_sub(drop) + block <= d_ctx
     }
 
     fn split_spec(

@@ -91,10 +91,7 @@ pub fn run_dflash_chunks<T>(
                 let tap_jobs: Vec<TapJob<'_>> =
                     jobs[i..end].iter().map(|j| taps.tap_job(j)).collect();
                 let keys: Vec<_> = tap_jobs.iter().map(|j| j.gumbel).collect();
-                let wants = drafter.draft_wants_for(
-                    keys.iter().any(Option::is_some),
-                    keys.iter().any(Option::is_none),
-                );
+                let wants = drafter.draft_wants_for_keys(&keys);
                 (drafter.pack_taps_batch(&tap_jobs, wants), keys)
             };
             let packed = {

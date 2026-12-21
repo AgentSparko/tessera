@@ -318,7 +318,7 @@ impl Drafter {
                 .anchors(inp.toks.chunks_exact(self.block).map(|c| c[0]))?;
             let t = |v| Some(Tensor::u32(vec![total], v));
             let (p, s) = (inp.pos, inp.slots);
-            let mut feeds = Vec::with_capacity(8);
+            let mut feeds = Vec::with_capacity(9);
             feeds.extend([
                 t(inp.toks),
                 t(p.clone()),
@@ -332,6 +332,9 @@ impl Drafter {
             }
             if let Some(a) = anchors {
                 feeds.push(Some(a));
+            }
+            if self.gumbel_port {
+                feeds.push(Some(Tensor::u32(vec![picks, 8], vec![0u32; picks * 8])));
             }
             let sizes = cached_sizes(dims.2, context_bucket(inp.max_end, dims.3), picks);
             Ok((feeds, sizes))

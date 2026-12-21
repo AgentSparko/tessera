@@ -2,6 +2,7 @@
 
 use crate::launch::{agree_draft_prep, agree_runner_prep, pack_tap_jobs_at};
 use crate::speculate::{D2dCopy, DraftCore, Drafter, TapJob, VARY};
+use tessera_engine_hooks::gumbel::GumbelKey;
 use tessera_engine_hooks::{Error, Hooks, TapsIn, context_bucket};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_interp::Tensor;
@@ -447,6 +448,29 @@ impl Drafter {
         jobs: &[(u32, u32, usize)],
         wants: Wants,
     ) -> Result<Vec<Slot>, Error> {
+        let gumbels = vec![None; jobs.len()];
+        self.run_cached_batch_coupled(jobs, &gumbels, wants)
+    }
+
+    /// Runs Entry 1 with cached KV and optional device Gumbel.
+    pub fn run_cached_query_coupled(
+        &mut self,
+        slot: u32,
+        anchor: u32,
+        d_start: usize,
+        gumbel: Option<GumbelKey>,
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
+        self.run_cached_batch_coupled(&[(slot, anchor, d_start)], &[gumbel], wants)
+    }
+
+    /// Runs Entry 1 for batched slots with optional device Gumbel.
+    pub fn run_cached_batch_coupled(
+        &mut self,
+        jobs: &[(u32, u32, usize)],
+        gumbels: &[Option<GumbelKey>],
+        wants: Wants,
+    ) -> Result<Vec<Slot>, Error> {
         let prep = (|| -> Result<_, Error> {
             if jobs.is_empty() || jobs.len() > self.core.slots {
                 return Err(Error::Rows);
@@ -481,7 +505,7 @@ impl Drafter {
             let anchors = self
                 .d2t
                 .anchors(jobs.iter().map(|&(_, anchor, _)| anchor))?;
-            let mut feeds = Vec::with_capacity(8);
+            let mut feeds = Vec::with_capacity(9);
             feeds.extend([
                 Some(Tensor::u32(vec![total_blk], block_tokens)),
                 Some(Tensor::u32(vec![total_blk], block_pos.clone())),
@@ -490,12 +514,7 @@ impl Drafter {
                 Some(Tensor::u32(vec![total_blk], block_pos)),
                 Some(Tensor::u32(vec![total_blk], block_slots)),
             ]);
-            if let Some(p) = ple {
-                feeds.push(Some(p));
-            }
-            if let Some(a) = anchors {
-                feeds.push(Some(a));
-            }
+            self.push_tail_feeds(&mut feeds, ple, anchors, (jobs.len(), wants), gumbels);
             let picks = jobs.len() as u64;
             let sizes = [
                 (Seqs, self.core.slots as u64),
