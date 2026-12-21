@@ -4,6 +4,9 @@
 const history = [];
 const MAX_TASKS = 3;
 const RESULT = 2000;
+const MAX_HISTORY = 40;
+const MAX_HISTORY_CHARS = 32000;
+let historySeq = 0;
 const HUB_EXAMPLE = ["run llama 3.2 1b from Hugging Face", "llama 3.2 1b"];
 
 function routingPrompt(catalog, request, done) {
@@ -71,10 +74,20 @@ function trimResult(value) {
   return text.length > RESULT ? text.slice(0, RESULT) + "…" : text;
 }
 
+// Drop oldest complete turns to bound history size.
+function trimHistory() {
+  while (history.length > MAX_HISTORY || JSON.stringify(history).length > MAX_HISTORY_CHARS) {
+    let start = 1;
+    while (start < history.length && history[start].role !== "user") start++;
+    if (start >= history.length) return;
+    history.splice(0, start);
+  }
+}
+
 function runRequest(request) {
   const catalog = host("tasks", null);
   const byName = new Map(catalog.tools.map((t) => [t.name, t]));
-  const mark = history.length;
+  const saved = history.slice();
   history.push({ role: "user", content: request });
   const done = [];
   try {
@@ -85,20 +98,20 @@ function runRequest(request) {
       const tool = byName.get(chosen.tool);
       if (tool && tool.stays) {
         const ran = host("replace", chosen);
-        if (ran === null && done.length === 0) history.length = mark;
+        if (ran === null && done.length === 0) history.splice(0, history.length, ...saved);
         return;
       }
       const result = host("run", chosen);
       if (result === null) {
         if (done.length === 0) {
-          history.length = mark;
+          history.splice(0, history.length, ...saved);
           return;
         }
         break;
       }
       const text = trimResult(result);
       done.push({ key, pick: chosen, result: text });
-      const id = `call_${history.length}`;
+      const id = `call_${++historySeq}`;
       const args = Object.assign({}, chosen);
       delete args.tool;
       const call = { id, type: "function", function: { name: chosen.tool, arguments: args } };
@@ -109,19 +122,29 @@ function runRequest(request) {
       const noun = done.length === 1 ? "that task" : "those tasks";
       history.push({ role: "user", content: `Tell me the result of ${noun} in a sentence or two.` });
     }
+    trimHistory();
     const answer = host("generate", { messages: history, show: true });
     history.push({ role: "assistant", content: String(answer).trim() });
   } catch (e) {
-    history.length = mark;
+    history.splice(0, history.length, ...saved);
     throw e;
   }
 }
 
 export function turn({ request }) {
-  runRequest(request);
+  try {
+    runRequest(request);
+  } finally {
+    trimHistory();
+  }
 }
 
 export function oneshot({ request }) {
   history.length = 0;
-  runRequest(request);
+  historySeq = 0;
+  try {
+    runRequest(request);
+  } finally {
+    trimHistory();
+  }
 }

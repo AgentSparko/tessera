@@ -783,7 +783,15 @@ function fallbackGate(ctx, cand, applied, explained) {
   const live = ctx.live || cand;
   if (live.draft_shape == null || (modeOf(live) === modeOf(ctx.best) && same(live.draft_shape, ctx.best.draft_shape))) return null;
   let dl = applied.draft_lowered;
-  if (!dl) dl = host("explain", Object.assign({ recipe: {}, draft: { shape: live.draft_shape } }, ctx.lowerAsk)).draft;
+  if (!dl) {
+    dl = timedCall(ctx, () => {
+      spend(ctx, 0, 0);
+      return host(
+        "explain",
+        withTimeout(ctx, Object.assign({ recipe: {}, draft: { shape: live.draft_shape } }, ctx.lowerAsk)),
+      ).draft;
+    });
+  }
   ctx.liveDraftFallbacks = fallbackInfo(dl).count;
   return ctx.liveDraftFallbacks > ctx.bestDraftFallbacks ? "drafter fallback" : null;
 }
@@ -1087,7 +1095,13 @@ function refreshBestPlan(ctx) {
   ctx.bestExplain = lowerAsk(ctx, ctx.best, true);
   ctx.bestFullFallbacks = fallbackInfo(ctx.bestExplain).count;
   if (ctx.best.draft_shape != null) {
-    const dex = host("explain", Object.assign({ recipe: {}, draft: { shape: ctx.best.draft_shape } }, ctx.lowerAsk));
+    const dex = timedCall(ctx, () => {
+      spend(ctx, 0, 0);
+      return host(
+        "explain",
+        withTimeout(ctx, Object.assign({ recipe: {}, draft: { shape: ctx.best.draft_shape } }, ctx.lowerAsk)),
+      );
+    });
     ctx.bestDraftFallbacks = fallbackInfo(dex && dex.draft).count;
   }
   const ex = explainAsk(ctx) === ctx.lowerAsk ? ctx.bestExplain : lowerAsk(ctx, ctx.best);
@@ -1387,7 +1401,10 @@ function parallelSweepShape(ctx, regime, streams, filters, kernels, tried, bundl
     const mSpent = spentByFamily(m.spent).byFamily;
     for (const p of pairs) {
       p.g.measured += 1;
-      const spilled = p.g.fams.some((f) => (m.spills_by_family[spillKey(f)] || 0) > (baseSpills[spillKey(f)] || 0));
+      const spilled = p.g.fams.some((f) => {
+        const key = spillKey(f);
+        return spillValue(m.spills_by_family, key) > spillValue(baseSpills, key);
+      });
       if (spilled) continue;
       const curMs = familyMs(p.g.fams, mSpent).ms;
       if (curMs > 0 && curMs <= p.g.baseMs * (1 - BUNDLE_KERNEL_GAIN) && curMs < p.g.bestMs) {

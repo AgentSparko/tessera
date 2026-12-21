@@ -22,6 +22,24 @@ const SEMVER_RE =
 
 const PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const SIZE_FIELDS = ["device_bytes", "host_bytes", "disk_bytes"];
+
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function sizeValue(value, label) {
+  if (value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`${label}: expected a finite nonnegative number`);
+  }
+  return value;
+}
 
 function safeKey(k) {
   if (PROTO_KEYS.has(k)) throw new Error(`disallowed key ${JSON.stringify(k)}`);
@@ -41,7 +59,7 @@ function deepClone(v) {
   if (Array.isArray(v)) return v.map(deepClone);
   if (isObj(v)) {
     const out = {};
-    for (const k of Object.keys(v)) { safeKey(k); out[k] = deepClone(v[k]); }
+    for (const k of Object.keys(v)) { safeKey(k); setOwn(out, k, deepClone(v[k])); }
     return out;
   }
   return v;
@@ -57,9 +75,9 @@ export function mergePatch(base, patch) {
     if (v === null) {
       delete out[k];
     } else if (isObj(v) && hasOwn(out, k) && isObj(out[k])) {
-      out[k] = mergePatch(out[k], v);
+      setOwn(out, k, mergePatch(out[k], v));
     } else {
-      out[k] = deepClone(v);
+      setOwn(out, k, deepClone(v));
     }
   }
   return out;
@@ -312,8 +330,8 @@ function applyKvPatch(kv, patch) {
 function applySizePatch(size, patch) {
   if (!isObj(patch)) return size;
   const out = { ...size };
-  for (const k of ["device_bytes", "host_bytes", "disk_bytes"]) {
-    if (hasOwn(patch, k) && patch[k] !== undefined) out[k] = patch[k];
+  for (const k of SIZE_FIELDS) {
+    if (hasOwn(patch, k) && patch[k] !== undefined) out[k] = sizeValue(patch[k], `size.${k}`);
   }
   return out;
 }
@@ -539,23 +557,27 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   const usableRoom = Math.max(0, m.room_bytes - m.reserve_bytes);
   const totalsFor = (selection) => {
-    let dev = size.device_bytes;
-    let host = size.host_bytes ?? 0;
-    let disk = size.disk_bytes ?? 0;
+    let dev = sizeValue(size.device_bytes, "size.device_bytes");
+    let host = sizeValue(size.host_bytes, "size.host_bytes");
+    let disk = sizeValue(size.disk_bytes, "size.disk_bytes");
     for (const comp of applicableComponents) {
       const rung = selection.get(comp.name);
       if (!rung || !isObj(rung.size)) continue;
-      dev += rung.size.device_bytes ?? 0;
-      host += rung.size.host_bytes ?? 0;
-      disk += rung.size.disk_bytes ?? 0;
+      dev += sizeValue(rung.size.device_bytes, `component ${comp.name}.device_bytes`);
+      host += sizeValue(rung.size.host_bytes, `component ${comp.name}.host_bytes`);
+      disk += sizeValue(rung.size.disk_bytes, `component ${comp.name}.disk_bytes`);
     }
     const fixedOnDevice = m.shares_host_memory ? dev + host : dev;
+    const budget = usableRoom - fixedOnDevice;
+    if (![dev, host, disk, fixedOnDevice, budget].every((v) => Number.isFinite(v))) {
+      throw new Error("size arithmetic overflow");
+    }
     return {
       dev,
       host,
       disk,
       fixedOnDevice,
-      budget: usableRoom - fixedOnDevice,
+      budget,
       hostOk: m.shares_host_memory ? true : host <= m.host_room_bytes,
     };
   };
@@ -638,7 +660,7 @@ function resolveVariant(modelDoc, variant, overlayPaths, m, ask, notes) {
 
   // KV-bearing models: Steps 3-7 and 9.
   const nativeMax = modelMeta?.native_max_model_len;
-  if (typeof nativeMax !== "number" || !Number.isFinite(nativeMax) || !(nativeMax > 0)) {
+  if (!Number.isInteger(nativeMax) || nativeMax <= 0) {
     notes.push({ kind: "invalid_native_max_model_len", variant: vName });
     return null;
   }
@@ -909,7 +931,8 @@ function summarizeComponents(applicableComponents, selection) {
   const out = {};
   for (const comp of applicableComponents) {
     const rung = selection.get(comp.name);
-    out[comp.name] = rung ? { rung: rung.name, ...(rung.note ? { note: rung.note } : {}) } : { rung: null };
+    const value = rung ? { rung: rung.name, ...(rung.note ? { note: rung.note } : {}) } : { rung: null };
+    setOwn(out, comp.name, value);
   }
   return out;
 }

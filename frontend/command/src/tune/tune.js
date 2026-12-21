@@ -130,6 +130,19 @@ function spillKey(name) {
   return kernelFamily(String(name).replace(/[,_]rows=\d+\.\.\d+/g, ""));
 }
 
+function spillValue(map, fam) {
+  return map && Object.prototype.hasOwnProperty.call(map, fam) ? map[fam] : 0;
+}
+
+function setSpill(map, fam, value) {
+  Object.defineProperty(map, fam, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 function collectSpills(spent) {
   const byFamily = {};
   const details = new Map();
@@ -137,7 +150,7 @@ function collectSpills(spent) {
     if (isSyntheticKey(name) || !row || !row.attrs || !(row.attrs.local > 0)) continue;
     const fam = spillKey(name);
     const local = row.attrs.local;
-    if (!byFamily[fam] || local > byFamily[fam]) byFamily[fam] = local;
+    if (local > spillValue(byFamily, fam)) setSpill(byFamily, fam, local);
     const cur = details.get(fam) || {
       name: fam,
       local: 0,
@@ -164,7 +177,7 @@ function collectSpills(spent) {
 // The first family whose local bytes grew, or null.
 function newSpill(baseMap, candMap) {
   for (const [fam, local] of Object.entries(candMap || {})) {
-    const was = (baseMap && baseMap[fam]) || 0;
+    const was = spillValue(baseMap, fam);
     if (local > was) return { fam, a: was, b: local };
   }
   return null;
@@ -177,7 +190,7 @@ function spillReason(sp) {
 // Merges spill maps, keeping the largest local bytes.
 function mergeSpills(into, from) {
   for (const [fam, local] of Object.entries(from || {})) {
-    if (local > (into[fam] || 0)) into[fam] = local;
+    if (local > spillValue(into, fam)) setSpill(into, fam, local);
   }
   return into;
 }
@@ -293,6 +306,24 @@ function parseMetric(m) {
   const stepRate = steps > 0 && decodeSecs > 0 ? steps / decodeSecs : null;
   const ttftMs = firstCount > 0 ? (firstSum / firstCount) * 1000 : 0;
   const prefillTps = ttftMs > 0 ? m.prompt_tokens / (ttftMs / 1000) : 0;
+  const finite = (v) => Number.isFinite(v);
+  if (
+    ![
+      decodeTokens,
+      decodeSecs,
+      firstSum,
+      firstCount,
+      cachedTokens,
+      steps,
+      totalSecs,
+      decodeTps,
+      ttftMs,
+      prefillTps,
+    ].every(finite) ||
+    (stepRate !== null && !finite(stepRate))
+  ) {
+    throw new Error("measure returned non-finite metrics");
+  }
   const spent = m.spent || {};
   const spills = collectSpills(spent);
   return {
