@@ -99,11 +99,21 @@ impl<D: Device> IoStage<D> {
             let at = self.used;
             self.slice_mut(at, len)
                 .copy_from_slice(&src[off..off + len]);
+            self.used = (at + len).next_multiple_of(ALIGN);
             self.ctx
                 .queue_upload(dev_ptr + off as u64, self.slice(at, len))?;
-            self.used = (at + len).next_multiple_of(ALIGN);
             off += len;
         }
+        Ok(())
+    }
+
+    /// Queues a download and marks its stage range.
+    fn queue_download(&mut self, dev_ptr: u64, off: usize, len: usize) -> Result<(), Error> {
+        // Callers bound `off + len` by stage capacity.
+        let end = off + len;
+        self.used = self.used.max(end.next_multiple_of(ALIGN));
+        self.ctx
+            .queue_download(dev_ptr, self.slice_mut(off, len))?;
         Ok(())
     }
 
@@ -192,15 +202,15 @@ impl<D: Device> IoStage<D> {
             return Ok(false);
         }
         self.drain()?;
-        let (ctx, mut i) = (self.ctx, 0usize);
+        let mut i = 0usize;
         while i < spans.len() {
             let (start, mut cursor, mut batch) = (i, 0usize, Vec::new());
             if spans[i].2.len() > self.cap() {
                 let (ptr, dst, mut off) = (ptrs[i], &mut *spans[i].2, 0usize);
                 while off < dst.len() {
                     let len = (dst.len() - off).min(self.cap());
-                    ctx.queue_download(ptr + off as u64, self.slice_mut(0, len))?;
-                    ctx.finish()?;
+                    self.queue_download(ptr + off as u64, 0, len)?;
+                    self.drain()?;
                     dst[off..off + len].copy_from_slice(self.slice(0, len));
                     off += len;
                 }
@@ -213,13 +223,13 @@ impl<D: Device> IoStage<D> {
                     break;
                 }
                 if len > 0 {
-                    ctx.queue_download(ptrs[i], self.slice_mut(cursor, len))?;
+                    self.queue_download(ptrs[i], cursor, len)?;
                 }
                 batch.push((cursor, len));
                 cursor += step;
                 i += 1;
             }
-            ctx.finish()?;
+            self.drain()?;
             for (k, (at, len)) in batch.into_iter().enumerate() {
                 if len > 0 {
                     spans[start + k].2.copy_from_slice(self.slice(at, len));
@@ -254,8 +264,11 @@ impl<D: Device> IoStage<D> {
 impl<D: Device> Drop for IoStage<D> {
     fn drop(&mut self) {
         // Queued copies read the pinned stage until they finish.
-        if self.pin.is_some() && self.used > 0 {
-            let _ = self.ctx.finish();
+        if self.pin.is_some() && self.used > 0 && self.drain().is_err()
+            && let Some(pin) = self.pin.take()
+        {
+            // Keep memory pinned if sync fails.
+            std::mem::forget(pin);
         }
     }
 }

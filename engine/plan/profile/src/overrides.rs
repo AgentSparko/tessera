@@ -347,6 +347,40 @@ fn prepare_file(
     Ok((source, launch))
 }
 
+fn entry_paths(dir: &Path, entry: &str, extension: &str) -> Result<(PathBuf, PathBuf), String> {
+    let valid = !entry.is_empty()
+        && !entry.contains('\\')
+        && !entry.contains(':')
+        && !entry.contains('\0')
+        && Path::new(entry)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    if !valid {
+        return Err(format!("override entry {entry:?} escapes override directory"));
+    }
+    Ok((
+        dir.join(format!("{entry}.{extension}")),
+        dir.join(format!("{entry}.launch.toml")),
+    ))
+}
+
+/// A non-escaping path for diagnostics from an invalid entry.
+fn invalid_entry_path(dir: &Path, entry: &str) -> PathBuf {
+    let mut name = String::from("invalid-");
+    for byte in entry.as_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    dir.join(name)
+}
+
+fn no_observed() -> Observed {
+    Observed {
+        source: None,
+        launch: None,
+        deps: Vec::new(),
+    }
+}
+
 fn prepare_entry(
     dir: &Path,
     backend: Backend,
@@ -356,8 +390,10 @@ fn prepare_entry(
     planned: impl FnOnce() -> String,
     known: impl Fn(&str) -> bool,
 ) -> (Result<Option<PreparedOverride>, String>, Observed) {
-    let path = dir.join(format!("{entry}.{}", dialect.extension()));
-    let sidecar = dir.join(format!("{entry}.launch.toml"));
+    let (path, sidecar) = match entry_paths(dir, entry, dialect.extension()) {
+        Ok(paths) => paths,
+        Err(why) => return (Err(why), no_observed()),
+    };
     let now_src = Version::of(&path);
     let now_cfg = Version::of(&sidecar);
     let mut deps = Vec::new();
@@ -433,14 +469,18 @@ impl<K> Overrides<K> {
         }
     }
 
+    /// Returns the override path inside `self.dir`.
     pub fn path(&self, entry: &str) -> PathBuf {
-        self.dir
-            .join(format!("{entry}.{}", self.dialect.extension()))
+        entry_paths(&self.dir, entry, self.dialect.extension())
+            .map(|(path, _)| path)
+            .unwrap_or_else(|_| invalid_entry_path(&self.dir, entry))
     }
 
     #[cfg(test)]
     pub fn launch_path(&self, entry: &str) -> PathBuf {
-        self.dir.join(format!("{entry}.launch.toml"))
+        entry_paths(&self.dir, entry, self.dialect.extension())
+            .map(|(_, path)| path)
+            .unwrap_or_else(|_| invalid_entry_path(&self.dir, entry))
     }
 
     /// Whether a file may have changed since the last `settle`.
@@ -474,7 +514,9 @@ impl<K> Overrides<K> {
 
     /// Notes `text` as a planned text of `entry`.
     pub fn know(&self, entry: &str, text: &str) {
-        let path = self.path(entry);
+        let Ok((path, _)) = entry_paths(&self.dir, entry, self.dialect.extension()) else {
+            return;
+        };
         variants().entry(path).or_default().insert(text_hash(text));
     }
 
@@ -485,8 +527,17 @@ impl<K> Overrides<K> {
         resident: bool,
         planned: impl FnOnce() -> String,
     ) -> Option<Pending> {
-        let path = self.path(entry);
-        let sidecar = self.dir.join(format!("{entry}.launch.toml"));
+        let (path, sidecar) = match entry_paths(&self.dir, entry, self.dialect.extension()) {
+            Ok(paths) => paths,
+            Err(why) => {
+                return Some(Pending::Failed {
+                    entry: entry.to_string(),
+                    path: invalid_entry_path(&self.dir, entry),
+                    seen: no_observed(),
+                    why,
+                });
+            }
+        };
         let now_src = Version::of(&path);
         let now_cfg = Version::of(&sidecar);
         let prev = self.files.get(entry);
@@ -606,13 +657,27 @@ impl<K> Overrides<K> {
 
     /// Writes `text` as `entry`'s file, unless one exists.
     pub fn write(&self, entry: &str, text: &str) -> Result<Option<PathBuf>, FileError> {
-        let path = self.path(entry);
-        if path.exists() {
-            return Ok(None);
-        }
+        let path = match entry_paths(&self.dir, entry, self.dialect.extension()) {
+            Ok((path, _)) => path,
+            Err(why) => {
+                return Err(FileError(
+                    invalid_entry_path(&self.dir, entry),
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
+                ));
+            }
+        };
         let failed = |e: std::io::Error| FileError(path.clone(), e);
         std::fs::create_dir_all(&self.dir).map_err(failed)?;
-        std::fs::write(&path, text).map_err(failed)?;
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(failed(e)),
+        };
+        std::io::Write::write_all(&mut file, text.as_bytes()).map_err(failed)?;
         Ok(Some(path))
     }
 }

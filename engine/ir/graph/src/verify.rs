@@ -111,6 +111,8 @@ pub fn verify(g: &Graph) -> Result<(), VerifyError> {
             args.push(&g.nodes[a.0 as usize].ty);
         }
         let ty = infer(g, &n.op, &args).map_err(at)?;
+        elements(&g.dims, &ty.shape).map_err(at)?;
+        elements(&g.dims, &n.ty.shape).map_err(at)?;
         agree(&g.dims, &ty, &n.ty).map_err(at)?;
         numerics(&n.op, n.numerics.as_ref()).map_err(at)?;
         routes.push(check_route(g, i, n, &routes).map_err(at)?);
@@ -385,6 +387,7 @@ fn declared(dims: &[Dim], t: &TensorType) -> Result<(), TypeError> {
             })?;
             split_axis(dims, t, 0, 0, "overlap")?;
         }
+        Placement::Owned { axis } => split_axis(dims, t, axis, 0, "owned")?,
         _ => {}
     }
     Ok(())

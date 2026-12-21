@@ -159,6 +159,26 @@ fn shm_exchange() {
 }
 
 #[test]
+fn shm_overlapping_put() {
+    let regions = [64, 16];
+    let file = sized("shm-overlap", ShmLink::room(1, &regions));
+    let mut link = ShmLink::over(0, 1, file, &regions).unwrap();
+    let source = Span::new(0, 0, 32);
+    let bytes: Vec<u8> = (0..32).map(|i| i as u8).collect();
+    link.write(source, &bytes).unwrap();
+    link.put(Put {
+        to: 0,
+        from: source,
+        into: Span::new(0, 8, 32),
+        flag: Span::new(1, 0, 16),
+        words: [1, 32],
+        tag: 1,
+    })
+    .unwrap();
+    assert_eq!(link.read(Span::new(0, 8, 32)).unwrap(), bytes);
+}
+
+#[test]
 fn socket_large_put() {
     let (a, b) = tcp_pair().unwrap();
     let len = 200 * 1024;

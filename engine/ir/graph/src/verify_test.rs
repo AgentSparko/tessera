@@ -107,6 +107,20 @@ fn verify_catches_tampering() {
 }
 
 #[test]
+fn owned_axis_checked() {
+    let mut g = mlp();
+    g.weights[0].ty.placement = Placement::Owned { axis: 2 };
+    assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Placement);
+}
+
+#[test]
+fn shape_overflow_refused() {
+    let mut g = mlp();
+    g.weights[0].ty.shape = Shape(vec![DimExpr::Const(u64::MAX) + DimExpr::Const(1)]);
+    assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Shape);
+}
+
+#[test]
 fn group_ep_soundness() {
     use EpPart::{Partial as EpP, Split as EpS};
     let ge = |kind| Placement::GroupEp { tp: 2, kind };

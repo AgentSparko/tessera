@@ -73,11 +73,19 @@ fn undeclared(name: DimName) -> TypeError {
 }
 
 pub fn poly(dims: &[Dim], e: &DimExpr) -> Result<Poly, TypeError> {
-    e.poly(dims).map_err(undeclared)
+    let p = e.poly(dims).map_err(undeclared)?;
+    need(!p.overflow(), ErrorKind::Shape, || {
+        "shape polynomial overflow".into()
+    })?;
+    Ok(p)
 }
 
 pub(crate) fn elements(dims: &[Dim], s: &Shape) -> Result<Poly, TypeError> {
-    s.elements(dims).map_err(undeclared)
+    let p = s.elements(dims).map_err(undeclared)?;
+    need(!p.overflow(), ErrorKind::Shape, || {
+        "shape polynomial overflow".into()
+    })?;
+    Ok(p)
 }
 
 pub fn same(dims: &[Dim], a: &DimExpr, b: &DimExpr) -> Result<bool, TypeError> {

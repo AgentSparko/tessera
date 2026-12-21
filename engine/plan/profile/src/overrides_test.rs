@@ -1,5 +1,5 @@
 use crate::kernels::Kernels;
-use crate::overrides::{LaunchOverride, Outcome, Overrides, apply_launch, set_flattener};
+use crate::overrides::{LaunchOverride, Outcome, Overrides, Pending, apply_launch, set_flattener};
 use tessera_gpukit::backend::Backend;
 use tessera_lower::ByBackend;
 use tessera_lower::{Kernel, KernelRef, Launch as Call, Shape, Slot, Source, Step};
@@ -37,6 +37,20 @@ fn files_replace_kernels() {
     assert_eq!(check(&mut files), Some(Outcome::Planned));
     assert_eq!(files.kernel("k"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_escaping_entries() {
+    let dir = Scratch::new("overrides-entry");
+    let files = Overrides::<()>::new(dir.to_path_buf(), Backend::Cuda);
+    for entry in ["../escape", "/tmp/escape", "a/../../escape"] {
+        assert!(files.write(entry, "bad").is_err());
+        assert!(matches!(
+            files.scan(entry, false, String::new),
+            Some(Pending::Failed { .. })
+        ));
+        assert!(files.path(entry).starts_with(dir.to_path_buf()));
+    }
 }
 
 #[test]

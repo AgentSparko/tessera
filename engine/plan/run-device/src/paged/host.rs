@@ -9,7 +9,9 @@ use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::run::Base;
 use tessera_run::{Backed, HostPool, SavedKv, SharedPool};
-use tessera_steps::paging::aligned;
+
+/// Must match `tessera_steps::paging::aligned`.
+const HOST_ALIGN: usize = 256;
 
 /// Pinned device-mapped host KV pool for `TIER_HOST` reads.
 pub(crate) struct HostKv<D: Device> {
@@ -44,7 +46,7 @@ impl<D: Device> Drop for HostKv<D> {
 type HostSpans = HashMap<u32, (usize, usize)>;
 
 /// Computes host offsets, total size, and whether entries are replicated.
-fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
+pub(super) fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans, usize, bool)> {
     if pages == 0 || page_rows == 0 {
         return None;
     }
@@ -55,10 +57,17 @@ fn host_layout(plan: &Plan, pages: usize, page_rows: usize) -> Option<(HostSpans
         if !paged(info) || (has_sparse && !info.sparse) {
             continue;
         }
-        let pbytes = slot.form.bytes(page_rows * info.width as usize);
+        let elems = page_rows.checked_mul(info.width as usize)?;
+        let pbytes = slot.form.bytes(elems);
         if pbytes > 0 {
+            let page_bytes = pages.checked_mul(pbytes)?;
+            let rounded = page_bytes
+                .checked_add(HOST_ALIGN - 1)
+                .and_then(|n| n.checked_div(HOST_ALIGN))
+                .and_then(|n| n.checked_mul(HOST_ALIGN))?;
+            let next = total.checked_add(rounded)?;
             by_index.insert(index, (total, pbytes));
-            total += aligned(pages * pbytes);
+            total = next;
             shareable &= info.replicated;
         }
     }
@@ -139,7 +148,8 @@ impl<D: Device> HostKv<D> {
                 if index & tessera_lower::QSA_SCREEN_TAG != 0 {
                     // SAFETY: `out.host` spans `out.bytes` covering `off..off + pages * pbytes`.
                     unsafe {
-                        std::ptr::write_bytes((out.host as *mut u8).add(off), 0, out.pages * pbytes)
+                        let len = out.pages.checked_mul(pbytes)?;
+                        std::ptr::write_bytes((out.host as *mut u8).add(off), 0, len)
                     };
                 }
             }
@@ -167,11 +177,11 @@ impl<D: Device> HostKv<D> {
                 {
                     // SAFETY: `self.host` spans `self.bytes` covering `off..off + pages * pbytes`.
                     unsafe {
-                        std::ptr::write_bytes(
-                            (self.host as *mut u8).add(off),
-                            0,
-                            self.pages * pbytes,
-                        )
+                        let len = self
+                            .pages
+                            .checked_mul(pbytes)
+                            .expect("host layout checked");
+                        std::ptr::write_bytes((self.host as *mut u8).add(off), 0, len)
                     };
                 }
             }
@@ -375,3 +385,6 @@ impl<D: Device> KvMem<D> {
             .map_or(HostPool::None, |h| HostPool::of(h.shared.as_ref()))
     }
 }
+
+#[cfg(test)]
+mod host_test;

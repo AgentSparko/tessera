@@ -426,3 +426,15 @@ fn ssm_tp_sharding_matches() {
     }
     close(&got, wf);
 }
+
+#[test]
+fn zero_width_append() {
+    let mut held = crate::run::Held::default();
+    let rows = Tensor::f32(vec![2, 0], Vec::new());
+    let slots = Tensor::u32(vec![2], vec![0, 0]);
+    let positions = Tensor::u32(vec![2], vec![0, 1]);
+    let first = held.append(0, [&rows, &slots, &positions], 1, 2).unwrap();
+    assert_eq!(first.shape, [1, 2, 0]);
+    assert!(first.bytes().is_empty());
+    held.append(0, [&rows, &slots, &positions], 1, 2).unwrap();
+}

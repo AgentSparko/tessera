@@ -309,6 +309,8 @@ enum Terms {
     Zero,
     One((Mono, u64)),
     Many(Vec<(Mono, u64)>),
+    /// Arithmetic overflow.
+    Overflow,
 }
 
 impl Terms {
@@ -317,6 +319,7 @@ impl Terms {
             Self::Zero => &[],
             Self::One(pair) => std::slice::from_ref(pair),
             Self::Many(pairs) => pairs,
+            Self::Overflow => &[],
         }
     }
 
@@ -342,22 +345,33 @@ impl Poly {
         }
     }
 
+    pub(crate) fn overflow(&self) -> bool {
+        matches!(&self.0, Terms::Overflow)
+    }
+
     fn var(name: DimName) -> Self {
         Poly(Terms::One((Mono::var(name), 1)))
     }
 
     pub fn sum(&self, other: &Poly) -> Poly {
         match (&self.0, &other.0) {
+            (Terms::Overflow, _) | (_, Terms::Overflow) => Poly(Terms::Overflow),
             (Terms::Zero, _) => other.clone(),
             (_, Terms::Zero) => self.clone(),
             (Terms::One((ma, ca)), Terms::One((mb, cb))) => match ma.cmp(mb) {
-                Ordering::Equal => Poly(Terms::One((ma.clone(), ca + cb))),
+                Ordering::Equal => match ca.checked_add(*cb) {
+                    Some(c) => Poly(Terms::One((ma.clone(), c))),
+                    None => Poly(Terms::Overflow),
+                },
                 Ordering::Less => Poly(Terms::Many(vec![(ma.clone(), *ca), (mb.clone(), *cb)])),
                 Ordering::Greater => Poly(Terms::Many(vec![(mb.clone(), *cb), (ma.clone(), *ca)])),
             },
             (a, b) => {
                 let (a, b) = (a.as_slice(), b.as_slice());
-                let mut out = Vec::with_capacity(a.len() + b.len());
+                let Some(capacity) = a.len().checked_add(b.len()) else {
+                    return Poly(Terms::Overflow);
+                };
+                let mut out = Vec::with_capacity(capacity);
                 let (mut i, mut j) = (0, 0);
                 while i < a.len() && j < b.len() {
                     match a[i].0.cmp(&b[j].0) {
@@ -370,7 +384,10 @@ impl Poly {
                             j += 1;
                         }
                         Ordering::Equal => {
-                            out.push((a[i].0.clone(), a[i].1 + b[j].1));
+                            let Some(c) = a[i].1.checked_add(b[j].1) else {
+                                return Poly(Terms::Overflow);
+                            };
+                            out.push((a[i].0.clone(), c));
                             i += 1;
                             j += 1;
                         }
@@ -385,14 +402,24 @@ impl Poly {
 
     pub fn product(&self, other: &Poly) -> Poly {
         match (&self.0, &other.0) {
+            (Terms::Overflow, _) | (_, Terms::Overflow) => Poly(Terms::Overflow),
             (Terms::Zero, _) | (_, Terms::Zero) => Poly(Terms::Zero),
-            (Terms::One((ma, ca)), Terms::One((mb, cb))) => Poly(Terms::One((ma.mul(mb), ca * cb))),
+            (Terms::One((ma, ca)), Terms::One((mb, cb))) => match ca.checked_mul(*cb) {
+                Some(c) => Poly(Terms::One((ma.mul(mb), c))),
+                None => Poly(Terms::Overflow),
+            },
             (a, b) => {
                 let (a, b) = (a.as_slice(), b.as_slice());
-                let mut raw = Vec::with_capacity(a.len() * b.len());
+                let Some(capacity) = a.len().checked_mul(b.len()) else {
+                    return Poly(Terms::Overflow);
+                };
+                let mut raw = Vec::with_capacity(capacity);
                 for (ma, ca) in a {
                     for (mb, cb) in b {
-                        raw.push((ma.mul(mb), ca * cb));
+                        let Some(c) = ca.checked_mul(*cb) else {
+                            return Poly(Terms::Overflow);
+                        };
+                        raw.push((ma.mul(mb), c));
                     }
                 }
                 raw.sort_unstable_by(|x, y| x.0.cmp(&y.0));
@@ -401,7 +428,10 @@ impl Poly {
                     if let Some(last) = out.last_mut()
                         && last.0 == m
                     {
-                        last.1 += c;
+                        let Some(sum) = last.1.checked_add(c) else {
+                            return Poly(Terms::Overflow);
+                        };
+                        last.1 = sum;
                     } else {
                         out.push((m, c));
                     }
@@ -413,6 +443,9 @@ impl Poly {
 
     /// Whether this is at least `other` at every size.
     pub fn covers(&self, other: &Poly) -> bool {
+        if self.overflow() || other.overflow() {
+            return false;
+        }
         let (a, b) = (self.0.as_slice(), other.0.as_slice());
         if b.is_empty() {
             return true;
@@ -440,13 +473,16 @@ impl Poly {
 
     /// The value under `size`. `None` if a dimension is unbound.
     pub fn eval(&self, size: &dyn Fn(DimName) -> Option<u64>) -> Option<u64> {
-        let mut total = 0;
+        if self.overflow() {
+            return None;
+        }
+        let mut total: u64 = 0;
         for (m, c) in self.0.as_slice() {
             let mut term = *c;
             for &name in m.as_slice() {
-                term *= size(name)?;
+                term = term.checked_mul(size(name)?)?;
             }
-            total += term;
+            total = total.checked_add(term)?;
         }
         Some(total)
     }
@@ -461,8 +497,12 @@ impl DimExpr {
                 Size::Fixed(n) => n,
                 Size::Bounded(_) => size(*name)?,
             },
-            DimExpr::Mul(a, b) => a.value(dims, size)? * b.value(dims, size)?,
-            DimExpr::Add(a, b) => a.value(dims, size)? + b.value(dims, size)?,
+            DimExpr::Mul(a, b) => a
+                .value(dims, size)?
+                .checked_mul(b.value(dims, size)?)?,
+            DimExpr::Add(a, b) => a
+                .value(dims, size)?
+                .checked_add(b.value(dims, size)?)?,
         })
     }
 

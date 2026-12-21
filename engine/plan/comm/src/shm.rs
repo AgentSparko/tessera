@@ -177,7 +177,8 @@ impl Link for ShmLink {
         let into = self.at(put.to, put.into, 1)?;
         let ordinal = self.atomic(put.to, put.flag)?;
         let count = self.atomic(put.to, Span::new(put.flag.region, put.flag.at + 8, 8))?;
-        unsafe { std::ptr::copy_nonoverlapping(from, into, put.from.len) };
+        // Source and destination may be overlapping spans in one mapping.
+        unsafe { std::ptr::copy(from, into, put.from.len) };
         count.store(put.words[1], Ordering::Relaxed);
         ordinal.store(put.words[0], Ordering::Release);
         self.done.push(put.tag);
@@ -219,7 +220,8 @@ impl Link for ShmLink {
 
     fn write(&mut self, at: Span, bytes: &[u8]) -> Result<(), Error> {
         let into = self.at(self.rank, Span::new(at.region, at.at, bytes.len()), 1)?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), into, bytes.len()) };
+        // The input slice may alias this mapping.
+        unsafe { std::ptr::copy(bytes.as_ptr(), into, bytes.len()) };
         Ok(())
     }
 }

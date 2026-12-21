@@ -45,6 +45,22 @@ fn undeclared_dim() {
 }
 
 #[test]
+fn poly_overflow_explicit() {
+    let d = dims();
+    let sum = (DimExpr::Const(u64::MAX) + DimExpr::Const(1))
+        .poly(&d)
+        .unwrap();
+    assert_eq!(sum.as_const(), None);
+    assert_eq!(sum.eval(&|_| None), None);
+    let product = (DimExpr::Const(u64::MAX) * DimExpr::Const(2))
+        .poly(&d)
+        .unwrap();
+    assert_eq!(product.as_const(), None);
+    let expr = DimExpr::Const(u64::MAX) + DimExpr::Const(1);
+    assert_eq!(expr.value(&d, &|_| None), None);
+}
+
+#[test]
 fn dim_names_spelled() {
     const WIDE: DimName = DimName::named("Wide");
     let text = serde_json::to_string(&[Rows, WIDE]).unwrap();

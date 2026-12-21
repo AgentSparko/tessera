@@ -39,7 +39,7 @@ pub struct Store {
 
 /// One rank's kept rows.
 #[derive(Clone, Debug, Default)]
-struct Held {
+pub(crate) struct Held {
     kept: Vec<Option<Tensor>>,
     /// Which slot and position each kept tensor has had written.
     written: Vec<Vec<bool>>,
@@ -63,7 +63,7 @@ impl Store {
 
 impl Held {
     /// Writes rows by slot and position. Returns `ctx` rows each.
-    fn append(
+    pub(crate) fn append(
         &mut self,
         i: usize,
         [rows, slots, positions]: [&Tensor; 3],
@@ -83,20 +83,25 @@ impl Held {
         // Rows stay where they were. The store only grows.
         let mut all = vec![0u8; seqs * len * row_bytes];
         let mut written = vec![false; seqs * len];
-        if let Some(old) = old
-            && had > 0
-        {
-            for (s, from) in old.bytes().chunks(had * row_bytes).enumerate() {
-                all[s * len * row_bytes..][..from.len()].copy_from_slice(from);
+        if let Some(old) = old.filter(|_| had > 0) {
+            let old_bytes = old.bytes();
+            for s in 0..seqs {
                 written[s * len..][..had].copy_from_slice(&self.written[i][s * had..][..had]);
+                let from = &old_bytes[s * had * row_bytes..][..had * row_bytes];
+                all[s * len * row_bytes..][..from.len()].copy_from_slice(from);
             }
         }
-        for (r, row) in new.chunks(row_bytes).enumerate() {
-            let (s, p) = (slots[r], positions[r]);
+        let ok = slots.len() == positions.len()
+            && slots.len().checked_mul(row_bytes) == Some(new.len());
+        if !ok {
+            return Err(Error::Mismatch("append row data does not match its indices".into()));
+        }
+        for (r, (&s, &p)) in slots.iter().zip(&positions).enumerate() {
             if s >= seqs || p >= len {
                 let msg = format!("row {r} at slot {s}, position {p} is outside the kept rows");
                 return Err(Error::Mismatch(msg));
             }
+            let row = &new[r * row_bytes..][..row_bytes];
             all[(s * len + p) * row_bytes..][..row_bytes].copy_from_slice(row);
             written[s * len + p] = true;
         }
@@ -188,8 +193,10 @@ fn grow_rows(
     let mut buf = vec![0.0f32; seqs * len * width];
     if let Some(old) = old {
         let had = old.shape[1];
-        for (s, from) in old.floats()?.chunks(had * width).enumerate() {
-            buf[s * len * width..][..from.len()].copy_from_slice(from);
+        if had > 0 && width > 0 {
+            for (s, from) in old.floats()?.chunks(had * width).enumerate() {
+                buf[s * len * width..][..from.len()].copy_from_slice(from);
+            }
         }
     }
     Ok(buf)
