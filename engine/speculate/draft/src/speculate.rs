@@ -907,24 +907,15 @@ impl Drafter {
                 attend_pos.push(if self.causal { pu } else { end_p });
             }
         }
-        let ple = self
-            .ple
-            .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
-        self.drain_overlap()?;
         let (tap_tensor, d2d) = crate::launch::pack_tap_jobs(jobs, filled, self.tap_width)?;
-        let anchors = self.d2t.anchors(jobs.iter().map(|j| j.anchor))?;
-        let mut feeds = Vec::with_capacity(10);
-        feeds.extend([
-            Some(Tensor::u32(vec![total_blk], block_tokens)),
-            Some(Tensor::u32(vec![total_blk], block_pos)),
-            Some(Tensor::u32(vec![total_blk], block_slots)),
-            Some(self.attend_bound_tensor(attend_pos)),
-            tap_tensor,
-            Some(Tensor::u32(vec![kv_len], kv_pos)),
-            Some(Tensor::u32(vec![kv_len], kv_slots)),
-        ]);
         let keys: Vec<Option<GumbelKey>> = jobs.iter().map(|j| j.gumbel).collect();
-        self.push_tail_feeds(&mut feeds, ple, anchors, (0, wants), &keys);
+        let feeds = self.build_block_feeds(
+            (block_tokens, block_pos, block_slots, attend_pos),
+            jobs.iter().map(|j| j.anchor),
+            Some((tap_tensor, kv_pos, kv_slots)),
+            (0, wants),
+            &keys,
+        )?;
         let sizes = [
             (Seqs, self.core.slots as u64),
             (Rows, filled as u64),

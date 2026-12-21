@@ -477,43 +477,10 @@ impl Form for EcMxfp8 {
         }
     }
 
-    fn count(&self, bytes: &[u8]) -> Option<usize> {
-        let hdr = parse_header(bytes)?;
-        let elems = hdr.rows.checked_mul(hdr.cols)?;
-        valid_buffer(bytes, None, elems).then_some(elems)
-    }
+    crate::matrix_2d_load_ops!("ec_mxfp8");
 
     fn fits_size(&self, elements: usize, bytes: usize) -> bool {
         bytes >= HEAD_BYTES && bytes <= self.bytes(elements)
-    }
-
-    fn fits(&self, elements: usize, bytes: &[u8]) -> bool {
-        valid_buffer(bytes, None, elements)
-    }
-
-    fn fits_shape(&self, shape: &[usize], bytes: &[u8]) -> bool {
-        let Some(elems) = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)) else {
-            return false;
-        };
-        valid_buffer(bytes, Some(shape), elems)
-    }
-
-    fn pack(&self, data: &[f32]) -> Vec<u8> {
-        if data.is_empty() {
-            return pack_matrix(&[], 0, 0);
-        }
-        pack_matrix(data, 1, data.len())
-    }
-
-    fn pack_shape(&self, shape: &[usize], data: &[f32]) -> Vec<u8> {
-        match *shape {
-            [rows, cols] => pack_matrix(data, rows, cols),
-            [len] => {
-                assert_eq!(data.len(), len, "ec_mxfp8 element count mismatch");
-                self.pack(data)
-            }
-            _ => panic!("ec_mxfp8 requires a 2D [rows, cols] shape, got {shape:?}"),
-        }
     }
 
     fn unpack(&self, bytes: &[u8], index: usize) -> f32 {

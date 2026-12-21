@@ -498,23 +498,13 @@ impl Drafter {
                     attend_pos.push(if self.causal { pu } else { end_p });
                 }
             }
-            let ple = self
-                .ple
-                .fill(self.comm.as_mut(), &block_tokens, total_blk)?;
-            self.drain_overlap()?;
-            let anchors = self
-                .d2t
-                .anchors(jobs.iter().map(|&(_, anchor, _)| anchor))?;
-            let mut feeds = Vec::with_capacity(9);
-            feeds.extend([
-                Some(Tensor::u32(vec![total_blk], block_tokens)),
-                Some(Tensor::u32(vec![total_blk], block_pos.clone())),
-                Some(Tensor::u32(vec![total_blk], block_slots.clone())),
-                Some(self.attend_bound_tensor(attend_pos)),
-                Some(Tensor::u32(vec![total_blk], block_pos)),
-                Some(Tensor::u32(vec![total_blk], block_slots)),
-            ]);
-            self.push_tail_feeds(&mut feeds, ple, anchors, (jobs.len(), wants), gumbels);
+            let feeds = self.build_block_feeds(
+                (block_tokens, block_pos, block_slots, attend_pos),
+                jobs.iter().map(|&(_, anchor, _)| anchor),
+                None,
+                (jobs.len(), wants),
+                gumbels,
+            )?;
             let picks = jobs.len() as u64;
             let sizes = [
                 (Seqs, self.core.slots as u64),
@@ -531,6 +521,47 @@ impl Drafter {
         self.last_entry = 1;
         self.last_wants = wants;
         Ok(slots)
+    }
+
+    pub(crate) fn build_block_feeds(
+        &mut self,
+        blk: (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>),
+        anchor_ids: impl ExactSizeIterator<Item = u32>,
+        taps: Option<(Option<Tensor>, Vec<u32>, Vec<u32>)>,
+        gumbel_ctx: (usize, Wants),
+        keys: &[Option<GumbelKey>],
+    ) -> Result<Vec<Option<Tensor>>, Error> {
+        let (tokens, pos, slots, attend) = blk;
+        let total = tokens.len();
+        let ple = self.ple.fill(self.comm.as_mut(), &tokens, total)?;
+        self.drain_overlap()?;
+        let anchors = self.d2t.anchors(anchor_ids)?;
+        let mut feeds = Vec::with_capacity(10);
+        feeds.push(Some(Tensor::u32(vec![total], tokens)));
+        match taps {
+            Some((tap_tensor, kv_pos, kv_slots)) => {
+                let kv_len = kv_pos.len();
+                feeds.extend([
+                    Some(Tensor::u32(vec![total], pos)),
+                    Some(Tensor::u32(vec![total], slots)),
+                    Some(self.attend_bound_tensor(attend)),
+                    tap_tensor,
+                    Some(Tensor::u32(vec![kv_len], kv_pos)),
+                    Some(Tensor::u32(vec![kv_len], kv_slots)),
+                ]);
+            }
+            None => {
+                feeds.extend([
+                    Some(Tensor::u32(vec![total], pos.clone())),
+                    Some(Tensor::u32(vec![total], slots.clone())),
+                    Some(self.attend_bound_tensor(attend)),
+                    Some(Tensor::u32(vec![total], pos)),
+                    Some(Tensor::u32(vec![total], slots)),
+                ]);
+            }
+        }
+        self.push_tail_feeds(&mut feeds, ple, anchors, gumbel_ctx, keys);
+        Ok(feeds)
     }
 
     /// Runs Entry 1 after context KV is cached.

@@ -101,6 +101,23 @@ union alignas(16) fg_mx_smem {
     float red[4][32][17];
 };
 
+template <u32 NT, u32 NBLKS, bool PLANAR>
+static __device__ __forceinline__ void fg_mx_mma_chunk(
+    const u32* sw0, const u32* sw1, u32 base_off, u32 warp, const mma::x_t* x, u32 m, u32 k, u32 r0,
+    u32 k_base, u32 g, u32 t, u32 lane, float acc[NT][4]) {
+#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+    for (u32 blk = 0u; blk < NBLKS; blk++) {
+        u32 b_off = base_off + blk * 33u;
+        u32 s_off = PLANAR ? (512u + (warp << 2) + blk) : b_off;
+        u32 c_off = PLANAR ? ((warp << 7) + (blk << 5)) : (b_off + 1u);
+        fg_mx_mma_blk<NT>(sw0, sw1, s_off, c_off, x, m, k, r0, k_base + (blk << 5), g, t, lane, acc);
+    }
+}
+
 template <u32 NT, bool SPLIT>
 static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* w,
                                                    const mma::o_t* other, mma::y_t* out,
@@ -125,15 +142,13 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
         u64 off = u64(ch0 >> 1) * 512ull;
 #define FG_MX_TAIL(o) (st + ((o) >> 5))
 #define FG_MX_STEP 512ull
-#define FG_MX_SOFF (512u + (warp << 2) + blk)
-#define FG_MX_COFF ((warp << 7) + (blk << 5))
+        constexpr bool IS_PLANAR = true;
 #else
         const u8* w0 = w + u64(n0 + r_base) * row_bytes;
         u64 off = u64(ch0 >> 1) * 528ull;
 #define FG_MX_TAIL(o) (w0 + u64(lane) * row_bytes + (o) + 512u)
 #define FG_MX_STEP 528ull
-#define FG_MX_SOFF b_off
-#define FG_MX_COFF (b_off + 1u)
+        constexpr bool IS_PLANAR = false;
 #endif
         u64 l16 = u64(lane) << 4;
         uint4 cur0 = matmul::ld_evict4(w0 + off + l16, pol);
@@ -164,22 +179,12 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                 cur3 = matmul::ld_evict4(w0 + 3ull * row_bytes + off + l16, pol);
                 if (lane < 4u) cur4 = matmul::ld_evict4(FG_MX_TAIL(off), pol);
             }
-            const u32 *sw0 = sm.sw5[buf][g], *sw1 = sm.sw5[buf][g + 8u];
-#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#pragma unroll 1
-#else
-#pragma unroll
-#endif
-            for (u32 blk = 0u; blk < 4u; blk++) {
-                u32 b_off = warp_off + blk * 33u;
-                u32 k_col = (ch << 8) + x_off + (blk << 5) + (t << 2);
-                fg_mx_mma_blk<NT>(sw0, sw1, FG_MX_SOFF, FG_MX_COFF, x, m, k, r0, k_col, g, t, lane, acc);
-            }
+            u32 k_base = (ch << 8) + x_off + (t << 2);
+            fg_mx_mma_chunk<NT, 4u, IS_PLANAR>(
+                sm.sw5[buf][g], sm.sw5[buf][g + 8u], warp_off, warp, x, m, k, r0, k_base, g, t, lane, acc);
         }
 #undef FG_MX_TAIL
 #undef FG_MX_STEP
-#undef FG_MX_SOFF
-#undef FG_MX_COFF
     } else {
         u32 x_off = warp << 6;
         u32 h_row = lane >> 4, col16 = lane & 15u;
@@ -205,18 +210,11 @@ static __device__ __forceinline__ void fg_mxfp8_mm(const mma::x_t* x, const u8* 
                 cur1 = matmul::ld_evict4(w + ((base23 + next_off) & ~15ull) + (col16 << 4), pol);
                 if (lane < 4u) cur2 = matmul::ld_evict4(w + ((base_t + next_off) & ~15ull) + 256u, pol);
             }
-            const u32 *sw0 = sm.sw[buf][g], *sw1 = sm.sw[buf][g + 8u];
             u32 row_shift = (odd_g ^ (ch & 1u)) << 3u;
-#if !defined(X_BF16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#pragma unroll 1
-#else
-#pragma unroll
-#endif
-            for (u32 blk = 0u; blk < 2u; blk++) {
-                u32 b_off = row_shift + warp_off + blk * 33u;
-                u32 k_col = (ch << 8) + x_off + (blk << 5) + (t << 2);
-                fg_mx_mma_blk<NT>(sw0, sw1, b_off, b_off + 1u, x, m, k, r0, k_col, g, t, lane, acc);
-            }
+            u32 k_base = (ch << 8) + x_off + (t << 2);
+            fg_mx_mma_chunk<NT, 2u, false>(
+                sm.sw[buf][g], sm.sw[buf][g + 8u], row_shift + warp_off, warp, x, m, k, r0, k_base, g, t, lane,
+                acc);
         }
     }
     prim::block_sync();
