@@ -16,8 +16,6 @@ pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, 
 pub use template::{compact, sort_json, spaced};
 #[doc(hidden)]
 pub use tessera_frontend_registry::register;
-#[doc(hidden)]
-pub use tessera_frontend_registry::scatter;
 
 use std::error::Error;
 use std::path::Path;

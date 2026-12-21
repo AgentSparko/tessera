@@ -73,4 +73,4 @@ impl Renderer for KimiK3 {
 }
 
 tessera_chat::renderer!("kimi_k3", &KimiK3);
-tessera_chat::reply_format!("kimi_k31", include_str!("../kimi_k31.json"));
+tessera_chat::reply_format!("kimi_k31", 50, include_str!("../kimi_k31.json"));

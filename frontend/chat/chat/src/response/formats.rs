@@ -12,7 +12,6 @@ use crate::template::{FunctionCall, Template, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -29,30 +28,19 @@ pub struct Format {
     pub json: &'static str,
 }
 
-tessera_frontend_registry::adopt! {
+tessera_frontend_registry::registry! {
     /// Every registered built-in reply format.
-    pub static FORMATS: Ordered<Format>, key |f| f.name, rank rank;
+    pub static FORMATS: Ordered<Format>;
 }
 
-/// Where `pick` tries `format`, if its JSON reads.
-fn rank(format: &Format) -> Option<(Reverse<usize>, &'static str)> {
-    let needs: Needs = serde_json::from_str(format.json).ok()?;
-    Some((Reverse(needs.requires.len()), format.name))
-}
-
-/// Registers a built-in reply format: name, then JSON text.
+/// Registers a built-in reply format: name, rank, then JSON text.
 #[macro_export]
 macro_rules! reply_format {
-    ($name:literal, $json:expr) => {
-        const _: () = {
-            $crate::scatter! {
-                #[scatter($crate::FORMATS)]
-                static FORMAT: $crate::Format = $crate::Format {
-                    name: $name,
-                    json: $json,
-                };
-            }
-        };
+    ($name:literal, $rank:expr, $json:expr) => {
+        $crate::register! {
+            [$crate::FORMATS]: Ordered($rank)<$crate::Format>,
+            $name => $crate::Format { name: $name, json: $json }
+        }
     };
 }
 
@@ -69,26 +57,27 @@ pub fn escape_attr(value: &str) -> String {
     out
 }
 
-/// The first format `chat` writes. Longer `requires` lists go first.
-pub fn pick(
-    chat: &Template,
-) -> Result<Option<(&'static str, ResponseParser)>, Box<dyn Error + Send + Sync>> {
-    let mut formats = Vec::new();
-    for format in FORMATS.iter() {
-        let needs: Needs = serde_json::from_str(format.json)?;
-        formats.push((needs.requires, format.name, format.json));
-    }
-    formats.sort_by_key(|(requires, name, _)| (Reverse(requires.len()), *name));
-    for (requires, name, json) in formats {
-        let parser = ResponseParser::compile(serde_json::from_str(json)?)?;
-        let opener = parser
-            .tool_calls
-            .as_ref()
-            .and_then(|t| t.open.triggers().first().copied());
-        let Some(opener) = opener else { continue };
-        if chat.mentions(opener.trim()) && requires.iter().all(|s| chat.mentions(s)) {
-            return Ok(Some((name, parser)));
-        }
+type Picked = Option<(&'static str, ResponseParser)>;
+
+/// The first format `chat` writes, from the lowest rank up.
+pub fn pick(chat: &Template) -> Result<Picked, Box<dyn Error + Send + Sync>> {
+    let found = tessera_frontend_registry::ordered(&FORMATS, |f| fits(chat, f).transpose());
+    found.ok().transpose()
+}
+
+/// The parser for `format`, if `chat` writes its markers.
+fn fits(chat: &Template, format: &Format) -> Result<Picked, Box<dyn Error + Send + Sync>> {
+    let needs: Needs = serde_json::from_str(format.json)?;
+    let parser = ResponseParser::compile(serde_json::from_str(format.json)?)?;
+    let opener = parser
+        .tool_calls
+        .as_ref()
+        .and_then(|t| t.open.triggers().first().copied());
+    let Some(opener) = opener else {
+        return Ok(None);
+    };
+    if chat.mentions(opener.trim()) && needs.requires.iter().all(|s| chat.mentions(s)) {
+        return Ok(Some((format.name, parser)));
     }
     Ok(None)
 }
