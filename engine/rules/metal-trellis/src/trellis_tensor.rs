@@ -2,7 +2,8 @@
 
 use crate::dense::{MetalTurnIn, TrellisTune};
 use crate::trellis_metal::{
-    GUESS, ScaleForm, fixed, group_draft, grouped_accepts, grouped_load, picked_scale_args,
+    GUESS, ScaleForm, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
+    picked_scale_args,
 };
 use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
@@ -44,7 +45,13 @@ macro_rules! fixed_tx_row {
 }
 
 fn tx_fixed_entry(bm: usize, book: u32, bits: u32) -> Option<&'static str> {
+    if book == 1 && bm != ROWS {
+        return None;
+    }
     const SET: &[(u32, u32, [&str; 3])] = &[
+        (1, 4, fixed_tx_row!("mul1", "k2")),
+        (1, 6, fixed_tx_row!("mul1", "k3")),
+        (1, 8, fixed_tx_row!("mul1", "k4")),
         (3, 4, fixed_tx_row!("pmul1xf16", "k2")),
         (3, 6, fixed_tx_row!("pmul1xf16", "k3")),
         (3, 8, fixed_tx_row!("pmul1xf16", "k4")),
@@ -299,7 +306,7 @@ pub(crate) fn pick_turn_draft(site: Coded, su: ScaleForm, reads: &[Read], bm: us
     guess = GUESS,
     accepts = tx_accepts,
     emits = tessera_linear::f32_only,
-    needs = tx_needs(self.bm),
+    needs = tx_needs(self.bm, self.book),
     order = Order::PerConfig,
     source = source(tx_entry(self.bm, self.book, self.bits)),
     launches = tx_launches,
@@ -319,10 +326,11 @@ fn tx_accepts(p: &PickedTrellisTx, input: usize, form: &dyn Stored) -> bool {
     grouped_accepts(&p.site, p.scales, Some(p.turned_at), input, form)
 }
 
-fn tx_needs(bm: usize) -> Needs {
+fn tx_needs(bm: usize, book: u32) -> Needs {
+    let lut = lut_smem(book);
     Needs {
         tensor_ops: true,
-        ..Needs::metal(THREADS, DENSE_SMEM + bm * 4)
+        ..Needs::metal(THREADS, DENSE_SMEM + bm * 4 + lut)
     }
 }
 

@@ -29,6 +29,9 @@ macro_rules! fixed_row {
 /// Fixed-width entry for direct, split-K, or grouped decode.
 pub(crate) fn fixed_pick(book: u32, bits: u32, kind: usize) -> Option<&'static str> {
     const SET: &[(u32, u32, [&str; 3])] = &[
+        (1, 4, fixed_row!("mul1", "k2")),
+        (1, 6, fixed_row!("mul1", "k3")),
+        (1, 8, fixed_row!("mul1", "k4")),
         (2, 4, fixed_row!("pmcgx", "k2")),
         (2, 6, fixed_row!("pmcgx", "k3")),
         (2, 8, fixed_row!("pmcgx", "k4")),

@@ -635,32 +635,44 @@ TM_EACH_BOOK(TM_PICK_GRP_PAIR_KERNEL)
 #define TM_PICK_FIXED_SET(TAG, KN, K2, BOOK) \
     kernel void tm_pick_##TAG##_##KN##_t(TM_PICKED_PF_ARGS) { \
         (void)book; (void)bits; \
+        threadgroup ushort mul1_lut[tm_uses_lut(BOOK) ? 1024u : 1u]; \
         TM_PICKED_START_AT(K2) \
+        if constexpr (tm_uses_lut(BOOK)) tm_load_mul1_lut(mul1_lut, tid); \
         tm_picked_body<K2, BOOK, true>(x, w, mat, su, sv, extra, out, n, k, repeat, post, cap, \
-            (turned >> 1u) & 3u, (turned >> 3u) & 3u, e, ob, r, tid, xs, os, nullptr); \
+            (turned >> 1u) & 3u, (turned >> 3u) & 3u, e, ob, r, tid, xs, os, \
+            tm_uses_lut(BOOK) ? mul1_lut : nullptr); \
     } \
     kernel void tm_pick_sk_##TAG##_##KN##_t(TM_PICK_SK_ARGS) { \
         (void)bits; \
         threadgroup half4 xs[8u * 32u]; \
+        threadgroup ushort mul1_lut[tm_uses_lut(BOOK) ? 1024u : 1u]; \
         uint ob = tg.x / ks, p = tg.x % ks, r = tg.y; \
         if (ob >= (n >> 7u) || r >= rows) return; \
         uint raw_id = ids[r]; \
         if (raw_id < first || raw_id - first >= count) return; \
+        if constexpr (tm_uses_lut(BOOK)) tm_load_mul1_lut(mul1_lut, tid); \
         uint e = raw_id - first, ek; \
         device const uchar *mat = tm_picked_mat(w, n, k, K2, e, ek); \
-        tm_picked_sk_body<K2, BOOK>(x, w, mat, su, partial, rows, n, k, repeat, ks, su_mode, e, ob, p, r, tid, xs, nullptr); \
+        tm_picked_sk_body<K2, BOOK>(x, w, mat, su, partial, rows, n, k, repeat, ks, su_mode, e, ob, \
+            p, r, tid, xs, tm_uses_lut(BOOK) ? mul1_lut : nullptr); \
     } \
     kernel void tm_pickgrp_##TAG##_##KN##_t(TM_PICKED_PF_ARGS) { \
         (void)book; (void)bits; \
         threadgroup half4 xs[8u * 32u]; \
         threadgroup float os[4u][128u]; \
+        threadgroup ushort mul1_lut[tm_uses_lut(BOOK) ? 1024u : 1u]; \
         TM_PICK_TILE_START_EX(4u, false) \
-        if (nr == 1u) { TM_PICK_GRP_CALL(K2, BOOK, 1u, 8u, true, post, cap, nullptr); } \
-        else if (nr == 2u) { TM_PICK_GRP_CALL(K2, BOOK, 2u, 4u, true, post, cap, nullptr); } \
-        else if (nr == 3u) { TM_PICK_GRP_CALL(K2, BOOK, 3u, 2u, true, post, cap, nullptr); } \
-        else { TM_PICK_GRP_CALL(K2, BOOK, 4u, 2u, true, post, cap, nullptr); } \
+        if constexpr (tm_uses_lut(BOOK)) tm_load_mul1_lut(mul1_lut, tid); \
+        threadgroup ushort *lut_p = tm_uses_lut(BOOK) ? mul1_lut : nullptr; \
+        if (nr == 1u) { TM_PICK_GRP_CALL(K2, BOOK, 1u, 8u, true, post, cap, lut_p); } \
+        else if (nr == 2u) { TM_PICK_GRP_CALL(K2, BOOK, 2u, 4u, true, post, cap, lut_p); } \
+        else if (nr == 3u) { TM_PICK_GRP_CALL(K2, BOOK, 3u, 2u, true, post, cap, lut_p); } \
+        else { TM_PICK_GRP_CALL(K2, BOOK, 4u, 2u, true, post, cap, lut_p); } \
     }
 
+TM_PICK_FIXED_SET(mul1, k2, 4u, TM_BOOK_MUL1)
+TM_PICK_FIXED_SET(mul1, k3, 6u, TM_BOOK_MUL1)
+TM_PICK_FIXED_SET(mul1, k4, 8u, TM_BOOK_MUL1)
 TM_PICK_FIXED_SET(pmul1xf16, k2, 4u, TM_BOOK_PMUL1X_F16)
 TM_PICK_FIXED_SET(pmul1xf16, k2p5, 5u, TM_BOOK_PMUL1X_F16)
 TM_PICK_FIXED_SET(pmul1xf16, k3, 6u, TM_BOOK_PMUL1X_F16)

@@ -476,7 +476,7 @@ fn check_ways(form: &str, book: &str, seed: u64) {
     let tensor_ops = Device::guess(&settings).platform.limits.tensor_ops;
     let mut draws = Noise(seed);
     let fixed_k = match (book, form.split('_').nth(1)) {
-        ("pmcgx", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        ("mul1" | "pmcgx", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
         ("pmul1xf16", Some(k @ ("k2" | "k2p5" | "k3" | "k4"))) => Some(k),
         _ => None,
     };
@@ -490,12 +490,12 @@ fn check_ways(form: &str, book: &str, seed: u64) {
         None => (entry("pickmix"), entry("pick_sk"), entry("pickgrp")),
     };
     let fixed_tx = match (book, form.split('_').nth(1)) {
-        ("pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
+        ("mul1" | "pmul1xf16", Some(k @ ("k2" | "k3" | "k4"))) => Some(k),
         _ => None,
     };
     let tx_entry = |kind: &str| match fixed_tx {
-        Some(k) => format!("tm_{kind}_{book}_{k}_t"),
-        None => entry(kind),
+        Some(k) if book != "mul1" || kind == "picktx" => format!("tm_{kind}_{book}_{k}_t"),
+        _ => entry(kind),
     };
     let (tx16, tx32, tx64) = (
         tx_entry("picktx16"),
@@ -551,6 +551,7 @@ fn mcg_matches_cpu() {
 
 #[test]
 fn mul1_split_matches_cpu() {
+    check_ways("trellis_k2_mul1", "mul1", 0x51a7_2001);
     check_ways("trellis_k3_mul1", "mul1", 0x51a7_3001);
     check_ways("trellis_k4_mul1", "mul1", 0x51a7_4001);
 }

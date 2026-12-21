@@ -608,10 +608,11 @@ static inline void tm_dec_block(
             }
         }
     } else {
+        #pragma unroll(4)
         for (uint u = 0u; u < 8u; u++) {
             half4 wa, wb;
             tm_decode_tile_direct<K2, BOOK>(gb + (u * 8u + simd) * tb, wm, rsh, lswap, pswap, wa, wb,
-                (BOOK == TM_BOOK_MUL1 && M == 8u) ? mul1_lut : nullptr);
+                (BOOK == TM_BOOK_MUL1) ? mul1_lut : nullptr);
             tm_dec_fma<M>(xb, u, wa, wb, h0, h1);
         }
     }
