@@ -12,11 +12,7 @@ const ROCM_TRELLIS: &str = include_str!("rocm_mma.cu");
 /// The pmul1x-f16 book, which ROCm also decodes at odd widths.
 const ROCM_PAIR_BOOK: u32 = 3;
 
-/// Packed f16 dot helpers that trellis and MoE kernels share.
-pub const DOT_CUH: (&str, &str) = ("dot.cuh", include_str!("dot.cuh"));
-const TRELLIS_LOCAL: &[(&str, &str)] = &[DOT_CUH];
-
-tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS, TRELLIS_LOCAL));
+tessera_device::device_module!(pub rocm_trellis_source = Rocm("rocm_trellis.kernel", ROCM_TRELLIS));
 
 tessera_lower::knob_table! {
     kernel "rocm_trellis_mma";

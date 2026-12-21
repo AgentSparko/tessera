@@ -1,10 +1,9 @@
 //! Site matchers for gated trellis MoE chains.
 
 use super::moe::{coded_compute, parse_trellis};
-use tessera_graph::Op;
 use tessera_linear::io::BLOCK;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Compute, T, Term, Tree};
+use tessera_lower::{Compute, T, Tree};
 
 /// Coded down, gate and up of a gated MoE chain.
 pub struct CodedChain {
@@ -75,57 +74,5 @@ pub fn walk_chain(tree: &Tree, down_at: T) -> Option<CodedChain> {
         uk2,
         ubook,
         compute,
-    })
-}
-
-/// A Mix over the top-k axis of down rows.
-pub struct MixSite {
-    pub down_at: T,
-    pub w_t: T,
-    pub rows: usize,
-    pub k_top: usize,
-    pub out_dim: usize,
-    pub w_bf16: bool,
-    pub out_bf16: bool,
-}
-
-pub fn match_mix(tree: &Tree, at: T) -> Option<MixSite> {
-    let node = tree.node(at);
-    let Term::Op(Op::Mix(axis)) = node.term else {
-        return None;
-    };
-    if !matches!(node.form.name(), "f32" | "bf16") {
-        return None;
-    }
-    let &[down_at, w_t] = node.args.as_slice() else {
-        return None;
-    };
-    if tree.root(down_at) || !matches!(tree.node(w_t).form.name(), "f32" | "bf16") {
-        return None;
-    }
-    let ax = axis as usize;
-    let xs = &tree.node(down_at).shape;
-    if xs.len() < 2 || ax + 2 != xs.len() {
-        return None;
-    }
-    let k_top = xs[ax];
-    let rows: usize = xs[..ax].iter().product();
-    let out_dim = xs[ax + 1];
-    if rows == 0
-        || k_top <= 1
-        || u16::try_from(k_top).is_err()
-        || tree.elements(w_t) != rows * k_top
-        || tree.elements(at) != rows * out_dim
-    {
-        return None;
-    }
-    Some(MixSite {
-        down_at,
-        w_t,
-        rows,
-        k_top,
-        out_dim,
-        w_bf16: tree.node(w_t).form.name() == "bf16",
-        out_bf16: node.form.name() == "bf16",
     })
 }

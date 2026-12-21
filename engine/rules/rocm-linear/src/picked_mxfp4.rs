@@ -2,10 +2,10 @@
 
 use crate::moe::{MAX_GROUP_EXPERTS, group_draft_raw, max_pick_tiles, meta_len};
 use crate::plan_target;
-use tessera_cuda_rocm_trellis::match_mix;
 use tessera_device::{cuda_prefixed, form_bf16, io_defs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage};
 use tessera_linear::io::{rocm_needs, x_accepts};
+use tessera_linear::match_mix;
 use tessera_lower::form::{Load as Stored, writable};
 use tessera_lower::sites::{Coded, Matmul};
 use tessera_lower::{
