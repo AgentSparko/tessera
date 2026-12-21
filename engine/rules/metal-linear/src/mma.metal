@@ -3,7 +3,7 @@
 
 using namespace metal;
 
-// Loads B tile `j` at depth `kk`, stored by rows or columns.
+// Loads tile `j` of B at depth `kk`.
 template <uint SB, bool BT, typename MT, typename PB>
 static inline void ml_mma_load_b(thread MT &t, PB b, uint j, uint kk) {
     if constexpr (BT) {
