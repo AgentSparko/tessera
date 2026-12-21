@@ -97,6 +97,7 @@ tessera_lower::kernel_base! {
         // Names for hist, filter, finish, row, wide and full.
         names: [&'static str; 6],
         entries: [&'static str; 6],
+        bf16_entries: [&'static str; 6],
     }
     concrete {
         // Each thread owns eight bins of one digit.
@@ -144,98 +145,71 @@ const ROW_FULL: usize = 5;
 #[derive(Clone, Debug)]
 enum Target {
     Cuda(&'static Port, Box<Tune>),
-    Rocm { waves_per_eu: usize, bf16: bool },
+    Rocm(usize),
 }
 
 /// One backend's file and its values after knobs.
 #[derive(Clone, Debug)]
 struct Text {
     target: Target,
+    bf16: bool,
 }
 
 impl Text {
+    fn tune(&self) -> Option<&Tune> {
+        match &self.target {
+            Target::Cuda(_, t) => Some(t),
+            Target::Rocm(_) => None,
+        }
+    }
     fn bins(&self) -> usize {
-        match &self.target {
-            Target::Cuda(_, t) => t.bins(),
-            Target::Rocm { .. } => 2048,
-        }
+        self.tune().map_or(2048, Tune::bins)
     }
-
     fn max_splits(&self) -> usize {
-        match &self.target {
-            Target::Cuda(_, t) => t.max_splits(),
-            Target::Rocm { .. } => MAX_SPLITS,
-        }
+        self.tune().map_or(MAX_SPLITS, Tune::max_splits)
     }
-
     fn cand_cap(&self) -> usize {
-        match &self.target {
-            Target::Cuda(_, t) => t.cand_cap(),
-            Target::Rocm { .. } => 65536,
-        }
+        self.tune().map_or(65536, Tune::cand_cap)
     }
-
     fn row_buf(&self) -> usize {
-        match &self.target {
-            Target::Cuda(_, t) => t.row_buf(),
-            Target::Rocm { .. } => 3840,
-        }
+        self.tune().map_or(3840, Tune::row_buf)
     }
-
     fn max_k(&self) -> usize {
-        match &self.target {
-            Target::Cuda(_, t) => t.max_k(),
-            Target::Rocm { .. } => 2048,
-        }
+        self.tune().map_or(2048, Tune::max_k)
     }
-
-    fn bf16(&self) -> bool {
-        matches!(self.target, Target::Rocm { bf16: true, .. })
-    }
-
     fn name(&self, which: usize) -> &'static str {
         match &self.target {
             Target::Cuda(port, _) => port.names[which],
-            Target::Rocm { .. } => ROCM_NAMES[which],
+            Target::Rocm(_) => ROCM_NAMES[which],
         }
     }
-
     fn key(&self) -> (u8, u64) {
         match &self.target {
-            Target::Cuda(_, t) => (0, load_key(**t)),
-            Target::Rocm { waves_per_eu, bf16 } => (1, load_key((*waves_per_eu, *bf16))),
+            Target::Cuda(_, t) => (0, load_key((**t, self.bf16))),
+            Target::Rocm(waves) => (1, load_key((*waves, self.bf16))),
         }
     }
-
     fn threads(&self, which: usize) -> usize {
         match (&self.target, which) {
             (Target::Cuda(_, t), ROW_FULL) => t.full_threads(),
             (Target::Cuda(_, t), ROW_WIDE) => t.wide_threads(),
             (Target::Cuda(_, t), _) => t.threads(),
-            (Target::Rocm { .. }, ROW_FULL) => 1024,
-            (Target::Rocm { .. }, ROW_WIDE) => 512,
-            (Target::Rocm { .. }, _) => 256,
+            (Target::Rocm(_), ROW_FULL) => 1024,
+            (Target::Rocm(_), ROW_WIDE) => 512,
+            (Target::Rocm(_), _) => 256,
         }
     }
-
-    fn warps(&self, which: usize) -> usize {
-        self.threads(which) / LANES
-    }
-
     /// Header words of one candidate row.
     fn header(&self) -> usize {
         4 + 2 * self.max_splits()
     }
-
     fn cand_stride(&self, k: usize) -> usize {
         self.header() + 2 * k + 2 * self.cand_cap()
     }
-
     /// Histogram words of each split of `rows`.
     fn hist_words(&self, rows: usize, splits: usize) -> usize {
         rows * splits * self.bins()
     }
-
     /// The load of one group for each split.
     fn split_load(
         &self,
@@ -256,15 +230,14 @@ impl Text {
             written_words,
         )
     }
-
     /// Candidate words a typical load moves for `rows`.
     fn cand_words(&self, rows: usize, k: usize) -> usize {
         rows * (self.header() + 2 * k + TIE_WORDS)
     }
-
     /// Shared words of the kernel `which`.
     fn shared(&self, which: usize) -> usize {
-        let (bins, threads, warps) = (self.bins(), self.threads(which), self.warps(which));
+        let (bins, threads) = (self.bins(), self.threads(which));
+        let warps = threads / LANES;
         match which {
             HIST => bins,
             FILTER => threads + 2 * warps + 9,
@@ -272,24 +245,29 @@ impl Text {
             _ => (2 * self.row_buf()).max(4096) + 2 * warps + 18,
         }
     }
-
     fn needs(&self, which: usize) -> Needs {
         match &self.target {
             Target::Cuda(port, _) => port
                 .module
                 .needs(4 * self.shared(which), self.threads(which)),
-            Target::Rocm { .. } => {
+            Target::Rocm(_) => {
                 // Worst-case static LDS in the compiled ROCm TU.
                 let tu = self.shared(ROW_FULL).max(self.shared(FINISH));
                 tessera_device::needs(Backend::Rocm, 4 * tu, self.threads(which))
             }
         }
     }
-
     fn source(&self, which: usize) -> Source {
         match &self.target {
-            Target::Cuda(port, tune) => port.source(**tune, port.entries[which]),
-            Target::Rocm { waves_per_eu, bf16 } => {
+            Target::Cuda(port, tune) => {
+                let entry = if self.bf16 {
+                    port.bf16_entries[which]
+                } else {
+                    port.entries[which]
+                };
+                port.source((**tune, self.bf16.then_some(("TOPK_BF16", 1))), entry)
+            }
+            Target::Rocm(waves_per_eu) => {
                 let defs = [
                     ("TOPK_BINS", 2048),
                     ("TOPK_THREADS", 256),
@@ -300,7 +278,7 @@ impl Text {
                     ("TOPK_ROW_BUF", 3840),
                     ("TOPK_MAX_K", 2048),
                     ("ROCM_TOPK_WAVES", *waves_per_eu),
-                    ("TOPK_BF16", usize::from(*bf16)),
+                    ("TOPK_BF16", usize::from(self.bf16)),
                 ];
                 Source::rocm(
                     tessera_device::cuda_prefixed(rocm_src(), defs),
@@ -358,7 +336,7 @@ impl Text {
 /// Input 0 is the score rows, the scratch is u32.
 fn rows_then_u32(k: &Topk, input: usize, form: &dyn Stored) -> bool {
     if input == 0 {
-        form.name() == if k.text.bf16() { "bf16" } else { "f32" }
+        form.name() == if k.text.bf16 { "bf16" } else { "f32" }
     } else {
         form.name() == "u32"
     }
@@ -395,20 +373,12 @@ struct Topk {
 impl Topk {
     /// The sizes the stage's entry takes, in order.
     fn counts(&self) -> Vec<usize> {
-        let Self {
-            rows,
-            width,
-            k,
-            splits,
-            first,
-            whole,
-            ..
-        } = self;
+        let (r, w, k) = (self.rows, self.width, self.k);
         match self.stage {
-            HIST => vec![*rows, *width, *splits],
-            FILTER => vec![*rows, *width, *k, *splits],
-            FINISH => vec![*rows, *width, *k, *splits, *first, *whole],
-            _ => vec![*rows, *width, *k, *first, *whole],
+            HIST => vec![r, w, self.splits],
+            FILTER => vec![r, w, k, self.splits],
+            FINISH => vec![r, w, k, self.splits, self.first, self.whole],
+            _ => vec![r, w, k, self.first, self.whole],
         }
     }
 
@@ -423,7 +393,7 @@ impl Topk {
 
 fn topk_load(k: &Topk, _: usize) -> Option<Load> {
     let text = &k.text;
-    let elem = if text.bf16() { 2 } else { 4 };
+    let elem = if text.bf16 { 2 } else { 4 };
     let whole = k.rows * k.width * elem;
     let hist = text.hist_words(k.rows, k.splits);
     let cand = text.cand_words(k.rows, k.k);
@@ -485,7 +455,6 @@ fn plan_drafts(
     site: sites::Top,
     mut text: Text,
     plan: &PlanParams,
-    allow_bf16: bool,
     pick_splits: impl FnOnce(usize) -> usize,
 ) -> Option<Result<Vec<Draft>, String>> {
     let sites::Top {
@@ -510,15 +479,10 @@ fn plan_drafts(
         return None;
     }
     let form = tree.node(x).form.name();
-    match (form, allow_bf16) {
-        ("f32", _) => {}
-        ("bf16", true) => {
-            if let Target::Rocm { bf16, .. } = &mut text.target {
-                *bf16 = true;
-            }
-        }
-        (_, true) => return Some(Err(format!("input form {form} (requires f32 or bf16)"))),
-        (_, false) => return Some(Err(format!("input form {form} (requires f32)"))),
+    match form {
+        "f32" => {}
+        "bf16" => text.bf16 = true,
+        _ => return Some(Err(format!("input form {form} (requires f32 or bf16)"))),
     }
     let base_target = plan.target_ctas;
     let target = if rows <= 8 {
@@ -597,10 +561,11 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
     let target = tessera_lower::plan_target(tree, site.rows);
     let text = Text {
         target: Target::Cuda(port, Box::new(port.tune(&tree.knobs, &target))),
+        bf16: false,
     };
     let plan = PlanTune::at(&tree.knobs, target);
     let params = plan_params!(plan, plan.small_target_ctas());
-    plan_drafts(tree, site, text, &params, false, |d| plan.splits(|| d))
+    plan_drafts(tree, site, text, &params, |d| plan.splits(|| d))
 }
 
 fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
@@ -608,13 +573,11 @@ fn check_rocm(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let target = tessera_lower::plan_target(tree, site.rows);
     let plan = RocmPlanTune::at(&tree.knobs, target);
     let text = Text {
-        target: Target::Rocm {
-            waves_per_eu: plan.waves_per_eu(),
-            bf16: false,
-        },
+        target: Target::Rocm(plan.waves_per_eu()),
+        bf16: false,
     };
     let params = plan_params!(plan, Some(plan.small_target_ctas()));
-    plan_drafts(tree, site, text, &params, true, |d| plan.splits(|| d))
+    plan_drafts(tree, site, text, &params, |d| plan.splits(|| d))
 }
 
 tessera_device::rocm_rule!("rocm_top_k", check = check_rocm);
@@ -638,5 +601,13 @@ tessera_lower::kernel_module! {
         "tessera_topk_row",
         "tessera_topk_row_wide",
         "tessera_topk_row_full",
+    ],
+    bf16_entries = [
+        "tessera_topk_bf16_hist",
+        "tessera_topk_bf16_filter",
+        "tessera_topk_bf16_finish",
+        "tessera_topk_bf16_row",
+        "tessera_topk_bf16_row_wide",
+        "tessera_topk_bf16_row_full",
     ],
 }

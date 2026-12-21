@@ -11,10 +11,10 @@ use tessera_graph::DimName::{Context, Rows};
 use tessera_graph::{Bf16, Composite, DType, Graph, NodeId, Op, Region};
 use tessera_interp::{Tensor, run};
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, F32_FORM, named};
+use tessera_lower::form::{BF16_FORM, F16_FORM, F32_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{
-    Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, knob_faults, lower,
+    Compute, Device, Pins, Plan, Recipe, Scoped, Settings, Site, Source, knob_faults, lower,
 };
 use tessera_rocm_kernels as _;
 use tessera_rule_cases::testing::names;
@@ -399,38 +399,30 @@ fn hc_mix_exact_rejects() {
         assert!(plan.steps.iter().all(|s| s.rule != rule), "matmul {which}");
     }
 }
+type TopCase<'a> = (usize, usize, u64, &'a [&'a str], &'a str);
 /// Values on a 1/8 grid tie at the threshold.
 #[test]
 fn top_k_ties() {
-    let Some(settings) = cuda() else { return };
+    let Some(s) = cuda() else { return };
     let mut rng = Noise(4099);
-    for (rows, width, k, knob) in [
-        (1usize, 65_536usize, 2048u64, &[][..]),
-        (256, 16_384, 256, &[]),
-        (256, 16_384, 256, &["fast_top_k:splits=4"]),
-        (16, 16_385, 2048, &[]),
-        (16, 32_768, 2048, &[]),
-        (16, 32_768, 2048, &["fast_top_k:row_wide_min_width=16384"]),
-        (16, 65_536, 2048, &["fast_top_k:row_full_min_width=49152"]),
-    ] {
-        let spec = WideTopK {
-            max_rows: rows as u64,
-            max_width: width as u64,
-            top_k: k,
-        };
-        let g = wide_top_k(&spec);
-        let mut x: Vec<f32> = (0..rows * width)
-            .map(|_| (rng.draw() * 8.0).round() / 8.0)
-            .collect();
-        (x[0], x[2], x[width - 1]) = (4.0, 4.0, f32::NEG_INFINITY);
-        let inputs = [Tensor::f32(vec![rows, width], x)];
-        let want = run(&g, &[], 0, &inputs).unwrap();
-        let dev = tuned(&Device::guess(&settings), knob);
-        let sizes = [(Rows, rows as u64), (Context, width as u64)];
-        let plan = lower(&g, 0, &sizes, &dev).unwrap();
-        let got = exec(plan, &[], &inputs, &settings);
-        let same = got[0].indices().unwrap() == want[0].indices().unwrap();
-        assert!(same, "rows={rows} {knob:?}");
+    let rk = |w| ["fast_top_k:splits=1", "fast_top_k:min_row_rows=1", w];
+    let kw = rk("fast_top_k:row_wide_min_width=16384");
+    let kf = rk("fast_top_k:row_full_min_width=49152");
+    let cases: &[TopCase<'_>] = &[
+        (1, 65_536, 2048, &[], "fast_top_k"),
+        (256, 16_384, 256, &[], ""),
+        (256, 16_384, 256, &["fast_top_k:splits=4"], "fast_top_k"),
+        (16, 16_385, 2048, &[], "fast_top_k"),
+        (16, 32_768, 2048, &[], "fast_top_k"),
+        (16, 32_768, 2048, &kw, "fast_top_k_row_wide"),
+        (16, 65_536, 2048, &kf, "fast_top_k_row_full"),
+    ];
+    let pins = [Pins::default(), bf16_io(Pins::all(BF16_FORM))];
+    for bf16 in [false, true] {
+        let dev = Device::guess(&s).pinned(pins[usize::from(bf16)].clone());
+        for &c in cases {
+            run_topk(&s, &dev, &mut rng, c, Backend::Cuda, bf16);
+        }
     }
 }
 /// Narrow matmul on exact, extreme and rounding inputs.
@@ -718,7 +710,6 @@ fn bf16_rne_and_sat() {
     assert_eq!((hyp[0], hyp[1]), (1.0, 1.015_625));
     assert!(hyp[2].is_infinite() && hyp[2].is_sign_positive() && max_abs_diff(&g0, &p0) <= 2e-2);
 }
-
 /// Fused pre-scale, RMSNorm, residual add, and scalar multiply parity.
 #[test]
 fn norm_post_cuda_parity() {
@@ -771,136 +762,157 @@ fn norm_post_cuda_parity() {
         assert!(max_abs_diff(&a, &b) <= 2e-2);
     }
 }
-
-fn scaled_top_k(rows: u64, width: u64, k: u64) -> Graph {
-    use tessera_graph::{Dim, DimName::TopK, EntryKind, Role, TensorType};
+fn scaled_top_k(r: u64, w: u64, k: u64) -> Graph {
+    use tessera_graph::{Dim, DimName::TopK, EntryKind, Role::Logits, TensorType};
     use tessera_trace::{Model, Port};
-    let m = Model::new(vec![
-        Dim::bounded(Rows, rows),
-        Dim::bounded(Context, width),
-        Dim::fixed(TopK, k),
-    ]);
+    let (b, f) = (Dim::bounded, Dim::fixed);
+    let m = Model::new(vec![b(Rows, r), b(Context, w), f(TopK, k)]);
     let ty = TensorType::new([Rows, Context], DType::F32);
-    let [x] = m.entry(
-        EntryKind::Forward,
-        [Port {
-            role: Role::Logits,
-            ty,
-        }],
-    );
-    m.finish([(Role::Logits, &x.scale(1.0).top_k(TopK))])
+    let [x] = m.entry(EntryKind::Forward, [Port { role: Logits, ty }]);
+    m.finish([(Logits, &x.scale(1.0).top_k(TopK))])
 }
-
-fn rocm_topk_step<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
+fn low_top(g: &Graph, r: u64, w: u64, d: &Device) -> Plan {
+    lower(g, 0, &[(Rows, r), (Context, w)], d).unwrap()
+}
+fn topk_step<'a>(p: &'a Plan, name: &str) -> &'a tessera_lower::Step {
     p.steps.iter().find(|s| s.kernel.name() == name).unwrap()
 }
-
+fn topk_src(s: &tessera_lower::Step, b: Backend) -> (&'static str, bool) {
+    match s.kernel.source() {
+        Source::Fixed { entry, text } => (entry, text[b].contains("#define TOPK_BF16 1\n")),
+        Source::Made(_) => ("", false),
+    }
+}
+fn run_topk(s: &Settings, dev: &Device, rng: &mut Noise, c: TopCase<'_>, b: Backend, bf16: bool) {
+    let ((r, w, k, knob, want_k), rocm) = (c, b == Backend::Rocm);
+    let (g, mut x) = (scaled_top_k(r as u64, w as u64, k), vec![0.0; r * w]);
+    x.fill_with(|| (rng.draw() * 8.0).round() / 8.0);
+    let h = [
+        [4.0, 4.0, 0.0, -0.0, f32::NAN, f32::NEG_INFINITY],
+        [4.0, f32::INFINITY, 4.0, 0.0, -0.0, f32::NAN],
+    ][usize::from(rocm)];
+    x[..6].copy_from_slice(&h);
+    x[w - 1] = f32::NEG_INFINITY;
+    if rocm && r >= 4 {
+        x[3 * w..4 * w].fill(f32::NEG_INFINITY);
+        x[3 * w + 7] = 1.5;
+    }
+    let ins = [Tensor::f32(vec![r, w], x)];
+    let want = run(&g, &[], 0, &ins).unwrap();
+    let plan = low_top(&g, r as u64, w as u64, &tuned(dev, knob));
+    if !rocm {
+        let st = match want_k {
+            "" => plan.steps.iter().find(|s| s.rule == "fast_top_k").unwrap(),
+            k => topk_step(&plan, k),
+        };
+        let (e, is_bf) = topk_src(st, b);
+        assert!(is_bf == bf16 && e.starts_with("tessera_topk_"));
+        assert_eq!(e.starts_with("tessera_topk_bf16_"), bf16);
+    } else if !want_k.is_empty() {
+        assert_eq!(topk_src(topk_step(&plan, want_k), b).1, bf16);
+    }
+    assert_eq!(
+        exec(plan, &[], &ins, s)[0].indices().unwrap(),
+        want[0].indices().unwrap()
+    );
+}
+#[test]
+fn cuda_topk_bf16() {
+    let base = Device::guess(&Settings::default()).on(gb10_host());
+    let d_bf = base.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
+    let lp = |r, w, d: &Device| low_top(&scaled_top_k(r, w, 2048), r, w, d);
+    let (p0, b) = (lp(128, 4096, &base), Backend::Cuda);
+    let s0 = topk_step(&p0, "fast_top_k_row");
+    let t0 = fixed_src(s0.kernel.source(), b);
+    assert_eq!(topk_src(s0, b), ("tessera_topk_row", false));
+    assert_eq!(t0.matches("#define TOPK_BF16").count(), 1);
+    let no_cast = |n: &&str| !n.contains("widen") && !n.contains("narrow");
+    let sp = ["hist", "filter", "finish"];
+    for (r, w, tags) in [
+        (128, 4096, &["row"][..]),
+        (128, 32_768, &["row_wide"]),
+        (128, 49_152, &["row_full"]),
+        (1, 65_536, &sp),
+    ] {
+        let p = lp(r, w, &d_bf);
+        assert!(names(&p).iter().all(no_cast));
+        for &t in tags {
+            let st = topk_step(
+                &p,
+                ["fast_top_k", &format!("fast_top_k_{t}")][usize::from(t != "finish")],
+            );
+            let (e, bf) = topk_src(st, b);
+            assert!(bf && e == format!("tessera_topk_bf16_{t}"));
+            assert!(t != "row" || st.kernel.load_key() != s0.kernel.load_key());
+        }
+    }
+    let f16 = Pins::all(F16_FORM).activations(F16_FORM).outputs(F16_FORM);
+    let ns = names(&lp(128, 4096, &base.pinned(f16)));
+    assert!(ns.iter().all(|n| !n.starts_with("fast_top_k")));
+}
 #[test]
 fn rocm_top_k_plans() {
     let cu = include_str!("../src/topk.cu");
     assert!(knob_faults().is_empty() && bare_bounds(cu, Backend::Rocm) == 0);
     let rocm = |a| Device::guess(&Settings::default()).on(Platform::preset("rocm", a).expect(a));
     let (dev, cdna) = (rocm("gfx1151"), rocm("gfx942"));
-    let lp = |r: u64, w: u64, d: &Device| {
-        let g = wide_top_k(&WideTopK {
-            max_rows: r,
-            max_width: w,
-            top_k: 2048,
-        });
-        lower(&g, 0, &[(Rows, r), (Context, w)], d).unwrap()
+    let wt = |r, w| WideTopK {
+        max_rows: r,
+        max_width: w,
+        top_k: 2048,
     };
+    let lp = |r, w, d: &Device| low_top(&wide_top_k(&wt(r, w)), r, w, d);
     let no_rk = |p: &Plan| names(p).iter().all(|n| !n.starts_with("rocm_top_k"));
-    let p_split = lp(1, 16_384, &dev);
-    assert!(
-        names(&p_split).contains(&"rocm_top_k_hist") && names(&p_split).contains(&"rocm_top_k")
-    );
+    let (p_split, rk) = (lp(1, 16_384, &dev), "rocm_top_k");
+    let ns = names(&p_split);
+    assert!(ns.contains(&"rocm_top_k_hist") && ns.contains(&rk));
     assert!(names(&lp(1, 4096, &dev)).contains(&"rocm_top_k_row"));
     assert!(names(&lp(128, 16_384, &dev)).contains(&"rocm_top_k_row_wide"));
     assert!(names(&lp(128, 32_768, &dev)).contains(&"rocm_top_k_row_full"));
     assert!(no_rk(&lp(1, 128, &dev)) && no_rk(&lp(1, 2048, &dev)) && no_rk(&lp(1, 16_384, &cdna)));
     let d_bf = dev.clone().pinned(bf16_io(Pins::all(BF16_FORM)));
-    let p_bf = lower(
-        &scaled_top_k(1, 4096, 2048),
-        0,
-        &[(Rows, 1), (Context, 4096)],
-        &d_bf,
-    )
-    .unwrap();
-    let s_bf = rocm_topk_step(&p_bf, "rocm_top_k_row");
-    assert!(fixed_src(s_bf.kernel.source(), Backend::Rocm).contains("#define TOPK_BF16 1\n"));
+    let p_bf = low_top(&scaled_top_k(1, 4096, 2048), 1, 4096, &d_bf);
+    assert!(topk_src(topk_step(&p_bf, "rocm_top_k_row"), Backend::Rocm).1);
     let p_w = lp(1, 16_384, &tuned(&dev, &["rocm_top_k:waves_per_eu=4"]));
-    let (s0, s1) = (
-        rocm_topk_step(&p_split, "rocm_top_k"),
-        rocm_topk_step(&p_w, "rocm_top_k"),
-    );
+    let (s0, s1) = (topk_step(&p_split, rk), topk_step(&p_w, rk));
     assert!(fixed_src(s1.kernel.source(), Backend::Rocm).contains("#define ROCM_TOPK_WAVES 4\n"));
     assert_ne!(s0.kernel.load_key(), s1.kernel.load_key());
 }
-
 #[test]
 fn rocm_top_k_parity() {
-    let Some(s) = live_runs(Backend::Rocm) else {
-        return;
-    };
+    let b = Backend::Rocm;
+    let Some(s) = live_runs(b) else { return };
     let base = Device::guess(&s);
     if base.platform.limits.lanes != 32 {
         return;
     }
     let mut rng = Noise(4099);
     let (k_sp1, k_sp4) = (["rocm_top_k:splits=1"], ["rocm_top_k:splits=4"]);
-    for bf16 in [false, true] {
+    let f32s: &[TopCase<'_>] = &[
+        (1, 128, 128, &[], ""),
+        (1, 2048, 2048, &[], ""),
+        (1, 4096, 2048, &[], "rocm_top_k_row"),
+        (4, 4097, 2048, &[], "rocm_top_k_row"),
+        (1, 16_384, 2048, &[], "rocm_top_k"),
+        (1, 32_768, 2048, &[], "rocm_top_k"),
+        (1, 65_536, 2048, &[], "rocm_top_k"),
+        (4, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
+        (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
+        (4, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
+    ];
+    let bf16s: &[TopCase<'_>] = &[
+        (1, 2048, 2048, &[], ""),
+        (4, 4097, 2048, &[], "rocm_top_k_row"),
+        (2, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
+        (2, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
+        (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
+        (1, 65_536, 2048, &[], "rocm_top_k"),
+    ];
+    for (bf16, cases) in [(false, f32s), (true, bf16s)] {
         let f = if bf16 { BF16_FORM } else { F32_FORM };
         let dev = base.clone().pinned(Pins::all(f).activations(f).outputs(f));
-        let cases: &[(usize, usize, u64, &[&str], &str)] = if bf16 {
-            &[
-                (1, 2048, 2048, &[], ""),
-                (4, 4097, 2048, &[], "rocm_top_k_row"),
-                (2, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
-                (2, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
-                (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
-                (1, 65_536, 2048, &[], "rocm_top_k"),
-            ]
-        } else {
-            &[
-                (1, 128, 128, &[], ""),
-                (1, 2048, 2048, &[], ""),
-                (1, 4096, 2048, &[], "rocm_top_k_row"),
-                (4, 4097, 2048, &[], "rocm_top_k_row"),
-                (1, 16_384, 2048, &[], "rocm_top_k"),
-                (1, 32_768, 2048, &[], "rocm_top_k"),
-                (1, 65_536, 2048, &[], "rocm_top_k"),
-                (4, 16_385, 2048, &k_sp1, "rocm_top_k_row_wide"),
-                (4, 16_385, 2048, &k_sp4, "rocm_top_k"),
-                (4, 32_768, 2048, &k_sp1, "rocm_top_k_row_full"),
-            ]
-        };
-        for &(rows, w, k, knob, want_k) in cases {
-            let g = scaled_top_k(rows as u64, w as u64, k);
-            let mut x: Vec<f32> = (0..rows * w)
-                .map(|_| {
-                    let v = (rng.draw() * 8.0).round() / 8.0;
-                    if bf16 { f32::from(Bf16::from(v)) } else { v }
-                })
-                .collect();
-            x[..6].copy_from_slice(&[4.0, f32::INFINITY, 4.0, 0.0, -0.0, f32::NAN]);
-            x[w - 1] = f32::NEG_INFINITY;
-            if rows >= 4 {
-                x[3 * w..4 * w].fill(f32::NEG_INFINITY);
-                x[3 * w + 7] = 1.5;
-            }
-            let ins = [Tensor::f32(vec![rows, w], x)];
-            let want = run(&g, &[], 0, &ins).unwrap();
-            let (sz, d) = (
-                [(Rows, rows as u64), (Context, w as u64)],
-                tuned(&dev, knob),
-            );
-            let plan = lower(&g, 0, &sz, &d).unwrap();
-            if !want_k.is_empty() {
-                let src = fixed_src(rocm_topk_step(&plan, want_k).kernel.source(), Backend::Rocm);
-                assert_eq!(src.contains("#define TOPK_BF16 1\n"), bf16);
-            }
-            let got = exec(plan, &[], &ins, &s);
-            assert_eq!(got[0].indices().unwrap(), want[0].indices().unwrap());
+        for &c in cases {
+            run_topk(&s, &dev, &mut rng, c, b, bf16);
         }
     }
 }
