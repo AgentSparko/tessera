@@ -22,7 +22,11 @@ tessera_lower::knob_table! {
     split_groups = 144, knob 0..=2048;
     bf16_split_groups, knob 0..=2048, unset;
     bf16_split_groups = 24, chip "sm_121";
+    bf16_split_groups = 36, rows 17..=32, chip "sm_121";
+    split_max_rows = 16, knob 1..=32;
+    split_max_rows = 32, chip "sm_121";
     target_groups = 320, knob 1..=2048;
+    target_groups = 128, chip "sm_121";
     min_blocks, knob 1..=16, unset;
     ks2_min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;

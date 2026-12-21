@@ -696,7 +696,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (MmKind::Bf16Narrow, 1)
         }
         "bf16"
-            if m <= 16
+            if m <= bf16_tune.split_max_rows()
                 && (n.is_multiple_of(16) || (n.is_multiple_of(8) && k.is_multiple_of(256)))
                 && k.is_multiple_of(128)
                 && (!n.is_multiple_of(32) || (n / 32) * m.div_ceil(16) < split_groups) =>
