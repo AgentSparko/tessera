@@ -482,7 +482,7 @@ fn mxfp8_multi_siblings() {
         let want_entry = format!("tessera_mm_mxfp8_r64_mx8_k256_{want_entry}");
         assert_eq!(sm.kernel.source().entry(), want_entry);
         assert_eq!(sm.kernel.needs().group_bytes, want_static);
-        assert_eq!(sm.kernel.needs().dynamic_shared, 50_688);
+        assert_eq!(sm.kernel.needs().dynamic_shared, 35_328);
     }
     let early = build(k, &[1024, 768, 1280], Some(1), false);
     let pe = lower(&early, 0, &[(Rows, m)], &dev).unwrap();
