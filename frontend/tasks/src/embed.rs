@@ -17,7 +17,7 @@ use tessera_bundle::family::encoder::{self, Shape};
 use tessera_engine::metrics::{PROMPT, QueuedGuard, RUNNING};
 use tessera_engine::note;
 use tessera_engine::progress::{Progress, Unit};
-use tessera_engine::qwen35_codec::{self as qwen35, EncodedImage, ImageSpan};
+use tessera_engine::codec::{PackedCodec, PackedImage, PackedSpans};
 use tessera_engine::{
     Backend, Compute, DType, Knobs, Lower, Model, Pins, Recipe, Settings, Tensor,
 };
@@ -102,7 +102,7 @@ pub(crate) struct Limits {
 struct Prep {
     tokenizer: Hf,
     shape: Shape,
-    has_vision: bool,
+    codec: Option<&'static dyn PackedCodec>,
     pos_grid: usize,
     min_pixels: usize,
     max_pixels: usize,
@@ -149,37 +149,41 @@ impl Prep {
         let mut merged = 0usize;
         for (at, item) in inputs.iter().enumerate() {
             let (seq, sp, im) = match item {
-                EmbedInput::Text(t) => (self.tokens(t)?, Vec::new(), Vec::new()),
-                EmbedInput::Tokens(toks) => (toks.clone(), Vec::new(), Vec::new()),
+                EmbedInput::Text(t) => (self.tokens(t)?, None, Vec::new()),
+                EmbedInput::Tokens(toks) => (toks.clone(), None, Vec::new()),
                 EmbedInput::Messages {
                     messages,
                     add_generation_prompt,
                 } => {
                     let (prompt, raw_imgs) = format_chat(messages, *add_generation_prompt);
-                    if !raw_imgs.is_empty() && !self.has_vision {
-                        return Err("this model has no vision tower".into());
+                    let mut encoded: Vec<Box<dyn PackedImage>> = Vec::with_capacity(raw_imgs.len());
+                    if !raw_imgs.is_empty() {
+                        let codec = self.codec.ok_or("this model has no vision tower")?;
+                        for bytes in &raw_imgs {
+                            let rgb = decode_image(bytes)?;
+                            encoded.push(codec.encode_image(
+                                &rgb,
+                                self.min_pixels,
+                                self.max_pixels,
+                                self.pos_grid,
+                            )?);
+                        }
+                        let base = self.tokens(&prompt)?;
+                        let refs: Vec<&dyn PackedImage> =
+                            encoded.iter().map(Box::as_ref).collect();
+                        let (expanded, sp) =
+                            codec.expand_images(&base, self.image_token, &refs)?;
+                        (expanded, Some(sp), encoded)
+                    } else {
+                        (self.tokens(&prompt)?, None, encoded)
                     }
-                    let mut encoded = Vec::with_capacity(raw_imgs.len());
-                    for bytes in &raw_imgs {
-                        let rgb = decode_image(bytes)?;
-                        encoded.push(qwen35::encode_image(
-                            &rgb,
-                            self.min_pixels,
-                            self.max_pixels,
-                            self.pos_grid,
-                        )?);
-                    }
-                    let base = self.tokens(&prompt)?;
-                    let (expanded, seq_spans) =
-                        qwen35::expand_images(&base, self.image_token, &encoded)?;
-                    (expanded, seq_spans, encoded)
                 }
             };
             if seq.is_empty() || seq.len() > self.shape.max_tokens {
                 return Err(format!("text {at} has {} tokens", seq.len()).into());
             }
-            let seq_merged: usize = im.iter().map(EncodedImage::tokens).sum();
-            if self.has_vision && seq_merged > self.max_merged {
+            let seq_merged: usize = im.iter().map(|p| p.tokens()).sum();
+            if self.codec.is_some() && seq_merged > self.max_merged {
                 return Err(format!("item {at} has {seq_merged} visual tokens").into());
             }
             tokens += seq.len();
@@ -201,8 +205,8 @@ impl Prep {
 /// Preprocessed embedding request ready for GPU execution.
 struct Prepared {
     ids: Vec<Vec<u32>>,
-    spans: Vec<Vec<ImageSpan>>,
-    imgs: Vec<Vec<EncodedImage>>,
+    spans: Vec<Option<PackedSpans>>,
+    imgs: Vec<Vec<Box<dyn PackedImage>>>,
     tokens: usize,
     merged: usize,
 }
@@ -290,11 +294,11 @@ impl Embedder {
         let mut prep = Prep {
             tokenizer: e.tokenizer,
             shape,
-            has_vision: false,
-            pos_grid: 48,
-            min_pixels: qwen35::MIN_PIXELS,
-            max_pixels: qwen35::MAX_PIXELS,
-            image_token: qwen35::IMAGE_TOKEN,
+            codec: None,
+            pos_grid: 0,
+            min_pixels: 0,
+            max_pixels: 0,
+            image_token: 0,
             max_merged: 0,
             hidden: e.hidden,
         };
@@ -305,7 +309,7 @@ impl Embedder {
                 Model::open_loaded(v.graph, &v_recipe, settings, &v.weights, progress)?;
             lower.check("vision", &mut v_model, progress)?;
             prep = Prep {
-                has_vision: true,
+                codec: Some(tessera_engine::codec::unique_packed()?),
                 pos_grid: v.pos_grid,
                 min_pixels: v.min_pixels,
                 max_pixels: v.max_pixels,
@@ -365,7 +369,7 @@ impl Embedder {
             for &(p, opt) in batch {
                 for i in 0..p.ids.len() {
                     seqs.push(p.ids[i].as_slice());
-                    spans.push(p.spans[i].as_slice());
+                    spans.push(p.spans[i].as_ref());
                     imgs.push(p.imgs[i].as_slice());
                     opts.push(opt);
                 }
@@ -411,13 +415,14 @@ impl Embedder {
     fn run_packed(
         &mut self,
         ids: &[&[u32]],
-        spans: &[&[ImageSpan]],
-        imgs: &[&[EncodedImage]],
+        spans: &[Option<&PackedSpans>],
+        imgs: &[&[Box<dyn PackedImage>]],
         opts: &[EmbedOptions],
     ) -> Result<Vec<Vec<f32>>, Error> {
         let Some(vis) = self.vision.as_ref() else {
             return Err("packed runner requires a multimodal embedder".into());
         };
+        let codec = self.prep.codec.ok_or("packed runner requires a codec")?;
         let (max_merged, deepstack, hidden) = (vis.max_merged, vis.deepstack, vis.hidden);
         let shape = self.prep.shape;
         let mut out = Vec::with_capacity(ids.len());
@@ -428,7 +433,7 @@ impl Embedder {
             let mut merged = 0usize;
             while end < ids.len() {
                 let r = ids[end].len();
-                let m: usize = imgs[end].iter().map(EncodedImage::tokens).sum();
+                let m: usize = imgs[end].iter().map(|p| p.tokens()).sum();
                 if end > start
                     && (end - start >= shape.seqs
                         || rows + r > shape.rows
@@ -440,19 +445,21 @@ impl Embedder {
                 merged += m;
                 end += 1;
             }
-            let chunk_imgs: Vec<&EncodedImage> =
-                imgs[start..end].iter().copied().flatten().collect();
+            let chunk_imgs: Vec<&dyn PackedImage> = imgs[start..end]
+                .iter()
+                .flat_map(|slice| slice.iter().map(Box::as_ref))
+                .collect();
             let vis_outs: Vec<Tensor> = if chunk_imgs.is_empty() {
                 (0..=deepstack)
                     .map(|_| Tensor::zeros(vec![1, hidden], DType::F32))
                     .collect()
             } else {
-                let vis_in = qwen35::pack_vision(&chunk_imgs);
+                let vis_in = codec.pack_vision(&chunk_imgs);
                 let raw = self.vision.as_mut().unwrap().model.run(&vis_in)?;
                 let reshape = |t: Tensor| t.reshaped(vec![merged, hidden]);
                 raw.into_iter().map(reshape).collect()
             };
-            let mut text_in = qwen35::pack_text(&ids[start..end], &spans[start..end]);
+            let mut text_in = codec.pack_text(&ids[start..end], &spans[start..end]);
             text_in.extend(vis_outs);
             let got = self.model.run(&text_in)?;
             let floats = got[0].floats()?;
@@ -474,7 +481,7 @@ impl Embedder {
         }
         if self.vision.is_some() {
             let seqs: Vec<&[u32]> = ids.iter().map(Vec::as_slice).collect();
-            let spans = vec![&[][..]; ids.len()];
+            let spans = vec![None; ids.len()];
             let imgs = vec![&[][..]; ids.len()];
             let opts = vec![EmbedOptions::default(); ids.len()];
             return self.run_packed(&seqs, &spans, &imgs, &opts);

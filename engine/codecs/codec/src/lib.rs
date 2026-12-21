@@ -42,6 +42,35 @@ pub trait Tower {
     fn params(&self) -> &Params;
 }
 
+/// Preprocessed image carried between `encode_image` and `pack_vision`.
+pub trait PackedImage: Send + Sync {
+    /// Merged visual tokens produced by this image.
+    fn tokens(&self) -> usize;
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
+}
+
+/// Opaque per-sequence visual spans produced by `expand_images`.
+pub type PackedSpans = Box<dyn std::any::Any + Send + Sync>;
+
+/// Packed multimodal embedder preprocessing and tensor packing.
+pub trait PackedCodec: Sync {
+    fn encode_image(
+        &self,
+        rgb: &RgbImage,
+        min_pixels: usize,
+        max_pixels: usize,
+        pos_grid: usize,
+    ) -> Result<Box<dyn PackedImage>, Error>;
+    fn expand_images(
+        &self,
+        base: &[u32],
+        image_token: u32,
+        images: &[&dyn PackedImage],
+    ) -> Result<(Vec<u32>, PackedSpans), Error>;
+    fn pack_vision(&self, images: &[&dyn PackedImage]) -> Vec<Tensor>;
+    fn pack_text(&self, ids: &[&[u32]], spans: &[Option<&PackedSpans>]) -> Vec<Tensor>;
+}
+
 /// One multimodal vision tower's encoding and prompt markers.
 pub trait VisionCodec: Sync {
     /// The `DecoderVision` kind that selects this codec.
@@ -53,6 +82,10 @@ pub trait VisionCodec: Sync {
     /// True puts all visual tokens before the text.
     fn prepend_visual(&self) -> bool;
     fn encode(&self, tower: &dyn Tower, raw_images: &[Vec<u8>]) -> Result<EncodedBatch, Error>;
+    /// Packed multimodal embedder support, when implemented.
+    fn packed(&self) -> Option<&dyn PackedCodec> {
+        None
+    }
 }
 
 /// The type of `VisionCodec::encode` for one codec.
@@ -84,6 +117,24 @@ macro_rules! codec {
 /// The registered codec for `kind`, if any.
 pub fn find(kind: &str) -> Option<&'static dyn VisionCodec> {
     tessera_registry::find(&CODECS, kind).copied()
+}
+
+/// The unique registered `PackedCodec`, or an error.
+pub fn unique_packed() -> Result<&'static dyn PackedCodec, Error> {
+    let mut found = Vec::new();
+    for entry in CODECS.iter() {
+        if let Some(p) = entry.value.packed() {
+            found.push((entry.value.kind(), p));
+        }
+    }
+    match found.as_slice() {
+        [(_, one)] => Ok(*one),
+        [] => Err("no packed multimodal codec is registered".into()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|(k, _)| *k).collect();
+            Err(format!("multiple packed codecs registered: {}", names.join(", ")).into())
+        }
+    }
 }
 
 /// Resized RGB image cut into a ViT patch grid.

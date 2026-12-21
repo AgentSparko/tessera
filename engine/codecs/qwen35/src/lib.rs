@@ -4,8 +4,8 @@
 mod qwen35_test;
 
 use tessera_codec::{
-    EncodedBatch, Error, Fit, RgbImage, Tower, VisionCodec, decode_image, parallel_chunks,
-    resize_bicubic, run_chunks, smart_resize, workers,
+    EncodedBatch, Error, Fit, PackedCodec, PackedImage, PackedSpans, RgbImage, Tower, VisionCodec,
+    decode_image, parallel_chunks, resize_bicubic, run_chunks, smart_resize, workers,
 };
 use tessera_mem::{DType, Tensor};
 
@@ -14,7 +14,8 @@ const MERGE: usize = 2;
 const FACTOR: usize = PATCH * MERGE;
 pub const MIN_PIXELS: usize = 4_096;
 pub const MAX_PIXELS: usize = 1_310_720;
-pub const IMAGE_TOKEN: u32 = 151_655;
+#[cfg(test)]
+const IMAGE_TOKEN: u32 = 151_655;
 const MAX_RATIO: f64 = 200.0;
 
 /// Resize rules for these pixel limits.
@@ -358,6 +359,74 @@ pub fn expand_images(
 /// The Qwen3-VL vision codec.
 struct Qwen35;
 
+impl PackedImage for EncodedImage {
+    fn tokens(&self) -> usize {
+        EncodedImage::tokens(self)
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+impl PackedCodec for Qwen35 {
+    fn encode_image(
+        &self,
+        rgb: &RgbImage,
+        min_pixels: usize,
+        max_pixels: usize,
+        pos_grid: usize,
+    ) -> Result<Box<dyn PackedImage>, Error> {
+        Ok(Box::new(encode_image(
+            rgb, min_pixels, max_pixels, pos_grid,
+        )?))
+    }
+
+    fn expand_images(
+        &self,
+        base: &[u32],
+        image_token: u32,
+        images: &[&dyn PackedImage],
+    ) -> Result<(Vec<u32>, PackedSpans), Error> {
+        let mut refs = Vec::with_capacity(images.len());
+        for im in images {
+            let enc = im
+                .as_any()
+                .downcast_ref::<EncodedImage>()
+                .ok_or("expected qwen35 EncodedImage")?;
+            refs.push(enc.clone());
+        }
+        let (ids, spans) = expand_images(base, image_token, &refs)?;
+        Ok((ids, Box::new(spans)))
+    }
+
+    fn pack_vision(&self, images: &[&dyn PackedImage]) -> Vec<Tensor> {
+        let refs: Vec<&EncodedImage> = images
+            .iter()
+            .map(|im| {
+                im.as_any()
+                    .downcast_ref::<EncodedImage>()
+                    .expect("expected qwen35 EncodedImage")
+            })
+            .collect();
+        pack_vision(&refs)
+    }
+
+    fn pack_text(&self, ids: &[&[u32]], spans: &[Option<&PackedSpans>]) -> Vec<Tensor> {
+        let span_slices: Vec<&[ImageSpan]> = spans
+            .iter()
+            .map(|s| match s {
+                Some(b) => b
+                    .downcast_ref::<Vec<ImageSpan>>()
+                    .expect("expected qwen35 ImageSpan list")
+                    .as_slice(),
+                None => &[],
+            })
+            .collect();
+        pack_text(ids, &span_slices)
+    }
+}
+
 impl VisionCodec for Qwen35 {
     fn kind(&self) -> &'static str {
         "qwen35"
@@ -406,6 +475,9 @@ impl VisionCodec for Qwen35 {
                 })
             },
         )
+    }
+    fn packed(&self) -> Option<&dyn PackedCodec> {
+        Some(self)
     }
 }
 
