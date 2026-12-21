@@ -1,8 +1,8 @@
-use tessera_graph::testing::push;
-use tessera_graph::*;
 use crate::*;
 use DimName::*;
 use Placement::*;
+use tessera_graph::testing::push;
+use tessera_graph::*;
 
 /// Input `x`, then weights of these shapes.
 fn graph(w: &[[DimName; 2]]) -> Graph {

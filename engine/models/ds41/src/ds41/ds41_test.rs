@@ -90,11 +90,16 @@ fn trace_and_shard() {
     assert!(split_n > 20, "expected TP=4 sharded weights, got {split_n}");
     let fl = stepper::<Moe>(&Config::ds41_flash(16, 1_048_576));
     let any = |_: u32, _: &[usize], _: usize, _: usize| true;
-    let sh_fl =
-        tessera_graph_passes::shard_with(&fl, &parts, &any, tessera_graph_passes::MoeShard::Tp, 200_000_000)
-            .unwrap()
-            .graph
-            .wired(tessera_graph::DType::Fp8);
+    let sh_fl = tessera_graph_passes::shard_with(
+        &fl,
+        &parts,
+        &any,
+        tessera_graph_passes::MoeShard::Tp,
+        200_000_000,
+    )
+    .unwrap()
+    .graph
+    .wired(tessera_graph::DType::Fp8);
     let ow = tessera_graph_passes::own_rows(&sh_fl).unwrap();
     assert!(ow.nodes.iter().any(|n| matches!(&n.op, tessera_graph::Op::Row(r) if r.0.contains(&tessera_graph::Stage::ReduceScatter))));
     let owa = tessera_graph_passes::own_rows_attn(&sh_fl).unwrap();
@@ -235,10 +240,15 @@ fn engram_and_multimodal() {
     let sh = shard(&fwd, &parts).unwrap();
     verify(&sh.graph).unwrap();
     let any = |_: u32, _: &[usize], _: usize, _: usize| true;
-    let raw_stp =
-        tessera_graph_passes::shard_with(&stp, &parts, &any, tessera_graph_passes::MoeShard::Tp, 200_000_000)
-            .unwrap()
-            .graph;
+    let raw_stp = tessera_graph_passes::shard_with(
+        &stp,
+        &parts,
+        &any,
+        tessera_graph_passes::MoeShard::Tp,
+        200_000_000,
+    )
+    .unwrap()
+    .graph;
     let ow_stp =
         tessera_graph_passes::own_rows(&raw_stp.clone().wired(tessera_graph::DType::F32)).unwrap();
     assert!(ow_stp.nodes.iter().any(|n| matches!(

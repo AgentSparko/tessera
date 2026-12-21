@@ -1,7 +1,10 @@
 //! Coalesces two independent MoE `AllReduce` sums into one.
 
 use super::Fit;
-use tessera_graph::{Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Numerics, Op, Order, Placement, Region, Role, Row, Select, Shape, Stage, TensorType, View, poly, same};
+use tessera_graph::{
+    Composite, DType, Dim, DimExpr, Graph, Node, NodeId, Numerics, Op, Order, Placement, Region,
+    Role, Row, Select, Shape, Stage, TensorType, View, poly, same,
+};
 
 fn product_expr(dims: &[DimExpr]) -> DimExpr {
     dims.iter()

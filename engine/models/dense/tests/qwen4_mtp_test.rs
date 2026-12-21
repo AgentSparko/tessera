@@ -1,7 +1,9 @@
 //! Qwen4 native MTP graph, sharding, and equation tests.
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
-use tessera_graph::{EntryKind, Graph, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType, verify};
+use tessera_graph::{
+    EntryKind, Graph, Op, Parts, PathSeg, Placement, Role, Row, Stage, TensorType, verify,
+};
 use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Tensor, run};
 use tessera_lower::{Device, Limits, Platform, Settings, lower};

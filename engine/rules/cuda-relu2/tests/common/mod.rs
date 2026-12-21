@@ -1,7 +1,10 @@
 //! Shared ReLU^2 MoE graph, shard and device fixtures.
 
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Numerics, Op, Output, Parts, Port, Region, Role, Row, Select, Shape as GShape, Stage, TensorType, View, name_region};
+use tessera_graph::{
+    Act, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, NodeId, Numerics, Op, Output,
+    Parts, Port, Region, Role, Row, Select, Shape as GShape, Stage, TensorType, View, name_region,
+};
 use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::{Cluster, Compute, Device, Knobs, Pins, Plan, Platform, ZoneKind};

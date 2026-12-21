@@ -1,6 +1,9 @@
 use tessera_engine_forward::{HALF_ROWS, split_batch};
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, KvHeads, Rows, Seqs};
-use tessera_graph::{Act, Attend, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, Mask, NodeId, Op, Output, Parts, PathSeg, Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight, trim};
+use tessera_graph::{
+    Act, Attend, Composite, DType, Dim, DimExpr, Entry, EntryKind, Graph, Mask, NodeId, Op, Output,
+    Parts, PathSeg, Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight, trim,
+};
 use tessera_graph_passes::shard;
 use tessera_rules as _;
 use tessera_testkit::graphs::push_typed as push;

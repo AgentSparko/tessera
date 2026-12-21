@@ -1,7 +1,7 @@
 use tessera_graph::DimName::{Context, Hidden, Rows, Seqs};
 use tessera_graph::{
-    Act, DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts,
-    PathSeg, Port, Role, Row, Shape, Stage, TensorType, Weight, infer,
+    DType, Dim, DimExpr, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Port,
+    Role, Shape, TensorType, Weight, infer,
 };
 
 fn push(g: &mut Graph, op: Op, args: &[NodeId]) -> NodeId {

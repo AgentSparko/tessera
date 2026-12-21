@@ -6,7 +6,10 @@ use super::{
     Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, retype_node,
     whole_weight,
 };
-use tessera_graph::{Graph, Node, NodeId, Numerics, Op, PathSeg, Placement, Row, Stage, TensorType, TypeError, infer, poly};
+use tessera_graph::{
+    Graph, Node, NodeId, Numerics, Op, PathSeg, Placement, Row, Stage, TensorType, TypeError,
+    infer, poly,
+};
 
 /// Retype edits recorded during one incremental pass.
 #[derive(Default)]

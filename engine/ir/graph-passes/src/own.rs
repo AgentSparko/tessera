@@ -1,7 +1,10 @@
 //! Row ownership: each rank keeps its share of summed rows.
 
-use tessera_graph::{Composite, DType, DimExpr, DimName, Graph, Node, NodeId, Numerics, Op, Placement, Region, Role, Row, Select, Stage, TypeError, VerifyError, View, verify};
 use crate::shard::{open, retype_node};
+use tessera_graph::{
+    Composite, DType, DimExpr, DimName, Graph, Node, NodeId, Numerics, Op, Placement, Region, Role,
+    Row, Select, Stage, TypeError, VerifyError, View, verify,
+};
 
 fn gather_op() -> Op {
     Op::Row(Row(vec![Stage::GatherRows]))

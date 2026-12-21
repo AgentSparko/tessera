@@ -281,7 +281,10 @@ fn tapped_own_rows() {
         let mut c = mla::Config::glm53_small();
         (c.stack.taps, c.multimodal) = (vec![1, 2], multimodal);
         let g0 = tessera_graph::trim(&mla::stepper::<mla::RotatedMoe>(&c), 0).unwrap();
-        let (parts, mode) = (tessera_graph::Parts::even(4), tessera_graph_passes::MoeShard::Tp);
+        let (parts, mode) = (
+            tessera_graph::Parts::even(4),
+            tessera_graph_passes::MoeShard::Tp,
+        );
         let sh = tessera_graph_passes::shard_mode(&g0, &parts, &|_, _, _, _| true, mode).unwrap();
         for g in [
             sh.graph.clone(),

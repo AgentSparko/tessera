@@ -20,7 +20,10 @@ use summed_k::{
     split_summed_k,
 };
 
-use tessera_graph::{EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, Placement, Row, Select, Stage, TypeError, VerifyError, View, infer, keeps_zero, poly, verify};
+use tessera_graph::{
+    EpPart, Graph, Node, NodeId, Numerics, Op, Outer, Parts, Placement, Row, Select, Stage,
+    TypeError, VerifyError, View, infer, keeps_zero, poly, verify,
+};
 /// A split graph, and the splits it left out.
 #[derive(Clone, Debug)]
 pub struct Sharded {

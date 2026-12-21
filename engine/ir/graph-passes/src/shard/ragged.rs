@@ -6,7 +6,10 @@ use super::{
     Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype,
     shard_gathered_scales, whole_weight,
 };
-use tessera_graph::{DimExpr, EpPart, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage, TensorType, TypeError, poly, same};
+use tessera_graph::{
+    DimExpr, EpPart, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage,
+    TensorType, TypeError, poly, same,
+};
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
