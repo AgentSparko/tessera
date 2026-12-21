@@ -8,6 +8,8 @@
 mod kit;
 pub mod site;
 
+use std::sync::Mutex;
+
 #[cfg(test)]
 mod kit_test;
 #[cfg(test)]
@@ -16,10 +18,23 @@ mod lib_test;
 /// The version of the JSON exchange with the host.
 pub const ABI: u32 = 6;
 
-/// Room for `len` bytes, kept until the module ends.
+type BufferEntry = (i32, i32, Box<[u8]>);
+static BUFFERS: Mutex<Vec<BufferEntry>> = Mutex::new(Vec::new());
+
+fn keep(at: i32, len: i32, bytes: Box<[u8]>) {
+    BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((at, len, bytes));
+}
+
+/// Room for `len` bytes, released by `free`.
 pub fn alloc(len: i32) -> i32 {
-    let room = vec![0u8; len.max(0) as usize].leak();
-    room.as_mut_ptr() as usize as i32
+    let len = len.max(0);
+    let room = vec![0u8; len as usize].into_boxed_slice();
+    let at = room.as_ptr() as usize as i32;
+    keep(at, len, room);
+    at
 }
 
 /// # Safety
@@ -31,11 +46,30 @@ pub unsafe fn input(at: i32, len: i32) -> &'static [u8] {
     unsafe { std::slice::from_raw_parts(at, len.max(0) as usize) }
 }
 
+/// Releases a buffer.
+///
+/// # Safety
+///
+/// Buffer must remain unused.
+pub unsafe fn free(at: i32, len: i32) {
+    let bytes = {
+        let mut buffers = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = buffers.iter().position(|&(a, l, _)| a == at && l == len) else {
+            return;
+        };
+        buffers.remove(index).2
+    };
+    drop(bytes);
+}
+
 /// `bytes` for the host, as `at << 32 | len`.
 pub fn output(bytes: Vec<u8>) -> i64 {
-    let bytes = bytes.leak();
-    let at = bytes.as_ptr() as usize as u64;
-    ((at << 32) | bytes.len() as u64) as i64
+    let len = bytes.len();
+    let room = bytes.into_boxed_slice();
+    let at = room.as_ptr() as usize as u64;
+    let packed = ((at << 32) | len as u64) as i64;
+    keep(at as i32, len as i32, room);
+    packed
 }
 
 pub(crate) fn respond(
@@ -144,6 +178,12 @@ macro_rules! exports {
         #[unsafe(no_mangle)]
         pub extern "C" fn alloc(len: i32) -> i32 {
             $crate::alloc(len)
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn release(at: i32, len: i32) {
+            // SAFETY: host releases buffers after guest returns.
+            unsafe { $crate::free(at, len) }
         }
 
         #[unsafe(no_mangle)]

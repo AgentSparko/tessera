@@ -58,7 +58,13 @@ fn ds_pool_kv<const RAGGED: bool>(
         let mut zero_row = false;
         let mut seq_p0 = 0u64;
         if RAGGED {
-            if slots[r as u64] == group {
+            let slot = slots[r as u64];
+            if slot >= seqs {
+                if group == 0 {
+                    out_row = r as u64;
+                    zero_row = true;
+                }
+            } else if slot == group {
                 let p = positions[r as u64];
                 let sub = p % ratio;
                 let k_dst = st_base + sub as u64 * dim as u64;

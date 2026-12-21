@@ -234,15 +234,13 @@ fn lru_victims(
 impl E4m3Cache {
     /// Drains async decode kernels before graph replay or use.
     fn sync_prep(&self, raw: &dyn Raw) -> Result<(), Error> {
-        let stream = {
-            let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !s.prep_dirty || s.prep_stream == 0 {
-                return Ok(());
-            }
-            s.prep_dirty = false;
-            s.prep_stream as Handle
-        };
-        raw.wait(stream)
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.prep_dirty || s.prep_stream == 0 {
+            return Ok(());
+        }
+        raw.wait(s.prep_stream as Handle)?;
+        s.prep_dirty = false;
+        Ok(())
     }
 }
 

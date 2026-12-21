@@ -97,7 +97,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (Stage::Causal, Some((_, positions))) = (&site.stage, site.operand) else {
         return None;
     };
-    let rows = site.len / site.width;
+    let rows = site.len.checked_div(site.width)?;
     let kernel = Causal {
         len: site.len,
         width: site.width,

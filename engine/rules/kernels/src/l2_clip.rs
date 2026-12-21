@@ -440,7 +440,7 @@ fn clip(site: &sites::Stage) -> Option<L2Clip> {
         return None;
     };
     Some(L2Clip {
-        rows: site.len / site.width,
+        rows: site.len.checked_div(site.width)?,
         width: site.width,
         threshold,
         eps,
@@ -578,7 +578,7 @@ mod lanes {
         if inner.form.name() != "f32" || inner.shape != tree.node(at).shape {
             return None;
         }
-        let rows = site.len / site.width;
+        let rows = site.len.checked_div(site.width)?;
         let per = rows / pos_len.max(1);
         if per == 0 {
             return None;

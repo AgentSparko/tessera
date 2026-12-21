@@ -177,7 +177,11 @@ fn arg(tree: &Tree, nodes: &[T], count: Count) -> Result<Arg, String> {
     let Some(size) = tree.size(dim) else {
         return Err(format!("count dim {dim:?} has no size at site"));
     };
-    let most = size as usize * mul;
+    let size = usize::try_from(size)
+        .map_err(|_| format!("count dim {dim:?} size {size} does not fit usize"))?;
+    let most = size
+        .checked_mul(mul)
+        .ok_or_else(|| format!("count dim {dim:?} multiplier {mul} overflows extent"))?;
     let varies = |t: &T| {
         let extents = &tree.node(*t).extents;
         extents

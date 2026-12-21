@@ -13,6 +13,7 @@ struct Live {
     store: Store<()>,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
+    free: Option<TypedFunc<(i32, i32), ()>>,
     instance: Instance,
 }
 
@@ -38,10 +39,14 @@ impl Guest {
         let alloc = instance
             .get_typed_func(&store, "alloc")
             .map_err(|_| Error::Missing("alloc"))?;
+        let free = instance
+            .get_typed_func::<(i32, i32), ()>(&store, "release")
+            .ok();
         let live = Live {
             store,
             memory,
             alloc,
+            free,
             instance,
         };
         Ok(Guest(Mutex::new(live)))
@@ -57,31 +62,54 @@ impl Guest {
         let mut live = self.0.lock().map_err(|_| Error::Poisoned)?;
         let live = &mut *live;
         live.store.set_fuel(fuel).map_err(Error::wasm)?;
-        let packed = match input {
-            None => {
-                let f = live.instance.get_typed_func::<(), i64>(&live.store, name);
-                let f = f.map_err(|_| Error::Missing(name))?;
-                f.call(&mut live.store, ()).map_err(Error::wasm)?
+        let mut input_buf = None;
+        let mut output_buf = None;
+        let result = (|| -> Result<Vec<u8>, Error> {
+            let packed = match input {
+                None => {
+                    let f = live.instance.get_typed_func::<(), i64>(&live.store, name);
+                    let f = f.map_err(|_| Error::Missing(name))?;
+                    f.call(&mut live.store, ()).map_err(Error::wasm)?
+                }
+                Some(bytes) => {
+                    let len = i32::try_from(bytes.len())
+                        .map_err(|_| Error::wasm("guest input is too large"))?;
+                    let at = live.alloc.call(&mut live.store, len).map_err(Error::wasm)?;
+                    input_buf = Some((at, len));
+                    let memory = live.memory;
+                    memory
+                        .write(&mut live.store, at as u32 as usize, bytes)
+                        .map_err(Error::wasm)?;
+                    let f = live
+                        .instance
+                        .get_typed_func::<(i32, i32), i64>(&live.store, name);
+                    let f = f.map_err(|_| Error::Missing(name))?;
+                    f.call(&mut live.store, (at, len)).map_err(Error::wasm)?
+                }
+            };
+            let (at, len) = ((packed as u64 >> 32) as usize, packed as u32 as usize);
+            output_buf = Some((at as i32, len as i32));
+            let end = at
+                .checked_add(len)
+                .ok_or_else(|| Error::wasm("guest response length overflows"))?;
+            if end > live.memory.data_size(&live.store) {
+                return Err(Error::wasm("guest response is outside linear memory"));
             }
-            Some(bytes) => {
-                let len = bytes.len() as i32;
-                let at = live.alloc.call(&mut live.store, len).map_err(Error::wasm)?;
-                let memory = live.memory;
-                memory
-                    .write(&mut live.store, at as u32 as usize, bytes)
-                    .map_err(Error::wasm)?;
-                let f = live
-                    .instance
-                    .get_typed_func::<(i32, i32), i64>(&live.store, name);
-                let f = f.map_err(|_| Error::Missing(name))?;
-                f.call(&mut live.store, (at, len)).map_err(Error::wasm)?
+            let mut out = Vec::new();
+            out.try_reserve_exact(len)
+                .map_err(|_| Error::wasm("guest response is too large to allocate"))?;
+            out.resize(len, 0);
+            live.memory
+                .read(&live.store, at, &mut out)
+                .map_err(Error::wasm)?;
+            Ok(out)
+        })();
+        if let Some(free) = live.free {
+            for (at, len) in [input_buf, output_buf].into_iter().flatten() {
+                let _ = live.store.set_fuel(fuel);
+                let _ = free.call(&mut live.store, (at, len));
             }
-        };
-        let (at, len) = ((packed as u64 >> 32) as usize, packed as u32 as usize);
-        let mut out = vec![0; len];
-        live.memory
-            .read(&live.store, at, &mut out)
-            .map_err(Error::wasm)?;
-        Ok(out)
+        }
+        result
     }
 }

@@ -43,7 +43,7 @@ stage_rule!("log_scale", |site| {
     else {
         return None;
     };
-    let rows = site.len / site.width;
+    let rows = site.len.checked_div(site.width)?;
     Some(LogScale {
         floor: *floor,
         alpha: *alpha,

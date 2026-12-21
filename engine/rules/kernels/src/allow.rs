@@ -157,7 +157,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let (first, whole) = tree.row_share(site.x);
     let words = whole.div_ceil(32);
-    let stride = all / (site.len / site.width).max(1);
+    let stride = all / site.len.checked_div(site.width)?.max(1);
     let count = stride.saturating_sub(words) / 3;
     let kernel = Allow {
         len: site.len,

@@ -408,7 +408,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let x_form = plain(tree.node(site.x).form);
     let out_form = writable(tree.node(at).form);
-    let rows = site.len / site.width;
+    let rows = site.len.checked_div(site.width)?;
     let width = site.width;
     if !chained(tree.lanes) {
         return None;

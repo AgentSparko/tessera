@@ -80,7 +80,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .operand
         .map_or(F32_FORM, |(o, _)| plain(tree.node(o).form));
     let kernel = RmsNorm {
-        rows: site.len / site.width,
+        rows: site.len.checked_div(site.width)?,
         width: site.width,
         eps,
         weighted,

@@ -173,7 +173,7 @@ fn summed(tree: &Tree, at: T, site: &sites::Stage) -> Option<BySum> {
     };
     let (in_form, out_form) = io_pair(tree.node(site.x).form, tree.node(at).form);
     Some(BySum {
-        rows: site.len / site.width,
+        rows: site.len.checked_div(site.width)?,
         width: site.width,
         divide,
         in_form,
