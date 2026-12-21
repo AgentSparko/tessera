@@ -30,8 +30,9 @@ use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
 use tessera_lower::Plan;
 use tessera_lower::rule::scatter;
+use tessera_run::RankRun;
 use tessera_run::open::{GPU, Opened, Opener};
-use tessera_run::{RankRun, Run};
+pub use tessera_run::{Run, open};
 
 fn plain(plan: Plan, settings: &Settings) -> Opened<Box<dyn Run>> {
     dispatch(settings.gpu(), device::Open(plan, settings))

@@ -10,7 +10,7 @@ use tessera_graph::DimName::Rows;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Plan, Shape, Source, lower};
-use tessera_run::open;
+use tessera_run_device::open;
 use tessera_testkit::graphs::{linear, with_bf16_x};
 use tessera_testkit::{Noise, cosine_f32, max_abs_diff, scratch};
 

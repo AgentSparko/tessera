@@ -3221,7 +3221,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
- "tessera-run",
+ "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3239,7 +3239,6 @@ dependencies = [
  "tessera-kernels",
  "tessera-linear",
  "tessera-lower",
- "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
  "tessera-trace",

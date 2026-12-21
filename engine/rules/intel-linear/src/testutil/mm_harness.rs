@@ -9,7 +9,7 @@ use tessera_graph::{Act, Dim, Graph, Stage};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::named;
 use tessera_lower::{Compute, Plan, Shape, Source, lower};
-use tessera_run::open;
+use tessera_run_device::open;
 use tessera_testkit::graphs::{gqa_attend_rows, linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, cosine_f32, freeze_local_rows, max_abs_diff};
 

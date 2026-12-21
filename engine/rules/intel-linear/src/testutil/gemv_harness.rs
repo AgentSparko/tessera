@@ -597,7 +597,7 @@ pub fn parity() {
             let want =
                 tessera_interp::run(&g, std::slice::from_ref(&w), 0, std::slice::from_ref(&x))
                     .unwrap();
-            let mut runner = tessera_run::open(plan, &settings).unwrap();
+            let mut runner = tessera_run_device::open(plan, &settings).unwrap();
             runner.load(0, w.view()).unwrap();
             let got = runner.run(&[x.view()]).unwrap().remove(0);
             let cos = tessera_testkit::cosine_f32(got.floats().unwrap(), want[0].floats().unwrap());
@@ -647,7 +647,7 @@ pub fn mxfp8_v2_gpu_parity() {
     assert_eq!(x1.dtype(), DType::Bf16);
     let g = with_bf16_x(linear(&[Dim::bounded(Rows, 16)], k as u64, n as u64));
     let plan1 = lower(&g, 0, &[(Rows, 1)], &dev).unwrap();
-    let mut r1 = tessera_run::open(plan1, &settings).unwrap();
+    let mut r1 = tessera_run_device::open(plan1, &settings).unwrap();
     r1.load_packed(0, &packed).unwrap();
     let out1 = r1
         .run(&[x1.view()])
@@ -684,7 +684,7 @@ pub fn mxfp8_v2_gpu_parity() {
     for m in [2usize, 4, 9, 16] {
         let (xm, _) = bf16_tensor(vec![m, k], &x_vals[..m * k]);
         let plan = lower(&g, 0, &[(Rows, m as u64)], &dev).unwrap();
-        let mut runner = tessera_run::open(plan, &settings).unwrap();
+        let mut runner = tessera_run_device::open(plan, &settings).unwrap();
         runner.load_packed(0, &packed).unwrap();
         let out = runner
             .run(&[xm.view()])
@@ -956,7 +956,7 @@ pub fn picked_size_gate() {
             );
             let (hg, hplan) = picked_plan(&host_plat, PICKED_OFF, rows, n, k, Compute::Exact);
             let (hgate, hset) = (picked_slot(&hg, 2), picked_slot(&hg, 3));
-            let mut runner = tessera_run::open(hplan, &host).expect("host open");
+            let mut runner = tessera_run_device::open(hplan, &host).expect("host open");
             runner
                 .load(hgate, bf16_grid(&router).view())
                 .expect("load router");
