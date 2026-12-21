@@ -1,7 +1,8 @@
 //! Multi-output streaming MXFP8 matmul sharing one input activation.
 
 use super::mx8::{
-    MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx8_defs, mxfp8_pre_len, r64_is_k512,
+    MX8_R64_K256_SMEM, MX8_R64_SMEM, MxIo, Mxfp8Prep, R64_KS, R64_WIDE_KS, mx8_defs, mxfp8_pre_len,
+    r64_is_k512,
 };
 use super::{linear_source_with, mx8_source_with};
 use crate::{io_defs, needs};
@@ -98,8 +99,13 @@ const MULTI_PLANAR: [[[&str; 2]; 2]; 5] =
 fn multi_needs(k: &FastMmMulti) -> Needs {
     let split_pad = if k.ks > 1 { 16 } else { 0 };
     if k.tier == 4 {
+        let dynamic_shared = if !r64_is_k512(k.k, k.ks) {
+            MX8_R64_K256_SMEM
+        } else {
+            MX8_R64_SMEM
+        };
         return Needs {
-            dynamic_shared: MX8_R64_SMEM,
+            dynamic_shared,
             mxfp8_tile: true,
             ..needs(Backend::Cuda, split_pad, 256)
         };

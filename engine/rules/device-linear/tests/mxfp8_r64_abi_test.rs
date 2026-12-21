@@ -57,6 +57,17 @@ fn r64_smem_override_contract() {
     let shape = p_bf16.steps[0].kernel.shape();
     assert_eq!(shape, Some(Shape::grid((10, 1), 256)));
     check(&p121_k256.steps[1], k256, 0, 50_688);
+    let mut k128_dev = sm121_bf16.clone();
+    k128_dev
+        .knobs
+        .parse("fast_mm_mxfp8_mx8:r64_s512_odd=0")
+        .unwrap();
+    check(
+        &plan(&lin(768, 10240), 48, &k128_dev).steps[1],
+        k256,
+        0,
+        35_328,
+    );
     // Exact compute rejects lossy prep r64_mx8 lowering.
     for favor in [None, Some("fast_mm_mx8_r64"), Some("fast_mm_mx8_r64_wide")] {
         let dev_ex = favor.map_or(sm121.clone(), |r| sm121.clone().favoring(r));

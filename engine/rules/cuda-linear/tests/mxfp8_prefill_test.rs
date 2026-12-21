@@ -348,7 +348,7 @@ fn prefill_knobs() {
     for (m, n, k, idx, want) in [
         (48, 576, 6144, 1, "tessera_mm_mxfp8_r64_mx8_sk"),
         (48, 2048, 6144, 1, "tessera_mm_mxfp8_r64_mx8"),
-        (48, 576, 7168, 1, "tessera_mm_mxfp8_r64_mx8_sk"),
+        (48, 576, 7168, 1, "tessera_mm_mxfp8_r64_mx8_k256_sk"),
     ] {
         let p = low(&mm_graph(n, k, false, DType::Bf16), m, &gb);
         assert_eq!(p.steps[idx].kernel.source().entry(), want);
