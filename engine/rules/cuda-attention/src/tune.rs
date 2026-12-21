@@ -27,7 +27,7 @@ mla_knob_table! {
     "fast_mla_attend" as MlaTune;
     fp8_db_max_rows = 32, knob 0..=usize::MAX as u64;
     i4_v512_min_rows = 16, knob 1..=128;
-    i4_wide_min_heads = 32, knob 32..=128;
+    i4_wide_min_heads = 32, knob 17..=128;
     split_wave = 512, chip "sm_120";
     split_min_keys = 128, chip "sm_120";
     split_wave = 96, chip "sm_121";
@@ -37,6 +37,7 @@ mla_knob_table! {
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
+    i4_wide_min_heads = 17, chip "sm_121";
 }
 
 mla_knob_table! {

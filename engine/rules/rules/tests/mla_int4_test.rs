@@ -92,7 +92,6 @@ fn plan_mla(
     dev = dev.pinned(pins.kept(kv));
     if fl.contains('w') {
         dev = dev.favoring(rule);
-        // Keep multi-row MXFP8 at short context on all chips.
         dev.knobs
             .parse(&format!("{rule}:multirow_fp8_row_keys=0"))
             .unwrap();
@@ -116,18 +115,17 @@ fn run_pair(r: &mut dyn Run, br: &mut dyn Run, ins: &[Tensor]) -> (Vec<f32>, Vec
 fn mla_int4_dispatch() {
     let mut pre = cuda_sized("sm_90", "", 48, 273e9, Some(false));
     let (g, a) = (mla_graph(32, 192, 576, false), (192, 16, "i", true, 0));
-    let chk_d = |p| entry(&plan_mla(&g, Device::default().on(p), a));
-    assert_eq!(chk_d(pre.clone()), Some("int4_v512"));
+    let chk = |g: &Graph, p, a| entry(&plan_mla(g, Device::default().on(p), a));
+    assert_eq!(chk(&g, pre.clone(), a), Some("int4_v512"));
     pre.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
-    assert_eq!(chk_d(pre.clone()), Some("int4_32_v512"));
+    assert_eq!(chk(&g, pre.clone(), a), Some("int4_32_v512"));
+    let mut gb = cuda_sized("sm_121", "", 48, 273e9, Some(false));
+    gb.row.as_mut().unwrap().mxfp8_tile = Some([16, 8, 32]);
+    let g24 = mla_graph(24, 192, 576, false);
+    assert_eq!(chk(&g24, gb, a), Some("int4_32_v512"));
     for (w, want) in [(576, "64_512_int4"), (512, "64_nope_int4")] {
         let gw = mla_graph(64, 192, w, false);
-        let p = plan_mla(
-            &gw,
-            Device::default().on(pre.clone()),
-            (192, 16, "iw", true, 0),
-        );
-        assert_eq!(entry(&p), Some(want));
+        assert_eq!(chk(&gw, pre.clone(), (192, 16, "iw", true, 0)), Some(want));
     }
 }
 
@@ -148,7 +146,7 @@ fn mla_int4_parity() {
     for rows in [1u64, 12] {
         let g = mla_graph(32, 192, 576, false);
         let p = plan(&g, (192, rows, "i", true, 0));
-        assert_eq!(entry(&p), Some("512_int4"));
+        assert_eq!(entry(&p), Some("32_512_int4"));
     }
     let mut chk = |h: u64, w: u64, r: u64, sp: usize, fl: &'static str, mx8: &str, base: &str| {
         let g = mla_graph(h, 192, w, fl.contains('s'));
@@ -184,11 +182,11 @@ fn mla_int4_parity() {
     for fl in ["i", "is"] {
         chk(16, 576, 16, 1, fl, "int4_v512", "512_int4");
         chk(16, 576, 33, 2, fl, "int4_v512", "512_int4");
-        chk(32, 576, 16, 1, fl, "int4_32_v512", "512_int4");
+        chk(32, 576, 16, 1, fl, "int4_32_v512", "32_512_int4");
     }
-    chk(32, 576, 33, 1, "i", "int4_32_v512", "512_int4");
-    chk(32, 576, 64, 2, "i", "int4_32_v512", "512_int4");
-    chk(32, 576, 64, 2, "isb", "int4_32_v512", "512_int4");
+    chk(24, 576, 33, 2, "isb", "int4_32_v512", "32_512_int4");
+    chk(32, 576, 33, 1, "i", "int4_32_v512", "32_512_int4");
+    chk(32, 576, 64, 2, "isb", "int4_32_v512", "32_512_int4");
     chk(16, 512, 16, 1, "is", "nope_int4_v512", "nope_int4");
     chk(32, 512, 33, 2, "is", "nope_int4_32_v512", "nope_int4");
     chk(32, 576, 16, 1, "fs", "fp8_v512", "512_fp8");

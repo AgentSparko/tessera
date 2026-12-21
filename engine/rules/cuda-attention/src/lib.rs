@@ -553,7 +553,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     };
     let i4_v512 =
         fp8_q && !i4_16_e.is_empty() && out_width == MLA_LATENT && rows >= tune.i4_v512_min_rows();
-    let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads() && heads.is_multiple_of(32);
+    let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads();
     if fb && !i4_32 {
         return None;
     }
@@ -603,7 +603,7 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         require!(kv_heads == 1, "kv_heads={kv_heads} (requires 1)");
         let (group_heads, exact) = match (kind, entry) {
             (AttendKind::Mla64 | AttendKind::Mla64NoPe, _) => (64, true),
-            (_, Some(e)) if is_i4_32(e) => (32, true),
+            (_, Some(e)) if is_i4_32(e) => (32, false),
             (_, Some(MLA_32_I4_ENTRY)) => (32, false),
             _ => (16, false),
         };
