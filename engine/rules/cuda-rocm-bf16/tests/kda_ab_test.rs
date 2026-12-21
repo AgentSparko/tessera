@@ -20,7 +20,7 @@ enum Var {
 }
 
 fn kda_graph(k: u64, n_fa: u64, heads: u64, hd: u64, var: Var) -> Graph {
-    let (n, m) = (heads * hd, Model::new(vec![Dim::bounded(Rows, 64)]));
+    let (n, m) = (heads * hd, Model::new(vec![Dim::bounded(Rows, 128)]));
     let ty = TensorType::new(vec![Rows.into(), DimExpr::Const(k)], DType::F32);
     let port = Port {
         role: Role::Tokens,
@@ -89,7 +89,8 @@ fn check_parity(g: &Graph, pins: Pins, rows: u64, tol: f32, exact_tol: f32, want
         let is_cuda = dev.platform.backend == "cuda";
         if is_cuda {
             let has = |name| plan.steps.iter().any(|s| s.kernel.name() == name);
-            assert!(has("cuda_kda_decay") && has("cuda_kda_bfa") == want_bfa);
+            let want_dec = rows <= 32 || dev.platform.arch.starts_with("sm_121");
+            assert!((!want_dec || has("cuda_kda_decay")) && has("cuda_kda_bfa") == want_bfa);
         }
         let got = eval_plan(plan, &ws, &x, &settings);
         for (w, o) in want.iter().zip(&got) {
@@ -117,9 +118,19 @@ fn kda_ab_parity() {
         .activations(BF16_FORM)
         .outputs(F32_FORM);
     let g_mx = kda_graph(256, 160, 5, 32, Var::Norm);
-    for (rows, bfa) in [(1, true), (4, true), (8, true), (12, true), (20, false)] {
+    for (rows, bfa) in [
+        (1, true),
+        (4, true),
+        (8, true),
+        (12, true),
+        (20, false),
+        (40, false),
+        (72, false),
+    ] {
         let et = if rows <= 4 { 1e-5 } else { 2e-3 };
-        check_parity(&g_mx, mx_pins.clone(), rows, 8e-2, et, bfa);
+        if rows <= 20 {
+            check_parity(&g_mx, mx_pins.clone(), rows, 8e-2, et, bfa);
+        }
         check_parity(&g_mx, bf_pins.clone(), rows, 8e-2, 2e-2, bfa);
     }
     let mixed = mx_pins
@@ -169,6 +180,31 @@ fn kda_ab_parity() {
     }
     let mxf = mk(i8p.pin("*w_fa*", named("mxfp8").unwrap()));
     assert_eq!(pair(&g_mx, 1, &mxf), (0, 1));
+    // Verify BF16 TC entries and fast_exp on sm_121.
+    let mut c121 = Platform::host(Limits::assumed());
+    (c121.backend, c121.arch, c121.units, c121.bandwidth) =
+        ("cuda".into(), "sm_121".into(), 48, 273e9);
+    c121.row.as_mut().unwrap().bf16_tile = Some([16, 8, 16]);
+    let d121 = Device::default()
+        .on(c121)
+        .pinned(bf_pins.clone())
+        .with_compute(tessera_lower::Compute::Bf16);
+    for (r, ent) in [
+        (40, "cuda_kda_dec_bf16_tc32"),
+        (72, "cuda_kda_dec_bf16_tc64"),
+    ] {
+        let p = lower(&g_mx, 0, &[(Rows, r)], &d121).unwrap();
+        let s = p
+            .steps
+            .iter()
+            .find(|x| x.kernel.name() == "cuda_kda_decay")
+            .unwrap();
+        let Source::Fixed { entry, text, .. } = s.kernel.source() else {
+            panic!()
+        };
+        assert_eq!(entry, ent);
+        assert!(text.0.iter().any(|t| t.contains("KDA_FAST_EXP 1")));
+    }
     let g_c = kda_graph(128, 16, 1, 16, Var::Norm);
     let (mut xv, mut w0, mut w1) = (vec![0.0; 128], vec![0.0; 16 * 128], vec![0.0; 16 * 16]);
     (xv[0], w0[0], w0[128]) = (1.278, 1.0, 1.0 / 512.0);
