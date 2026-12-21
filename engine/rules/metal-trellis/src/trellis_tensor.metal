@@ -47,14 +47,16 @@ static inline void tm_tx_decode(
 // Writes `vals` in 16-row slices, scaled and rotated.
 template <bool PICKED, typename A, typename V>
 static inline void tm_tx_store(
-    thread A &acc, thread V &vals, float scale, device const float *sv,
+    thread A &acc, thread V &vals, float scale, device const float *sv, ulong sv_off,
     device const float *extra, device float *out, uint n, uint post, float cap, uint turned,
     uint ob, uint r0, uint nr, uint tid, threadgroup float *os, threadgroup const uint *row_ids) {
     uint simd = tid >> 5u, lane = tid & 31u;
     uint base = (ob << 7u) + (lane << 2u);
     bool turn_out = PICKED || ((turned & 2u) != 0u);
-    float4 sv_sc =
-        (PICKED || ((turned & 4u) != 0u)) ? *(device const float4 *)(sv + base) : float4(1.0f);
+    uint sv_mode = PICKED ? ((turned >> 3u) & 3u) : 0u;
+    float4 sv_sc = (PICKED || ((turned & 4u) != 0u))
+        ? tm_load_scale4(sv, sv_off + base, sv_mode)
+        : float4(1.0f);
     for (uint r_off = 0u; r_off < nr; r_off += TM_TX_OUT_ROWS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
@@ -83,9 +85,10 @@ static inline void tm_tx_store(
 // Eight groups decode 16 columns each, then one matmul2d.
 template <uint K2, uint BOOK, bool PICKED, uint BM = TM_TX_ROWS>
 static inline void tm_tx_body(
-    device const half *xt, TmWalk walk, device const float *sv, device const float *extra,
-    device float *out, uint n, uint k, uint post, float cap, uint turned, uint ob, uint r0, uint nr,
-    uint tid, threadgroup half *ws, threadgroup float *os, threadgroup const uint *row_ids) {
+    device const half *xt, TmWalk walk, device const float *sv, ulong sv_off,
+    device const float *extra, device float *out, uint n, uint k, uint post, float cap, uint turned,
+    uint ob, uint r0, uint nr, uint tid, threadgroup half *ws, threadgroup float *os,
+    threadgroup const uint *row_ids) {
     uint simd = tid >> 5u, lane = tid & 31u, cc = lane >> 2u, rr = lane & 3u;
     TmWordMap wm = tm_word_map<K2, BOOK>(lane);
     uint wrt0 = (simd * 16u + cc) * TM_TX_WS + (rr << 1u);
@@ -116,19 +119,19 @@ static inline void tm_tx_body(
         gb += walk.stride;
     }
 
-    tm_tx_store<PICKED>(acc, acc, tm_book_scale<BOOK>(), sv, extra, out, n, post, cap, turned, ob,
-        r0, nr, tid, os, row_ids);
+    tm_tx_store<PICKED>(acc, acc, tm_book_scale<BOOK>(), sv, sv_off, extra, out, n, post, cap, turned,
+        ob, r0, nr, tid, os, row_ids);
 }
 
 #define TM_PICKTX_CALL(K2, BOOK, BM)                                                             \
     tm_tx_body<K2, BOOK, true, BM>(                                                              \
         xh + ulong(t) * uint(BM) * k, tm_picked_walk<K2>(w, mat, n, k, ob),                      \
-        sv + ulong(e) * n, extra, out, n, k, post, cap, 0u, ob, 0u, nr, tid,                     \
+        sv, ulong(e) * n, extra, out, n, k, post, cap, turned, ob, 0u, nr, tid,                  \
         scratch.ws, scratch.os, row_ids)
 
 #define TM_PICKTX_ONE(NAME, BOOK, BM)                                                            \
     kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
-        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
+        (void)x; (void)su; (void)repeat; (void)book;                                             \
         threadgroup union {                                                                      \
             half ws[128u * TM_TX_WS];                                                            \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
@@ -146,7 +149,7 @@ TM_EACH_BOOK(TM_PICKTX_SET)
 
 #define TM_PICKTX_FIXED(NAME, K2, BOOK, BM)                                                      \
     kernel void NAME(TM_PICKED_PF_ARGS, device const half *xh [[buffer(18)]]) {                  \
-        (void)x; (void)su; (void)repeat; (void)book; (void)turned;                               \
+        (void)x; (void)su; (void)repeat; (void)book;                                             \
         threadgroup union {                                                                      \
             half ws[128u * TM_TX_WS];                                                            \
             float os[TM_TX_OUT_ROWS * 128u];                                                     \
@@ -166,8 +169,8 @@ TM_PICKTX_FIXED_SET(pmul1xf16, k4, 8u, TM_BOOK_PMUL1X_F16)
 
 #define TM_DENSETX_CALL(K2, BOOK, BM)                                                            \
     tm_tx_body<K2, BOOK, false, BM>(                                                             \
-        (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh, nullptr,  \
-        out, n, k, 0u, 0.0f, turned, ob, r0, min(uint(BM), m - r0), tid,                         \
+        (device const half *)x + ulong(r0) * k, tm_walk<K2>(w, n, k, 1u, ob, 0u), svh, 0ull,     \
+        nullptr, out, n, k, 0u, 0.0f, turned, ob, r0, min(uint(BM), m - r0), tid,                \
         scratch.ws, scratch.os, nullptr)
 
 #define TM_DENSETX_ONE(NAME, BOOK, BM)                                                           \

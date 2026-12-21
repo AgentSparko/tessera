@@ -566,3 +566,47 @@ fn pmul1x_f16_matches_cpu() {
     check_ways("trellis_k4_pmcgx", "pmcgx", 0x9f16_0108);
     check_ways("trellis_k1p5_pmul1x", "pmul1x", 0x9f16_0203);
 }
+
+#[test]
+fn compact_scales() {
+    use tessera_rule_cases::testing::trellis::{MoeSpec, low, moe_graph, set_knobs};
+    use tessera_rule_cases::testing::{check_compact_parity, compact_scale_pins};
+    let (spec, fname) = (
+        MoeSpec {
+            bf16_io: false,
+            ..MoeSpec::default()
+        },
+        "trellis_k3_mul1",
+    );
+    let g = moe_graph(spec, None);
+    let base = Device::guess(&host()).pinned(compact_scale_pins(fname, false));
+    let cases: &[(usize, &str, &[&str])] = &[
+        (1, RULE, &["dec_splits=1", "group_min_rows=16"]),
+        (1, RULE, &["dec_splits=2", "group_min_rows=16"]),
+        (8, RULE, &["group_min_rows=4", "pf_min_rows=64"]),
+        (64, RULE, &["pf_min_rows=16", "pf_density=1"]),
+    ];
+    for tx in [false, true] {
+        for &(rows, _, knobs) in cases {
+            let mut plat = apple();
+            plat.limits.tensor_ops = tx;
+            let mut dev = base.clone().on(plat);
+            set_knobs(&mut dev, RULE, knobs.iter().copied());
+            let pl = low(&g, rows as u64, &dev);
+            assert!(
+                pl.steps.iter().any(|s| s.rule == RULE)
+                    && pl.steps.iter().all(|s| s.kernel.name() != "widen")
+            );
+        }
+    }
+    let Some(settings) = gpu_runs(Backend::Metal) else {
+        return;
+    };
+    let mut plat = apple();
+    plat.limits.tensor_ops = Device::guess(&settings).platform.limits.tensor_ops;
+    check_compact_parity(&(settings.clone(), plat.clone()), spec, fname, cases);
+    if plat.limits.tensor_ops {
+        plat.limits.tensor_ops = false;
+        check_compact_parity(&(settings, plat), spec, fname, &cases[3..]);
+    }
+}

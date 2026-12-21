@@ -51,6 +51,75 @@ tessera_lower::knob_table! {
     dec_split_cap = 8, knob 1..=16;
 }
 
+/// Storage form of routed Hadamard scales.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum ScaleForm {
+    F32 = 0,
+    F16 = 1,
+    B128F16 = 2,
+}
+
+impl ScaleForm {
+    pub(crate) fn of(form: &dyn Stored) -> Self {
+        match form.name() {
+            "f16" => Self::F16,
+            "b128_f16" => Self::B128F16,
+            _ => Self::F32,
+        }
+    }
+
+    pub(crate) fn matches(self, form: &dyn Stored) -> bool {
+        form.name()
+            == match self {
+                Self::F32 => "f32",
+                Self::F16 => "f16",
+                Self::B128F16 => "b128_f16",
+            }
+    }
+
+    pub(crate) fn bytes(self, elements: usize) -> f64 {
+        let per = match self {
+            Self::F32 => 4.0,
+            Self::F16 => 2.0,
+            Self::B128F16 => 2.0 / 128.0,
+        };
+        per * elements as f64
+    }
+
+    pub(crate) fn code(self) -> u32 {
+        self as u32
+    }
+}
+
+pub(crate) fn picked_accepts(
+    site: &Coded,
+    scales: [ScaleForm; 2],
+    input: usize,
+    form: &dyn Stored,
+) -> bool {
+    match input {
+        3 if site.turned => scales[0].matches(form),
+        4 if site.turned => scales[1].matches(form),
+        _ => site.accepts(input, form),
+    }
+}
+
+pub(crate) fn picked_scale_args(
+    site: &Coded,
+    scales: [ScaleForm; 2],
+    step: &Step,
+    bits: u32,
+    book: u32,
+) -> Vec<Arg> {
+    let mut args = site.args(step, bits, book);
+    if site.turned {
+        let flags = 1 | ((scales[0].code() as usize) << 1) | ((scales[1].code() as usize) << 3);
+        args[15] = Arg::count(flags);
+    }
+    args
+}
+
 pub(crate) fn fixed(entry: &'static str) -> Source {
     tessera_lower::Source::metal(SOURCE, entry)
 }
@@ -105,6 +174,7 @@ struct PickedTrellisPfMetal {
     bits: u32,
     book: u32,
     bm: usize,
+    scales: [ScaleForm; 2],
     turned_at: Option<usize>,
 }
 
@@ -120,6 +190,7 @@ fn picked_grouped_name(p: &PickedTrellisPfMetal) -> &'static str {
 /// Grouped picked inputs: ids and `turned_at` rows are f32.
 pub(crate) fn grouped_accepts(
     site: &Coded,
+    scales: [ScaleForm; 2],
     turned_at: Option<usize>,
     input: usize,
     form: &dyn Stored,
@@ -127,12 +198,12 @@ pub(crate) fn grouped_accepts(
     match input {
         2 => form.name() == "f32",
         i if Some(i) == turned_at => form.name() == "f32",
-        _ => site.accepts(input, form),
+        _ => picked_accepts(site, scales, input, form),
     }
 }
 
 fn picked_pf_accepts(p: &PickedTrellisPfMetal, input: usize, form: &dyn Stored) -> bool {
-    grouped_accepts(&p.site, p.turned_at, input, form)
+    grouped_accepts(&p.site, p.scales, p.turned_at, input, form)
 }
 
 fn picked_pf_entry(p: &PickedTrellisPfMetal) -> &'static str {
@@ -182,7 +253,7 @@ fn picked_pf_needs(p: &PickedTrellisPfMetal) -> Needs {
 }
 
 /// Grouped picked load over tiles of `bm` rows, without flops.
-pub(crate) fn grouped_load(s: &Coded, bm: usize, turned_x: bool) -> Load {
+pub(crate) fn grouped_load(s: &Coded, scales: [ScaleForm; 2], bm: usize, turned_x: bool) -> Load {
     let tiles = max_tiles(s.rows, s.count, bm);
     let active = if bm == GRP_BM {
         let c = s.count.max(1) as f64;
@@ -206,9 +277,9 @@ pub(crate) fn grouped_load(s: &Coded, bm: usize, turned_x: bool) -> Load {
     ];
     if s.turned {
         if !turned_x {
-            reads.push((4 * active * s.k) as f64);
+            reads.push(scales[0].bytes(active * s.k));
         }
-        reads.push((4 * active * s.n) as f64);
+        reads.push(scales[1].bytes(active * s.n));
     }
     match s.post {
         1 => reads.push((4 * s.n) as f64),
@@ -227,7 +298,7 @@ pub(crate) fn grouped_load(s: &Coded, bm: usize, turned_x: bool) -> Load {
 }
 
 fn picked_pf_load(p: &PickedTrellisPfMetal, _: usize) -> Option<Load> {
-    let mut load = grouped_load(&p.site, p.bm, p.turned_at.is_some());
+    let mut load = grouped_load(&p.site, p.scales, p.bm, p.turned_at.is_some());
     // Last tile rounds rows to 8 (16 for pf64).
     let step = match (p.site.turned, p.bm) {
         (true, 64) => 16,
@@ -252,7 +323,7 @@ fn picked_pf_launches(p: &PickedTrellisPfMetal, step: &Step) -> Vec<Launch> {
         (nblk, tiles)
     };
     let shape = Shape::grid((across, down), THREADS);
-    let mut args = p.site.args(step, p.bits, p.book);
+    let mut args = picked_scale_args(&p.site, p.scales, step, p.bits, p.book);
     if p.site.turned {
         args.push(Arg::value(&p.site.cap));
     }
@@ -273,6 +344,14 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (bits, book) = parse_form_half(name)
         .filter(|&(_, b)| b != MUL1_F16_BOOK)
         .or(mixed)?;
+    let scales = if site.turned {
+        [
+            ScaleForm::of(tree.node(reads[3]).form),
+            ScaleForm::of(tree.node(reads[4]).form),
+        ]
+    } else {
+        [ScaleForm::F32; 2]
+    };
     let tune = PickedTune::at(&tree.knobs, tessera_lower::plan_target(tree, site.rows));
     let prefill = site.rows >= tune.pf_min_rows()
         && site.rows >= site.count.saturating_mul(tune.pf_density());
@@ -296,7 +375,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let group = group_draft(site.rows, site.count, site.first, bm, node_reads[2]);
         let mut drafts = vec![group];
         let turned_at = fast_pf.then(|| {
-            drafts.push(pick_turn_draft(site, &node_reads, bm));
+            drafts.push(pick_turn_draft(site, scales[0], &node_reads, bm));
             grouped_reads.push(Read::Draft(1));
             grouped_reads.len() - 1
         });
@@ -305,6 +384,7 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bits,
             book,
             bm,
+            scales,
             turned_at,
         };
         drafts.push(Draft::new(grouped, grouped_reads, site.rows * site.n));
@@ -315,17 +395,22 @@ fn propose_picked(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 tune.tx_bm32_per_expert(),
                 tune.tx_bm64_per_expert(),
             );
-            drafts.extend(tensor_way(site, &node_reads, (bits, book), tx_bm));
+            drafts.extend(tensor_way(site, scales, &node_reads, (bits, book), tx_bm));
         }
         return Some(drafts);
     }
     if site.turned {
         let splits = split_k_picked(tune, site.rows, site.n, site.k);
         if splits > 1 {
-            return Some(split_way(site, &reads, (bits, book), splits));
+            return Some(split_way(site, scales, &reads, (bits, book), splits));
         }
     }
-    let kernel = PickedTrellisMetal { site, bits, book };
+    let kernel = PickedTrellisMetal {
+        site,
+        bits,
+        book,
+        scales,
+    };
     Some(vec![Draft::new(kernel, reads, site.rows * site.n)])
 }
 
