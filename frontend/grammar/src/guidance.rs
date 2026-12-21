@@ -3,6 +3,7 @@
 use crate::Error;
 use llguidance::api::TopLevelGrammar;
 use llguidance::{ParserFactory, token_bytes_from_tokenizer_json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tessera_tokenize::hf::Hf;
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
@@ -33,6 +34,7 @@ impl TokenizerEnv for Env {
 pub struct Vocab {
     factory: ParserFactory,
     stops: Arc<[u32]>,
+    specials: HashSet<String>,
     rows: usize,
 }
 
@@ -45,6 +47,17 @@ impl Vocab {
         if words.len() > rows || eos as usize >= words.len() {
             return Err(format!("{} tokens do not fit {rows} rows", words.len()).into());
         }
+        let mut specials = HashSet::new();
+        if let Some(added) = json.get("added_tokens").and_then(|v| v.as_array()) {
+            for entry in added {
+                if entry.get("special").and_then(|v| v.as_bool()) != Some(true) {
+                    continue;
+                }
+                if let Some(content) = entry.get("content").and_then(|v| v.as_str()) {
+                    specials.insert(content.to_string());
+                }
+            }
+        }
         let info = TokRxInfo::new(words.len() as u32, eos);
         let env = Env {
             trie: TokTrie::from(&info, &words),
@@ -54,6 +67,7 @@ impl Vocab {
         Ok(Self {
             factory: ParserFactory::new_simple(&env)?,
             stops: stops.into(),
+            specials,
             rows,
         })
     }
@@ -61,6 +75,11 @@ impl Vocab {
     /// The `u32` words of one mask.
     pub fn words(&self) -> usize {
         self.rows.div_ceil(32)
+    }
+
+    /// Whether `token` is a special token.
+    pub fn is_special(&self, token: &str) -> bool {
+        self.specials.contains(token)
     }
 
     /// Ids for `bytes`, even when they end inside a character.
@@ -83,12 +102,18 @@ impl Vocab {
         self.matcher(TopLevelGrammar::from_regex(rx))
     }
 
+    /// Answers that match a Lark grammar.
+    pub fn lark(&self, grammar: &str) -> Result<Matcher, Error> {
+        self.matcher(TopLevelGrammar::from_lark(grammar.to_string()))
+    }
+
     fn matcher(&self, grammar: TopLevelGrammar) -> Result<Matcher, Error> {
         let parser = self.factory.create_parser(grammar)?;
         Ok(Matcher {
             inner: llguidance::Matcher::new(Ok(parser)),
             stops: self.stops.clone(),
             words: self.words(),
+            subspan: false,
         })
     }
 }
@@ -99,9 +124,16 @@ pub struct Matcher {
     inner: llguidance::Matcher,
     stops: Arc<[u32]>,
     words: usize,
+    subspan: bool,
 }
 
 impl Matcher {
+    /// Excludes stop tokens from masks.
+    pub fn without_eos(mut self) -> Self {
+        self.subspan = true;
+        self
+    }
+
     /// The `u32` words of one mask.
     pub fn words(&self) -> usize {
         self.words
@@ -123,8 +155,14 @@ impl Matcher {
             *word &= (1u32 << (tokens % 32)) - 1;
         }
         out.iter_mut().skip(tokens / 32 + 1).for_each(|w| *w = 0);
-        // The end token stands for every stop id.
-        if allowed.is_allowed(self.stops[0]) {
+        if self.subspan {
+            for &s in self.stops.iter() {
+                if let Some(word) = out.get_mut(s as usize / 32) {
+                    *word &= !(1u32 << (s % 32));
+                }
+            }
+        } else if allowed.is_allowed(self.stops[0]) {
+            // The end token stands for every stop id.
             for &s in self.stops.iter() {
                 out[s as usize / 32] |= 1 << (s % 32);
             }
