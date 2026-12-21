@@ -821,3 +821,108 @@ fn reuse_split_weights() {
     h.bind_sized(&reused, |_, _| None, &mut r, alloc).unwrap();
     assert!(h.total() == 2048 && r.is_empty());
 }
+
+#[test]
+fn router_side_lane_guards() {
+    use tessera_lower::{ByBackend, Launch, Op, Selected, Val, assign_side};
+
+    #[derive(Clone, Copy, Debug)]
+    struct SideStub {
+        name: &'static str,
+        side_route: bool,
+    }
+    impl Kernel for SideStub {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn source(&self) -> Source {
+            Source::Fixed {
+                entry: self.name,
+                text: ByBackend::default(),
+            }
+        }
+        fn launches(&self, _: &Step) -> Vec<Launch> {
+            Vec::new()
+        }
+        fn side_route(&self) -> bool {
+            self.side_route
+        }
+    }
+
+    let op = |name, side_route, r: &[u32], w, also: &[u32]| Op {
+        also: also.iter().map(|&i| Val(i)).collect(),
+        ..base_op(
+            KernelRef::new(SideStub { name, side_route }),
+            r.iter().map(|&i| Val(i)).collect(),
+            Val(w),
+        )
+    };
+    let sel = |n, ops, out: &[u32]| Selected {
+        values: [
+            vec![value(16, Home::Input(0))],
+            vec![value(16, Home::Temp); n],
+        ]
+        .concat(),
+        ops,
+        inputs: vec![Val(0)],
+        outputs: out.iter().map(|&o| (Val(o), vec![16])).collect(),
+        ..Selected::default()
+    };
+    let lanes = |s: &Selected, order: &[usize]| -> Vec<u8> {
+        assign_side(s, order, true)
+            .steps
+            .iter()
+            .map(|st| st.lane)
+            .collect()
+    };
+
+    // Non-side "cuda_moe_route" stays on lane 0.
+    let plain = sel(
+        9,
+        vec![
+            op("norm", false, &[0], 1, &[2]),
+            op("router", false, &[2], 3, &[]),
+            op("cuda_moe_route", false, &[3], 4, &[5]),
+            op("shared", false, &[1], 6, &[]),
+            op("align", false, &[5], 7, &[]),
+            op("moe", false, &[1, 7, 4], 8, &[]),
+            op("add", false, &[6, 8], 9, &[]),
+        ],
+        &[9],
+    );
+    assert_eq!(lanes(&plain, &[0, 1, 2, 3, 4, 5, 6]), [0; 7]);
+
+    // COMM_LANE producer keeps route on lane 0.
+    let comm = sel(
+        5,
+        vec![
+            base_op(all_reduce(16), vec![Val(0)], Val(1)),
+            op("sh1", false, &[0], 2, &[]),
+            op("route", true, &[1], 3, &[]),
+            op("sh2", false, &[0], 4, &[]),
+            op("join", false, &[3], 5, &[]),
+        ],
+        &[2, 4, 5],
+    );
+    assert_eq!(lanes(&comm, &[0, 1, 2, 3, 4]), [1, 0, 0, 0, 0]);
+
+    // Two pairs: sequential, with lane-0 work, and interleaved.
+    let two = sel(
+        7,
+        [
+            ("r1", false, 0, 1),
+            ("rt1", true, 1, 2),
+            ("r2", false, 0, 3),
+            ("rt2", true, 3, 4),
+            ("j1", false, 2, 5),
+            ("j2", false, 4, 6),
+            ("sh", false, 0, 7),
+        ]
+        .map(|(n, sr, r, w)| op(n, sr, &[r], w, &[]))
+        .to_vec(),
+        &[5, 6],
+    );
+    assert_eq!(lanes(&two, &[0, 1, 2, 3, 4, 5]), [3, 3, 0, 0, 0, 0]);
+    assert_eq!(lanes(&two, &[0, 1, 2, 3, 6, 4, 5]), [3, 3, 3, 3, 0, 0, 0]);
+    assert_eq!(lanes(&two, &[0, 2, 1, 3, 4, 5]), [3, 0, 3, 0, 0, 0]);
+}

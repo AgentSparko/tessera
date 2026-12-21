@@ -107,3 +107,26 @@ fn noaux_route_device_parity() {
         let (gf, gb) = (exec(pf, &ws, from_ref(&xt), &settings), exec(pb, &ws, from_ref(&xt), &settings));
         assert_eq!(gf[0].indices().unwrap(), gb[0].indices().unwrap(), "{name} r88 ids");
         assert!(to_f32(&gf[1]).iter().zip(to_f32(&gb[1])).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} r88 gates"); } }
+#[test]
+fn topk_delayed_lane0() {
+    use tessera_linear as _;
+    let (r, h, e) = (D::Rows, D::Hidden, D::Experts);
+    let f = Dim::fixed;
+    let m = Model::new(vec![Dim::bounded(r, 128), f(h, 64), f(e, 512)]);
+    let pt = |s| Port {
+        role: Role::Tokens,
+        ty: TensorType::new(s, DType::F32),
+    };
+    let [x, wr, w2] = m.entry(EntryKind::Step, [pt([r, h]), pt([e, h]), pt([e, h])]);
+    let ids = x.matmul_rows(&wr).top_k(8u64);
+    let g = m.finish([(Role::Logits, &x.matmul_rows(&w2).take(&ids))]);
+    let dev = Device::guess(&Settings::default()).on(gb10_host());
+    let st = &lower(&g, 0, &[(r, 1)], &dev).unwrap().steps;
+    let tk = st.iter().position(|s| s.kernel.name() == "cuda_topk_small");
+    let tk = tk.unwrap();
+    let out = (st[tk].write.buffer, st[tk].write.offset);
+    let hit = |s: &tessera_lower::Step| s.reads.iter().any(|p| (p.buffer, p.offset) == out);
+    let j = tk + 1 + st[tk + 1..].iter().position(hit).unwrap();
+    assert!(!st[tk].kernel.side_route() && st[tk + 1..j].iter().any(|s| s.lane == 0));
+    assert!(st.iter().all(|s| s.lane == 0));
+}

@@ -236,6 +236,10 @@ pub trait Kernel: fmt::Debug + Send + Sync {
     fn pdl(&self) -> bool {
         false
     }
+    /// Whether this MoE router runs on the side lane.
+    fn side_route(&self) -> bool {
+        false
+    }
     /// Row-stripping metadata when this kernel is row-independent.
     fn row_plan(&self) -> Option<RowPlan> {
         None

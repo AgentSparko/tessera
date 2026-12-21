@@ -127,7 +127,7 @@ fn assign_with(
     }
     // Side steps keep what they touch until lane zero joins.
     let moved = match side {
-        true => router_steps(s, order),
+        true => router_steps(s, order, &lanes),
         false => Vec::new(),
     };
     for (moved, join) in moved {
@@ -756,31 +756,56 @@ impl Buffers<'_> {
 const SIDE_LANE: u8 = 3;
 
 /// Each route step, its router and its picks' reader.
-fn router_steps(s: &Selected, order: &[usize]) -> Vec<([usize; 2], usize)> {
-    let mut found = Vec::new();
+fn router_steps(s: &Selected, order: &[usize], lanes: &[u8]) -> Vec<([usize; 2], usize)> {
+    let mut cur = lanes.to_vec();
+    let mut found: Vec<([usize; 2], usize)> = Vec::new();
     for (at, &i) in order.iter().enumerate() {
         let op = &s.ops[i];
-        let Some(&scores) = op
-            .reads
-            .first()
-            .filter(|_| op.kernel.name() == "cuda_moe_route")
-        else {
+        if cur[at] != 0
+            || op.kernel.crosses()
+            || !op.kernel.side_route()
+            || op.kernel.staged().is_some()
+            || op.kernel.resident().is_some()
+        {
+            continue;
+        }
+        let Some(&scores) = op.reads.first() else {
             continue;
         };
-        let reads = |j: &&usize| s.ops[**j].reads.contains(&scores);
+        let scores_base = s.base_val(scores);
+        let reads = |j: &&usize| {
+            s.ops[**j]
+                .reads
+                .iter()
+                .any(|&v| s.base_val(v) == scores_base)
+        };
         let router = order[..at].iter().rposition(|&j| s.ops[j].write == scores);
         let picks: Vec<Val> = std::iter::once(op.write)
             .chain(op.also.iter().copied())
+            .map(|v| s.base_val(v))
             .collect();
-        let join = order[at + 1..]
-            .iter()
-            .position(|&j| s.ops[j].reads.iter().any(|v| picks.contains(v)));
-        // Lane zero must have work to overlap before the join.
-        match (router, join) {
-            (Some(r), Some(d)) if d > 0 && order.iter().filter(reads).count() == 1 => {
-                found.push(([r, at], at + 1 + d));
-            }
-            _ => {}
+        let join = order[at + 1..].iter().position(|&j| {
+            s.ops[j]
+                .reads
+                .iter()
+                .any(|&v| picks.contains(&s.base_val(v)))
+        });
+        let Some((r, d)) = router.zip(join) else {
+            continue;
+        };
+        let join = at + 1 + d;
+        let rk = &s.ops[order[r]].kernel;
+        let movable =
+            cur[r] == 0 && !rk.crosses() && rk.staged().is_none() && rk.resident().is_none();
+        // Every accepted window must keep a lane-zero witness.
+        let has_lane0 = (at + 1..join).any(|k| cur[k] == 0);
+        let keeps_prev = found.iter().all(|&([_, pa], pj)| {
+            pj != r && pj != at && (pa + 1..pj).any(|k| k != r && k != at && cur[k] == 0)
+        });
+        if d > 0 && movable && has_lane0 && keeps_prev && order.iter().filter(reads).count() == 1 {
+            cur[r] = SIDE_LANE;
+            cur[at] = SIDE_LANE;
+            found.push(([r, at], join));
         }
     }
     found

@@ -103,6 +103,7 @@ impl NoAuxGroupSpec {
     launches = noaux_launches,
     load = noaux_load,
     load_key = load_key((self.spec.load_key(), self.tune)),
+    side_route = true,
 )]
 struct NoAuxGroupRoute {
     spec: NoAuxGroupSpec,

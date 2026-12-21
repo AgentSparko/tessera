@@ -66,21 +66,20 @@ struct RouteSpec {
 
 impl RouteSpec {
     fn load_key(&self) -> u64 {
-        let s = self;
         let bits = [
-            s.has_bias,
-            s.bias_bf16,
-            s.add_bf16,
-            s.scores_bf16,
-            s.unit_bf16,
-            s.out_bf16,
-            s.write_ids,
+            self.has_bias,
+            self.bias_bf16,
+            self.add_bf16,
+            self.scores_bf16,
+            self.unit_bf16,
+            self.out_bf16,
+            self.write_ids,
         ];
-        let mut flags = u16::from(s.route_mode) << 8;
+        let mut flags = u16::from(self.route_mode) << 8;
         for (i, &b) in bits.iter().enumerate() {
             flags |= u16::from(b) << i;
         }
-        load_key((s.rows, s.width, s.k, flags))
+        load_key((self.rows, self.width, self.k, flags))
     }
 
     /// True when BF16 I/O or rounding flags are set.
@@ -104,6 +103,7 @@ impl RouteSpec {
     launches = route_launches,
     load = route_load,
     load_key = load_key((self.0.spec.load_key(), self.0.port.names, self.0.tune)),
+    side_route = self.0.spec.route_mode != 0,
 )]
 struct Route(Ported<RouteSpec, Port, Tune>);
 

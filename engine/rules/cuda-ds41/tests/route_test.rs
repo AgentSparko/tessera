@@ -336,3 +336,108 @@ fn bf16_bos_tie_guard() {
     let nz_ids = run_ids(&rg(false, false, Some(256)), &nz);
     assert!(nz_ids[..k].contains(&10) && !nz_ids[k..].contains(&10));
 }
+
+#[test]
+fn route_side_lane() {
+    let (h, s_dim) = (
+        tessera_graph::DimName::named("H"),
+        tessera_graph::DimName::named("S"),
+    );
+    let dims = vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(h, 128),
+        Dim::fixed(s_dim, 512),
+        Dim::fixed(Experts, 384),
+        Dim::fixed(TopK, 6),
+    ];
+    let (mut b, mut ins) = (B(Graph::new(dims)), Vec::new());
+    let mut port = |sh: &[DimExpr]| {
+        let (p, ty) = (ins.len() as u32, TensorType::new(sh.to_vec(), DType::F32));
+        ins.push(Port {
+            role: Role::Tokens,
+            ty,
+        });
+        b.n(Op::Input { entry: 0, port: p }, vec![], sh, DType::F32)
+    };
+    let (re, r1, rk) = (
+        [Rows.into(), Experts.into()],
+        [Rows.into(), 1u64.into()],
+        [Rows.into(), TopK.into()],
+    );
+    let (x, wr) = (
+        port(&[Rows.into(), h.into()]),
+        port(&[Experts.into(), h.into()]),
+    );
+    let (bt, bv, mk) = (port(&[Experts.into()]), port(&[Experts.into()]), port(&r1));
+    let (wu, wd) = (
+        port(&[s_dim.into(), h.into()]),
+        port(&[TopK.into(), s_dim.into()]),
+    );
+    let raw = b.f(Op::Matmul, vec![x, wr], &re);
+    let sc = b.rs(
+        vec![
+            Stage::Act(Act::Softplus),
+            Stage::Scale(f32::from_bits(227u32 << 23)),
+            Stage::Act(Act::SignedSqrt),
+            Stage::Scale(f32::from_bits(77u32 << 23)),
+        ],
+        vec![raw],
+        &re,
+    );
+    let exp = Op::View(View::Expand {
+        axis: 1,
+        to: Experts.into(),
+    });
+    let tm = b.f(exp.clone(), vec![mk], &re);
+    let inv = b.rs(vec![Stage::Scale(-1.0), Stage::Shift(1.0)], vec![mk], &r1);
+    let vm = b.f(exp, vec![inv], &re);
+    let a0 = b.r(Stage::Add, vec![sc, bt], &re);
+    let a1 = b.r(Stage::Add, vec![sc, bv], &re);
+    let p0 = b.r(Stage::Mul, vec![a0, tm], &re);
+    let p1 = b.r(Stage::Mul, vec![a1, vm], &re);
+    let biased = b.r(Stage::Add, vec![p0, p1], &re);
+    let topk = Op::Select(Select::TopK { k: TopK.into() });
+    let ids = b.n(topk, vec![biased], &rk, DType::U32);
+    let pk = b.f(Op::Select(Select::Take), vec![sc, ids], &rk);
+    let pk = b.r(Stage::UnitSum, vec![pk], &rk);
+    let gates = b.r(Stage::Scale(1.5), vec![pk], &rk);
+    let sh = b.f(Op::Matmul, vec![x, wu], &[Rows.into(), s_dim.into()]);
+    let sd = b.f(Op::Matmul, vec![sh, wd], &rk);
+    let out = b.r(Stage::Add, vec![sd, gates], &rk);
+    let mk_out = |role, node| Output { role, node };
+    b.0.entries.push(Entry {
+        kind: EntryKind::Step,
+        inputs: ins,
+        outputs: vec![mk_out(Role::Logits, out), mk_out(Role::Tokens, ids)],
+    });
+    let mut p = LowerPlatform::host(Limits::assumed());
+    (p.backend, p.arch, p.units, p.bandwidth) = ("cuda".into(), "sm_121".into(), 48, 273e9);
+    (p.limits.lanes, p.limits.group_bytes, p.limits.compiler) = (32, 48 * 1024, true);
+    let plan = lower(&b.0, 0, &[(Rows, 1)], &cuda_dev(p, false)).unwrap();
+    let st = &plan.steps;
+    let rt = st
+        .iter()
+        .position(|s| s.kernel.name() == "cuda_ds41_route")
+        .unwrap();
+    let prod = st[..rt]
+        .iter()
+        .rposition(|s| s.write == st[rt].reads[0])
+        .unwrap();
+    let outs: Vec<_> = std::iter::once(st[rt].write)
+        .chain(st[rt].also.iter().copied())
+        .map(|s| (s.buffer, s.offset))
+        .collect();
+    let join = rt
+        + 1
+        + st[rt + 1..]
+            .iter()
+            .position(|s| s.reads.iter().any(|r| outs.contains(&(r.buffer, r.offset))))
+            .unwrap();
+    assert_eq!((st[rt].lane, st[prod].lane), (3, 3));
+    assert!(st[rt + 1..join].iter().any(|s| s.lane == 0));
+    assert!(
+        st.iter()
+            .enumerate()
+            .all(|(i, s)| i == rt || i == prod || s.lane == 0)
+    );
+}

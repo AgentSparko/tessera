@@ -51,11 +51,12 @@ fn collectives_serialize() {
     let w = |turns| LaneSync::plan(&steps, turns).waits[1].len();
     assert!((w(false), w(true)) == (0, 1));
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StubCommit {
     pub(crate) name: &'static str,
     pub(crate) keeping: Keeping,
     pub(crate) no_spare: bool,
+    pub(crate) side_route: bool,
 }
 impl Kernel for StubCommit {
     fn name(&self) -> &'static str {
@@ -68,12 +69,11 @@ impl Kernel for StubCommit {
     fn launches(&self, _: &Step) -> Vec<Launch> {
         vec![]
     }
+    fn side_route(&self) -> bool {
+        self.side_route
+    }
     fn commit(&self) -> Option<KernelRef> {
-        self.keeping.twin(|keeping| Self {
-            name: self.name,
-            keeping,
-            no_spare: self.no_spare,
-        })
+        self.keeping.twin(|keeping| Self { keeping, ..*self })
     }
     fn no_spare(&self) -> bool {
         self.no_spare
@@ -105,6 +105,7 @@ pub(crate) fn peek(name: &'static str, no_spare: bool, reads: Vec<Val>, write: V
         name,
         keeping: Keeping::Peeks,
         no_spare,
+        side_route: false,
     });
     Op {
         kernel,

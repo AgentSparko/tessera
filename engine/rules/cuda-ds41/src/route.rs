@@ -77,6 +77,7 @@ fn is_bf16(tree: &Tree, t: T) -> Option<bool> {
     launches = rt_launches,
     load = rt_load,
     load_key = load_key((self.rows, self.width, self.k, self.flags)),
+    side_route = true,
     unproven,
 )]
 struct Ds41Route {
