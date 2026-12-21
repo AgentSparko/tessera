@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Knobs the front end sets once and the engine reads"
 
 [dependencies]
-scattered-collect = "0.22"
+tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }
 
 [features]

@@ -1,6 +1,5 @@
 # Add a metric that the serve endpoint reports.
 [task.add-metric]
 steps = [
-  { do = "register", with = "tessera_engine::metric_registry!", like = "frontend/http/src/lib.rs" },
   { do = "register", with = "tessera_engine::metric!", like = "frontend/http/src/lib.rs" },
 ]

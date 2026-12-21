@@ -7,14 +7,13 @@ use tern_sdk::ui::{
     self, Bound, Column, Extent, Node, StatItem, TableRow, Text, TextAlign, TextCell, Tone,
 };
 use tern_sdk::{View, nodes, spans};
-use tessera_engine::metrics::{HISTOGRAMS, Kind, REGISTRIES};
+use tessera_engine::metrics::{Kind, histograms, metrics};
 use tessera_tasks::api::watch::{End, Run};
 
 /// One metric by name. Missing names are a bug.
 pub(crate) fn metric(name: &str) -> u64 {
-    REGISTRIES
-        .iter()
-        .flat_map(|r| r.metrics.iter())
+    metrics()
+        .into_iter()
         .find(|m| m.name == name)
         .unwrap_or_else(|| panic!("missing metric {name}"))
         .get()
@@ -80,11 +79,9 @@ fn head(page: &Page, now: Duration) -> ui::Row<Msg> {
 /// Requests the model routes took.
 pub(crate) fn served() -> u64 {
     let mut total = 0;
-    if let Some(api) = REGISTRIES.iter().find(|r| r.name == "api") {
-        for m in api.metrics.iter() {
-            if m.kind == Kind::Counter && m.name.ends_with("_requests_total") {
-                total += m.get();
-            }
+    for m in metrics() {
+        if m.group == "api" && m.kind == Kind::Counter && m.name.ends_with("_requests_total") {
+            total += m.get();
         }
     }
     total
@@ -350,16 +347,14 @@ pub(crate) fn metrics_body() -> ui::Table<Msg> {
                 .priority(2.0),
         )
         .col(Column::new("help", "Help").priority(0.0));
-    for registry in REGISTRIES.iter() {
-        for m in registry.metrics.iter() {
-            let kind = match m.kind {
-                Kind::Counter => "counter",
-                Kind::Gauge => "gauge",
-            };
-            table = table.row(metric_row(m.name, kind, m.get().to_string(), m.help));
-        }
+    for m in metrics() {
+        let kind = match m.kind {
+            Kind::Counter => "counter",
+            Kind::Gauge => "gauge",
+        };
+        table = table.row(metric_row(m.name, kind, m.get().to_string(), m.help));
     }
-    for h in HISTOGRAMS.iter() {
+    for h in histograms() {
         table = table.row(metric_row(
             h.name,
             "histogram",

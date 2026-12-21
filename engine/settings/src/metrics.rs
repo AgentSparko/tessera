@@ -4,8 +4,22 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-pub use scattered_collect::declarative::{gather, scatter};
-pub use scattered_collect::{ScatteredSortedReferencedSlice, ScatteredSortedSlice};
+#[doc(hidden)]
+pub use tessera_registry::register;
+
+tessera_registry::registry! {
+    /// Every counter and gauge, keyed by metric name.
+    pub static METRICS: ByName<Metric>;
+}
+
+tessera_registry::registry! {
+    /// Every histogram, keyed by metric name.
+    pub static HISTOGRAMS: ByName<Histogram>;
+}
+
+/// A label that groups metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Group(pub &'static str);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -15,6 +29,7 @@ pub enum Kind {
 
 /// One value, read without a lock. Metrics may tear.
 pub struct Metric {
+    pub group: &'static str,
     pub name: &'static str,
     pub help: &'static str,
     pub kind: Kind,
@@ -22,9 +37,15 @@ pub struct Metric {
 }
 
 impl Metric {
-    pub const fn new(kind: Kind, name: &'static str, help: &'static str) -> Self {
+    pub const fn new(
+        kind: Kind,
+        group: &'static str,
+        name: &'static str,
+        help: &'static str,
+    ) -> Self {
         let value = AtomicU64::new(0);
         Self {
+            group,
             name,
             help,
             kind,
@@ -47,43 +68,6 @@ impl Metric {
     pub fn get(&self) -> u64 {
         self.value.load(Relaxed)
     }
-}
-
-/// A group of metrics. `text` prints every group.
-pub struct Registry {
-    pub name: &'static str,
-    pub metrics: &'static ScatteredSortedReferencedSlice<Metric>,
-}
-
-macro_rules! by_name {
-    ($($ty:ty),*) => {$(
-        impl PartialEq for $ty {
-            fn eq(&self, other: &Self) -> bool {
-                self.name == other.name
-            }
-        }
-
-        impl Eq for $ty {}
-
-        impl PartialOrd for $ty {
-            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Ord for $ty {
-            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                self.name.cmp(other.name)
-            }
-        }
-    )*};
-}
-
-by_name!(Metric, Registry, Histogram);
-
-gather! {
-    #[gather]
-    pub static REGISTRIES: ScatteredSortedSlice<Registry>;
 }
 
 /// Counts per upper bound. Text shows `value / scale`.
@@ -163,86 +147,79 @@ impl Histogram {
     }
 }
 
-gather! {
-    #[gather]
-    pub static HISTOGRAMS: ScatteredSortedReferencedSlice<Histogram>;
-}
-
-/// Every histogram and registry metric as Prometheus text.
+/// Every histogram and metric as Prometheus text.
 pub fn text() -> String {
     let mut out = String::new();
-    for h in HISTOGRAMS.iter() {
+    for h in histograms() {
         h.write(&mut out);
     }
-    for registry in REGISTRIES.iter() {
-        for m in registry.metrics.iter() {
-            let kind = match m.kind {
-                Kind::Counter => "counter",
-                Kind::Gauge => "gauge",
-            };
-            let (name, help, value) = (m.name, m.help, m.get());
-            let _ = writeln!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
-            );
-        }
+    for m in metrics() {
+        let kind = match m.kind {
+            Kind::Counter => "counter",
+            Kind::Gauge => "gauge",
+        };
+        let (name, help, value) = (m.name, m.help, m.get());
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
     }
     out
 }
 
-/// Process-global snapshot of one registry's counters for delta reporting.
+/// Every metric, sorted by group, then name.
+pub fn metrics() -> Vec<&'static Metric> {
+    let mut all: Vec<_> = METRICS.iter().map(|e| &e.value).collect();
+    all.sort_by_key(|m| (m.group, m.name));
+    all
+}
+
+/// Every histogram, sorted by name.
+pub fn histograms() -> Vec<&'static Histogram> {
+    let mut all: Vec<_> = HISTOGRAMS.iter().map(|e| &e.value).collect();
+    all.sort_by_key(|h| h.name);
+    all
+}
+
+/// Process-global snapshot of one group's counters for delta reporting.
 pub struct CounterWindow {
-    metrics: &'static ScatteredSortedReferencedSlice<Metric>,
+    group: &'static str,
     start: Vec<(&'static str, u64)>,
 }
 
 impl CounterWindow {
-    /// Captures every `Kind::Counter` registered in `metrics`.
-    pub fn start(metrics: &'static ScatteredSortedReferencedSlice<Metric>) -> Self {
+    /// Captures every `Kind::Counter` in `group`.
+    pub fn start(group: &Group) -> Self {
         Self {
-            metrics,
-            start: Self::read(metrics),
+            group: group.0,
+            start: Self::read(group.0),
         }
     }
 
     /// Per-counter deltas since `start`, keyed by metric name.
     pub fn finish(self) -> BTreeMap<&'static str, u64> {
-        Self::read(self.metrics)
+        Self::read(self.group)
             .into_iter()
             .zip(self.start)
             .map(|((name, end), (_, begin))| (name, end.saturating_sub(begin)))
             .collect()
     }
 
-    fn read(metrics: &'static ScatteredSortedReferencedSlice<Metric>) -> Vec<(&'static str, u64)> {
-        metrics
+    fn read(group: &str) -> Vec<(&'static str, u64)> {
+        METRICS
             .iter()
-            .filter(|m| m.kind == Kind::Counter)
+            .filter(|m| m.group == group && m.kind == Kind::Counter)
             .map(|m| (m.name, m.get()))
             .collect()
     }
 }
 
-/// Declares a registry: `declare_registry!(NAME = "name")`.
+/// Declares a group: `declare_registry!(NAME = "name")`.
 #[macro_export]
 macro_rules! declare_registry {
     ($(#[$doc:meta])* $vis:vis $name:ident = $label:literal) => {
-        $crate::metrics::gather! {
-            #[gather]
-            $(#[$doc])*
-            $vis static $name:
-                $crate::metrics::ScatteredSortedReferencedSlice<$crate::metrics::Metric>;
-        }
-
-        const _: () = {
-            $crate::metrics::scatter! {
-                #[scatter($crate::metrics::REGISTRIES)]
-                const REGISTRY: $crate::metrics::Registry = $crate::metrics::Registry {
-                    name: $label,
-                    metrics: &$name,
-                };
-            }
-        };
+        $(#[$doc])*
+        $vis const $name: $crate::metrics::Group = $crate::metrics::Group($label);
     };
 }
 
@@ -250,27 +227,30 @@ macro_rules! declare_registry {
 #[macro_export]
 macro_rules! declare_metric {
     ($(#[$doc:meta])* $vis:vis $name:ident = $metric:literal, $help:literal, $scale:expr, $bounds:expr) => {
-        $crate::metrics::scatter! {
-            #[scatter($crate::metrics::HISTOGRAMS)]
+        $crate::metrics::register! {
             $(#[$doc])*
-            $vis static $name: $crate::metrics::Histogram = {
+            $vis $name in [$crate::metrics::HISTOGRAMS]: ByName<$crate::metrics::Histogram>,
+            $metric => {
                 const BOUNDS: &[u64] = &$bounds;
                 static COUNTS: [::std::sync::atomic::AtomicU64; BOUNDS.len() + 1] =
                     [const { ::std::sync::atomic::AtomicU64::new(0) }; BOUNDS.len() + 1];
                 $crate::metrics::Histogram::new($metric, $help, $scale, BOUNDS, &COUNTS)
-            };
+            }
         }
     };
-    ($(#[$doc:meta])* $vis:vis $name:ident in $registry:ident = $kind:ident $metric:literal, $help:literal) => {
-        $crate::metrics::scatter! {
-            #[scatter($registry)]
+    ($(#[$doc:meta])* $vis:vis $name:ident in $group:ident = $kind:ident $metric:literal, $help:literal) => {
+        $crate::metrics::register! {
             $(#[$doc])*
-            $vis static $name: $crate::metrics::Metric =
-                $crate::metrics::Metric::new($crate::metrics::Kind::$kind, $metric, $help);
+            $vis $name in [$crate::metrics::METRICS]: ByName<$crate::metrics::Metric>,
+            $metric => $crate::metrics::Metric::new(
+                $crate::metrics::Kind::$kind,
+                $group.0,
+                $metric,
+                $help,
+            )
         }
     };
 }
-
 crate::declare_registry!(pub REQUESTS = "requests");
 crate::declare_metric!(
     pub WAITING in REQUESTS = Gauge "tessera:requests_waiting",

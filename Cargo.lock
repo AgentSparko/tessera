@@ -3006,8 +3006,8 @@ dependencies = [
 name = "tessera-engine-settings"
 version = "0.1.0"
 dependencies = [
- "scattered-collect",
  "tessera-mem",
+ "tessera-registry",
 ]
 
 [[package]]
