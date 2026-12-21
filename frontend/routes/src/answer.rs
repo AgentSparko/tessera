@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_chat::{ResponseEvent, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice};
+use tessera_tasks::api::{Finish, Params, Refused, Step, StepLogprob, ToolChoice, ToolSpec};
 
 /// Validates a body's raw sampling knobs. `model` fills unset ones.
 macro_rules! sampling {
@@ -47,6 +47,7 @@ struct Parsing {
     content: bool,
     tool_choice: ToolChoice,
     guide_choice: ToolChoice,
+    tool_specs: Vec<ToolSpec>,
     allowed_tools: Vec<String>,
     forced_prefix: String,
     thinking_budget: Option<u32>,
@@ -194,7 +195,7 @@ fn start(
     (prompt, images): (Vec<u32>, Vec<Vec<u8>>),
     common: Common,
     echo: Option<EchoPrompt>,
-    parsing: Parsing,
+    mut parsing: Parsing,
     (ask, cancel): (Option<Ask>, Cancel),
 ) -> Result<Started, Refusal> {
     let generator = model
@@ -249,6 +250,8 @@ fn start(
         logprobs,
         prompt_logprobs,
         tool_choice: parsing.guide_choice.clone(),
+        tools: std::mem::take(&mut parsing.tool_specs),
+        parallel_tool_calls: parsing.parallel_tools,
         thinking_budget: parsing.thinking_budget,
         cancel: Some(cancel.clone()),
     };
@@ -284,7 +287,10 @@ fn complete(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<St
     let c: Completion = wire::parse(model, body)?;
     let echo_on = c.echo.unwrap_or(false);
     let prompt_top = parse_prompt_lp(c.prompt_logprobs.as_ref())?;
-    let mut parsing = Parsing::default();
+    let mut parsing = Parsing {
+        parallel_tools: true,
+        ..Parsing::default()
+    };
     let (prompt, prompt_text) = match c.prompt {
         Prompt::Ids(ids) => {
             let text = echo_on.then(|| model.tokens.decode(&ids));
@@ -336,6 +342,18 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
         Some(choice) => choice.resolve(given_tools)?,
         None => (true, ToolChoice::Auto),
     };
+    let tool_specs = if allow_tools {
+        given_tools
+            .iter()
+            .map(|t| ToolSpec {
+                name: t.function.name.clone(),
+                parameters: t.function.parameters.clone(),
+                strict: t.function.strict.unwrap_or(false),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
         return Err(bad(
             "`tool_choice` cannot force a tool call with `response_format`",
@@ -371,6 +389,7 @@ fn chat(model: &Model, body: &[u8], ctx: (Option<Ask>, Cancel)) -> Result<Starte
         content,
         tool_choice,
         guide_choice,
+        tool_specs,
         allowed_tools,
         forced_prefix,
         thinking_budget,

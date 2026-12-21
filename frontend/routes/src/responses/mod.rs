@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock, mpsc};
 use stream::Meta;
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
-use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice};
+use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice, ToolSpec};
 
 /// Error returned by a response store backend.
 pub type StoreError = Box<dyn Error + Send + Sync>;
@@ -505,6 +505,7 @@ struct ParsedTools {
     template: Vec<Value>,
     echoed: Vec<Value>,
     names: Vec<String>,
+    specs: Vec<ToolSpec>,
 }
 
 /// Hosted built-in Responses tools skipped by local servers.
@@ -551,13 +552,18 @@ fn push_function_tool(tool: ToolDef, out: &mut ParsedTools) -> Result<(), Refusa
         func.insert("description".into(), Value::String(desc.clone()));
         wire_tool.insert("description".into(), Value::String(desc));
     }
-    if let Some(params) = tool.parameters {
+    if let Some(params) = &tool.parameters {
         func.insert("parameters".into(), params.clone());
-        wire_tool.insert("parameters".into(), params);
+        wire_tool.insert("parameters".into(), params.clone());
     }
     if let Some(strict) = tool.strict {
         wire_tool.insert("strict".into(), Value::Bool(strict));
     }
+    out.specs.push(ToolSpec {
+        name: name.clone(),
+        parameters: tool.parameters,
+        strict: tool.strict.unwrap_or(false),
+    });
     out.template
         .push(json!({"type": "function", "function": Value::Object(func)}));
     out.echoed.push(Value::Object(wire_tool));
@@ -782,6 +788,7 @@ fn start(
     }
     let limit = req.max_output_tokens;
     let max_tokens = budget(model, prompt.len(), limit, "max_output_tokens")?;
+    let parallel_tools = req.parallel_tool_calls.unwrap_or(true);
     let params = Params {
         max_tokens,
         format,
@@ -790,6 +797,8 @@ fn start(
         starts_thinking: thinking,
         starts_content: content,
         tool_choice: guide_choice,
+        tools: if allow_tools { tools.specs } else { Vec::new() },
+        parallel_tool_calls: parallel_tools,
         thinking_budget,
         cancel: Some(cancel.clone()),
         ..Params::default()
@@ -814,7 +823,7 @@ fn start(
         instructions: req.instructions,
         previous_response_id: req.previous_response_id,
         max_output_tokens: req.max_output_tokens,
-        parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
+        parallel_tool_calls: parallel_tools,
         reasoning: json!({"effort": effort, "summary": summary}),
         store_flag: req.store.unwrap_or(true),
         temperature: sampling.temperature,
@@ -834,7 +843,7 @@ fn start(
         tools_on: !active_tools.is_empty(),
         thinking,
         content,
-        parallel_tools: req.parallel_tool_calls.unwrap_or(true),
+        parallel_tools,
         tool_choice,
         allowed_tools: tools.names,
         forced_prefix,

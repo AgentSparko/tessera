@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::api::{Finish, Format, Generator, Params, Refused, Step, ToolChoice, channel, collect};
-use crate::generate::{Generate, Queued, Steer};
+use crate::generate::{Generate, Queued, STRICT_BYPASSED, Steer};
 use crate::guided::Guides;
 use crate::scopes::{think_limit, think_phase};
 use std::sync::{Arc, Mutex, mpsc};
@@ -382,4 +382,19 @@ fn guard_steps_aside() {
     };
     let error = ask(&plain, vec![0], asked).unwrap_err();
     assert!(error.to_string().contains("think markers"));
+}
+
+#[test]
+fn strict_tool_bypass() {
+    let (tx, _rx) = mpsc::channel();
+    let (mut p, before) = (Params::default(), STRICT_BYPASSED.get());
+    let parameters = Some(serde_json::json!({}));
+    p.tools.push(crate::api::ToolSpec { name: "p".into(), parameters, strict: true });
+    assert!(p.parallel_tool_calls && p.tools[0].parameters.is_some());
+    for steer in [Steer::Guided(None), Steer::Unguided("unguided")] {
+        ask(&make_queued(TINY, steer, tx.clone()), vec![0], p.clone()).unwrap();
+    }
+    p.tools[0].strict = false;
+    ask(&make_queued(TINY, Steer::Guided(None), tx), vec![0], p).unwrap();
+    assert_eq!(STRICT_BYPASSED.get() - before, 2);
 }

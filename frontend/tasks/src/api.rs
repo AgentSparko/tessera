@@ -78,8 +78,16 @@ pub(crate) fn image_slots(messages: &[Message]) -> Vec<usize> {
     (0..count).collect()
 }
 
+/// One tool definition passed to generation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub parameters: Option<serde_json::Value>,
+    pub strict: bool,
+}
+
 /// Settings for one answer, beyond the prompt.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     pub max_tokens: usize,
     pub min_tokens: usize,
@@ -109,10 +117,40 @@ pub struct Params {
     pub prompt_logprobs: Option<usize>,
     /// Tool-calling requirement for this answer.
     pub tool_choice: ToolChoice,
+    /// Tool specifications available for this answer.
+    pub tools: Vec<ToolSpec>,
+    /// Whether multiple tool calls are allowed in one turn.
+    pub parallel_tool_calls: bool,
     /// Most tokens inside think blocks, if limited.
     pub thinking_budget: Option<u32>,
     /// Shared flag set when the caller cancels this answer.
     pub cancel: Option<tessera_engine::Cancel>,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            max_tokens: 0,
+            min_tokens: 0,
+            stop: Vec::new(),
+            format: None,
+            raw: false,
+            sampling: Sampling::default(),
+            penalties: Penalties::default(),
+            thinking: Thinking::default(),
+            sequence: Sequence::default(),
+            loop_guard: tessera_loopguard::Ask::default(),
+            starts_thinking: false,
+            starts_content: false,
+            logprobs: None,
+            prompt_logprobs: None,
+            tool_choice: ToolChoice::default(),
+            tools: Vec::new(),
+            parallel_tool_calls: true,
+            thinking_budget: None,
+            cancel: None,
+        }
+    }
 }
 
 /// Tool-calling policy for one chat answer.

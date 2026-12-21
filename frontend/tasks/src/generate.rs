@@ -23,6 +23,12 @@ use tessera_tokenize::hf::Hf;
 
 mod live;
 
+tessera_engine::metric_registry!(TOOLS = "tools");
+tessera_engine::metric!(
+    pub(crate) STRICT_BYPASSED in TOOLS = Counter "tessera:strict_tools_bypassed_total",
+    "Strict tool-call requests bypassed without grammar."
+);
+
 /// Work for the engine thread's batch, run between steps.
 pub type Command = Box<dyn FnOnce(&mut tessera_engine::Batch<'_>) + Send>;
 
@@ -389,6 +395,9 @@ impl Generate {
             }
             [prompt, reply.to_vec()].concat()
         };
+        if reply.is_empty() && params.tools.iter().any(|t| t.strict && !t.name.is_empty()) {
+            STRICT_BYPASSED.add(1);
+        }
         Ok(Request {
             tokens,
             max_tokens: params.max_tokens - made,

@@ -494,8 +494,7 @@ pub(crate) struct ToolFunction {
     pub(crate) name: String,
     pub(crate) description: Option<String>,
     pub(crate) parameters: Option<Value>,
-    #[serde(rename = "strict")]
-    _strict: Option<bool>,
+    pub(crate) strict: Option<bool>,
     #[serde(flatten)]
     extra: Bag,
 }
