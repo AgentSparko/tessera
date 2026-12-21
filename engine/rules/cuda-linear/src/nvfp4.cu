@@ -6,6 +6,17 @@
 #if defined(TESSERA_CUDA)
 using namespace tessera;
 
+// No output tile straddles a matrix boundary.
+#if NV4_MULTI
+#define NV4_SLOT(i) , const u8* w##i, u8* y##i, u32 n##i
+#define NV4_MORE NV4_SLOT(1) NV4_SLOT(2) NV4_SLOT(3)
+#define NV4_NEXT(i) if (col >= n) { col -= n; w = w##i; y = y##i; n = n##i; }
+#define NV4_SELECT NV4_NEXT(1) NV4_NEXT(2) NV4_NEXT(3)
+#else
+#define NV4_MORE
+#define NV4_SELECT
+#endif
+
 namespace {
 constexpr u32 NV4_THREADS = NV4_WARPS * 32u;
 
@@ -29,9 +40,10 @@ TESSERA_FN float4 nv4_input(const u8* x, u64 index, u32 flags) {
 } // namespace
 
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mm(
-    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
     u32 lane = threadIdx.x % 32u;
     u64 col = u64(blockIdx.x) * NV4_WARPS + threadIdx.x / 32u;
+    NV4_SELECT
     if (col >= n) return;
     u64 first = u64(blockIdx.y) * NV4_ROWS;
     u32 groups = k / 16u;
@@ -42,7 +54,8 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mm(
     for (u32 g = lane; g < groups; g += 32) {
         const u8* group = row + u64(g) * 9;
         float scale = prim::from_e4m3(group[0]) * head;
-#pragma unroll
+        constexpr u32 pairs = NV4_MULTI ? 2 : 4;
+#pragma unroll pairs
         for (u32 i = 0; i < 4; i++) {
             float2 a = nv4_pair(group[1 + 2 * i], scale);
             float2 b = nv4_pair(group[2 + 2 * i], scale);
@@ -93,15 +106,17 @@ TESSERA_FN void nv4_store(const float acc[][4], u8* y, u64 base, u64 col,
 
 // Group products fit BF16. Apply the tensor scale after accumulation.
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_mma(
-    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags) {
+    const u8* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE) {
     u32 lane = threadIdx.x % 32u, r = lane / 4, q = lane % 4;
     u64 col = (u64(blockIdx.x) * NV4_WARPS + threadIdx.x / 32u) * 8;
+    NV4_SELECT
     if (col >= n) return;
     u64 base = u64(blockIdx.y) * 16 * NV4_TILES;
     u64 src = col + r < n ? col + r : col;
     const u8* row = w + 4 + src * (k / 16u) * 9;
     float acc[NV4_TILES][4] = {};
-#pragma unroll 2
+    constexpr u32 unroll = NV4_MULTI ? 1 : 2;
+#pragma unroll unroll
     for (u32 i = 0; i < k / 16u; i++) {
         const u8* g = row + u64(i) * 9;
         float s = prim::from_e4m3(g[0]);
@@ -187,9 +202,10 @@ extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_pack(
 }
 
 extern "C" __global__ __launch_bounds__(NV4_THREADS) void tessera_nvfp4_a4(
-    const Nv4Block* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags, float scale) {
+    const Nv4Block* x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4_MORE, float scale) {
     u32 lane = threadIdx.x % 32u, r = lane / 4, q = lane % 4;
     u64 col = (u64(blockIdx.x) * NV4_WARPS + threadIdx.x / 32u) * 8;
+    NV4_SELECT
     if (col >= n) return;
     u64 base = u64(blockIdx.y) * 16 * NV4_TILES;
     u64 src = col + r < n ? col + r : col;

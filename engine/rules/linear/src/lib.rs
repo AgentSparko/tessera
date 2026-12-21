@@ -3,6 +3,7 @@
 tessera_automod::dir!("src", private);
 
 pub use dwconv::{DwSpec, dwconv_spec, find_dwconv};
+pub use group::Projections;
 pub use product::{Product, Variant};
 pub use site::{
     BatchedSite, Epi, MatmulBase, MixSite, MmDims, check_mm_base, check_mm_base_f16,
