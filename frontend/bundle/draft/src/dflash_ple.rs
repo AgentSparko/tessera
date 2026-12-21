@@ -316,23 +316,36 @@ pub(crate) fn resolve_target_vocab(
         tessera_exlr8::verify_sha256(&base_path, &tv.base_sha256, Some(&sidecar))
             .map_err(|e| format!("target_vocab base check failed: {e} ({hint})"))?;
     }
+    let root_path = (raw_draft_dir != draft_dir && raw_draft_dir != target_dir)
+        .then(|| raw_draft_dir.join(&tv.file));
     let override_path = draft_dir.join(&tv.file);
-    if tessera_exlr8::is_headers(draft_dir) && override_path.is_file() {
-        return Ok(override_path);
+    if tessera_exlr8::is_headers(draft_dir) {
+        if let Some(root) = root_path.filter(|p| p.is_file()) {
+            return Ok(root);
+        }
+        if override_path.is_file() {
+            return Ok(override_path);
+        }
+        return Err(format!(
+            "target_vocab override check failed: {}: file not found ({hint})",
+            override_path.display()
+        )
+        .into());
     }
-    let first = tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None);
-    if first.is_ok() {
-        return Ok(override_path);
-    }
-    if raw_draft_dir != draft_dir && raw_draft_dir != target_dir {
-        let root_path = raw_draft_dir.join(&tv.file);
-        if root_path.is_file() && tessera_exlr8::verify_sha256(&root_path, &tv.sha256, None).is_ok()
-        {
-            return Ok(root_path);
+    let mut root_err = None;
+    if let Some(root) = root_path.filter(|p| p.is_file()) {
+        match tessera_exlr8::verify_sha256(&root, &tv.sha256, None) {
+            Ok(()) => return Ok(root),
+            Err(e) => root_err = Some(e),
         }
     }
-    first.map_err(|e| format!("target_vocab override check failed: {e} ({hint})"))?;
-    Ok(override_path)
+    match tessera_exlr8::verify_sha256(&override_path, &tv.sha256, None) {
+        Ok(()) => Ok(override_path),
+        Err(e) => {
+            let e = root_err.unwrap_or(e);
+            Err(format!("target_vocab override check failed: {e} ({hint})").into())
+        }
+    }
 }
 
 const D2T_NAMES: [&str; 4] = ["d2t", "model.d2t", "d2t.weight", "model.d2t.weight"];

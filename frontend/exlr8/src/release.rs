@@ -365,8 +365,10 @@ impl Release {
         let replacement = Arc::new(File::open_with(path, self.reads)?);
         if self.overlay.is_some() {
             let base = self.open_shard(&stem)?;
+            let headers = overlay::is_headers(path)
+                || matches!(&self.at, Where::Dir(d) if overlay::is_headers(d));
             if let Some(ov) = &mut self.overlay {
-                ov.compose_vocab(&stem, &base, &replacement, path)?;
+                ov.compose_vocab(&stem, &base, &replacement, path, headers)?;
             }
         }
         let mut files = self.files.lock().expect("exlr8 files");
