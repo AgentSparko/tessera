@@ -3,6 +3,7 @@
 #include <tessera/1/matmul>
 #include "prefill_wide.cuh"
 #include "a8.cuh"
+#include "pmcgx_pre.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA)
 #define DTR_THREADS 256
@@ -64,22 +65,6 @@ using namespace tessera;
 #else
 #define PTR_GEN16_BLK 1
 #endif
-template <u32 K2, u32 BOOK, u32 NT, bool HALF, bool CHECK>
-static __device__ __forceinline__ void dtr_mma_loop(
-    const u32* wtiles, const u32* xb, u32 j, u32 active_ti, const trellis::word_map& wm,
-    float acc[NT][4]) {
-    constexpr u32 TW = trellis::tile_words_b<K2, BOOK>, U_MAX = HALF ? 4u : 8u, XTS = HALF ? 256u : 512u;
-#pragma unroll
-    for (u32 u = 0u; u < U_MAX; u++) {
-        u32 fa[4];
-        trellis::decode_tile_b<K2, BOOK>(wtiles + (u * 8u + j) * TW, wm, fa);
-#pragma unroll
-        for (u32 ti = 0u; ti < NT; ti++) if (!CHECK || ti < active_ti) {
-            uint2 b2 = *reinterpret_cast<const uint2*>(xb + ti * XTS + u * 64u);
-            u32 fb[2] = {b2.x, b2.y}; trellis::mma_m16n8k16(acc[ti], fa, fb);
-        }
-    }
-}
 template <u32 K2, u32 BOOK, u32 NT, bool HALF = false, bool PIPE_W = false>
 static __device__ __forceinline__ void dtr_run_mma(
     const u32* wtiles, const u32* btab, u32 j, u32 lane, u32 active_ti,
@@ -435,6 +420,8 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #elif PRE_ONLY_NT == 8
 #if defined(DTR_GEN8_DEFAULT) && !DTR_MX8 && DTR_PK2_W > 2048u && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define DTR_PK2_BLK 3
+#elif defined(DTR_GEN8_DEFAULT) && DTR_PMCGX_PRE
+#define DTR_PK2_BLK 4
 #else
 #define DTR_PK2_BLK DTR_GEN8_BLK
 #endif
@@ -443,6 +430,12 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if defined(PRE_ONLY_ROT)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, true, false, true>(DTR_PRE_A, mode, ks, sm)
+#elif DTR_PMCGX_PRE
+#if defined(PRE_ONLY_TURNED)
+#define DTR_PK2_BODY(K2, BOOK, NT) pmcgx_pre::run<NT, DTR_PRE_SWIZZLE, DTR_OUT_STREAM_MB>(DTR_PRE_A, PRE_ONLY_TURNED != 0, mode, ks, sm)
+#else
+#define DTR_PK2_BODY(K2, BOOK, NT) pmcgx_pre::run<NT, DTR_PRE_SWIZZLE, DTR_OUT_STREAM_MB>(DTR_PRE_A, turned != 0u, mode, ks, sm)
+#endif
 #elif defined(PRE_ONLY_TURNED)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, !DTR_PK2_SPLIT && (PRE_ONLY_TURNED != 0), DTR_PK2_SPLIT>(DTR_PRE_A, mode, ks, sm)
 #else

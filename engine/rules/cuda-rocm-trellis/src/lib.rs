@@ -32,13 +32,24 @@ const DTR_SMEM: usize = 4096 * 4;
 /// Shared bytes of mul1-f16 kernels: K6 needs 3072 words.
 const DTR_WIDE_SMEM: usize = (2048 + 3072) * 4;
 
-tessera_device::device_module!(pub(crate) trellis_source, pub(crate) trellis_source_with = Cuda("trellis.kernel", TRELLIS));
+tessera_device::device_module!(
+    pub(crate) trellis_source,
+    pub(crate) trellis_source_with = Cuda(
+        "trellis.kernel",
+        TRELLIS,
+        &[("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh"))]
+    )
+);
 tessera_device::device_module!(
     pub(crate) prefill_source,
     pub(crate) prefill_source_with = Cuda(
         "prefill.kernel",
         PREFILL,
-        &[("prefill_wide.cuh", include_str!("prefill_wide.cuh")), ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH)]
+        &[
+            ("prefill_wide.cuh", include_str!("prefill_wide.cuh")),
+            ("pmcgx_pre.cuh", include_str!("pmcgx_pre.cuh")),
+            ("a8.cuh", tessera_cuda_trellis_a8::A8_CUH),
+        ]
     )
 );
 

@@ -2,6 +2,7 @@
 #include <tessera/1/epilogue>
 #include <tessera/1/trellis>
 #include <tessera/1/matmul>
+#include "pmcgx_dec.cuh"
 using namespace tessera;
 #if defined(TRELLIS_K6)
 #define ptr_k2_gen ptr_k6_gen
@@ -33,10 +34,14 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #define DTR_T1_DEF 4
 #endif
 #ifndef DTR_T1_BLK
+#if defined(MMA_ONLY_DTR_PMCGX) && DTR_EPI == 0 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define DTR_T1_BLK 5
+#else
 #define DTR_T1_BLK DTR_T1_DEF
 #endif
+#endif
 #ifndef DTR_T2_BLK
-#if defined(MMA_ONLY_M1F) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_T2_BLK 4
 #else
 #define DTR_T2_BLK 2
@@ -258,11 +263,30 @@ static __device__ __forceinline__ void stage_acc(
     prim::block_sync();
 }
 
+template <u32 K, u32 BOOK, u32 NT, bool TURNED>
+struct dtr_def_sm {
+    using type = dtr_smem;
+};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+template <u32 NT>
+struct dtr_def_sm<8u, trellis::BOOK_PMCGX, NT, true> {
+    using type = typename pmcgx_dec::pick_smem<NT, dtr_smem>::type;
+};
+#endif
+
 template <u32 K, u32 BOOK, u32 NT, bool TURNED, bool SPLIT, typename S>
 static __device__ __forceinline__ void dtr_body(const trellis::x_t* x, const u8* w, const float* suh,
                                                 const float* svh, trellis::y_t* out, float* part,
                                                 u32* cnt, const trellis::o_t* other, const u8* bias_p,
                                                 u32 mode, u32 m, u32 n, u32 k, u32 ks, S& sm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (K == 8u && BOOK == trellis::BOOK_PMCGX && TURNED && (NT == 1u || NT == 2u)
+                  && !is_db_smem<S>::value) {
+        pmcgx_dec::run<NT, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p, mode, m, n, k, ks,
+                                  sm, dtr_apply_epi4, stage_acc<NT>);
+        return;
+    }
+#endif
     u32 nblk = n >> 7u, ob = blockIdx.x % nblk, p = blockIdx.x / nblk, r0 = blockIdx.y * (8u * NT);
     if (ob >= nblk || p >= ks || r0 >= m) return;
     u32 nr = min(8u * NT, m - r0), tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u;
@@ -326,7 +350,8 @@ struct dtr_run {
         float* part, u32* cnt, const trellis::o_t* other, const u8* bias_p, u32 mode)
 #define DTR_DEF(NAME, K, BOOK, NT, TURNED, SPLIT, MIN_BLK)                                    \
     DTR_KERNEL(NAME, MIN_BLK, bits) {                                                         \
-        (void)bits; (void)book; (void)turned; __shared__ dtr_smem sm;                         \
+        (void)bits; (void)book; (void)turned;                                                 \
+        __shared__ typename dtr_def_sm<K, BOOK, NT, TURNED>::type sm;                         \
         dtr_body<K, BOOK, NT, TURNED, SPLIT>(x, w, suh, svh, out, part, cnt, other, bias_p,   \
                                              mode, m, n, k, ks, sm);                          \
     }
