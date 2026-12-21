@@ -2,6 +2,7 @@
 use tessera_attention as _;
 use tessera_cuda_delta as _;
 use tessera_cuda_kernels as _;
+use tessera_fused as _;
 use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_rocm_kernels as _;

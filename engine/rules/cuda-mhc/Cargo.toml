@@ -8,6 +8,7 @@ description = "CUDA 4-stream mHC kernels, registered as lowering rules"
 
 [dependencies]
 tessera-device = { workspace = true }
+tessera-fused = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
