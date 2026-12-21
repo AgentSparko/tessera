@@ -760,7 +760,7 @@ fn rocm_mm_ks(
     }
     if bk == 128 {
         if kind == RocmMmForm::Bf16 && m > 4 && m <= 8 && (rdna4 || k <= 1024) {
-            // Keep ks=2 on 8x2048x2048 for bm_wide_f32 fusion.
+            // Keep ks=2 on 8x2048x2048 for bm_wide_f32_v2 fusion.
             if n == 2048 && k == 2048 {
                 return 2;
             }

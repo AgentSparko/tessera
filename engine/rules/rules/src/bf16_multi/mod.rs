@@ -15,6 +15,8 @@ const SRC: &str = include_str!("multi.cu");
 const MAX_OUTS: usize = 6;
 const MAX_ROWS: usize = 8;
 const MAX_NARROW_ROWS: usize = 16;
+const MAX_K: usize = (u32::MAX as usize) - 8192;
+const MAX_N: usize = (u32::MAX as usize) - 131_072;
 
 tessera_device::device_module!(
     cuda_text,
@@ -90,7 +92,11 @@ tessera_lower::knob_table! {
         (false, false, false) => "cuda_bf16_multi",
     },
     sizes = [self.rows, self.total_n(), self.k],
-    work = self.rows * self.total_n() * self.k * if self.swiglu { 2 } else { 1 },
+    work = self
+        .rows
+        .saturating_mul(self.total_n())
+        .saturating_mul(self.k)
+        .saturating_mul(if self.swiglu { 2 } else { 1 }),
     guess = GUESS * 0.15,
     order = Order::PerConfig,
     needs = multi_needs(self),
@@ -396,25 +402,25 @@ fn multi_emits_at(k: &Bf16Multi, output: usize, form: &dyn Stored) -> bool {
 fn multi_source(k: &Bf16Multi) -> Source {
     if k.coop {
         let entry = match (k.swiglu, k.x_bf16) {
-            (true, false) => "bm_swiglu_c_f32",
-            (true, true) => "bm_swiglu_c_bf16",
-            (false, false) => "bm_coop_f32",
-            (false, true) => "bm_coop_bf16",
+            (true, false) => "bm_swiglu_c_f32_v2",
+            (true, true) => "bm_swiglu_c_bf16_v2",
+            (false, false) => "bm_coop_f32_v2",
+            (false, true) => "bm_coop_bf16_v2",
         };
         let text = cuda_prefixed(rocm_text(), k.rocm_waves.map(|v| ("BM_WAVES", v)));
         return Source::rocm(text, entry);
     }
     let entry = match (k.swiglu, k.narrow, k.x_bf16) {
-        (true, false, false) => "bm_swiglu_f32",
-        (true, false, true) => "bm_swiglu_bf16",
-        (true, true, false) => "bm_swiglu_narrow_f32",
-        (true, true, true) => "bm_swiglu_narrow_bf16",
-        (false, false, false) => "bm_wide_f32",
-        (false, false, true) => "bm_wide_bf16",
-        (false, true, false) if k.ks > 1 => "bm_narrow_sk_f32",
-        (false, true, true) if k.ks > 1 => "bm_narrow_sk_bf16",
-        (false, true, false) => "bm_narrow_f32",
-        (false, true, true) => "bm_narrow_bf16",
+        (true, false, false) => "bm_swiglu_f32_v2",
+        (true, false, true) => "bm_swiglu_bf16_v2",
+        (true, true, false) => "bm_swiglu_narrow_f32_v2",
+        (true, true, true) => "bm_swiglu_narrow_bf16_v2",
+        (false, false, false) => "bm_wide_f32_v2",
+        (false, false, true) => "bm_wide_bf16_v2",
+        (false, true, false) if k.ks > 1 => "bm_narrow_sk_f32_v2",
+        (false, true, true) if k.ks > 1 => "bm_narrow_sk_bf16_v2",
+        (false, true, false) => "bm_narrow_f32_v2",
+        (false, true, true) => "bm_narrow_bf16_v2",
     };
     let w_def = (
         if k.narrow {
@@ -464,6 +470,17 @@ fn multi_shape(k: &Bf16Multi) -> Shape {
     }
 }
 
+fn valid_grid(k: &Bf16Multi) -> bool {
+    let Shape::Grid { across: a, down: d, threads: t } = multi_shape(k) else {
+        return false;
+    };
+    a > 0
+        && d > 0
+        && a <= i32::MAX as usize
+        && d <= u16::MAX as usize
+        && (!k.rocm || a.checked_mul(t).is_some_and(|w| w <= u32::MAX as usize))
+}
+
 fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
     if k.swiglu {
         let args = vec![
@@ -473,7 +490,7 @@ fn multi_launches(k: &Bf16Multi, step: &Step) -> Vec<Launch> {
             step.out(),
             Arg::count(k.ns[0]),
             Arg::count(k.k),
-            Arg::count(usize::from(k.y_bf16(0))),
+            Arg::count(k.y_mask as usize),
         ];
         return vec![Launch {
             args,
@@ -577,6 +594,7 @@ pub(crate) struct Site {
     pub(crate) x_bf16: bool,
     pub(crate) y_bf16: bool,
     pub(crate) mode: u32,
+    pub(crate) epi_round: u32,
     pub(crate) a: f32,
     pub(crate) b: f32,
 }
@@ -626,16 +644,24 @@ pub(crate) fn match_site(
         || !k.is_multiple_of(k_align)
         || rows == 0
         || rows > max_rows
-        || tree.elements(x) != rows * k
-        || tree.elements(at) != rows * n
+        || rows.checked_mul(k) != Some(tree.elements(x))
+        || rows.checked_mul(n) != Some(tree.elements(at))
     {
         return None;
     }
+    let mut epi_round = 0u32;
     let mut cur = at;
     while cur != mat {
         let prev = tree.node(cur).args[0];
         if sole_reader(tree, prev) != Some(cur) {
             return None;
+        }
+        if plain_bf16(tree.node(prev).form)? {
+            epi_round |= match tree.node(prev).term {
+                _ if prev == mat => 4,
+                Term::Stage(Stage::Scale(_)) => 8,
+                _ => 16,
+            };
         }
         cur = prev;
     }
@@ -650,6 +676,7 @@ pub(crate) fn match_site(
         x_bf16,
         y_bf16,
         mode,
+        epi_round,
         a,
         b,
     })
@@ -749,6 +776,13 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         let Some(x_bf16) = plain_bf16(tree.node(gx).form) else {
             continue;
         };
+        let (Some(g_bf16), Some(s_bf16), Some(u_bf16)) = (
+            plain_bf16(tree.node(g_mat).form),
+            plain_bf16(cn.form),
+            plain_bf16(tree.node(other).form),
+        ) else {
+            continue;
+        };
         let [gn, gk] = tree.node(wg).shape[..] else {
             continue;
         };
@@ -758,15 +792,24 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
         let Some(rows) = tree.elements(gx).checked_div(gk) else {
             continue;
         };
-        let min_rows = if rocm { 1 } else { 2 };
+        let smlp_ok = !x_bf16
+            && !y_bf16
+            && !g_bf16
+            && !s_bf16
+            && !u_bf16
+            && gk.is_multiple_of(32);
+        let min_rows = if rocm || !smlp_ok { 1 } else { 2 };
         if gn != un
             || gk != uk
             || gn == 0
             || gk == 0
+            || gn > MAX_N
+            || gk > MAX_K
+            || gn.checked_mul(gk).and_then(|v| v.checked_mul(2)).is_none()
             || !gk.is_multiple_of(8)
             || !(min_rows..=MAX_ROWS).contains(&rows)
-            || tree.elements(gx) != rows * gk
-            || tree.elements(at) != rows * gn
+            || rows.checked_mul(gk) != Some(tree.elements(gx))
+            || rows.checked_mul(gn) != Some(tree.elements(at))
         {
             continue;
         }
@@ -797,7 +840,10 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             narrow,
             swiglu: true,
             x_bf16,
-            y_mask: u32::from(y_bf16),
+            y_mask: u32::from(y_bf16)
+                | (u32::from(g_bf16) << 1)
+                | (u32::from(u_bf16) << 2)
+                | (u32::from(s_bf16) << 3),
             warps,
             min_blocks,
             rocm,
@@ -808,6 +854,9 @@ fn match_swiglu(tree: &Tree, at: T, rocm: bool) -> Option<Draft> {
             narrow_cols: 1,
             ks: 1,
         };
+        if !valid_grid(&kernel) {
+            continue;
+        }
         let reads = vec![Read::Node(gx), Read::Node(wg), Read::Node(wu)];
         return Some(Draft::new(kernel, reads, rows * gn));
     }
@@ -831,8 +880,15 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         }
         None => return None,
     };
-    let total_n: usize = group.iter().map(|s| s.n).sum();
+    let total_n = group.iter().try_fold(0usize, |acc, s| acc.checked_add(s.n))?;
     let (rows, k) = (group[0].rows, group[0].k);
+    if total_n == 0
+        || total_n > MAX_N
+        || k > MAX_K
+        || group.iter().any(|s| s.n.checked_mul(k).and_then(|v| v.checked_mul(2)).is_none())
+    {
+        return None;
+    }
     let target = crate::plan_target(tree, rows);
     let (narrow, warps, min_blocks, coop, max_groups, rocm_waves, unroll2) = if rocm {
         let rt = RocmMultiTune::at(&tree.knobs, target);
@@ -865,11 +921,11 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
     if rows > MAX_ROWS && (!narrow || group.len() < 2) {
         return None;
     }
-    if rows == 1 && !narrow && !k.is_multiple_of(256) {
-        return None;
-    }
     let (mg, reads) = MultiGroup::from_sites(&group);
-    let (ns, modes, a, b, y_mask) = (mg.ns, mg.modes, mg.a, mg.b, mg.y_mask);
+    let (ns, mut modes, a, b, y_mask) = (mg.ns, mg.modes, mg.a, mg.b, mg.y_mask);
+    for (m, s) in modes.iter_mut().zip(&group) {
+        *m |= s.epi_round;
+    }
     let narrow_cols = if rocm
         && narrow
         && !coop
@@ -918,6 +974,9 @@ fn propose_with(tree: &Tree, at: T, rocm: bool) -> Option<Vec<Draft>> {
         narrow_cols,
         ks,
     };
+    if !valid_grid(&kernel) {
+        return None;
+    }
     let mut draft = multi_draft(kernel, reads, &group);
     if ks > 1 {
         draft = draft.scratch(ks * rows * total_n).counters(total_n);
