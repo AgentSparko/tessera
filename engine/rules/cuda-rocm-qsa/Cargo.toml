@@ -15,6 +15,7 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-cuda-delta = { workspace = true }
 tessera-cuda-rocm-attention = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }

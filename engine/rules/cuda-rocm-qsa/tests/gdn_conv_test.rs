@@ -1,6 +1,7 @@
 //! The multi-row GDN conv walk against the unfused rules.
 use tessera_attention as _;
 use tessera_cuda_rocm_attention as _;
+use tessera_cuda_rocm_qsa as _;
 use tessera_gpukit::backend::Backend;
 use tessera_interp::Tensor;
 use tessera_kernels as _;

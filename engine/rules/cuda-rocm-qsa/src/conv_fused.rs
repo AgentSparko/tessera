@@ -1,6 +1,5 @@
 //! Fused CUDA/ROCm decode conv with SiLU and per-head RMS.
 
-use crate::io_form;
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, form_bf16, needs, rocm_rule};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain};
@@ -8,6 +7,11 @@ use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Ops, Read, Shape, Source,
     Step, T, Term, Tree, load_key, plan_target,
 };
+
+/// Whether `form` is BF16 when `bf16` is set, else F32.
+fn io_form(bf16: bool, form: &dyn Stored) -> bool {
+    form_bf16(form) == Some(bf16)
+}
 
 const KERNEL: &str = include_str!("conv_fused.cu");
 const MAX_HIST: usize = 16;
