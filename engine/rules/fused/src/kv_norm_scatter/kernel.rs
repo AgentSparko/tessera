@@ -52,6 +52,7 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
     threshold: f32,
     eps: f32,
     step_ln: f32,
+    q_scale: f32,
     #[build] lanes: u32,
     #[build] is_clip: bool,
     #[build] weighted: bool,
@@ -263,6 +264,14 @@ pub(super) fn kv_norm_scatter<const WIDE: u32, const CHUNKS: u32>(
                     t1 = t1 * (wt.y + zc);
                     t2 = t2 * (wt.z + zc);
                     t3 = t3 * (wt.w + zc);
+                }
+                if qkv {
+                    if is_q {
+                        t0 = t0 * q_scale;
+                        t1 = t1 * q_scale;
+                        t2 = t2 * q_scale;
+                        t3 = t3 * q_scale;
+                    }
                 }
                 y[b] = t0;
                 y[b + 1] = t1;

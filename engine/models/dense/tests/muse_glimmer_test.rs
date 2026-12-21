@@ -1,8 +1,11 @@
 use serde_json::{Value, json};
+use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Mask, Op, PathSeg, Role, verify};
 use tessera_interp::{Store, Tensor, run, run_kept};
+use tessera_lower::{Device, Pins, Plan, Platform, form::F32_FORM, lower};
 use tessera_models_core::keys::{Keys, Offered, Unresolved};
 use tessera_models_dense::muse_glimmer::{Config, program, stepper, stepper_host_embed};
+use tessera_rules as _;
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 fn text(n: usize) -> Value {
@@ -84,6 +87,15 @@ fn slots_cross_window() {
             assert!(max_abs_diff(&logits[s * n * 64..(s + 1) * n * 64], expected) < 1e-5);
         }
     }
+    let plat = Platform::preset("cuda", "sm_120").unwrap();
+    let dev = Device::default().on(plat).pinned(Pins::all(F32_FORM));
+    let sp = lower(&step, 0, &[(Seqs, 2), (Context, 16), (Rows, 4)], &dev).unwrap();
+    let gp = lower(&g, 0, &[(Seqs, 2), (Context, 6)], &dev).unwrap();
+    let n = |p: &Plan, k: &str| p.steps.iter().filter(|s| s.kernel.name() == k).count();
+    assert_eq!(n(&sp, "qkv_rope_scatter"), 3);
+    assert_eq!(n(&sp, "qkv_norm_scatter"), 1);
+    assert_eq!(n(&sp, "append"), 0);
+    assert_eq!(n(&gp, "rms_rope_cuda") + n(&gp, "rms_rope_cuda_out"), 6);
 }
 
 #[test]

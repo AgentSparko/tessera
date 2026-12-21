@@ -110,7 +110,7 @@ static __device__ __forceinline__ float nr_load_sq4(
 
 template <bool YB>
 static __device__ __forceinline__ void nr_emit4(
-    nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, const float (&x0)[4], const float (&x1)[4],
+    nr_y_t* out, u64 base, u32 pairs, u32 p0, float inv, float scale, const float (&x0)[4], const float (&x1)[4],
     const float (&w0)[4], const float (&w1)[4], const float (&cs)[4], const float (&sn)[4]) {
     float o0[4], o1[4];
 #pragma unroll
@@ -121,6 +121,8 @@ static __device__ __forceinline__ void nr_emit4(
             y0 *= w0[i];
             y1 *= w1[i];
         }
+        y0 *= scale;
+        y1 *= scale;
         o0[i] = y0 * cs[i] - y1 * sn[i];
         o1[i] = y0 * sn[i] + y1 * cs[i];
     }
@@ -128,9 +130,9 @@ static __device__ __forceinline__ void nr_emit4(
     nr_store4<YB>(out, base + pairs + p0, o1);
 }
 
-extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_rope_cuda(
+extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_rope_cuda_v2(
     const nr_x_t* x, const u32* positions, const nr_w_t* weight, nr_y_t* out, u32 npos, u32 heads,
-    u32 width, u32 turned, u32 h_per_warp, float eps, float log2_step) {
+    u32 width, u32 turned, u32 h_per_warp, float eps, float log2_step, float scale) {
     constexpr bool XB = sizeof(nr_x_t) == 2;
     constexpr bool YB = sizeof(nr_y_t) == 2;
     constexpr bool WB = NR_W_BF16 != 0;
@@ -172,7 +174,7 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
 #pragma unroll
         for (u32 c = 0u; c < NR_CHUNKS; c++) {
             u32 p0 = (c << 7u) + (lane << 2u);
-            nr_emit4<YB>(out, base, pairs, p0, inv, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
+            nr_emit4<YB>(out, base, pairs, p0, inv, scale, x0[c], x1[c], w0[c], w1[c], cs[c], sn[c]);
         }
     }
 #else
@@ -196,7 +198,7 @@ extern "C" __global__ __launch_bounds__(32 * NR_WARPS, NR_MIN_BLOCKS) void norm_
             for (u32 i = 0u; i < 4u; i++) {
                 nr_sincos(pos, p0 + i, turned, log2_step, cs[i], sn[i]);
             }
-            nr_emit4<YB>(out, base, pairs, p0, inv, x0, x1, w0, w1, cs, sn);
+            nr_emit4<YB>(out, base, pairs, p0, inv, scale, x0, x1, w0, w1, cs, sn);
         }
     }
 #endif

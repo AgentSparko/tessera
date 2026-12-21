@@ -10,7 +10,7 @@ use tessera_interp::{Store, Tensor, run_kept};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load as Stored, NVFP4_FORM};
 use tessera_lower::{Compute, Device, Limits, Pins, Platform, View, lower};
 use tessera_run::{Run, open};
-use tessera_run_device::testing::runs;
+use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::{EntryKind, Mask, Model, Norm, Port, Qsa, Vector};
 
@@ -24,6 +24,7 @@ enum Mode {
     ZeroCenteredPartial { rotary: u64 },
     QkvZeroCenteredPartial { rotary: u64, strided_q: bool },
     QkvMropePartial { rotary: u64, sections: [u32; 3] },
+    QkvScaledBareRms(Option<Pairs>, f32),
 }
 
 impl Mode {
@@ -34,7 +35,7 @@ impl Mode {
             | Mode::QkvZeroCenteredPartial { .. }
             | Mode::QkvMropePartial { .. } => 2,
             Mode::WeightedRms(_) | Mode::TurnedRms(_) | Mode::ZeroCenteredPartial { .. } => 1,
-            Mode::L2Clip | Mode::BareRms => 0,
+            Mode::L2Clip | Mode::BareRms | Mode::QkvScaledBareRms(..) => 0,
         }
     }
 
@@ -179,6 +180,15 @@ fn scatter_graph(q_heads: u64, heads: u64, dim: u64, window: Option<u64>, mode: 
                 partial_rope(kn, mr, dim, rotary, Some(sections)),
                 v_in,
             )
+        }
+        Mode::QkvScaledBareRms(pairs, q_scale) => {
+            let qn = q_in.rms(1e-6).scale(q_scale);
+            let kn = k_in.rms(1e-6);
+            let (q_ready, k_ready) = match pairs {
+                Some(p) => (qn.rope(&pos, 1_000_000.0, p), kn.rope(&pos, 1_000_000.0, p)),
+                None => (qn, kn),
+            };
+            (q_ready, k_ready, v_in)
         }
         Mode::L2Clip | Mode::BareRms => {
             let k_ready = match mode {
@@ -341,6 +351,110 @@ fn kv_rope_scatter_matches() {
             fs,
             &mut draws,
         );
+    }
+}
+
+#[test]
+fn kv_scaled_q_matches() {
+    use Mode::QkvScaledBareRms as Qsb;
+    use Pairs::Halves as Hlv;
+    let mut draws = Noise(113);
+    let bs = [(vec![0; 6], (0..6).collect()), (vec![0, 1], vec![6, 0])];
+    let fs: Forms<'_> = &[(F32_FORM, F32_FORM, 1e-4), (BF16_FORM, BF16_FORM, 2e-2)];
+    for (win, mode, expect) in [
+        (Some(12), Qsb(Some(Hlv), 3.87), "qkv_rope_scatter"),
+        (None, Qsb(None, 3.87), "qkv_norm_scatter"),
+        (Some(12), Qsb(Some(Hlv), -2.5), "qkv_rope_scatter"),
+        (None, Qsb(None, -2.5), "qkv_norm_scatter"),
+    ] {
+        verify_case(([8, 2, 128], win, false), mode, expect, &bs, fs, &mut draws);
+    }
+    // Shared Q norm is a root and must not fuse.
+    let m = Model::new(vec![
+        Dim::fixed(Seqs, 2),
+        Dim::bounded(Context, 32),
+        Dim::fixed(Heads, 8),
+        Dim::fixed(KvHeads, 2),
+        Dim::fixed(HeadDim, 128),
+        Dim::bounded(Rows, 32),
+    ]);
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
+    let (keys, vals) = (m.kept(kept.clone()), m.kept(kept.clone()));
+    let (keys1, vals1) = (m.kept(kept.clone()), m.kept(kept));
+    let tp = |h| Port {
+        role: Role::Tokens,
+        ty: TensorType::new([Rows, h, HeadDim], DType::F32),
+    };
+    let up = |role| Port {
+        role,
+        ty: TensorType::new([Rows], DType::U32),
+    };
+    let ins = m.entry_many(
+        EntryKind::Step,
+        &[
+            tp(Heads),
+            tp(KvHeads),
+            tp(KvHeads),
+            up(Role::Slots),
+            up(Role::Positions),
+        ],
+    );
+    let (q_in, k_in, v_in, slots, pos) = (&ins[0], &ins[1], &ins[2], &ins[3], &ins[4]);
+    let shared = q_in.rms(1e-6);
+    let q = shared.scale(3.87).rope(pos, 1_000_000.0, Hlv);
+    let k_ready = k_in.rms(1e-6).rope(pos, 1_000_000.0, Hlv);
+    let by = [slots, pos];
+    let (k_app, v_app) = (k_ready.append(&keys, by), v_in.append(&vals, by));
+    let out = m.attend_rows(Mask::Back(11), 0.125, [&q, &k_app, &v_app], by, None);
+    let echo = shared.add(&shared);
+    let qr = q_in
+        .rms(1e-6)
+        .scale(3.87)
+        .reshape(vec![Rows.into(), 16u64.into(), 64u64.into()])
+        .rope(pos, 1e6, Hlv)
+        .reshape(vec![Rows.into(), 8u64.into(), 128u64.into()]);
+    let kr = k_in.rms(1e-6).rope(pos, 1e6, Hlv);
+    let (ka, va) = (kr.append(&keys1, by), v_in.append(&vals1, by));
+    let o1 = m.attend_rows(Mask::Back(11), 0.125, [&qr, &ka, &va], by, None);
+    let g = m.finish([
+        (Role::Logits, &out),
+        (Role::Logits, &echo),
+        (Role::Logits, &o1),
+    ]);
+    let dev = Device::default()
+        .on(sm_120())
+        .pinned(Pins::all(F32_FORM))
+        .favoring("kv_norm_scatter");
+    let plan = lower(&g, 0, &[(Context, 32), (Rows, 4)], &dev).unwrap();
+    let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(
+        !names.contains(&"qkv_rope_scatter"),
+        "shared norm fused: {names:?}"
+    );
+    for (win, mode, expect) in [
+        (Some(12), Qsb(Some(Hlv), 1e36), "qkv_rope_scatter"),
+        (None, Qsb(None, 1e36), "qkv_norm_scatter"),
+    ] {
+        let g2 = scatter_graph(8, 2, 128, win, mode);
+        let dev = Device::guess(&host()).favoring("kv_norm_scatter");
+        let pl2 = lower(&g2, 0, &[(Context, 32), (Rows, 4)], &dev).unwrap();
+        let n2: Vec<_> = pl2.steps.iter().map(|s| s.kernel.name()).collect();
+        assert!(n2.contains(&expect), "M2: {n2:?}");
+        assert!(pl2.steps.iter().any(|s| s.kernel.entry().ends_with("_v2")));
+        let inputs = [
+            Tensor::f32(vec![4, 8, 128], vec![1e-4; 4 * 8 * 128]),
+            Tensor::f32(vec![4, 2, 128], vec![0.5; 4 * 2 * 128]),
+            Tensor::f32(vec![4, 2, 128], vec![0.25; 4 * 2 * 128]),
+            Tensor::u32(vec![4], vec![0; 4]),
+            Tensor::u32(vec![4], vec![0, 1, 2, 3]),
+        ];
+        let mut store = Store::default();
+        let want = run_kept(&g2, &[], &mut store, 0, &inputs).unwrap();
+        let mut runner = open(pl2, &host()).unwrap();
+        let views: Vec<View> = inputs.iter().map(Tensor::view).collect();
+        let got = runner.run(&views).unwrap().remove(0);
+        assert!(got.floats().unwrap().iter().all(|v| v.is_finite()));
+        assert!(max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap()) < 1e-4);
     }
 }
 

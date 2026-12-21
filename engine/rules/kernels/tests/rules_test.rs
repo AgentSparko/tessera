@@ -7,12 +7,13 @@ use tessera_tree_attn as _;
 
 use std::slice::from_ref;
 use tessera_graph::DimName::{Context, HeadDim, Heads, Hidden, Rows, Seqs};
+use tessera_graph::Stage;
 use tessera_graph::{DType, Dim, DimName, Graph, NodeId, TensorType, cut, verify};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, Load};
 use tessera_lower::{
-    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, Unsupported, View, Wants, lower,
-    rules,
+    Cache, Device, Error, Limits, Pins, Plan, Platform, Settings, T, Term, Tree, Unsupported, View,
+    Wants, lower, rules,
 };
 use tessera_rule_cases::testing::{self, cuda_gpu, names, reverse_pages, rule_step};
 use tessera_run::open;
@@ -577,6 +578,89 @@ fn gelu_and_mrope() {
                 settings.backend
             );
         }
+    }
+}
+
+/// A scaled RMS norm fuses into norm-rope. `fused_norm` stays scale-blind.
+#[test]
+fn scaled_norm_rope() {
+    let m = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Heads, 2),
+        Dim::fixed(HeadDim, 128),
+    ]);
+    let port = || floats([Rows, Heads, HeadDim]);
+    let [x, at] = m.entry(EntryKind::Forward, [port(), ids([Rows])]);
+    let out = x.rms(1e-6).scale(3.87).rope(&at, 1e4, Pairs::Halves);
+    let g = m.finish([(Role::Logits, &out)]);
+    // `fused_norm` ignores Scale nodes, so ROCm and Metal stay unchanged.
+    let tree = Tree::new(
+        &g,
+        0,
+        &[(Rows, 5)],
+        &Pins::default(),
+        &tessera_lower::kept::Dense,
+    )
+    .unwrap();
+    let scaled = (0..tree.len() as u32)
+        .map(T)
+        .find(|&t| matches!(tree.node(t).term, Term::Stage(Stage::Scale(_))))
+        .expect("a scale node");
+    assert!(tessera_kernels::rope::fused_norm(&tree, scaled, 128).is_none());
+    let mut noise = Noise(23);
+    let rows = 5usize;
+    let inputs = [
+        noise.tensor(vec![rows, 2, 128]),
+        Tensor::u32(vec![rows], (0..rows).map(|i| (i * 7 + 3) as u32).collect()),
+    ];
+    let want = run(&g, &[], 0, &inputs).unwrap();
+    for settings in runs() {
+        let device = Device::guess(&settings);
+        let plan = lower(&g, 0, &[(Rows, rows as u64)], &device).unwrap();
+        let ns = names(&plan);
+        assert!(
+            ns.contains(&"rms_rope4") || ns.contains(&"rms_rope"),
+            "expected rms_rope in {ns:?}"
+        );
+        assert!(plan.steps.iter().any(|s| s.kernel.entry().contains("_v2")));
+        let off = testing::gap(plan, &settings, &[], &inputs, &want);
+        assert!(off < 1e-4, "{:?}: {off:e}", settings.backend);
+    }
+    // Finite overflow: x=1e-4, eps=1e-6, scale=1e36 must stay finite.
+    let m2 = Model::new(vec![
+        Dim::bounded(Rows, 8),
+        Dim::fixed(Heads, 2),
+        Dim::fixed(HeadDim, 128),
+    ]);
+    let [x2, at2] = m2.entry(EntryKind::Forward, [port(), ids([Rows])]);
+    let out2 = x2.rms(1e-6).scale(1e36).rope(&at2, 1e4, Pairs::Halves);
+    let g2 = m2.finish([(Role::Logits, &out2)]);
+    let inputs2 = [
+        Tensor::f32(vec![rows, 2, 128], vec![1e-4; rows * 2 * 128]),
+        Tensor::u32(vec![rows], (0..rows).map(|i| (i * 7 + 3) as u32).collect()),
+    ];
+    let want2 = run(&g2, &[], 0, &inputs2).unwrap();
+    for settings in runs() {
+        let device = Device::guess(&settings);
+        let plan2 = lower(&g2, 0, &[(Rows, rows as u64)], &device).unwrap();
+        let ns2 = names(&plan2);
+        assert!(
+            ns2.contains(&"rms_rope4") || ns2.contains(&"rms_rope"),
+            "expected rms_rope in {ns2:?}"
+        );
+        assert!(plan2.steps.iter().any(|s| s.kernel.entry().contains("_v2")));
+        let off2 = testing::gap(plan2, &settings, &[], &inputs2, &want2);
+        let maxv = want2[0]
+            .floats()
+            .unwrap()
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            off2 / maxv.max(1e-30) < 1e-4,
+            "{:?}: {off2:e}",
+            settings.backend
+        );
     }
 }
 
