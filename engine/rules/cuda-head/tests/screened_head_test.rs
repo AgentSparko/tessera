@@ -259,3 +259,68 @@ fn screened_head_cuda() {
         }
     }
 }
+
+#[test]
+fn tp4_screen_weight_parity() {
+    use tessera_lower::form::{BF16_FORM, named};
+    use tessera_lower::{Home, Selected, Share, Value, Weight, assign, schedule};
+    use tessera_mem::{form::Form, screen::Int4Bf16};
+    let (form, scr, v, k, rks, per) = (
+        named("int4_g32_bf16").unwrap(),
+        named("int4_g32_screen").unwrap(),
+        1024,
+        256,
+        4,
+        256,
+    );
+    let w: Vec<f32> = (0..v * k)
+        .map(|i| (((i * 37) % 127) as f32 - 63.0) / 256.0)
+        .collect();
+    let pk = Int4Bf16.pack(&w);
+    let ps: Vec<_> = (0..rks)
+        .map(|r| {
+            let share = Some(Share {
+                axis: 0,
+                first: r * per,
+                count: per,
+                whole: v,
+                inner: k,
+                outer_axis: None,
+            });
+            let val = |home, form| Value {
+                len: per * k,
+                home,
+                zone: 0,
+                form,
+                share,
+                dims: 2,
+                shape: [per as u32, k as u32, 0, 0],
+                bytes: None,
+            };
+            let sel = Selected {
+                values: vec![val(Home::Part(0, 0), BF16_FORM), val(Home::Part(0, 1), scr)],
+                ..Default::default()
+            };
+            let mut p = assign(&sel, &schedule(&sel));
+            (p.rank, p.ranks) = (r as u32, rks as u32);
+            p
+        })
+        .collect();
+    let (mut la, mut lb) = (
+        tessera_run::Loopback::open(&ps, &Default::default()).unwrap(),
+        tessera_run::Loopback::open(&ps, &Default::default()).unwrap(),
+    );
+    la.load_weight(0, &Weight::Packed(form, pk.clone()))
+        .unwrap();
+    for (r, plan) in ps.iter().enumerate() {
+        let sl = Int4Bf16.share(&pk, [1, v, k], [r * per, per]).unwrap();
+        lb.rank_mut(r)
+            .load_weight(0, &Weight::Packed(form, sl))
+            .unwrap();
+        assert!(
+            plan.weights
+                .iter()
+                .all(|p| la.rank(r).read(p.slot).unwrap() == lb.rank(r).read(p.slot).unwrap())
+        );
+    }
+}

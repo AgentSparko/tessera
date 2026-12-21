@@ -21,6 +21,7 @@ pub(crate) struct HostKv<D: Device> {
     page_rows: usize,
     by_index: HashMap<u32, (usize, usize)>,
     by_slot: HashMap<(u32, usize), u64>,
+    bound_id: u64,
     /// Whether copies queued on the copy lane may still run.
     busy: bool,
     /// The pool the box's ranks share, if any.
@@ -103,6 +104,7 @@ impl<D: Device> HostKv<D> {
                 prev.pages = pages;
                 prev.page_rows = page_rows;
                 prev.by_index = by_index;
+                prev.bound_id = 0;
                 prev.bind(plan);
                 return Some(prev);
             }
@@ -127,6 +129,7 @@ impl<D: Device> HostKv<D> {
             page_rows,
             by_index,
             by_slot: HashMap::new(),
+            bound_id: 0,
             busy: false,
             shared,
             rejected,
@@ -147,6 +150,9 @@ impl<D: Device> HostKv<D> {
 
     /// Updates slot-to-device-pointer bindings for `plan`.
     pub(crate) fn bind(&mut self, plan: &Plan) {
+        if plan.kept.is_empty() || (plan.id != 0 && self.bound_id == plan.id) {
+            return;
+        }
         self.by_slot.clear();
         let writable = self.shared.as_ref().is_none_or(|p| p.writes());
         for &(index, slot) in &plan.kept {
@@ -170,6 +176,7 @@ impl<D: Device> HostKv<D> {
                 }
             }
         }
+        self.bound_id = plan.id;
     }
 
     /// Pinned device-mapped pointer for `slot`, or zero.

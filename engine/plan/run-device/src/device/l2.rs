@@ -58,11 +58,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return (0, 0, 0);
         }
         match self.base.held.scratch_tail(&self.base.plan) {
-            Some((buf, need)) if need > 0 => (
-                device_buf::<D>(buf).device_ptr(),
-                need.min(buf.bytes()),
-                persist,
-            ),
+            Some((buf, need)) if need > 0 => {
+                (device_buf::<D>(buf).device_ptr(), buf.bytes(), persist)
+            }
             _ => (0, 0, 0),
         }
     }

@@ -97,6 +97,8 @@ pub(crate) struct Runner<D: Device> {
     gated: Cell<usize>,
     /// Runs resident steps, once given.
     grid: RefCell<Option<Box<dyn Grid>>>,
+    /// Last resident `(plan_id, swaps, profiling)` opened on `grid`.
+    grid_plan: Option<(u64, u64, bool)>,
     /// Which steps a persistent grid runs.
     resident: Vec<bool>,
     /// Which planned steps carry `TS_MARK()` on this backend.
@@ -207,6 +209,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             waits: Vec::new(),
             gated: Cell::new(0),
             grid: RefCell::new(None),
+            grid_plan: None,
             resident: Vec::new(),
             planned_marked: Vec::new(),
             step_marked: Vec::new(),
@@ -323,19 +326,6 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut grid = self.grid.borrow_mut();
         let grid = grid.as_mut().ok_or(Error::Gridless(step))?;
         grid.launch(&plan.steps[step].kernel, &items, &kept, &values)
-    }
-
-    /// Opens the grid for each resident step of `plan`.
-    fn ready(&mut self, plan: &Plan) -> Result<(), Error> {
-        let Some(grid) = self.grid.get_mut().as_mut() else {
-            return Ok(());
-        };
-        for (i, step) in plan.steps.iter().enumerate() {
-            if self.resident[i] {
-                grid.open(&step.kernel, grid::step_layout(plan, step))?;
-            }
-        }
-        Ok(())
     }
 
     /// Holds the device queue for the next launches, if able.
@@ -749,6 +739,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn persist(&mut self, grid: Box<dyn Grid>) -> Result<(), Error> {
         self.check_ready()?;
         *self.grid.get_mut() = Some(grid);
+        self.grid_plan = None;
         self.sync_grid();
         let plan = self.base.plan.clone();
         self.ready(&plan)

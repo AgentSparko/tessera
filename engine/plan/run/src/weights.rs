@@ -96,12 +96,19 @@ pub(crate) fn load_extra_packed<R: Run + ?Sized>(
         for l in extra {
             let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
             let into = l.slot.form;
-            let data = &split[at];
-            if into.bytes(l.slot.len) != data.len() {
+            let data = match l.share {
+                Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
+                    share
+                        .slice(into, &split[at], l.slot.len)
+                        .ok_or_else(|| what("an uneven cut"))?,
+                ),
+                _ => Cow::Borrowed(&*split[at]),
+            };
+            if !fits_slot(into, l.slot, &data) {
                 let form = into.name();
                 return Err(Error::WeightSize { weight, form });
             }
-            r.held_mut().upload_held(weight, l.part, l.bytes(), data)?;
+            r.held_mut().upload_held(weight, l.part, l.bytes(), &data)?;
         }
         return Ok(());
     }
@@ -162,12 +169,12 @@ pub(crate) fn parts<R: Run + ?Sized>(
         let at = l.part.ok_or_else(|| what("a whole slot beside parts"))? as usize;
         let into = l.slot.form;
         let data = match l.share {
-            Some(share) => Cow::Owned(
+            Some(share) if !fits_slot(into, l.slot, &split[at]) => Cow::Owned(
                 share
                     .slice(into, &split[at], l.slot.len)
                     .ok_or_else(|| what("an uneven cut"))?,
             ),
-            None => Cow::Borrowed(&*split[at]),
+            _ => Cow::Borrowed(&*split[at]),
         };
         if !fits_slot(into, l.slot, &data) {
             let form = into.name();

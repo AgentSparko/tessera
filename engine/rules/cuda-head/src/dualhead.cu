@@ -138,6 +138,22 @@ TESSERA_FN u16 dh_bf16_ceil(float v) {
     return u16(hi > 0x7f80u ? 0x7f80u : hi);
 }
 
+// Merges rank floors for row `r`, falling back on non-finite.
+TESSERA_FN float dh_row_floor(const u32* floors, u32 r, u32 floor_ranks) {
+    u64 base = u64(r) * floor_ranks;
+    float f = __uint_as_float(floors[base]);
+    bool ok = isfinite(f);
+    for (u32 rk = 1u; rk < floor_ranks; rk++) {
+        float fk = __uint_as_float(floors[base + rk]);
+        if (!isfinite(fk)) {
+            ok = false;
+        } else if (ok) {
+            f = fmaxf(f, fk);
+        }
+    }
+    return ok ? f : dh_neg_inf();
+}
+
 TESSERA_FN float dh_bf16_load(u16 h) { return __uint_as_float(u32(h) << 16u); }
 
 // Computes per-group input norms and initializes tile floors.
@@ -517,9 +533,12 @@ DH_SCREEN_PAIR(dh_screen_mma2, dh_screen_ab_mma2, DH_CALL_MMA2, DH_THREADS, DH_M
 // Rescore: exact BF16 logits of candidates, best pair per tile.
 extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
     const u8* x, const u16* w, const u32* screen, const u32* floors, u32* pairs, u32 rows, u32 n,
-    u32 k, u32 x_bf16, float s0, float s1, u32 use_tanh, float s2) {
+    u32 k, u32 x_bf16, float s0, float s1, u32 use_tanh, float s2, u32 floor_ranks) {
     __shared__ float sv[DH_MASK * DH_WARPS];
     __shared__ u32 si[DH_MASK * DH_WARPS];
+    __shared__ float row_f[DH_MASK];
+    if (threadIdx.x < rows) row_f[threadIdx.x] = dh_row_floor(floors, threadIdx.x, floor_ranks);
+    prim::block_sync();
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     u32 last = min((blockIdx.x + 1u) * u32(DH_TILE), n);
     float* bv = sv + warp * DH_MASK;
@@ -532,7 +551,7 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
         for (u32 r = 0u; r < rows; r++) {
             // A non-finite bound or floor certifies nothing: rescore.
             float u = g + lane < last ? __uint_as_float(screen[u64(r) * n + g + lane]) : 0.0f;
-            float f = __uint_as_float(floors[r]);
+            float f = row_f[r];
             want |= u32(g + lane < last && (!(u < f) || !isfinite(u) || !isfinite(f))) << r;
         }
         for (u32 any = __ballot_sync(0xffffffffu, want != 0u); any != 0u; any &= any - 1u) {
@@ -584,9 +603,10 @@ extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_seed(
     if (threadIdx.x == 0u) out[r] = __float_as_uint(floor);
 }
 
-// Fold: each row's best pair, as value or index.
+// Fold: row best as value, global id, or pair.
 extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
-    const u32* pairs, u32* out, u32 rows, u32 n, u32 tiles, u32 skip, u32 values) {
+    const u32* pairs, u32* out, u32 rows, u32 n, u32 tiles, u32 skip, u32 values, u32 first,
+    u32 whole) {
     __shared__ float sv[DH_FIN_WARPS];
     __shared__ u32 si[DH_FIN_WARPS];
     u32 r = blockIdx.x;
@@ -597,7 +617,15 @@ extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_fold(
         dh_better(__uint_as_float(p[2u * t]), p[2u * t + 1u], bv, bi);
     }
     dh_block_best<DH_FIN_WARPS>(bv, bi, sv, si);
-    if (threadIdx.x == 0u) out[r] = values != 0u ? __float_as_uint(bv) : bi;
+    if (threadIdx.x == 0u) {
+        u32 id = bi < n ? first + bi : whole;
+        if (values == 2u) {
+            out[2u * r] = __float_as_uint(bv);
+            out[2u * r + 1u] = id;
+        } else {
+            out[r] = values != 0u ? __float_as_uint(bv) : id;
+        }
+    }
 }
 
 #endif

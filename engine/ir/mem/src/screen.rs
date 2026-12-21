@@ -38,10 +38,22 @@ pub const RECORD_BYTES: usize = RECORD / 2 + RECORD / GROUP * 3;
 pub struct Int4Bf16;
 
 impl Int4Bf16 {
+    /// Checked byte size for `elements` records plus BF16 rows.
+    fn checked_bytes(elements: usize) -> Option<usize> {
+        elements
+            .checked_mul(2)?
+            .checked_add(Screen::checked_bytes(elements)?)
+    }
+
+    /// Checked BF16 row offset from a fully validated buffer.
+    fn checked_rows_at(bytes: &[u8]) -> Option<usize> {
+        let n = Int4Bf16.count(bytes)?;
+        Screen::checked_bytes(n)
+    }
+
     /// Where the BF16 rows start, from the head's count.
     fn rows_at(bytes: &[u8]) -> usize {
-        let n = u64::from_le_bytes(bytes[..8].try_into().expect("a head"));
-        Screen.bytes(n as usize)
+        Self::checked_rows_at(bytes).expect("a valid head")
     }
 }
 
@@ -49,6 +61,10 @@ impl Int4Bf16 {
 pub struct Screen;
 
 impl Screen {
+    /// Checked byte size for `elements` packed screen records.
+    fn checked_bytes(elements: usize) -> Option<usize> {
+        HEAD.checked_add(elements.div_ceil(RECORD).checked_mul(RECORD_BYTES)?)
+    }
     /// One block's codes, scale and error code.
     fn group(data: &[f32], codes: &mut [u8], scale: &mut [u8]) -> u8 {
         // Bound the error of the BF16 values that rescoring reads.
@@ -145,12 +161,55 @@ impl Form for Int4Bf16 {
     }
     /// The BF16 rows, then the records, both borrowed.
     fn split<'a>(&self, bytes: &'a [u8]) -> Option<Vec<Cow<'a, [u8]>>> {
-        let (records, rows) = bytes.split_at(Self::rows_at(bytes));
+        let (records, rows) = bytes.split_at(Self::checked_rows_at(bytes)?);
         Some(vec![Cow::Borrowed(rows), Cow::Borrowed(records)])
     }
-    /// Parts do not split along an axis.
-    fn share(&self, _: &[u8], _: [usize; 3], _: [usize; 2]) -> Option<Vec<u8>> {
-        None
+    /// Slices `[outer, whole, inner]` and updates header count and `wmax`.
+    fn share(
+        &self,
+        bytes: &[u8],
+        [outer, whole, inner]: [usize; 3],
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        if bytes.len() < HEAD || first.checked_add(count)? > whole {
+            return None;
+        }
+        let row = whole.checked_mul(inner)?;
+        let at = first.checked_mul(inner)?;
+        let len = count.checked_mul(inner)?;
+        let total_in = outer.checked_mul(row)?;
+        let total_out = outer.checked_mul(len)?;
+        if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
+            return None;
+        }
+        if self.count(bytes) != Some(total_in) {
+            return None;
+        }
+        let split_at = Screen::checked_bytes(total_in)?;
+        let (records, rows) = bytes.split_at(split_at);
+        let mut out = Screen.share(records, [outer, whole, inner], [first, count])?;
+        if total_out == 0 {
+            out[8..12].copy_from_slice(&0.0f32.to_le_bytes());
+            return Some(out);
+        }
+        out.reserve(total_out.checked_mul(2)?);
+        let mut wmax = 0.0f32;
+        for o in 0..outer {
+            let from = (o * row + at) * 2;
+            let slice = &rows[from..from + len * 2];
+            for &c in slice.as_chunks::<2>().0 {
+                let v = f32::from(Bf16(u16::from_le_bytes(c))).abs();
+                wmax = wmax.max(v);
+            }
+            out.extend_from_slice(slice);
+        }
+        out[8..12].copy_from_slice(&wmax.to_le_bytes());
+        Some(out)
+    }
+    fn count(&self, bytes: &[u8]) -> Option<usize> {
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        (Self::checked_bytes(n) == Some(bytes.len())).then_some(n)
     }
 }
 
@@ -213,6 +272,44 @@ impl Form for Screen {
     }
     fn elements(&self, offset: usize) -> usize {
         offset.saturating_sub(HEAD) / RECORD_BYTES * RECORD
+    }
+    fn count(&self, bytes: &[u8]) -> Option<usize> {
+        let head: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+        let n = usize::try_from(u64::from_le_bytes(head)).ok()?;
+        (Self::checked_bytes(n) == Some(bytes.len())).then_some(n)
+    }
+    /// Slices `[outer, whole, inner]` and updates header element count.
+    fn share(
+        &self,
+        bytes: &[u8],
+        [outer, whole, inner]: [usize; 3],
+        [first, count]: [usize; 2],
+    ) -> Option<Vec<u8>> {
+        if bytes.len() < HEAD || first.checked_add(count)? > whole {
+            return None;
+        }
+        let row = whole.checked_mul(inner)?;
+        let at = first.checked_mul(inner)?;
+        let len = count.checked_mul(inner)?;
+        let total_in = outer.checked_mul(row)?;
+        let total_out = outer.checked_mul(len)?;
+        if [row, at, len].iter().any(|n| !n.is_multiple_of(RECORD)) {
+            return None;
+        }
+        if self.count(bytes) != Some(total_in) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(Self::checked_bytes(total_out)?);
+        out.extend_from_slice(&(total_out as u64).to_le_bytes());
+        out.extend_from_slice(&bytes[8..HEAD]);
+        if total_out == 0 {
+            return Some(out);
+        }
+        for o in 0..outer {
+            let from = o * row + at;
+            out.extend_from_slice(&bytes[self.bytes(from)..self.bytes(from + len)]);
+        }
+        Some(out)
     }
 }
 
