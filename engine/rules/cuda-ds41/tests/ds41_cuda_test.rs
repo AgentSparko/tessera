@@ -209,78 +209,46 @@ fn run_cuda_pipe(
 }
 
 #[test]
+#[rustfmt::skip]
 fn lowers_sm121() {
     let g = ds41_pipeline_graph(PipeCfg(1, 1_048_576, 16, 512, 32, 128, 128, 2, 512, 2048));
     for kept in [BF16_FORM, FP8_FORM, NVFP4_FORM] {
         for (rows, ctx) in [(1, 8192), (6, 8192), (1024, 1_048_576)] {
-            let dev = gb10_dev(kept);
-            let plan = lower(&g, 0, &[(Rows, rows), (Seqs, 1), (Context, ctx)], &dev).unwrap();
+            let plan = lower(&g, 0, &[(Rows, rows), (Seqs, 1), (Context, ctx)], &gb10_dev(kept)).unwrap();
             let names: Vec<_> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            for step_name in [
-                "fast_ds41_pool",
-                "fast_ds41_cache_comp",
-                "fast_ds41_index",
-                "fast_ds41_dual_attend",
-            ] {
-                assert!(
-                    names.contains(&step_name),
-                    "kept={} rows={rows} ctx={ctx}: missing {step_name}; steps={names:?}",
-                    kept.name()
-                );
+            for step_name in ["fast_ds41_pool", "fast_ds41_cache_comp", "fast_ds41_index", "fast_ds41_dual_attend"] {
+                assert!(names.contains(&step_name), "kept={} rows={rows} ctx={ctx}: missing {step_name}; steps={names:?}", kept.name());
             }
-            assert!(
-                !names.iter().any(|n| n.contains("widen")),
-                "kept={} rows={rows} ctx={ctx}: unexpected widen on kept cache; steps={names:?}",
-                kept.name()
-            );
+            assert!(!names.iter().any(|n| n.contains("widen")), "kept={} rows={rows} ctx={ctx}: widen; steps={names:?}", kept.name());
             if rows >= 4 {
                 let da = find_step(&plan, "fast_ds41_dual_attend");
-                let want_e = match kept.name() {
-                    "nvfp4" | "nvfp4_g16" => "tessera_ds41_da_mx8n",
-                    "fp8" => "tessera_ds41_da_mx8f",
-                    _ => "tessera_ds41_da_tc512",
-                };
+                let want_e = match kept.name() { "nvfp4" | "nvfp4_g16" => "tessera_ds41_da_mx8n", "fp8" => "tessera_ds41_da_mx8f", _ => "tessera_ds41_da_tc512" };
                 assert_eq!(da.kernel.source().entry(), want_e);
             }
         }
     }
     let idx_of = |cfgs: &[&str], sz: &[(DimName, u64)]| {
         let mut d = gb10_dev(NVFP4_FORM);
-        for c in cfgs {
-            d.knobs.parse(&format!("fast_ds41_index:{c}")).unwrap();
-        }
+        for c in cfgs { d.knobs.parse(&format!("fast_ds41_index:{c}")).unwrap(); }
         let p = lower(&g, 0, sz, &d).unwrap();
         let s = find_step(&p, "fast_ds41_index");
-        let n = s.kernel.launches(s).len();
-        (
-            s.kernel.source().entry().to_string(),
-            s.kernel.needs().dynamic_shared,
-            n,
-        )
+        (s.kernel.source().entry().to_string(), s.kernel.needs().dynamic_shared, s.kernel.launches(s).len())
     };
-    let (hi, sm) = (
-        [(Rows, 1024), (Seqs, 1), (Context, 131_072)],
-        [(Rows, 16), (Seqs, 1), (Context, 384)],
-    );
-    let (_, sm64, n64) = idx_of(&[], &hi);
-    assert_eq!((sm64, n64, idx_of(&["scratch_mb=16"], &hi).2), (0, 8, 32));
-    assert_eq!(
-        (idx_of(&["radix11=1"], &hi).1, idx_of(&["radix11=1"], &sm).1),
-        (24_640, 24_640)
-    );
-    let ((e3, sm3, _), (e2, sm2, _)) = (
-        idx_of(&["mx8=2", "radix11=3"], &hi),
-        idx_of(&["radix11=2"], &hi),
-    );
-    assert_eq!(
-        (e3.as_str(), sm3, e2.as_str(), sm2),
-        (
-            "tessera_dsi_batch_nvf4",
-            29_248,
-            "tessera_ds41_idx_batch_mx8",
-            24_640
-        )
-    );
+    let (hi, sm) = ([(Rows, 1024), (Seqs, 1), (Context, 131_072)], [(Rows, 16), (Seqs, 1), (Context, 384)]);
+    let ((_, sm_u, n_u), (_, sm_d, n_d)) = (idx_of(&["stream_tile=0"], &hi), idx_of(&[], &hi));
+    assert_eq!((sm_u, n_u, idx_of(&["stream_tile=0", "scratch_mb=16"], &hi).2), (0, 8, 32));
+    assert_eq!((sm_d, n_d, idx_of(&["l2_mb=16"], &hi).2), (24_640, 32, 64));
+    let mid = [(Rows, 64), (Seqs, 1), (Context, 24_576)];
+    assert_eq!(idx_of(&["stream_tile=8192"], &mid).0, "tessera_dsi_tiled_mx8");
+    for dec_r in [1u64, 8, 32, 63] {
+        let ds = [(Rows, dec_r), (Seqs, 1), (Context, 1_048_576)];
+        assert_eq!(idx_of(&[], &ds), idx_of(&["stream_tile=0"], &ds));
+    }
+    let r32 = [(Rows, 32), (Seqs, 1), (Context, 131_072)];
+    assert_eq!(idx_of(&["stream_rows=32"], &r32).0, "tessera_dsi_tiled_mx8");
+    assert_eq!((idx_of(&["radix11=1"], &hi).1, idx_of(&["radix11=1"], &sm).1), (24_640, 24_640));
+    let ((e3, sm3, _), (e2, sm2, _)) = (idx_of(&["mx8=2", "radix11=3"], &hi), idx_of(&["radix11=2"], &hi));
+    assert_eq!((e3.as_str(), sm3, e2.as_str(), sm2), ("tessera_dsi_batch_nvf4", 29_248, "tessera_dsi_tiled_mx8", 24_640));
 }
 
 #[test]
@@ -965,6 +933,74 @@ fn ds41_index_nvf4_parity() {
                 let ov = idx_ov(&r1[1], &r2[1], 0, 64);
                 let cov = idx_ov(&r1[1], &r2[1], 64, 32);
                 assert!(cos >= 0.96 && ov >= 0.80 && cov >= 0.80, "{cos} {ov} {cov}");
+            }
+        }
+    });
+}
+
+#[test]
+#[rustfmt::skip]
+fn ds41_index_l2tile_parity() {
+    let mk_g = |cap: u64, topk: u32, ctopk: u32, bs: u32| {
+        let ft = |d: Vec<DimExpr>| TensorType::new(d, DType::F32);
+        let ut = |d: Vec<DimExpr>| TensorType::new(d, DType::U32);
+        let mut g = Graph::new(vec![Dim::bounded(Seqs, 2), Dim::bounded(Rows, 2048), Dim::bounded(Context, cap)]);
+        let mut ins = Vec::new();
+        let iq = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into(), 128u64.into()]), Role::Tokens);
+        let iw = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 32u64.into()]), Role::Tokens);
+        let ik = push_in(&mut g, &mut ins, ft(vec![Rows.into(), 128u64.into()]), Role::Tokens);
+        let sk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
+        let pk = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
+        let sq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::Slots);
+        let pq = push_in(&mut g, &mut ins, ut(vec![Rows.into()]), Role::FramePositions);
+        let k0 = ft(vec![Seqs.into(), Context.into(), 128u64.into()]);
+        g.kept = vec![k0.clone()];
+        let kc = push_node(&mut g, Op::Append(0), vec![ik, sk, pk], k0);
+        let si = Op::SparseIndex(SparseIndex { ratio: 1, topk, cand_topk: ctopk, has_cand: false, cand_off: 0, block_size: bs, ragged: true });
+        let out = push_node(&mut g, si, vec![iq, iw, kc, sq, pq], ut(vec![Rows.into(), u64::from(topk + ctopk).into()]));
+        g.entries.push(Entry { kind: EntryKind::Step, inputs: ins, outputs: vec![Output { role: Role::Candidates, node: out }] });
+        g
+    };
+    let (cap, nr) = (20_000u64, 2000usize);
+    let sz = [(Rows, nr as u64), (Seqs, 2), (Context, cap)];
+    let g_c = mk_g(cap, 64, 128, 8);
+    let (g_pr, sz_pr) = (mk_g(256, 8, 0, 1), [(Rows, 1), (Seqs, 1), (Context, 256)]);
+    run_cuda_pipe(&g_pr, &sz_pr, |plat, base_dev, launch| {
+        if plat.mxfp8_tile().is_none() || plat.limits.dynamic_group_bytes < 29_248 { return; }
+        let (mut rng, pins) = (Noise(0x711E_2026), Pins::default().kept(NVFP4_FORM).activations(BF16_FORM));
+        let k_one = |rng: &mut Noise, sc: f32, dup: bool| {
+            let pat: Vec<f32> = (0..128).map(|_| rng.draw() * sc).collect();
+            let v: Vec<f32> = (0..nr * 128).map(|i| if dup && ((i >> 7) & 3) == 0 { pat[i & 127] } else { rng.draw() * sc }).collect();
+            x_pair_of(vec![nr, 128], v, true).0
+        };
+        let (zfq, zfw) = (fill_bf16(vec![nr, 32, 128], &mut rng, 0.2), fill_bf16(vec![nr, 32], &mut rng, 0.2));
+        let (sq_off, pz, sk_sink) = (Tensor::u32(vec![nr], vec![99; nr]), Tensor::u32(vec![nr], vec![0; nr]), Tensor::u32(vec![nr], vec![1; nr]));
+        let mut steps: Vec<Vec<Tensor>> = (0..10u32).map(|c| {
+            let pos = Tensor::u32(vec![nr], (c * nr as u32..(c + 1) * nr as u32).collect());
+            vec![zfq.clone(), zfw.clone(), k_one(&mut rng, if c == 5 { 0.9 } else { 0.25 }, true), Tensor::u32(vec![nr], vec![0; nr]), pos, sq_off.clone(), pz.clone()]
+        }).collect();
+        steps.push(vec![zfq, zfw, k_one(&mut rng, 0.3, false), sk_sink.clone(), Tensor::u32(vec![nr], (0..nr as u32).collect()), sq_off, pz.clone()]);
+        let (mut qr, mut wr) = ((0..nr * 4096).map(|_| rng.draw() * 0.3).collect::<Vec<_>>(), (0..nr * 32).map(|_| rng.draw() * 0.4).collect::<Vec<_>>());
+        qr[0..4096].fill(0.0); wr[0..32].fill(0.0);
+        let (mut qs, mut qp) = (vec![0u32; nr], vec![19_999u32; nr]);
+        for (i, &p) in [19_999u32, 0, 31, 63, 64, 8191, 8192, 16_384, 19_998].iter().enumerate() { qp[i] = p; }
+        for i in 16..24 { qs[i] = (i & 1) as u32; qp[i] = if qs[i] == 0 { 19_990 + i as u32 - 16 } else { 1500 + i as u32 }; }
+        steps.push(vec![x_pair_of(vec![nr, 32, 128], qr, true).0, x_pair_of(vec![nr, 32], wr, true).0, k_one(&mut rng, 0.2, false), sk_sink, pz, Tensor::u32(vec![nr], qs), Tensor::u32(vec![nr], qp)]);
+        for (ctopk, bs) in [(128u32, 8u32), (2048, 8), (0, 1)] {
+            let g2 = if ctopk == 128 { g_c.clone() } else { mk_g(cap, 64, ctopk, bs) };
+            for mx8 in [1u32, 2] {
+                let eval = |st: u32| {
+                    let mut d = base_dev.clone().pinned(pins.clone());
+                    for kv in [format!("mx8={mx8}"), format!("stream_tile={st}"), "scratch_mb=16".into(), "l2_mb=16".into()] {
+                        d.knobs.parse(&format!("fast_ds41_index:{kv}")).unwrap();
+                    }
+                    let mut exe = launch(lower(&g2, 0, &sz, &d).unwrap());
+                    let mut last = Vec::new();
+                    for s in &steps { last = exe.run(&s.iter().map(Tensor::view).collect::<Vec<_>>()).unwrap(); }
+                    last.remove(0).indices().unwrap().to_vec()
+                };
+                let want = eval(0);
+                for st in [8192u32, 16_384] { assert_eq!(eval(st), want, "l2tile ctopk={ctopk} mx8={mx8} st={st}"); }
             }
         }
     });

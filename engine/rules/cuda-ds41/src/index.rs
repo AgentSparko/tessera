@@ -7,8 +7,8 @@ use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{self, Layout};
 use tessera_lower::{
-    Arg, ByBackend, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Term, Tree, load_key,
+    Arg, Draft, Extent, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Term, Tree,
+    load_key,
 };
 
 const IDX_SRC: &str = include_str!("index.cu");
@@ -26,7 +26,10 @@ const MAX_PICK: usize = 2048;
 const SEL11_SMEM: usize = 24_640;
 const NVF4_SMEM: usize = 29_248;
 
-tessera_device::device_module!(ds41_idx_mod = Cuda("ds41_index.cu", IDX_SRC, IDX_LOCAL));
+tessera_device::device_module!(
+    ds41_idx_mod,
+    ds41_idx_with = Cuda("ds41_index.cu", IDX_SRC, IDX_LOCAL)
+);
 
 tessera_lower::knob_table! {
     kernel "fast_ds41_index";
@@ -35,35 +38,42 @@ tessera_lower::knob_table! {
     radix11 = 0, knob 0..=3;
     tile_cols, knob 32..=65536, dynamic;
     mx8 = 1, knob 0..=2;
+    stream_tile = 16384, knob 0..=65536;
+    stream_rows = 64, knob 1..=2048;
+    l2_mb = 22, knob 1..=256;
+    l2_mb = 88, chip "sm_120";
+    stream_ctas = 96, knob 16..=512;
+    stream_ctas = 192, chip "sm_120";
 }
 
-fn idx_entry_source(entry: &'static str) -> Source {
-    let text = ds41_idx_mod();
-    Source::Fixed {
-        text: ByBackend::from_fn(|_| text),
-        entry,
-    }
+fn idx_entry_source(entry: &'static str, tag: &'static str) -> Source {
+    ds41_idx_with(entry, [("DSI_ONLY", 1), (tag, 1)])
 }
 
-fn idx_source(mx8: bool, nvf4: bool, has_cand: bool) -> Source {
-    idx_entry_source(match (nvf4, mx8, has_cand) {
-        (true, _, false) => "tessera_dsi_batch_nvf4",
-        (_, true, true) => "tessera_ds41_idx_batch_cand_mx8",
-        (_, true, false) => "tessera_ds41_idx_batch_mx8",
-        (_, false, _) => "tessera_ds41_idx_batch",
-    })
+fn idx_source(mx8: bool, nvf4: bool, has_cand: bool, stream: bool) -> Source {
+    let (entry, tag) = match (stream, nvf4, mx8, has_cand) {
+        (true, true, _, false) => ("tessera_dsi_tiled_nvf4", "DSI_ONLY_TILED_NVF4"),
+        (true, false, true, false) => ("tessera_dsi_tiled_mx8", "DSI_ONLY_TILED_MX8"),
+        (true, _, _, _) => ("tessera_dsi_tiled_tc", "DSI_ONLY_TILED_TC"),
+        (false, true, _, false) => ("tessera_dsi_batch_nvf4", "DSI_ONLY_BATCH_NVF4"),
+        (false, _, true, true) => ("tessera_ds41_idx_batch_cand_mx8", "DSI_ONLY_BATCH_CAND_MX8"),
+        (false, _, true, false) => ("tessera_ds41_idx_batch_mx8", "DSI_ONLY_BATCH_MX8"),
+        (false, _, false, _) => ("tessera_ds41_idx_batch", "DSI_ONLY_BATCH_TC"),
+    };
+    idx_entry_source(entry, tag)
 }
 
 fn score_source(tc: bool, mx8: bool, has_cand: bool) -> Source {
-    idx_entry_source(if mx8 && has_cand {
-        "tessera_ds41_idx_score_cand_mx8"
+    let (entry, tag) = if mx8 && has_cand {
+        ("tessera_ds41_idx_score_cand_mx8", "DSI_ONLY_SCORE_CAND_MX8")
     } else if mx8 {
-        "tessera_ds41_idx_score_mx8"
+        ("tessera_ds41_idx_score_mx8", "DSI_ONLY_SCORE_MX8")
     } else if tc {
-        "tessera_ds41_idx_score_tc"
+        ("tessera_ds41_idx_score_tc", "DSI_ONLY_SCORE_TC")
     } else {
-        "tessera_ds41_idx_score_gen"
-    })
+        ("tessera_ds41_idx_score_gen", "DSI_ONLY_SCORE_GEN")
+    };
+    idx_entry_source(entry, tag)
 }
 
 fn score_threads(mx8: bool) -> usize {
@@ -233,10 +243,10 @@ impl IdxCore {
     emits = idx_emits,
     needs = idx_needs(self),
     order = Order::PerConfig,
-    source = idx_source(self.c.mx8, self.nvf4, self.c.has_cand),
+    source = idx_source(self.c.mx8, self.nvf4, self.c.has_cand, self.stream_cols > 0),
     launches = idx_launches,
     load = idx_load,
-    load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4)),
+    load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4, self.stream_cols)),
     unproven,
 )]
 struct Ds41IdxStep {
@@ -246,6 +256,7 @@ struct Ds41IdxStep {
     ctopk: usize,
     radix11: u8,
     nvf4: bool,
+    stream_cols: usize,
 }
 
 fn idx_needs(k: &Ds41IdxStep) -> Needs {
@@ -253,7 +264,7 @@ fn idx_needs(k: &Ds41IdxStep) -> Needs {
         fp16_tile: k.c.tc,
         dynamic_shared: if k.nvf4 {
             NVF4_SMEM
-        } else if k.radix11 > 0 {
+        } else if k.radix11 > 0 || k.stream_cols > 0 {
             SEL11_SMEM
         } else {
             0
@@ -272,7 +283,7 @@ fn idx_emits(_: &Ds41IdxStep, form: &dyn Stored) -> bool {
 
 fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
     let c = &k.c;
-    let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across) = c.common_args(step);
+    let (cand_arg, sl_arg, pos_arg, table, pshift, ctx_param, across_all) = c.common_args(step);
     let rows = c.total_rows.most().max(1);
     let score_mode = if k.nvf4 && k.radix11 == 3 {
         4usize
@@ -281,59 +292,88 @@ fn idx_launches(k: &Ds41IdxStep, step: &Step) -> Vec<Launch> {
     } else {
         1usize
     };
-    let sel_mode = match k.radix11 {
-        1 => 3usize,
-        2 => 5usize,
-        3 => 6usize,
-        _ => 2usize,
+    let sel_mode = if k.stream_cols > 0 {
+        7usize
+    } else {
+        match k.radix11 {
+            1 => 3usize,
+            2 => 5usize,
+            3 => 6usize,
+            _ => 2usize,
+        }
+    };
+    let col_step = if k.stream_cols > 0 {
+        k.stream_cols
+    } else {
+        c.max_cols.max(1)
+    };
+    let sc_stride = if k.stream_cols > 0 {
+        k.stream_cols
+    } else {
+        c.max_cols
     };
     let mut out = Vec::new();
     for m0 in (0..rows).step_by(k.batch) {
         let nm = (rows - m0).min(k.batch);
-        let mk = |mode: usize| {
-            let mut args = vec![
-                step.read(0),
-                step.read(1),
-                step.read(2),
-                cand_arg.clone(),
-                sl_arg.clone(),
-                pos_arg.clone(),
-                step.out(),
-                step.out_at(1),
-                table.clone(),
-                Arg::count(mode),
-                Arg::count(m0),
-                Arg::count(nm),
-                Arg::size(c.total_rows),
-                Arg::count(c.seqs),
-                Arg::size(c.live_ctx),
-                Arg::count(c.max_cols),
-                Arg::count(c.tile_cols),
-                Arg::count(c.ih),
-                Arg::count(c.id),
-                Arg::count(c.ratio),
-                Arg::count(c.kd),
-                Arg::count(k.topk),
-                Arg::count(k.ctopk),
-            ];
-            c.push_tail_args(&mut args, ctx_param, pshift);
-            args
-        };
         let score_y = score_grid_y(nm, c.mx8);
         let sth = score_threads(c.mx8);
-        let grid = if k.nvf4 {
-            (score_y, across)
-        } else {
-            (across, score_y)
-        };
-        out.push(Launch {
-            args: mk(score_mode),
-            shape: Shape::grid(grid, sth),
-        });
-        out.push(Launch {
-            args: mk(sel_mode),
-            shape: Shape::grid((nm, 1), SEL_THREADS),
-        });
+        for col_off in (0..c.max_cols).step_by(col_step) {
+            let mk = |mode: usize| {
+                let mut args = vec![
+                    step.read(0),
+                    step.read(1),
+                    step.read(2),
+                    cand_arg.clone(),
+                    sl_arg.clone(),
+                    pos_arg.clone(),
+                    step.out(),
+                    step.out_at(1),
+                    table.clone(),
+                    Arg::count(mode),
+                    Arg::count(m0),
+                    Arg::count(nm),
+                    Arg::size(c.total_rows),
+                    Arg::count(c.seqs),
+                    Arg::size(c.live_ctx),
+                    Arg::count(c.max_cols),
+                    Arg::count(c.tile_cols),
+                    Arg::count(c.ih),
+                    Arg::count(c.id),
+                    Arg::count(c.ratio),
+                    Arg::count(c.kd),
+                    Arg::count(k.topk),
+                    Arg::count(k.ctopk),
+                ];
+                c.push_tail_args(&mut args, ctx_param, pshift);
+                if k.stream_cols > 0 {
+                    args.extend([Arg::count(col_off), Arg::count(sc_stride)]);
+                }
+                args
+            };
+            let across = if k.stream_cols > 0 {
+                let tw = (c.max_cols - col_off).min(k.stream_cols);
+                if c.tc {
+                    tw.div_ceil(c.tile_cols).max(1)
+                } else {
+                    tw.div_ceil(SCORE_THREADS).max(1)
+                }
+            } else {
+                across_all
+            };
+            let grid = if k.nvf4 {
+                (score_y, across)
+            } else {
+                (across, score_y)
+            };
+            out.push(Launch {
+                args: mk(score_mode),
+                shape: Shape::grid(grid, sth),
+            });
+            out.push(Launch {
+                args: mk(sel_mode),
+                shape: Shape::grid((nm, 1), SEL_THREADS),
+            });
+        }
     }
     out
 }
@@ -431,7 +471,7 @@ fn sc_load(k: &Ds41IdxScore, _: usize) -> Option<Load> {
     emits = sel_emits,
     needs = needs(Backend::Cuda, 10 * 1024, SEL_THREADS),
     order = Order::PerConfig,
-    source = idx_entry_source("tessera_ds41_idx_select"),
+    source = idx_entry_source("tessera_ds41_idx_select", "DSI_ONLY_SELECT"),
     launches = sel_launches,
     load = sel_load,
     load_key = load_key((self.seqs, self.total_rows, self.max_cols, self.ratio, self.topk, self.ctopk, self.has_cand, self.cand_stride, self.cand_off, self.bs, self.ragged)),
@@ -634,21 +674,80 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     };
     let rows = inp.total_rows.most().max(1);
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
-    let scratch_floats = tune.scratch_mb() * 256 * 1024;
-    let auto_batch = (scratch_floats / max_cols).clamp(1, rows);
-    let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
     let tc = inp.id == 128 && inp.ih >= 16 && inp.ih.is_multiple_of(16);
-    let mx8 = tc
+    let topk = cfg.topk as usize;
+    let ctopk = cfg.cand_topk as usize;
+    let raw_st = tune.stream_tile();
+    let cand_mx8 = tc
         && cfg.ragged
-        && (cfg.has_cand || batch >= 2)
         && matches!(inp.k_fmt, 2 | 4)
         && tune.mx8() != 0
         && tree.chip.starts_with("sm_12");
+    let raw_nvf4 = cand_mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
+    let radix11 =
+        if cand_mx8 && !cfg.has_cand && (ctopk == 0 || bs == 8) && max_cols.is_multiple_of(4) {
+            let r = tune.radix11() as u8;
+            if r == 3 && !raw_nvf4 { 2 } else { r }
+        } else {
+            0
+        };
+    let tc_step = if raw_nvf4 { 64 } else { 32 };
+    let st_align = if ctopk > 0 { tc_step.max(bs) } else { tc_step };
+    let stream_cols = if raw_st > 0
+        && !cfg.has_cand
+        && rows >= tune.stream_rows()
+        && topk > 0
+        && radix11 != 3
+    {
+        let aligned = raw_st.next_multiple_of(st_align);
+        if max_cols > aligned && (ctopk == 0 || aligned.is_multiple_of(bs)) {
+            aligned
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let state_words = 2 * ((topk + 1) + if ctopk > 0 { ctopk + 1 } else { 0 });
+    let auto_batch = if stream_cols > 0 {
+        // Keep per-tile scores and state inside chip L2 cache.
+        let total_words = tune.l2_mb() * 256 * 1024;
+        let score_words = total_words * 8 / 11;
+        let row_words = stream_cols + state_words;
+        let b = (score_words / stream_cols)
+            .min(total_words / row_words)
+            .clamp(1, rows);
+        if cand_mx8 && b >= 64 {
+            (b / 64) * 64
+        } else if cand_mx8 && b >= 8 {
+            (b / 8) * 8
+        } else {
+            b
+        }
+    } else {
+        let scratch_words = tune.scratch_mb() * 256 * 1024;
+        (scratch_words / max_cols).clamp(1, rows)
+    };
+    let batch = rows.clamp(1, tune.score_batch(|| auto_batch));
+    let mx8 = cand_mx8 && (cfg.has_cand || batch >= 2);
     let score_y = score_grid_y(batch, mx8);
     let nvf4 = mx8 && !cfg.has_cand && inp.ih == 32 && inp.k_fmt == 4 && tune.mx8() == 2;
-    let (max_tc, target_ctas): (usize, usize) = if nvf4 { (16_384, 192) } else { (2048, 96) };
-    let tc_step = if nvf4 { 64 } else { 32 };
-    let auto_tc = max_cols
+    let target_ctas: usize = if nvf4 {
+        if stream_cols > 0 {
+            tune.stream_ctas()
+        } else {
+            192
+        }
+    } else {
+        96
+    };
+    let max_tc: usize = if nvf4 { 16_384 } else { 2048 };
+    let span_cols = if stream_cols > 0 {
+        stream_cols
+    } else {
+        max_cols
+    };
+    let auto_tc = span_cols
         .div_ceil(target_ctas.div_ceil(score_y).max(1))
         .next_multiple_of(tc_step)
         .clamp(tc_step, max_tc);
@@ -662,7 +761,11 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     if let Some(d) = inp.dep {
         reads.push(d);
     }
-    let sc_len = (batch * max_cols).max(1);
+    let sc_len = if stream_cols > 0 {
+        (batch * stream_cols).next_multiple_of(4) + batch * state_words
+    } else {
+        (batch * max_cols).max(1)
+    };
     let out_len = inp.total_rows.most() * cfg.out_len() as usize;
     let core = IdxCore {
         ragged: cfg.ragged,
@@ -690,13 +793,7 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
         w_bf16,
         k_fmt: inp.k_fmt,
     };
-    let radix11 = if mx8 && !cfg.has_cand && bs == 8 && max_cols.is_multiple_of(4) {
-        let r = tune.radix11() as u8;
-        if r == 3 && !nvf4 { 2 } else { r }
-    } else {
-        0
-    };
-    if batch >= rows && !nvf4 && radix11 == 0 {
+    if batch >= rows && !nvf4 && radix11 == 0 && stream_cols == 0 {
         let mut sel_reads = vec![Read::Draft(0)];
         push_opt_reads(&mut sel_reads, &node.args, cfg.has_cand, cfg.ragged);
         let select = Ds41IdxSelect {
@@ -707,8 +804,8 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
             live_ctx: inp.live_ctx,
             max_cols,
             ratio,
-            topk: cfg.topk as usize,
-            ctopk: cfg.cand_topk as usize,
+            topk,
+            ctopk,
             cand_stride,
             cand_off,
             bs,
@@ -721,10 +818,11 @@ fn check_index(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let step = Ds41IdxStep {
         c: core,
         batch,
-        topk: cfg.topk as usize,
-        ctopk: cfg.cand_topk as usize,
+        topk,
+        ctopk,
         radix11,
         nvf4,
+        stream_cols,
     };
     Some(Ok(vec![Draft::new(step, reads, out_len).scratch(sc_len)]))
 }
