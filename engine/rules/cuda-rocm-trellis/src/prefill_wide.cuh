@@ -14,11 +14,60 @@ constexpr u32 DTR_TILE = 512u;
 #endif
 constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 
+#define DTR_THREADS 256
+#ifndef DTR_PRE_SWIZZLE
+#define DTR_PRE_SWIZZLE 16u
+#endif
+#ifndef DTR_OUT_STREAM_MB
+#define DTR_OUT_STREAM_MB 8u
+#endif
+#ifndef DTR_T4_BLK
+#define DTR_T4_BLK 2
+#endif
+#ifndef DTR_RED_BLK
+#define DTR_RED_BLK 4
+#endif
+#ifndef DTR_PREP_BLK
+#if defined(PTR_PREFILL) && DTR_MX8
+#define DTR_PREP_BLK 6
+#else
+#define DTR_PREP_BLK 4
+#endif
+#endif
+#ifdef DTR_T8_BLK
+#define DTR_T8_K2_BLK DTR_T8_BLK
+#else
+#define DTR_T8_BLK 2
+#define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
+#endif
+#ifndef DTR_T12_BLK
+#define DTR_T12_BLK 2
+#endif
+#ifndef DTR_T16_BLK
+#define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
+#endif
+#ifndef DTR_GEN4_BLK
+#define DTR_GEN4_BLK 2
+#endif
+#ifndef DTR_GEN8_BLK
+#define DTR_GEN8_BLK 2
+#define DTR_GEN8_DEFAULT 1
+#endif
+#ifndef DTR_GEN12_BLK
+#define DTR_GEN12_BLK 2
+#endif
+#ifndef DTR_GEN16_BLK
+#if __CUDA_ARCH__ == 750 && PRE_ONLY_K2 == 9 && PRE_ONLY_BOOK == 3
+#define DTR_GEN16_BLK 1
+#else
+#define DTR_GEN16_BLK 2
+#endif
+#endif
 template <u32 NT, u32 W = 2048u, bool SPLIT = false>
 union alignas(16) dtr_pre_smem {
     static constexpr bool HALF = (!DTR_MX8 && ((NT >= 8u && W > 2048u) || (NT >= 12u && W == 2048u && __CUDA_ARCH__ >= 1200)));
-    static constexpr bool W_DIR = (DTR_MX8 && ((W > 2048u && NT >= 8u) || (W == 2048u && (NT >= 16u || SPLIT))));
-    static constexpr u32 BS = (HALF || W_DIR) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 12u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
+    static constexpr bool W_DIR = (W == 0u) || (DTR_MX8 && ((W > 2048u && NT >= 8u) || (W == 2048u && (NT >= 16u || SPLIT))));
+    static constexpr u32 BS = (HALF || (W_DIR && (DTR_MX8 || NT < 16u))) ? 2u : ((NT <= 4u || (NT <= 8u && W <= 2048u) || (DTR_MX8 && NT == 12u && W <= 2048u) || (DTR_MX8 && NT == 16u && W <= 1024u)) ? 2u : 1u);
     static constexpr u32 WS = (HALF || (DTR_MX8 && !W_DIR)) ? 2u : ((W_DIR || (NT == 16u && W > 2048u)) ? 1u : 2u);
     static constexpr u32 BW = NT * (HALF ? (DTR_TILE / 2u) : DTR_TILE), WW = W_DIR ? 4u : (HALF ? (W / 2u) : W);
     static constexpr u32 K_BYTES = (BS * BW + WS * WW) * 4u;

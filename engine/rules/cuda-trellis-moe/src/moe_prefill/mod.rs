@@ -77,7 +77,7 @@ tessera_lower::knob_table! {
     f2_ffn_min = 256, knob 0..=U32_MOST;
     f2_ffn_max = 512, knob 0..=U32_MOST;
     f2_x_max_mb = 16, knob 0..=U32_MOST;
-    f2_min_rpe = 8, knob 0..=U32_MOST;
+    f2_min_rpe = 4, knob 0..=U32_MOST;
     bm_cap_rpe = 32, knob 0..=U32_MOST;
     bm_cap_f2_rpe = 48, knob 0..=U32_MOST;
     fuse_x_max_mb = 16, knob 0..=U32_MOST;
@@ -101,15 +101,15 @@ tessera_lower::knob_table! {
     fuse_f16_max_rpe = 24, chip "sm_120";
     min_rows_per_expert = 2, chip "sm_121";
     down_swizzle = 1, chip "sm_121";
-    swizzle_wide_mb = 12, chip "sm_121";
+    swizzle_wide_mb = 10, chip "sm_121";
     fused_cast = 1, chip "sm_121";
-    single_ob_max_k = 512, chip "sm_121";
-    single_ob_max_mb = 10, chip "sm_121";
+    single_ob_max_k = 1536, chip "sm_121";
+    single_ob_max_mb = 12, chip "sm_121";
     single_ob_l2_mb = 24, chip "sm_121";
-    bm16_max_rpe = 3, chip "sm_121";
-    bm32_max_rpe = 6, chip "sm_121";
+    bm16_max_rpe = 11, chip "sm_121";
+    bm32_max_rpe = 28, chip "sm_121";
     fuse_max_rpe = 32, chip "sm_121";
-    fuse_wide_max_rpe = 6, chip "sm_121";
+    fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
 }

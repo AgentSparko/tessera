@@ -133,10 +133,20 @@ union alignas(16) dec_fc1_smem {
     struct { u32 btab[2048], wtiles[2][WT_WORDS]; } k;
     float out[8][128];
 };
+template <>
+union alignas(16) dec_fc1_smem<0u> {
+    struct { u32 btab[2048]; } k;
+    float out[8][128];
+};
 
 template <u32 WT_WORDS>
 union alignas(16) dec_down_smem {
     struct { u32 wtiles[2][WT_WORDS], btab[2][512]; } k;
+    float out[8][128];
+};
+template <>
+union alignas(16) dec_down_smem<0u> {
+    struct { u32 btab[2][512]; } k;
     float out[8][128];
 };
 
@@ -325,15 +335,19 @@ static __device__ __forceinline__ void dec_fc1_body(
         u64 local = input_side ? (u64(c) * 64u) : (u64(c) * (hidden >> 1u));
         u64 sG = (input_side ? u64(ffn >> 1u) : 64ull) * u64(TB);
         const u8* gb = mat + local * TB + u64(k_start) * sG;
-        bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-        u32 nw[trellis::blk_regs_b<K2, BOOK>];
-        trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
         trellis::word_map wm = trellis::book_map_b<K2, BOOK>(lane);
 
         const float* sur = su + u64(raw) * hidden;
-        u32 buf = 0u;
         bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
         u32 step_k = c_one ? DEC_COMPACT_CHUNK : CHUNK;
+        constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X);
+        bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+        u32 nw[Q7X ? 1u : trellis::blk_regs_b<K2, BOOK>]; u32 buf = 0u;
+        const u8* wg = nullptr; u64 pol = 0ull; u32 raw_w[Q7X ? trellis::q7x_reg_count<K2> : 1u];
+        if constexpr (Q7X) {
+            wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(!EVICT);
+            trellis::q7x_load_blk<K2>(wg, lane, pol, raw_w);
+        } else trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
         for (u32 c0 = k_start; c0 < k_end; c0 += step_k) {
             u32 nb = min(step_k, k_end - c0);
             if (c0 > k_start) prim::block_sync();
@@ -350,10 +364,7 @@ static __device__ __forceinline__ void dec_fc1_body(
                     trellis::load_e4_as(x, u64(xr) * hidden + col, x_bf16, v);
                     if (has_sg) {
 #pragma unroll
-                        for (u32 i = 0u; i < 4u; i++) {
-                            v[i] *= sg4[i];
-                            if (x_rnd) v[i] = prim::round_bf16(v[i]);
-                        }
+                        for (u32 i = 0u; i < 4u; i++) { v[i] *= sg4[i]; if (x_rnd) v[i] = prim::round_bf16(v[i]); }
                     }
 #pragma unroll
                     for (u32 i = 0u; i < 4u; i++) v[i] *= su4[i];
@@ -362,22 +373,30 @@ static __device__ __forceinline__ void dec_fc1_body(
                     else trellis::store_bfrag(sm.k.btab + sub * 512u, r, lane, v);
                 }
             }
-            const u32* xb = sm.k.btab + (c_one ? 0u : (lane << 1u));
-            for (u32 g = 0u; g < nb; g++) {
-                trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[buf]);
+            if constexpr (Q7X) {
                 prim::block_sync();
-                if (c0 + g + 1u < k_end) {
-                    gb += sG;
-                    trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
+                const u32* xb = sm.k.btab + (lane << 1u);
+                for (u32 g = 0u; g < nb; g++) {
+                    bool has_nxt = (c0 + g + 1u < k_end); if (has_nxt) wg += sG;
+                    if (c_one) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg, has_nxt, pol, xb, 64u, lane, wm, raw_w, acc);
+                    else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg, has_nxt, pol, xb, nb * 512u, lane, wm, raw_w, acc);
+                    xb += c_one ? 64u : 512u;
                 }
+            } else {
+                const u32* xb = sm.k.btab + (c_one ? 0u : (lane << 1u));
+                for (u32 g = 0u; g < nb; g++) {
+                    trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[buf]);
+                    prim::block_sync();
+                    if (c0 + g + 1u < k_end) { gb += sG; trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw); }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
-                dec_mma_sm70<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, c_one, wm, acc);
+                    dec_mma_sm70<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, c_one, wm, acc);
 #else
-                if (c_one) dec_mma_compact<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, wm, acc);
-                else trellis::blk_mma_b<K2, BOOK, 1u>(sm.k.wtiles[buf], xb, nb * 512u, j, wm, acc);
+                    if (c_one) dec_mma_compact<K2, BOOK>(sm.k.wtiles[buf], xb, j, lane, wm, acc);
+                    else trellis::blk_mma_b<K2, BOOK, 1u>(sm.k.wtiles[buf], xb, nb * 512u, j, wm, acc);
 #endif
-                xb += c_one ? 64u : 512u;
-                buf ^= 1u;
+                    xb += c_one ? 64u : 512u;
+                    buf ^= 1u;
+                }
             }
         }
         trellis::scale_acc<BOOK, 1u>(acc);
@@ -489,7 +508,7 @@ DEC_FC1_FAST(DEC_NAME3(dec_fc1_k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trelli
 #endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
 DEC_FC1_FAST(DEC_NAME3(dec_fc1_, DEC_Q7X_TAG, _q7x_v3), DEC_ONLY_K2, trellis::BOOK_Q7X,
-             128u * DEC_ONLY_K2, DEC_FC1_K3_BLK)
+             0u, DEC_FC1_K3_BLK)
 #endif
 #undef DEC_FC1_FAST
 
@@ -739,48 +758,84 @@ static __device__ __forceinline__ void dec_down_body(
     u32 n_v4 = compact ? 16u : 128u;
     const u32* bbase = down_btab + u64(slot) * chunks * bstride;
 
-    u32 nw[trellis::blk_regs_b<K2, BOOK>];
-    trellis::blk_load_b<K2, BOOK, EVICT>(base0, tid, aln0, nw);
-
     uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
     if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
     u32 ob1 = ob0 + 1u;
     u64 local1 = (DUAL && has1) ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
     const u8* gb0 = base0;
     const u8* gb1 = mat + local1 * TB;
-    bool aln1 = DUAL && has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
     float acc0[1][4] = {}, acc1[1][4] = {};
     u32 bbuf = 0u;
-    for (u32 c = 0u; c < chunks; c++) {
-        u32 wslot = DUAL ? 0u : bbuf;
-        trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[wslot]);
-        if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
-        prim::block_sync();
-        if (DUAL && has1) {
-            trellis::blk_load_b<K2, BOOK, EVICT>(gb1, tid, aln1, nw);
-            gb1 += sG;
-        } else if (c + 1u < chunks) {
-            gb0 += sG;
-            trellis::blk_load_b<K2, BOOK, EVICT>(gb0, tid, aln0, nw);
-        }
-        if (c + 1u < chunks && tid < n_v4) {
-            b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
-        }
-        dec_down_mma<K2, BOOK>(sm.k.wtiles[wslot], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
-        if constexpr (DUAL) {
-            if (has1) {
-                trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[1]);
-                prim::block_sync();
-                if (c + 1u < chunks) {
-                    gb0 += sG;
-                    trellis::blk_load_b<K2, BOOK, EVICT>(gb0, tid, aln0, nw);
-                }
-                dec_down_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[bbuf], j, lane, !compact, wm, acc1);
-            } else if (c + 1u < chunks) {
-                prim::block_sync();
+    if constexpr (BOOK == trellis::BOOK_Q7X) {
+        (void)aln0;
+        const u8* wg0 = trellis::q7x_warp_ptr<K2>(gb0, j, lane);
+        const u8* wg1 = trellis::q7x_warp_ptr<K2>(gb1, j, lane);
+        u64 pol = trellis::q7x_wpol(!EVICT);
+        u32 raw_w[trellis::q7x_reg_count<K2>];
+        trellis::q7x_load_blk<K2>(wg0, lane, pol, raw_w);
+        for (u32 c = 0u; c < chunks; c++) {
+            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+            prim::block_sync();
+            bool more = (c + 1u < chunks);
+            if (more && tid < n_v4) {
+                b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
             }
+            const u32* xb = sm.k.btab[bbuf] + (lane << 1u);
+            if constexpr (DUAL) {
+                if (has1) {
+                    if (compact) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg1, true, pol, xb, 64u, lane, wm, raw_w, acc0);
+                    else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg1, true, pol, xb, 512u, lane, wm, raw_w, acc0);
+                    wg1 += sG;
+                    if (more) wg0 += sG;
+                    if (compact) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg0, more, pol, xb, 64u, lane, wm, raw_w, acc1);
+                    else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg0, more, pol, xb, 512u, lane, wm, raw_w, acc1);
+                } else {
+                    if (more) wg0 += sG;
+                    if (compact) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg0, more, pol, xb, 64u, lane, wm, raw_w, acc0);
+                    else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg0, more, pol, xb, 512u, lane, wm, raw_w, acc0);
+                }
+            } else {
+                if (more) wg0 += sG;
+                if (compact) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg0, more, pol, xb, 64u, lane, wm, raw_w, acc0);
+                else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg0, more, pol, xb, 512u, lane, wm, raw_w, acc0);
+            }
+            bbuf ^= 1u;
         }
-        bbuf ^= 1u;
+    } else {
+        u32 nw[trellis::blk_regs_b<K2, BOOK>];
+        trellis::blk_load_b<K2, BOOK, EVICT>(base0, tid, aln0, nw);
+        bool aln1 = DUAL && has1 && ((reinterpret_cast<u64>(gb1) & 15ull) == 0ull);
+        for (u32 c = 0u; c < chunks; c++) {
+            u32 wslot = DUAL ? 0u : bbuf;
+            trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[wslot]);
+            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[bbuf])[tid] = b4;
+            prim::block_sync();
+            if (DUAL && has1) {
+                trellis::blk_load_b<K2, BOOK, EVICT>(gb1, tid, aln1, nw);
+                gb1 += sG;
+            } else if (c + 1u < chunks) {
+                gb0 += sG;
+                trellis::blk_load_b<K2, BOOK, EVICT>(gb0, tid, aln0, nw);
+            }
+            if (c + 1u < chunks && tid < n_v4) {
+                b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 1u) * bstride)[tid];
+            }
+            dec_down_mma<K2, BOOK>(sm.k.wtiles[wslot], sm.k.btab[bbuf], j, lane, !compact, wm, acc0);
+            if constexpr (DUAL) {
+                if (has1) {
+                    trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[1]);
+                    prim::block_sync();
+                    if (c + 1u < chunks) {
+                        gb0 += sG;
+                        trellis::blk_load_b<K2, BOOK, EVICT>(gb0, tid, aln0, nw);
+                    }
+                    dec_down_mma<K2, BOOK>(sm.k.wtiles[1], sm.k.btab[bbuf], j, lane, !compact, wm, acc1);
+                } else if (c + 1u < chunks) {
+                    prim::block_sync();
+                }
+            }
+            bbuf ^= 1u;
+        }
     }
     trellis::scale_acc<BOOK, 1u>(acc0);
     dec_down_epilogue(acc0, down_sv, signs_out, wts, out, pick_buf, cnt, out_dim, k_top, flags,
@@ -898,7 +953,7 @@ DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _pmul1x_v3), DEC_ONLY_K2, trellis::BOOK_PM
 DEC_DN_EMITX(DEC_NAME3(k, DEC_ONLY_K, _mul1_f16_v3), DEC_ONLY_K2, trellis::BOOK_MUL1_F16, 256u * DEC_ONLY_K2)
 #endif
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
-DEC_DN_EMITX(DEC_NAME3(DEC_Q7X_TAG, _q7x, _v3), DEC_ONLY_K2, trellis::BOOK_Q7X, 128u * DEC_ONLY_K2)
+DEC_DN_EMITX(DEC_NAME3(DEC_Q7X_TAG, _q7x, _v3), DEC_ONLY_K2, trellis::BOOK_Q7X, 0u)
 #endif
 #if !defined(DEC_ONLY_BOOK) || (DEC_ONLY_BOOK == 1 && !defined(DEC_ONLY_K2))
 DEC_DN_BOOK2(mul1, trellis::BOOK_MUL1, DEC_PMUL1X_BLK, DEC_PMUL1X_BLK)

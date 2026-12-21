@@ -6,55 +6,6 @@
 #include "pmcgx_pre.cuh"
 using namespace tessera;
 #if defined(TESSERA_CUDA)
-#define DTR_THREADS 256
-#ifndef DTR_PRE_SWIZZLE
-#define DTR_PRE_SWIZZLE 16u
-#endif
-#ifndef DTR_OUT_STREAM_MB
-#define DTR_OUT_STREAM_MB 8u
-#endif
-#ifndef DTR_T4_BLK
-#define DTR_T4_BLK 2
-#endif
-#ifndef DTR_RED_BLK
-#define DTR_RED_BLK 4
-#endif
-#ifndef DTR_PREP_BLK
-#if defined(PTR_PREFILL) && DTR_MX8
-#define DTR_PREP_BLK 6
-#else
-#define DTR_PREP_BLK 4
-#endif
-#endif
-#ifdef DTR_T8_BLK
-#define DTR_T8_K2_BLK DTR_T8_BLK
-#else
-#define DTR_T8_BLK 2
-#define DTR_T8_K2_BLK (DTR_MX8 ? 3 : 2)
-#endif
-#ifndef DTR_T12_BLK
-#define DTR_T12_BLK 2
-#endif
-#ifndef DTR_T16_BLK
-#define DTR_T16_BLK ((!DTR_MX8 && __CUDA_ARCH__ < 800) ? 1 : 2)
-#endif
-#ifndef DTR_GEN4_BLK
-#define DTR_GEN4_BLK 2
-#endif
-#ifndef DTR_GEN8_BLK
-#define DTR_GEN8_BLK 2
-#define DTR_GEN8_DEFAULT 1
-#endif
-#ifndef DTR_GEN12_BLK
-#define DTR_GEN12_BLK 2
-#endif
-#ifndef DTR_GEN16_BLK
-#if __CUDA_ARCH__ == 750 && PRE_ONLY_K2 == 9 && PRE_ONLY_BOOK == 3
-#define DTR_GEN16_BLK 1
-#else
-#define DTR_GEN16_BLK 2
-#endif
-#endif
 #if DTR_MX8
 #define PTR_T16_BLK DTR_T16_BLK
 #else
@@ -169,6 +120,14 @@ static __device__ __forceinline__ void dtr_kloop(
     u32 btab[BS][BW], float acc[NT][4], LoadX load_x, PreMma&& pre) {
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
+    if constexpr (BOOK == trellis::BOOK_Q7X) {
+#if defined(PTR_PREFILL)
+        auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk); };
+#else
+        auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
+#endif
+        trellis::kloop_q7x_pre<K2, NT, BS, (DTR_MX8 != 0), BW>(gb, sG, blk_per, active_ti, j, lane, wm, btab, acc, lx, pre);
+    } else {
 #if defined(PTR_PREFILL)
     if constexpr (BS == 1u) {
         for (u32 c0 = 0u; c0 < blk_per; c0++) {
@@ -228,6 +187,7 @@ static __device__ __forceinline__ void dtr_kloop(
 #endif
             if (has_nxt) prim::block_sync();
         }
+    }
     }
     if constexpr (trellis::book_scale<BOOK>() != 1.0f) { constexpr float s = trellis::book_scale<BOOK>();
 #pragma unroll
@@ -388,7 +348,7 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if !defined(PRE_ONLY_DTR_K4)
 #if defined(PRE_ONLY_BOOK) && PRE_ONLY_BOOK == 6 && defined(PRE_ONLY_K2)
-#define DTR_PK2_W (128u * PRE_ONLY_K2)
+#define DTR_PK2_W 0u
 #elif defined(PRE_ONLY_K2) && PRE_ONLY_K2 > 8
 #define DTR_PK2_W 3072u
 #elif defined(PRE_ONLY_K2_GEN) && defined(PRE_ONLY_K2) && (PRE_ONLY_K2 == 3 || PRE_ONLY_K2 == 4)
@@ -735,6 +695,8 @@ static __device__ __forceinline__ void ptr_pre_body(
 #if DTR_MX8
     if constexpr (K2_L2 && K2 == 4u && BOOK == trellis::BOOK_MUL1) {
         trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_total, active_ti, j, lane, pt.keep_l2, sm.k23.btab, acc, load_x, pre);
+    } else if constexpr (K2_L2 && BOOK == trellis::BOOK_Q7X) {
+        trellis::kloop_q7x_mx8<K2, NT>(gb, sG, blk_total, active_ti, j, lane, pt.keep_l2, sm.k23.btab, acc, load_x, pre);
     } else
 #endif
     {
@@ -858,7 +820,7 @@ static __device__ void ptr_pre_pmcgx_go(PTR_PRE_P, u32 post, float cap, const pt
 #define PTR_PRE_ARGS const float* xpre, const u8* w, const u32* meta, const float* sv, const trellis::o_t* extra, const float* aux, trellis::y_t* out, u32 rows, u32 n, u32 k, u32 count, u32 first, u32 bits, u32 book, u32 turned, u32 post, float cap, const float* su_in, const float* su_div
 #define PTR_PRE_FAST(NAME, K, BOOK, NT, BLK) extern "C" __global__ __launch_bounds__(DTR_THREADS, BLK) void PTR_SYM(NAME)(PTR_PRE_ARGS) { \
     (void)bits; (void)book; (void)turned; if (ptr_maybe_zero(out, rows, n, post)) return; \
-    constexpr bool L2 = DTR_MX8 && (K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3); \
+    constexpr bool L2 = DTR_MX8 && (((K) == 4u && (BOOK) == trellis::BOOK_MUL1 && ((NT) == 8u ? (BLK) < 4 : (BLK) < 3)) || (BOOK) == trellis::BOOK_Q7X); \
     __shared__ ptr_pre_smem<NT, L2> sm; ptr_tile pt; \
     if (!ptr_pre_start<NT>(w, meta, out, rows, n, k, count, first, K, BOOK, post, sm.e.rids, pt, su_in, su_div)) return; \
     ptr_pre_body<K, BOOK, NT, true, L2>(PTR_PRE_A, post, cap, pt, sm); }

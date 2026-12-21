@@ -27,7 +27,7 @@ namespace {
 union alignas(16) cbf_smem {
 #if CBF_STAGES == 2
 #if defined(W_I8)
-    struct { u32 sx[2][128][16]; u32 raw[2][256][matmul::MX8_ROW_W]; u32 wide[256][16]; } k;
+    struct { u32 sx[2][128][16]; u32 raw[256][matmul::MX8_ROW_W]; u32 wide[256][16]; } k;
 #else
     struct { u32 sx[2][128][16]; u32 sw[2][256][16]; } k;
 #endif
@@ -39,7 +39,7 @@ union alignas(16) cbf_smem {
 };
 #if CBF_STAGES == 2
 #if defined(W_I8)
-static_assert(sizeof(cbf_smem) == 53248u, "cbf_smem 2-stage mx8 size");
+static_assert(sizeof(cbf_smem) == 43008u, "cbf_smem 2-stage mx8 size");
 #else
 static_assert(sizeof(cbf_smem) == 49152u, "cbf_smem 2-stage bf16 size");
 #endif
@@ -133,13 +133,13 @@ TESSERA_FN void cbf_n256_run(
     const mma::x_t* xp = x + u64(r0 + tr) * k;
 #if defined(W_I8)
 #if CBF_STAGES == 2
-    auto raw = sm.k.raw; auto wide = sm.k.wide;
+    auto raw_of = [&](u32) -> u32 (*)[matmul::MX8_ROW_W] { return sm.k.raw; }; auto wide = sm.k.wide;
 #else
-    auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]); auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
+    auto raw = reinterpret_cast<u32 (*)[256][matmul::MX8_ROW_W]>(&sm.k.sw[0][0][0]); auto raw_of = [&](u32 st) -> u32 (*)[matmul::MX8_ROW_W] { return raw[st]; }; auto wide = reinterpret_cast<u32 (*)[16]>(&raw[3][0][0]);
 #endif
     u32 cr = tid >> 1u, ch = tid & 1u, kx = (tc << 3u);
     auto issue = [&](u32 st, u32 si) {
-        matmul::mx8_stage<256u, CBF_THREADS>(raw[st], static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
+        matmul::mx8_stage<256u, CBF_THREADS>(raw_of(st), static_cast<const u8*>(w), 0u, n, u64(k >> 5u) * 33ull, si, steps, tid);
 #if defined(X_BF16)
         matmul::cp16_bf16(&sm.k.sx[st][tr][tsw], xp + (si << 5u) + kx, (okm & 4u) && (si << 5u) + kx < k);
 #endif
@@ -177,7 +177,7 @@ TESSERA_FN void cbf_n256_run(
         else matmul::cp_wait1();
         prim::block_sync();
 #if defined(W_I8)
-        matmul::mx8_widen(raw[st][cr], wide[cr], cr, s, ch); prim::block_sync();
+        matmul::mx8_widen(raw_of(st)[cr], wide[cr], cr, s, ch); prim::block_sync();
         const u32 (*sw)[16] = wide;
 #else
         const u32 (*sw)[16] = sm.k.sw[st];
