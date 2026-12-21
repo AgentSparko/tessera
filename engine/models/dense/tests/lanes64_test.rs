@@ -261,5 +261,5 @@ wide_host! {
     wide_granite: "granite" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lane_softmax", "lanes", "listed_attend", "tiled_64x64"];
     wide_inkling2: "inkling2" => ["l2_clip_scatter", "lane_add_norm", "lane_add_rms", "lane_add_rms_save", "lane_norm", "lane_rms", "lane_softmax", "lanes", "listed_attend", "pair_lane_rms", "rms_scatter", "tiled_64x64"];
     wide_deepseek: "deepseek" => ["lane_add_norm", "lane_add_norm_save", "lane_norm", "lanes", "listed_attend", "mla_kv_scatter", "stacked_lanes", "tiled_64x64"];
-    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "rms_scatter", "tiled_64x64"];
+    wide_gemma4: "gemma4" => ["lane_add_norm_save", "lane_norm", "lane_rms", "lanes", "listed_attend", "norm_rope", "post_norm_add", "post_norm_add_norm", "rms_scatter", "tiled_64x64"];
 }

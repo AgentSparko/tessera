@@ -26,7 +26,13 @@ fn blend_one(branch: f32, resid: f32, w: f32) -> f32 {
 
 /// Computes inverse RMS scale across warps in a block.
 #[kernel]
-fn block_rms_inv(sq: f32, width: u32, eps: f32, #[build] lanes: u32, #[build] warps: u32) -> f32 {
+pub(crate) fn block_rms_inv(
+    sq: f32,
+    width: u32,
+    eps: f32,
+    #[build] lanes: u32,
+    #[build] warps: u32,
+) -> f32 {
     let mut tot = sq;
     tot = sum32(tot);
     if warps > 1 {
@@ -39,6 +45,7 @@ fn block_rms_inv(sq: f32, width: u32, eps: f32, #[build] lanes: u32, #[build] wa
         for wi in 0..warps {
             tot += red[wi];
         }
+        barrier();
     }
     rsqrt(tot / width as f32 + eps)
 }
@@ -257,7 +264,7 @@ fn gate_load(k: &ResidGate, _: usize) -> Option<Load> {
     })
 }
 
-fn float_form(f: &dyn Stored) -> bool {
+pub(crate) fn float_form(f: &dyn Stored) -> bool {
     matches!(
         f.dtype(),
         DType::F32 | DType::Bf16 | DType::F16 | DType::Fp8
