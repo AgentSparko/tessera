@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.8.18](https://github.com/kindlingai/tessera/compare/v0.8.17...v0.8.18) (2026-12-21)
+
+
+### Features
+
+* **registry:** name a registered entry ([#4129](https://github.com/kindlingai/tessera/issues/4129)) ([511c185](https://github.com/kindlingai/tessera/commit/511c185175bd13310d35b1391aab0267007914cc))
+* **tasks:** add lark subspan and forced JSON-body tool grammar compiler ([#4131](https://github.com/kindlingai/tessera/issues/4131)) ([c461a98](https://github.com/kindlingai/tessera/commit/c461a9863fa5636bfacf612526ce96a0b9f9a9cb))
+
+
+### Bug Fixes
+
+* **recipe:** define RENEW via cfg!(test) for merged-lint ([#4139](https://github.com/kindlingai/tessera/issues/4139)) ([9842956](https://github.com/kindlingai/tessera/commit/98429563a9ae18657a38aecf1683656d0dc01d87))
+* **run-device:** reclaim held scratch buffers on replan OOM ([#4138](https://github.com/kindlingai/tessera/issues/4138)) ([2155a81](https://github.com/kindlingai/tessera/commit/2155a81dd8bbffad54f176e1a596a9cb238aeede))
+* **speculate-draft:** fix shortlist Gumbel numerics and cached feeds ([#4144](https://github.com/kindlingai/tessera/issues/4144)) ([6e04d99](https://github.com/kindlingai/tessera/commit/6e04d9963106b2810abe0e5accec730dee0b72c4))
+* **speculate-draft:** pass entry 1 to build_block_feeds in run_cached_batch_coupled ([#4140](https://github.com/kindlingai/tessera/issues/4140)) ([29b4fb2](https://github.com/kindlingai/tessera/commit/29b4fb22e2f18e3a76cb8776226a6b57dbcd3e31))
+* **tasks,routes:** log embed OOMs, return 503 on OverBudget, and split batches on OOM ([#4123](https://github.com/kindlingai/tessera/issues/4123)) ([525c815](https://github.com/kindlingai/tessera/commit/525c81505ff0cb37fce16c89ce74e4eb7a9f8888))
+* **tasks,serve:** skip max-bound warm on largest-input towers and honor embed length bounds ([#4134](https://github.com/kindlingai/tessera/issues/4134)) ([d04f780](https://github.com/kindlingai/tessera/commit/d04f780f37354af16558d07d33e13fa99230f0d8))
+
+
+### Performance
+
+* **cuda-attention:** add SM120 64-head INT4 MXFP8 MLA with fused WHT and multi-row on sm_121 ([#4125](https://github.com/kindlingai/tessera/issues/4125)) ([08b7cbb](https://github.com/kindlingai/tessera/commit/08b7cbb5ea75a99e7b77bb31aca1029be8ff5e4c))
+* **cuda-delta:** vectorize prep 16B I/O, pre-swizzle scratch, and stream rec state/U on sm_121 ([#4133](https://github.com/kindlingai/tessera/issues/4133)) ([673a473](https://github.com/kindlingai/tessera/commit/673a473910e749d853433abefd792c5718c1c829))
+* **cuda-head:** double-buffer wtiles, chunk NT=3/4, and dual-stage X in cuda_trellis_multi on sm_121 ([#4150](https://github.com/kindlingai/tessera/issues/4150)) ([1d56f16](https://github.com/kindlingai/tessera/commit/1d56f16d4bd7d3c6466ffb9036af7f0925b2baa9))
+* **cuda-int8:** add CSE-shared W8A8 m16n8k32 int8 Tensor-Core path for cuda_int8_g ([#4143](https://github.com/kindlingai/tessera/issues/4143)) ([112ef00](https://github.com/kindlingai/tessera/commit/112ef00818abeac0e6042360801a77bb96c9ff15))
+* **cuda-trellis-moe:** coalesced SMEM wtiles and unfused q7x prefill on sm_121 ([#4137](https://github.com/kindlingai/tessera/issues/4137)) ([d9de95b](https://github.com/kindlingai/tessera/commit/d9de95be9a7ba93942882cab072a58d456a261c9))
+* **cuda-trellis-moe:** widen Q7X decode K-tile prefetch and parallelize FC1 loads on sm_121 ([#4148](https://github.com/kindlingai/tessera/issues/4148)) ([d063fd2](https://github.com/kindlingai/tessera/commit/d063fd2a61b918ef4068825d359b818b2ed28bc9))
+* **cuda-trellis:** raise sm_120 multi/swiglu occupancy via peak-work-guarded splits ([#4142](https://github.com/kindlingai/tessera/issues/4142)) ([6025e7f](https://github.com/kindlingai/tessera/commit/6025e7f848efafd0a0dfd0bbc2672962646b1194))
+* **lower:** keep f32 form on non-bf16 crossing stages ([#4147](https://github.com/kindlingai/tessera/issues/4147)) ([b4fa323](https://github.com/kindlingai/tessera/commit/b4fa323244bd6fe3a2aa15fdc715a9c63b06e82c))
+* **moe,graph:** balance GridBal odd-rank sharding, CTA-scaled fc1_split_k, and fix sm_121 pf_cast_finish fence race ([#3323](https://github.com/kindlingai/tessera/issues/3323)) ([6774a1b](https://github.com/kindlingai/tessera/commit/6774a1bfaee6c37ca8e1064279a097c51b59e8cc))
+* **speculate:** prevent BatchAdaptive slot starvation and multi-slot SpecLen timing pollution ([#4132](https://github.com/kindlingai/tessera/issues/4132)) ([d47a18a](https://github.com/kindlingai/tessera/commit/d47a18ab8db6711c0ea08bba4a02e111496eeb04))
+* **steps,rules:** generalize side-lane MoE router detection via Kernel::side_route ([#4135](https://github.com/kindlingai/tessera/issues/4135)) ([34e187e](https://github.com/kindlingai/tessera/commit/34e187e3d88de33d917d31d32249158832085c48))
+
 ## [0.8.17](https://github.com/kindlingai/tessera/compare/v0.8.16...v0.8.17) (2026-12-21)
 
 
