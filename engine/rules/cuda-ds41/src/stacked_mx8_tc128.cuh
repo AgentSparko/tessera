@@ -2,16 +2,6 @@
 
 #if defined(TESSERA_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 
-template <u16 BA, u16 BB>
-static __device__ __forceinline__ void smx8_mma_mx8(
-    float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {
-    const u16 z = 0u, ba = BA, bb = BB;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(ba), "h"(z), "r"(sb), "h"(bb), "h"(z));
-}
 static __device__ __forceinline__ u32 smx8_bmax_nan(u32 a, u32 b) {
     u32 r;
     asm("max.NaN.bf16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
@@ -229,8 +219,8 @@ static __device__ __forceinline__ void smx8_run_k32p(
         u32 sb1 = sxs_st[m_base + (q << 4u) + 8u + g];
 #pragma unroll
         for (u32 ni = 0u; ni < 2u; ni++) {
-            smx8_mma_mx8<BA, BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
-            smx8_mma_mx8<BA, BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+            mma::mma_mx8(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0, BA, BB);
+            mma::mma_mx8(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1, BA, BB);
         }
     }
 }
@@ -271,20 +261,6 @@ static __device__ __forceinline__ void smx8_cp_w128(
     }
     matmul::cp_commit();
 }
-template <u32 SH>
-static __device__ __forceinline__ void smx8_load_fa(
-    const u32* sw0, const u32* sw1, u32 w_base, u32 t, u32 (&fa)[4]) {
-    u32 w0 = w_base + t;
-    if constexpr (SH == 0u) {
-        fa[0] = sw0[w0]; fa[1] = sw1[w0];
-        fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u];
-    } else {
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[0]) : "r"(sw0[w0]), "r"(sw0[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[1]) : "r"(sw1[w0]), "r"(sw1[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[2]) : "r"(sw0[w0 + 4u]), "r"(sw0[w0 + 5u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
-    }
-}
 template <u32 SH, u32 C_BASE, u16 BB>
 static __device__ __forceinline__ void smx8_run_k32(
     const u32 (*sw_st)[20], const u32 (*sx_st)[16], const u32* sxs_st,
@@ -296,7 +272,7 @@ static __device__ __forceinline__ void smx8_run_k32(
         u32 nr0 = n_base + (ni << 4u) + g, nr1 = nr0 + 8u;
         const u32 *sw0 = sw_st[nr0], *sw1 = sw_st[nr1];
         sa[ni] = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[bo]);
-        smx8_load_fa<SH>(sw0, sw1, w_base, t, fa[ni]);
+        matmul::mx8_load_fa<SH>(sw0, sw1, w_base + t, fa[ni]);
     }
     u32 sx_base = static_cast<u32>(
         __cvta_generic_to_shared(&sx_st[m_base + lb_row][smx8_swiz16(lb_row, C_BASE | lb_half)]));
@@ -313,8 +289,8 @@ static __device__ __forceinline__ void smx8_run_k32(
         u32 sb1 = sxs_st[m_base + (q << 4u) + 8u + g];
 #pragma unroll
         for (u32 ni = 0u; ni < 2u; ni++) {
-            smx8_mma_mx8<0u, BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
-            smx8_mma_mx8<0u, BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+            mma::mma_mx8(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0, 0u, BB);
+            mma::mma_mx8(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1, 0u, BB);
         }
     }
 }

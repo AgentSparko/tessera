@@ -78,19 +78,6 @@ static __device__ __forceinline__ uint4 smx8_ld_ev4(const void* p, u64 pol) {
     return v;
 }
 
-template <u32 SH>
-static __device__ __forceinline__ void smx8_fa512(
-    const u32* sw0, const u32* sw1, u32 w0, u32 (&fa)[4]) {
-    if constexpr (SH == 0u) {
-        fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u];
-    } else {
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[0]) : "r"(sw0[w0]), "r"(sw0[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[1]) : "r"(sw1[w0]), "r"(sw1[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[2]) : "r"(sw0[w0 + 4u]), "r"(sw0[w0 + 5u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
-    }
-}
-
 template <u32 NT, u32 BLK>
 static __device__ __forceinline__ void smx8_tc16_blk(
     const u32* sw0, const u32* sw1, u32 sa_in, u32 warp, const mma::x_t* const x_row[NT], u32 rows,
@@ -105,7 +92,7 @@ static __device__ __forceinline__ void smx8_tc16_blk(
     constexpr u32 OFF = BLK * 33u, SH = ((OFF + 1u) & 3u) << 3u, W_ADD = (OFF + 1u) >> 2u;
     u32 bo = warp * 132u + OFF;
     u32 sa = u32(reinterpret_cast<const u8*>((t & 1u) ? sw1 : sw0)[bo]);
-    smx8_fa512<SH>(sw0, sw1, warp * 33u + W_ADD + t, fa);
+    matmul::mx8_load_fa<SH>(sw0, sw1, warp * 33u + W_ADD + t, fa);
 #endif
     u32 k_blk = (ch_blk + (warp << 2u) + BLK) << 5u;
 #pragma unroll

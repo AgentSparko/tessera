@@ -235,6 +235,18 @@ TESSERA_FN u32 unaligned_u32(const u32* s, u32 byte_off) {
     return out;
 }
 
+// MXFP8 `m16n8k32` A fragment, shifted `SH` bits.
+template <u32 SH> TESSERA_FN void mx8_load_fa(const u32* sw0, const u32* sw1, u32 w0, u32 (&fa)[4]) {
+    if constexpr (SH == 0u) {
+        fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u];
+    } else {
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[0]) : "r"(sw0[w0]), "r"(sw0[w0 + 1u]), "n"(SH));
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[1]) : "r"(sw1[w0]), "r"(sw1[w0 + 1u]), "n"(SH));
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[2]) : "r"(sw0[w0 + 4u]), "r"(sw0[w0 + 5u]), "n"(SH));
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
+    }
+}
+
 template <u32 KS> TESSERA_FN u32 swiz(u32 r, u32 c) {
     return (c ^ (KS == 32u ? (r & 7u) : ((r >> 1u) & 3u))) << 2u;
 }

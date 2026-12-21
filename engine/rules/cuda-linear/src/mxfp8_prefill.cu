@@ -60,18 +60,6 @@ TESSERA_FN void cmx_load_fa(const u32* sw0, const u32* sw1, u32 w0, u32 w1, u32 
     };
     half(sw0, w0, fa[0], fa[2]); half(sw1, w1, fa[1], fa[3]);
 }
-#else
-template <u32 SH>
-TESSERA_FN void cmx_load_fa(const u32* sw0, const u32* sw1, u32 w_base, u32 t, u32 (&fa)[4]) {
-    u32 w0 = w_base + t;
-    if constexpr (SH == 0u) { fa[0] = sw0[w0]; fa[1] = sw1[w0]; fa[2] = sw0[w0 + 4u]; fa[3] = sw1[w0 + 4u]; }
-    else {
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[0]) : "r"(sw0[w0]), "r"(sw0[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[1]) : "r"(sw1[w0]), "r"(sw1[w0 + 1u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[2]) : "r"(sw0[w0 + 4u]), "r"(sw0[w0 + 5u]), "n"(SH));
-        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(fa[3]) : "r"(sw1[w0 + 4u]), "r"(sw1[w0 + 5u]), "n"(SH));
-    }
-}
 #endif
 struct CmxIdx { u32 tid, wm, g, t, n_base, m_base, odd_g, lb_row, lb_half; };
 template <bool N16>
@@ -83,18 +71,6 @@ TESSERA_FN CmxIdx cmx_make_idx(u32 k) {
 }
 TESSERA_FN void cmx_cp16_full(void* smem, const void* gmem) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(cmx_smem(smem)), "l"(gmem)); }
 TESSERA_FN void cmx_ldm4_off(u32 (&r)[4], u32 a) { asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a)); }
-#if defined(CMX_PLANAR)
-template <u16 BA, u16 BB>
-TESSERA_FN void cmx_mma_mx8_ba(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb) {
-    const u16 ba = BA, bb = BB, z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3"
-        ".f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(ba), "h"(z), "r"(sb), "h"(bb), "h"(z));
-}
-#endif
 template <u32 NI, u32 QN, u32 SH, u32 C_BASE, u16 BB, u32 SXS_STRIDE = 1u, u16 BA = BB>
 TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16], const u32* sxs,
 #if defined(CMX_PLANAR)
@@ -130,7 +106,7 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16]
 #if CMX_K32
         cmx_load_fa<0u>(sw0, sw1, w0, w1, sh, idx.t, fa[ni]);
 #else
-        cmx_load_fa<SH>(sw0, sw1, w0, idx.t, fa[ni]);
+        matmul::mx8_load_fa<SH>(sw0, sw1, w0 + idx.t, fa[ni]);
 #endif
     }
 #endif
@@ -144,11 +120,11 @@ TESSERA_FN void cmx_run_k32(const u32 (*sw_st)[CMX_SW_W], const u32 (*sx_st)[16]
 #pragma unroll
         for (u32 ni = 0u; ni < NI; ni++) {
 #if defined(CMX_PLANAR)
-            cmx_mma_mx8_ba<BA, BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
-            cmx_mma_mx8_ba<BA, BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+            mma::mma_mx8(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0, BA, BB);
+            mma::mma_mx8(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1, BA, BB);
 #else
-            prefill_mma_mx8<BB>(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0);
-            prefill_mma_mx8<BB>(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1);
+            mma::mma_mx8(acc[ni][q << 1u], fa[ni], fb0, sa[ni], sb0, 0u, BB);
+            mma::mma_mx8(acc[ni][(q << 1u) + 1u], fa[ni], fb1, sa[ni], sb1, 0u, BB);
 #endif
         }
     }
