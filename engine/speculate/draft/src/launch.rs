@@ -311,69 +311,6 @@ pub(crate) fn ttt_read_batch(
     )))
 }
 
-/// Raw logits `(vocab, logits, conf, backbone)` for solo slot 0.
-pub type DraftLogits = (usize, Vec<f32>, Option<Vec<f32>>, Option<Vec<u32>>);
-
-impl crate::Drafter {
-    /// Whether this drafter exposes raw per-position logits.
-    pub fn has_logits(&self) -> bool {
-        self.has_logits
-    }
-
-    /// Whether this drafter uses a Markov greedy backbone head.
-    pub fn has_markov(&self) -> bool {
-        self.has_markov
-    }
-
-    /// Optional draft-to-target token map for focused vocabularies.
-    pub fn d2t_table(&self) -> Option<&[u32]> {
-        self.d2t.table()
-    }
-
-    /// Output roles required for solo speculative tree construction.
-    pub fn draft_wants_tree(&self) -> tessera_lower::Wants {
-        self.draft_wants_for(true, false)
-    }
-
-    /// Reads raw logits, confidence, and backbone for solo slot 0.
-    pub fn read_draft_logits(&mut self, outputs: &[Slot]) -> Result<Option<DraftLogits>, Error> {
-        let Some(l_slot) = self.slot_by_role(outputs, Role::Logits) else {
-            return Ok(None);
-        };
-        let n = self.draft_k;
-        let logits = self
-            .core
-            .runner
-            .read(l_slot)?
-            .floats()
-            .map_err(RunError::from)?
-            .to_vec();
-        if n == 0 || logits.is_empty() || !logits.len().is_multiple_of(n) {
-            return Err(Error::Rows);
-        }
-        let vocab = logits.len() / n;
-        let conf = if self.has_conf
-            && let Some(s) = self.slot_by_role(outputs, Role::Taps)
-        {
-            let r = self.core.runner.read(s)?;
-            let v = r.floats().map_err(RunError::from)?;
-            (v.len() >= n).then(|| v[..n].to_vec())
-        } else {
-            None
-        };
-        let backbone = if self.has_markov
-            && let Some(t_slot) = self.slot_by_role(outputs, Role::Tokens)
-        {
-            let mut ids = self.core.runner.ids(t_slot)?;
-            self.d2t.remap(&mut ids)?;
-            (ids.len() >= n).then(|| ids[..n].to_vec())
-        } else {
-            None
-        };
-        Ok(Some((vocab, logits, conf, backbone)))
-    }
-}
-
 /// Owned inputs for one DFlash tap batch launch.
 pub(crate) struct PackedTap {
     pub(crate) feeds: Vec<Option<Tensor>>,

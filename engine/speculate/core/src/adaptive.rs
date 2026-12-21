@@ -18,6 +18,7 @@ pub struct StepCost {
     top_k: f64,
     x: [f64; 4],
     p: [[f64; 4]; 4],
+    draft_jump: f64,
     n: u64,
     prev_ms: Option<f64>,
 }
@@ -32,7 +33,7 @@ impl StepCost {
                 e as f64,
                 k as f64,
                 [
-                    (base_ms + draft_ms).max(1.0),
+                    base_ms.max(1.0),
                     (per_row_ms / (k as f64 * 0.78)).max(0.05),
                     (per_row_ms * 0.16).max(0.5),
                     1.0,
@@ -42,7 +43,7 @@ impl StepCost {
             None => (
                 0.0,
                 0.0,
-                [(base_ms + draft_ms).max(1.0), 0.0, per_row_ms.max(0.1), 1.0],
+                [base_ms.max(1.0), 0.0, per_row_ms.max(0.1), 1.0],
                 diag([400.0, 0.0, 4.0, 0.0]),
             ),
         };
@@ -51,6 +52,7 @@ impl StepCost {
             top_k,
             x,
             p,
+            draft_jump: draft_ms.max(0.0),
             n: 0,
             prev_ms: None,
         }
@@ -67,9 +69,15 @@ impl StepCost {
 
     /// Predicted step latency in milliseconds for `raw_rows` verify rows.
     pub fn cost(&self, raw_rows: usize) -> f64 {
+        self.cost_for(raw_rows, true)
+    }
+
+    /// Predicted step latency in milliseconds, with or without drafter overhead.
+    pub fn cost_for(&self, raw_rows: usize, any_draft: bool) -> f64 {
         let t = row_bucket(raw_rows) as f64;
         let [base, pe, pt, d] = self.x;
-        (base + pe * self.experts(d * t) + pt * t).max(1.0)
+        let jump = if any_draft { self.draft_jump } else { 0.0 };
+        (base + jump + pe * self.experts(d * t) + pt * t).max(1.0)
     }
 
     /// Number of accepted timing observations.
@@ -77,8 +85,24 @@ impl StepCost {
         self.n
     }
 
-    /// Updates the EKF from one measured steady decode step.
+    /// Updates the additive draft-step latency jump (`T_draft + T_peek_commit`).
+    pub fn observe_draft_jump(&mut self, ms: f64) {
+        if ms.is_finite() && (0.0..=10_000.0).contains(&ms) {
+            self.draft_jump = if self.draft_jump > 0.0 {
+                0.8 * self.draft_jump + 0.2 * ms
+            } else {
+                ms
+            };
+        }
+    }
+
+    /// Updates EKF from one steady decode step with draft.
     pub fn observe(&mut self, raw_rows: usize, ms: f64) {
+        self.observe_for(raw_rows, ms, true);
+    }
+
+    /// Updates EKF from one steady step, noting whether draft ran.
+    pub fn observe_for(&mut self, raw_rows: usize, ms: f64, any_draft: bool) {
         if !ms.is_finite() || ms <= 0.0 || ms > 10_000.0 {
             return;
         }
@@ -91,15 +115,18 @@ impl StepCost {
                 self.prev_ms = Some(ms);
                 return;
             }
-            let pred = self.cost(raw_rows);
+            let pred = self.cost_for(raw_rows, any_draft);
             if ms < 0.5 * pred || ms > 2.0 * pred {
                 let scale = (ms / pred).clamp(0.05, 20.0);
                 self.x[0] = (self.x[0] * scale).max(1.0);
                 self.x[1] *= scale;
                 self.x[2] *= scale;
+                if any_draft {
+                    self.draft_jump *= scale;
+                }
             }
         }
-        let pred = self.cost(raw_rows);
+        let pred = self.cost_for(raw_rows, any_draft);
         if self.n > 0 && (ms <= 0.5 * pred || ms >= 2.0 * pred + 20.0) {
             return;
         }
@@ -355,9 +382,24 @@ impl BatchAdaptive {
         self.cost.observe(raw_rows, ms);
     }
 
+    /// Records one measured steady step, noting whether draft ran.
+    pub fn observe_step_for(&mut self, raw_rows: usize, ms: f64, any_draft: bool) {
+        self.cost.observe_for(raw_rows, ms, any_draft);
+    }
+
+    /// Records measured draft-step overhead (`T_draft + T_peek_commit`).
+    pub fn observe_draft_jump(&mut self, ms: f64) {
+        self.cost.observe_draft_jump(ms);
+    }
+
     /// Predicted DFlash verify + draft latency in milliseconds for `raw_rows`.
     pub fn step_cost(&self, raw_rows: usize) -> f64 {
         self.cost.cost(raw_rows)
+    }
+
+    /// Predicted step latency in milliseconds, with or without draft.
+    pub fn step_cost_for(&self, raw_rows: usize, any_draft: bool) -> f64 {
+        self.cost.cost_for(raw_rows, any_draft)
     }
 
     /// Number of accepted step timing observations in the EKF.
@@ -395,25 +437,24 @@ impl BatchAdaptive {
         }
     }
 
-    /// Allocates per-slot draft counts maximizing harmonic mean tokens per ms.
+    /// Allocates per-slot draft counts maximizing aggregate tokens per ms.
     pub fn alloc_drafts(
         &mut self,
         fixed: (usize, usize, f64),
         slots: &[SlotAsk<'_>],
     ) -> Vec<usize> {
-        let (fixed_rows, fixed_slots, fixed_inv) = fixed;
+        let (fixed_rows, fixed_slots, fixed_exp) = fixed;
         let n = slots.len();
         if n == 0 {
             return Vec::new();
         }
         let mut ks = vec![0usize; n];
         let mut caps = vec![0usize; n];
-        let mut slot_exp = vec![1.0f64; n];
         let mut next_surv = vec![0.0f64; n];
         let mut conds: Vec<[f64; MAX_K]> = Vec::with_capacity(n);
         let mut rows = fixed_rows + n;
-        let mut inv_sum = fixed_inv;
-        let total_slots = (fixed_slots + n) as f64;
+        let mut exp_sum = fixed_exp;
+        let min_rows = fixed_slots + n;
         for (si, ask) in slots.iter().enumerate() {
             let cap = ask.avail.min(self.max_k);
             caps[si] = cap;
@@ -424,23 +465,24 @@ impl BatchAdaptive {
             }
             conds.push(ps);
             if cap == 0 {
-                inv_sum += 1.0;
+                exp_sum += 1.0;
                 continue;
             }
             let p0 = ps[0];
-            if ask.cond.is_some() && (n == 1 || p0 < 0.25) {
+            if ask.cond.is_some() {
+                exp_sum += 1.0;
                 next_surv[si] = p0;
             } else {
                 ks[si] = 1;
                 rows += 1;
-                slot_exp[si] = 1.0 + p0;
+                exp_sum += 1.0 + p0;
                 next_surv[si] = if cap > 1 { p0 * ps[1] } else { 0.0 };
             }
-            inv_sum += 1.0 / slot_exp[si];
         }
+        let any_draft = rows > min_rows;
         let mut best_ks = ks.clone();
         let mut best_rows = rows;
-        let mut best_score = (total_slots / inv_sum) / self.cost.cost(rows);
+        let mut best_score = exp_sum / self.cost.cost_for(rows, any_draft);
         let mut cur_ks: Option<Vec<usize>> = (rows == self.last_rows).then(|| ks.clone());
         let mut cur_score = best_score;
         let rem_total: usize = (0..n).map(|i| caps[i].saturating_sub(ks[i])).sum();
@@ -451,8 +493,7 @@ impl BatchAdaptive {
                 if ks[i] >= caps[i] {
                     continue;
                 }
-                let e = slot_exp[i];
-                let gain = next_surv[i] / (e * (e + next_surv[i]));
+                let gain = next_surv[i];
                 if gain > best_gain {
                     best_gain = gain;
                     pick = Some(i);
@@ -461,10 +502,23 @@ impl BatchAdaptive {
             let Some(si) = pick else {
                 break;
             };
-            let e = slot_exp[si];
-            let e_next = e + next_surv[si];
-            inv_sum += (1.0 / e_next) - (1.0 / e);
-            slot_exp[si] = e_next;
+            if best_gain <= 0.0 {
+                if !compact_row(rows) {
+                    let any_draft = rows > min_rows;
+                    let score = exp_sum / self.cost.cost_for(rows, any_draft);
+                    if rows == self.last_rows {
+                        cur_ks = Some(ks.clone());
+                        cur_score = score;
+                    }
+                    if score > best_score * (1.0 + 1e-9) {
+                        best_score = score;
+                        best_ks.clone_from(&ks);
+                        best_rows = rows;
+                    }
+                }
+                break;
+            }
+            exp_sum += best_gain;
             ks[si] += 1;
             let k = ks[si];
             next_surv[si] = if k < caps[si] {
@@ -476,7 +530,8 @@ impl BatchAdaptive {
             if step < rem_total && !compact_row(rows) {
                 continue;
             }
-            let score = (total_slots / inv_sum) / self.cost.cost(rows);
+            let any_draft = rows > min_rows;
+            let score = exp_sum / self.cost.cost_for(rows, any_draft);
             if rows == self.last_rows {
                 cur_ks = Some(ks.clone());
                 cur_score = score;

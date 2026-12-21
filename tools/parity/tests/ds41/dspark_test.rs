@@ -66,17 +66,10 @@ fn check_out(want: &[Tensor], got: &[Tensor], tol: f32, tag: &str) {
     }
 }
 
-fn assert_sharded(g: &Graph, names: &[&str]) {
+fn assert_sharded(g: &Graph, names: &[&str], replicated: bool) {
     for &must in names {
-        let wt = g
-            .weights
-            .iter()
-            .find(|w| PathSeg::dotted(&w.path) == must)
-            .unwrap_or_else(|| panic!("missing weight {must}"));
-        assert!(
-            !matches!(wt.ty.placement, Placement::Replicated),
-            "{must} stayed replicated"
-        );
+        let wt = g.weights.iter().find(|w| PathSeg::dotted(&w.path) == must).unwrap();
+        assert_eq!(matches!(wt.ty.placement, Placement::Replicated), replicated, "{must}");
     }
 }
 
@@ -99,7 +92,6 @@ fn dspark_shard_and_parity() {
             &[
                 "fc",
                 "head",
-                "markov_head.markov_w2",
                 "layers.0.attn.wq_b",
                 "layers.0.attn.attn_sink",
                 "layers.0.attn.wo_a",
@@ -107,7 +99,9 @@ fn dspark_shard_and_parity() {
                 "layers.0.ffn.gate",
                 "layers.0.ffn.shared.gate",
             ],
+            false,
         );
+        assert_sharded(&sh.graph, &["markov_head.markov_w2"], shortlist > 0 && shortlist < cfg.stack.vocab);
 
         let ws = fill_weights(&g, &cfg);
         let (blk, tap_w, ctx_len, picks) =
@@ -193,12 +187,8 @@ fn dspark_shard_and_parity() {
     verify(&fsh.graph).unwrap();
     assert_sharded(
         &fsh.graph,
-        &[
-            "fc",
-            "head",
-            "markov_head.markov_w2",
-            "layers.2.attn.wo_b",
-            "layers.2.ffn.gate",
-        ],
+        &["fc", "head", "layers.2.attn.wo_b", "layers.2.ffn.gate"],
+        false,
     );
+    assert_sharded(&fsh.graph, &["markov_head.markov_w2"], false);
 }

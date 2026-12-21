@@ -23,20 +23,11 @@ fn mk_feeds(b: usize, c: usize, tw: usize, anc: u32, m: u32, taps: Vec<f32>) -> 
     ]
 }
 
-fn mk_cfg(vocab: u64, layers: u64, blk: u64, rank: u64, k: u64, conf: Option<bool>) -> Config {
-    let spec = TargetSpec {
-        vocab,
-        hidden: 32,
-        layers,
-        tied: false,
-    };
+fn mk_cfg(vocab: u64, layers: u64, blk: u64, rank: u64, k: u64, confidence: Option<bool>) -> Config {
+    let spec = TargetSpec { vocab, hidden: 32, layers, tied: false };
     let mut c = Config::toy(&spec, blk, (vocab - 1) as u32, 1, 32);
-    c.sliding_window = Some(16);
-    (c.causal, c.sample_from_anchor, c.markov_shortlist) = (true, true, k);
-    c.markov = Some(MarkovConfig {
-        rank,
-        confidence: conf,
-    });
+    (c.sliding_window, c.causal, c.sample_from_anchor) = (Some(16), true, true);
+    (c.markov_shortlist, c.markov) = (k, Some(MarkovConfig { rank, confidence }));
     c
 }
 
@@ -45,14 +36,7 @@ fn shortlist_exact_and_branch() {
     let ec = mk_cfg(1024, 2, 5, 16, 0, Some(true));
     let mut fc = mk_cfg(1024, 2, 5, 16, 64, Some(true));
     let (ge, gf) = (stepper::<Norm>(&ec), stepper::<Norm>(&fc));
-    let emb_w = |g: &tessera_graph::Graph| {
-        g.dims
-            .iter()
-            .find(|d| d.name == Embedding)
-            .unwrap()
-            .size
-            .max() as usize
-    };
+    let emb_w = |g: &tessera_graph::Graph| g.dims.iter().find(|d| d.name == Embedding).unwrap().size.max() as usize;
     let is_h =
         |w: &tessera_graph::Weight| matches!(w.path.last(), Some(PathSeg::Field(f)) if f == "head");
     let mut ns = Noise(211);
@@ -115,10 +99,9 @@ fn shortlist_exact_and_branch() {
     assert_eq!(fc.active_shortlist(), None);
 
     let pg = stepper::<Norm>(&mk_cfg(8, 1, 3, 8, 2, None));
-    let ps = shard(&pg, &Parts::even(2), &|_, _, _, _| true)
-        .unwrap()
-        .graph
-        .wired(DType::F32);
+    let ps = shard(&pg, &Parts::even(2), &|_, _, _, _| true).unwrap().graph.wired(DType::F32);
+    let w2 = ps.weights.iter().find(|w| PathSeg::dotted(&w.path) == "markov_head.markov_w2").unwrap();
+    assert_eq!(w2.ty.placement, tessera_graph::Placement::Replicated);
     let mut pws = weights(&pg, &mut ns);
     let phi = pg.weights.iter().position(is_h).unwrap();
     let pcols = pws[phi].shape[1];
@@ -126,13 +109,26 @@ fn shortlist_exact_and_branch() {
     phd[4 * pcols..5 * pcols].fill(-0.1);
     pws[phi] = Tensor::f32(pws[phi].shape.clone(), phd);
     let pf = mk_feeds(3, 2, emb_w(&pg), 1, 7, vec![0.25; 2 * emb_w(&pg)]);
-    let p1 = run(&pg, &pws, 0, &pf).unwrap()[0]
-        .indices()
-        .unwrap()
-        .to_vec();
-    let p2 = run_ranks(&ps, &pws, 0, &pf, 2).unwrap()[0]
-        .indices()
-        .unwrap()
-        .to_vec();
+    let o1 = run(&pg, &pws, 0, &pf).unwrap();
+    let o2 = run_ranks(&ps, &pws, 0, &pf, 2).unwrap();
+    let p1 = o1[0].indices().unwrap().to_vec();
+    let p2 = o2[0].indices().unwrap().to_vec();
     assert!(p1 == [4, 4, 4] && p1 == p2);
+    let (l1, l2) = (o1[1].floats().unwrap(), o2[1].floats().unwrap());
+    assert!(l1.iter().zip(l2).all(|(a, b)| (a.is_nan() && b.is_nan())
+        || (a.is_infinite() && b.is_infinite() && a.signum() == b.signum())
+        || (a - b).abs() < 1e-4));
+    // Finite-weight TP=2 shortlist parity for both Role::Tokens and Role::Logits.
+    let fws = weights(&pg, &mut ns);
+    let fo1 = run(&pg, &fws, 0, &pf).unwrap();
+    let fo2 = run_ranks(&ps, &fws, 0, &pf, 2).unwrap();
+    assert_eq!(fo1[0].indices().unwrap(), fo2[0].indices().unwrap());
+    assert!(
+        fo1[1]
+            .floats()
+            .unwrap()
+            .iter()
+            .zip(fo2[1].floats().unwrap())
+            .all(|(a, b)| (a - b).abs() < 1e-4)
+    );
 }
