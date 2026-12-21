@@ -173,3 +173,19 @@ fn use_padded_backends() {
     assert!(use_padded(Some(Backend::Rocm)));
     assert!(!use_padded(Some(Backend::Intel)));
 }
+
+#[test]
+fn worker_keeps_oom() {
+    use crate::api::{OverBudget, Refused};
+    let lim = Limits { seqs: 2, rows: 8, merged: 0 };
+    let (w, ()) = BatchWorker::<u8, u8>::spawn(move || Ok(((), (), lim)), |_, b| match b[0] {
+        1 => Err(OverBudget("over budget".into()).into()),
+        2 => Err(Refused("bad".into(), "input").into()),
+        _ => Err("boom".into()),
+    })
+    .unwrap();
+    assert!(w.submit(1, 1, 0, 1).unwrap_err().downcast_ref::<OverBudget>().is_some());
+    assert!(w.submit(1, 1, 0, 2).unwrap_err().downcast_ref::<Refused>().is_some());
+    let e = w.submit(1, 1, 0, 3).unwrap_err();
+    assert!(e.downcast_ref::<OverBudget>().is_none() && e.downcast_ref::<Refused>().is_none());
+}

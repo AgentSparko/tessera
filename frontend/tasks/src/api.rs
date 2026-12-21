@@ -188,6 +188,18 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A server-side memory budget or allocation failure during inference.
+#[derive(Debug)]
+pub struct OverBudget(pub String);
+
+impl std::fmt::Display for OverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverBudget {}
+
 /// Why an answer ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -445,7 +457,11 @@ pub fn finish_vec(
 ) -> Result<Vec<f32>, Error> {
     if let Some(d) = dimensions {
         if d == 0 || d > v.len() {
-            return Err(format!("dimensions {d} out of range 1..={}", v.len()).into());
+            return Err(Refused(
+                format!("dimensions {d} out of range 1..={}", v.len()),
+                "dimensions",
+            )
+            .into());
         }
         v.truncate(d);
     }
@@ -489,10 +505,18 @@ pub trait Embed: Send + Sync {
             match item {
                 EmbedInput::Text(s) => texts.push(s.clone()),
                 EmbedInput::Tokens(_) => {
-                    return Err("this embedder does not accept token ids".into());
+                    return Err(Refused(
+                        "this embedder does not accept token ids".into(),
+                        "input",
+                    )
+                    .into());
                 }
                 EmbedInput::Messages { .. } => {
-                    return Err("this embedder does not accept multimodal messages".into());
+                    return Err(Refused(
+                        "this embedder does not accept multimodal messages".into(),
+                        "messages",
+                    )
+                    .into());
                 }
             }
         }

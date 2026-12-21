@@ -4,8 +4,8 @@ mod waves;
 
 use crate::Error;
 use crate::api::{
-    Embed, EmbedInfo, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, Tokens,
-    finish_vec,
+    Embed, EmbedInfo, EmbedInput, EmbedMessage, EmbedOptions, EmbedPart, Embedded, OverBudget,
+    Refused, Tokens, finish_vec,
 };
 use crate::vision::decode_image;
 use crate::worker::spawn_ready;
@@ -38,6 +38,14 @@ tessera_engine::metric!(
         1_000, 5_000, 10_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000
     ]
 );
+
+/// True when `err` is an engine memory-budget or allocation failure.
+fn is_oom(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<OverBudget>().is_some()
+        || err
+            .downcast_ref::<tessera_engine::Error>()
+            .is_some_and(tessera_engine::Error::is_oom)
+}
 
 /// Keeps `n` batched jobs counted in `RUNNING` until dropped.
 struct BatchRunning(u64);
@@ -137,10 +145,14 @@ impl Prep {
     fn prepare(&self, inputs: &[EmbedInput], options: EmbedOptions) -> Result<Prepared, Error> {
         if let Some(dim) = options.dimensions {
             if dim == 0 {
-                return Err("dimensions must be positive".into());
+                return Err(Refused("dimensions must be positive".into(), "dimensions").into());
             }
             if self.hidden > 0 && dim > self.hidden {
-                return Err(format!("dimensions {dim} exceeds hidden size {}", self.hidden).into());
+                return Err(Refused(
+                    format!("dimensions {dim} exceeds hidden size {}", self.hidden),
+                    "dimensions",
+                )
+                .into());
             }
         }
         let mut ids = Vec::with_capacity(inputs.len());
@@ -158,30 +170,43 @@ impl Prep {
                 } => {
                     let (prompt, raw_imgs) = format_chat(messages, *add_generation_prompt);
                     if !raw_imgs.is_empty() && !self.has_vision {
-                        return Err("this model has no vision tower".into());
+                        return Err(Refused(
+                            "this model has no vision tower".into(),
+                            "messages",
+                        )
+                        .into());
                     }
                     let mut encoded = Vec::with_capacity(raw_imgs.len());
                     for bytes in &raw_imgs {
-                        let rgb = decode_image(bytes)?;
-                        encoded.push(qwen35::encode_image(
-                            &rgb,
-                            self.min_pixels,
-                            self.max_pixels,
-                            self.pos_grid,
-                        )?);
+                        let rgb = decode_image(bytes)
+                            .map_err(|e| Refused(e.to_string(), "messages"))?;
+                        encoded.push(
+                            qwen35::encode_image(
+                                &rgb,
+                                self.min_pixels,
+                                self.max_pixels,
+                                self.pos_grid,
+                            )
+                            .map_err(|e| Refused(e.to_string(), "messages"))?,
+                        );
                     }
                     let base = self.tokens(&prompt)?;
                     let (expanded, seq_spans) =
-                        qwen35::expand_images(&base, self.image_token, &encoded)?;
+                        qwen35::expand_images(&base, self.image_token, &encoded)
+                            .map_err(|e| Refused(e.to_string(), "messages"))?;
                     (expanded, seq_spans, encoded)
                 }
             };
             if seq.is_empty() || seq.len() > self.shape.max_tokens {
-                return Err(format!("text {at} has {} tokens", seq.len()).into());
+                return Err(Refused(format!("text {at} has {} tokens", seq.len()), "input").into());
             }
             let seq_merged: usize = im.iter().map(EncodedImage::tokens).sum();
             if self.has_vision && seq_merged > self.max_merged {
-                return Err(format!("item {at} has {seq_merged} visual tokens").into());
+                return Err(Refused(
+                    format!("item {at} has {seq_merged} visual tokens"),
+                    "messages",
+                )
+                .into());
             }
             tokens += seq.len();
             merged += seq_merged;
@@ -408,7 +433,39 @@ impl Embedder {
         Ok(out)
     }
 
-    /// Runs packed causal text and optional vision launches.
+    /// Runs one packed causal text and optional vision chunk.
+    fn run_packed_chunk(
+        &mut self,
+        ids: &[&[u32]],
+        spans: &[&[ImageSpan]],
+        imgs: &[&[EncodedImage]],
+        opts: &[EmbedOptions],
+        (deepstack, hidden): (usize, usize),
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let chunk_imgs: Vec<&EncodedImage> = imgs.iter().copied().flatten().collect();
+        let merged: usize = chunk_imgs.iter().map(|i| i.tokens()).sum();
+        let vis_outs: Vec<Tensor> = if chunk_imgs.is_empty() {
+            (0..=deepstack)
+                .map(|_| Tensor::zeros(vec![1, hidden], DType::F32))
+                .collect()
+        } else {
+            let vis_in = qwen35::pack_vision(&chunk_imgs);
+            let raw = self.vision.as_mut().unwrap().model.run(&vis_in)?;
+            let reshape = |t: Tensor| t.reshaped(vec![merged, hidden]);
+            raw.into_iter().map(reshape).collect()
+        };
+        let mut text_in = qwen35::pack_text(ids, spans);
+        text_in.extend(vis_outs);
+        let got = self.model.run(&text_in)?;
+        let floats = got[0].floats()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for (row, &opt) in floats.chunks(hidden).zip(opts) {
+            out.push(finish_vec(row.to_vec(), opt.dimensions, opt.normalize)?);
+        }
+        Ok(out)
+    }
+
+    /// Runs packed text and vision launches, halving on OOM.
     fn run_packed(
         &mut self,
         ids: &[&[u32]],
@@ -441,26 +498,25 @@ impl Embedder {
                 merged += m;
                 end += 1;
             }
-            let chunk_imgs: Vec<&EncodedImage> =
-                imgs[start..end].iter().copied().flatten().collect();
-            let vis_outs: Vec<Tensor> = if chunk_imgs.is_empty() {
-                (0..=deepstack)
-                    .map(|_| Tensor::zeros(vec![1, hidden], DType::F32))
-                    .collect()
-            } else {
-                let vis_in = qwen35::pack_vision(&chunk_imgs);
-                let raw = self.vision.as_mut().unwrap().model.run(&vis_in)?;
-                let reshape = |t: Tensor| t.reshaped(vec![merged, hidden]);
-                raw.into_iter().map(reshape).collect()
-            };
-            let mut text_in = qwen35::pack_text(&ids[start..end], &spans[start..end]);
-            text_in.extend(vis_outs);
-            let got = self.model.run(&text_in)?;
-            let floats = got[0].floats()?;
-            for (row, &opt) in floats.chunks(hidden).zip(&opts[start..end]) {
-                out.push(finish_vec(row.to_vec(), opt.dimensions, opt.normalize)?);
+            loop {
+                match self.run_packed_chunk(
+                    &ids[start..end],
+                    &spans[start..end],
+                    &imgs[start..end],
+                    &opts[start..end],
+                    (deepstack, hidden),
+                ) {
+                    Ok(chunk) => {
+                        out.extend(chunk);
+                        start = end;
+                        break;
+                    }
+                    Err(e) if is_oom(&*e) && end - start > 1 => {
+                        end = start + (end - start) / 2;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            start = end;
         }
         Ok(out)
     }
@@ -470,7 +526,7 @@ impl Embedder {
         let shape = self.prep.shape;
         for (at, t) in ids.iter().enumerate() {
             if t.is_empty() || t.len() > shape.max_tokens {
-                return Err(format!("text {at} has {} tokens", t.len()).into());
+                return Err(Refused(format!("text {at} has {} tokens", t.len()), "input").into());
             }
         }
         if self.vision.is_some() {
@@ -499,12 +555,32 @@ impl Embedder {
             return Ok(out);
         }
         for group in groups(ids, self.padded, shape) {
-            let got = self.launch(ids, &group)?;
-            for (i, v) in group.into_iter().zip(got) {
-                out[i] = v;
-            }
+            self.run_group(ids, &group, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Runs `group`, halving it on OOM before surfacing an error.
+    fn run_group(
+        &mut self,
+        ids: &[Vec<u32>],
+        group: &[usize],
+        out: &mut [Vec<f32>],
+    ) -> Result<(), Error> {
+        match self.launch(ids, group) {
+            Ok(got) => {
+                for (&i, v) in group.iter().zip(got) {
+                    out[i] = v;
+                }
+                Ok(())
+            }
+            Err(e) if is_oom(&*e) && group.len() > 1 => {
+                let mid = group.len() / 2;
+                self.run_group(ids, &group[..mid], out)?;
+                self.run_group(ids, &group[mid..], out)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// One launch of `group`, padded to its longest text.
@@ -657,8 +733,18 @@ impl<P: Send + 'static, R: Send + 'static> BatchWorker<P, R> {
                         }
                         Err(e) => {
                             let msg = e.to_string();
+                            let refused = e.downcast_ref::<Refused>().map(|r| (r.0.clone(), r.1));
+                            let oom = refused.is_none() && is_oom(&*e);
+                            if refused.is_none() {
+                                eprintln!("tesserax: embed: {msg}");
+                            }
                             for reply in replies {
-                                let _ = reply.send(Err(msg.clone().into()));
+                                let err: Error = match &refused {
+                                    Some((m, p)) => Refused(m.clone(), p).into(),
+                                    None if oom => OverBudget(msg.clone()).into(),
+                                    None => msg.clone().into(),
+                                };
+                                let _ = reply.send(Err(err));
                             }
                         }
                     }
