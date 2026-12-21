@@ -2,7 +2,6 @@
 
 tessera_automod::dir!("src/recall", private);
 
-use crate::task::{Flag, Load, phase};
 use bm25::{
     Bm25Index, Scope, centered_cos, centroid_denom, dot_unit, fuse_gated_mmr, is_followup_only,
     normalize_l2, split_sub_queries, tokenize, unit_centroid,
@@ -11,14 +10,11 @@ use chunk::chunk_text;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use store::{RecallStore, VecStore, content_hash};
-use tessera_bundle::Overrides;
 use tessera_chat::{Message, MessagePart};
 use tessera_engine::progress::Progress;
 use tessera_engine::{DenseScorer, Settings, note};
-use tessera_tasks::api::{Embed, Recall};
-use tessera_tasks::embed::Threaded;
 
 /// Raw and centroid-centered dense rankings with scoped centroid.
 struct DenseRanking {
@@ -28,14 +24,14 @@ struct DenseRanking {
 }
 
 /// Optional callback producing a unit-normalized dense embedding for text.
-type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
+pub type EmbedFn = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
 
 const RECALL_HEAD: &str = "[Recalled Excerpts]";
 const RECALL_TAIL: &str = "[End Recalled Excerpts]";
 
 /// Storage residency tier for episodic recall records and dense scoring.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RecallTier {
+pub enum RecallTier {
     #[default]
     Nvme,
     Sysmem,
@@ -43,7 +39,7 @@ pub(crate) enum RecallTier {
 }
 
 impl RecallTier {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "nvme" | "disk" => Ok(Self::Nvme),
             "sysmem" | "ram" | "memory" => Ok(Self::Sysmem),
@@ -61,14 +57,9 @@ impl RecallTier {
     }
 }
 
-pub(crate) const TIER: Flag = Flag {
-    check: |v| RecallTier::parse(v).is_ok(),
-    ..Flag::text("--recall-tier", "<nvme|sysmem|gpu>")
-};
-
 /// Configuration for episodic recall storage and retrieval.
 #[derive(Clone, Debug)]
-struct RecallConfig {
+pub struct RecallConfig {
     pub store_dir: Option<PathBuf>,
     pub tier: RecallTier,
     pub lru_bytes: usize,
@@ -122,79 +113,9 @@ struct RecallInner {
 }
 
 /// Thread-safe episodic recall store across NVMe, sysmem, or GPU tiers.
-struct DiskRecall {
+pub struct DiskRecall {
     cfg: RecallConfig,
     inner: Mutex<RecallInner>,
-}
-
-/// Opens episodic recall when `--recall-store` or `--recall-tier` is set.
-pub(crate) fn open(load: &Load, settings: &Settings) -> Result<Option<Arc<dyn Recall>>, String> {
-    let raw_store = load.given("--recall-store");
-    let raw_tier = load.given("--recall-tier");
-    if raw_store.is_none() && raw_tier.is_none() {
-        let needs = [
-            "--recall-embed",
-            "--recall-lru-mb",
-            "--recall-top-k",
-            "--recall-max-chars",
-        ];
-        return match needs.into_iter().find(|f| load.on(f)) {
-            Some(flag) => Err(format!("{flag} requires --recall-store or --recall-tier")),
-            None => Ok(None),
-        };
-    }
-    let store_mem = raw_store.is_some_and(|s| matches!(s.trim(), "memory" | "sysmem" | "ram"));
-    let tier = match raw_tier {
-        Some(t) => RecallTier::parse(t)?,
-        None if store_mem => RecallTier::Sysmem,
-        None => RecallTier::Nvme,
-    };
-    let store_dir = match raw_store {
-        Some(_) if store_mem => None,
-        Some(dir) => Some(PathBuf::from(dir)),
-        None => None,
-    };
-    if tier == RecallTier::Nvme && store_dir.is_none() {
-        return Err("--recall-tier nvme requires --recall-store <dir>".into());
-    }
-    let embed_model = load.given("--recall-embed").map(PathBuf::from);
-    if tier == RecallTier::Gpu && embed_model.is_none() {
-        return Err("--recall-tier gpu requires --recall-embed <dir>".into());
-    }
-    if load.options.ranks.follows() {
-        return Ok(None);
-    }
-    let mut cfg = match store_dir {
-        Some(dir) => RecallConfig::cold(dir),
-        None => RecallConfig::sysmem(),
-    };
-    cfg.tier = tier;
-    cfg.lru_bytes = if tier == RecallTier::Nvme {
-        load.count("--recall-lru-mb", 0).saturating_mul(1 << 20)
-    } else {
-        usize::MAX
-    };
-    cfg.top_k = load.count("--recall-top-k", cfg.top_k);
-    cfg.max_chars = load.count("--recall-max-chars", cfg.max_chars);
-    cfg.embed_model = embed_model;
-    let gpu_settings = (tier == RecallTier::Gpu).then(|| settings.clone());
-    let recall = phase(&load.options.progress, "disk recall", |p| {
-        let mut embedder: Option<EmbedFn> = None;
-        if let Some(dir) = &cfg.embed_model {
-            let opened = Threaded::open(
-                dir.clone(),
-                settings.clone(),
-                Overrides::default(),
-                p.clone(),
-            );
-            let model = opened.map_err(|e| format!("recall embedder {}: {e}", dir.display()))?;
-            embedder = Some(Box::new(move |text: &str| {
-                model.embed(&[text.to_string()]).ok()?.vectors.pop()
-            }));
-        }
-        DiskRecall::open_with_settings(cfg, embedder, gpu_settings, p)
-    })?;
-    Ok(Some(Arc::new(recall) as Arc<dyn Recall>))
 }
 
 impl DiskRecall {

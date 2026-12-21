@@ -5,18 +5,16 @@ use std::sync::atomic::Ordering::Acquire;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
-use tessera_engine::testing::{float_weights, host_settings};
-use tessera_engine::{Batch, Engine, Fair, Norm, Recipe};
+use tessera_engine::testing::{host_settings, open_target};
+use tessera_engine::{Batch, Engine, Fair, Norm};
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::shared::Swiglu;
 use tessera_tasks::Job;
+use tessera_testkit::{Noise, weights};
 
 fn toy_engine() -> Engine {
     let g = stepper::<Norm, Swiglu>(&Config::toy(2, 128));
-    let stored = float_weights(&g, 3);
-    let mut engine = Engine::open(g, 128, &Recipe::default(), &host_settings()).unwrap();
-    engine.load(&stored).unwrap();
-    engine
+    open_target(&g, &weights(&g, &mut Noise(3)), 128, &host_settings())
 }
 
 fn send_cmd(

@@ -421,13 +421,18 @@ fn window_trim_threshold() {
         req(&p_cross, 18),
     );
     // Solo handles prompts past draft_ctx and generation crossing draft_ctx.
-    for (p, max, want) in [(&p_over, 8, &want_over), (&p_cross, 18, &want_cross)] {
+    let over = (&p_over, 8, &want_over, None);
+    let cross = (&p_cross, 18, &want_cross, None);
+    for (p, max, want, chunk) in [over, cross, (&p_cross, 18, &want_cross, Some(5))] {
         let mut te = open_engine(&tg, &tw, 64, &Recipe::default(), &s);
         let mut dr = open_drafter(&dg, &dw, 20, 4, 0, &s);
         let (ev, st) = spec_events(|e| {
-            Speculate::new(&mut te, &mut dr)
-                .unwrap()
-                .generate(req(p, max), e)
+            let solo = Speculate::new(&mut te, &mut dr).unwrap();
+            match chunk {
+                Some(rows) => solo.with_prefill_chunk(rows),
+                None => solo,
+            }
+            .generate(req(p, max), e)
         });
         assert!(st.dflash_steps > 0);
         assert_eq!(&collect_ids(&ev), want);

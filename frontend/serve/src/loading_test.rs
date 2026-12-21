@@ -332,4 +332,4 @@ fn ranked_retune_rollback() {
 }
 
 const FULL: Option<ReloadMode> = Some(ReloadMode::SpecFull);
-const INFO: Info = Info { name: String::new(), context: 32 };
+pub(crate) const INFO: Info = Info { name: String::new(), context: 32 };

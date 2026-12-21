@@ -9,6 +9,7 @@ use tessera_engine::testing::{
 use tessera_engine::{Batch, Engine, Event, Fair, Norm, Place, Recipe};
 use tessera_models::decoder;
 use tessera_serve::start::Options;
+use tessera_testkit::Scratch;
 fn open_disk_eng(links: Option<[Sockets; 2]>, recipe: &Recipe) -> Engine {
     let settings = host_settings();
     let g = stepper::<Norm, Swiglu>(&decoder::Config::toy(2, 128));
@@ -37,11 +38,7 @@ fn disk_kv_restores() {
     assert!(opts.flag("--kv-store", "ssd:/tmp/kv".into()).is_none());
     assert!(opts.flag("--kv-keep", "bogus".into()).is_none());
     assert!(opts.flag("--kv-cache-dir", "/tmp/kv".into()).is_none());
-    let pid = std::process::id();
-    let (d, d_tp) = (
-        tessera_testkit::scratch(&format!("{pid}-dk")),
-        tessera_testkit::scratch(&format!("{pid}-dktp")),
-    );
+    let (d, d_tp) = (Scratch::new("dk"), Scratch::new("dktp"));
     let recipe = Recipe {
         kept: Engine::paged_layout(),
         ..Recipe::default()
@@ -97,7 +94,7 @@ fn disk_kv_restores() {
     assert_eq!(ram_eng.kv_store_stats().unwrap().hits, 1);
     let run_tp = |tokens: Vec<u32>| -> Vec<Event> {
         let [[sums, others], [control, told]] = loopback_links();
-        let (r1, fd) = (recipe.clone(), d_tp.clone());
+        let (r1, fd) = (recipe.clone(), d_tp.to_path_buf());
         let f = std::thread::spawn(move || {
             let mut e = open_disk_eng(Some([others, told]), &r1);
             e.set_kv_store(&ssd_cfg(&fd)).unwrap();
@@ -114,7 +111,4 @@ fn disk_kv_restores() {
     let evs = run_tp(p2);
     assert_eq!(evs.first(), Some(&Event::Kept(64)));
     assert_eq!(collect_ids(&evs), want);
-    for dir in [d, d_tp] {
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

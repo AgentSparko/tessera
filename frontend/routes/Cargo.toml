@@ -25,3 +25,6 @@ tessera-realtime = { workspace = true }
 tessera-speech = { workspace = true }
 tessera-video = { workspace = true }
 tessera-tasks = { workspace = true }
+
+[dev-dependencies]
+tessera-testkit = { workspace = true }

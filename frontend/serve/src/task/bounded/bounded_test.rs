@@ -42,9 +42,7 @@ fn dense_frame_override() {
     use super::{dense_frame_override, parse};
     use tessera_bundle::Overrides;
     use tessera_engine::progress::Progress;
-    let dir = tessera_testkit::scratch(&format!("bounded_qsa_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tessera_testkit::Scratch::new("bounded_qsa");
     let cfg = parse("code").unwrap().unwrap();
     std::fs::write(
         dir.join("config.json"),
@@ -66,5 +64,4 @@ fn dense_frame_override() {
             .unwrap(),
         32768
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }

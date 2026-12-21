@@ -173,28 +173,17 @@ fn dtypes_fold() {
     assert_eq!(dr.shape.get("p2p_sum", "threads"), Some(64));
     assert!(dr.dtype.is_empty());
     // Explicit `[draft.lower].pins` still honors CLI `--kv-dtype`.
+    let dk = |o: &Options, p, dl| draft_recipe(o, p, dl).pins.kept.name();
     let mut dl_pins = dl;
     dl_pins.pins.weights = tessera_engine::form::named("fp8").unwrap();
     opts.flag("--kv-dtype", "int4".into()).unwrap();
-    assert_eq!(
-        draft_recipe(&opts, Pins::default(), dl_pins)
-            .pins
-            .kept
-            .name(),
-        "fp8"
-    );
+    assert_eq!(dk(&opts, Pins::default(), dl_pins), "fp8");
     let dl_f32 = Recipe {
         pins: Pins::all(F32_FORM).kept(BF16_FORM),
         ..Recipe::default()
     };
     opts.flag("--kv-dtype", "f32".into()).unwrap();
-    assert_eq!(
-        draft_recipe(&opts, Pins::all(BF16_FORM), dl_f32)
-            .pins
-            .kept
-            .name(),
-        "f32"
-    );
+    assert_eq!(dk(&opts, Pins::all(BF16_FORM), dl_f32), "f32");
 }
 fn with_backend(backend: DevicePick) -> Settings {
     Settings {
@@ -299,25 +288,6 @@ fn kv_rolls_back() {
     eng.dismiss().unwrap();
     let (kv_on, paged, failed) = follower.join().unwrap();
     assert!(kv_on && paged && failed.contains("kv store"), "{failed}");
-}
-#[test]
-fn kv_kinds_differ() {
-    let [lead, other] = pair();
-    let paged = Recipe {
-        kept: Engine::paged_layout(),
-        kept_rows: Some(32),
-        ..Recipe::default()
-    };
-    let current = paged.clone();
-    // Rank 1 alone would join a host pool round.
-    let theirs = ranked(other, vec!["ram:,size=1M".into()]);
-    let follower = std::thread::spawn(move || opened(&theirs, &current).map(drop));
-    let mine = opened(&ranked(lead, Vec::new()), &paged).map(drop);
-    let theirs = follower.join().unwrap();
-    for failed in [mine, theirs] {
-        let failed = failed.unwrap_err();
-        assert!(failed.contains("ranks differ, kinds [0, 2]"), "{failed}");
-    }
 }
 /// Options for `ranks`, with `kv_stores`.
 fn ranked(ranks: Ranks, kv_stores: Vec<String>) -> Options {

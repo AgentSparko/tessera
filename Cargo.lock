@@ -3973,6 +3973,7 @@ dependencies = [
  "tessera-realtime",
  "tessera-speech",
  "tessera-tasks",
+ "tessera-testkit",
  "tessera-video",
 ]
 
@@ -4109,7 +4110,6 @@ dependencies = [
  "serde_json",
  "tessera-automod",
  "tessera-bundle",
- "tessera-chat",
  "tessera-engine",
  "tessera-frontend-comm",
  "tessera-frontend-registry",

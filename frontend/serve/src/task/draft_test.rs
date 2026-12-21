@@ -6,7 +6,7 @@ use tessera_engine::{Engine, Error, Event, Norm, Recipe, Request, Settings, Sink
 use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
 use tessera_engine::{metrics::WAITING, progress::Progress, progress::Unit};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
-use tessera_tasks::{Job, api::Info, api::Tune};
+use tessera_tasks::{Job, api::Tune};
 #[test]
 fn draft_waiting_metrics() {
     struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize, Option<Error>);
@@ -273,12 +273,11 @@ fn spec_kv_startup() {
     assert!(e0.contains("ranks differ, kinds [0, 2]") && e1.contains("ranks differ, kinds [0, 2]"));
     // Asymmetric MTP drafter failure fails both ranks cleanly.
     let ssd = |tag: &str| {
-        let d = tessera_testkit::scratch(&format!("{}-{tag}", std::process::id()));
+        let d = tessera_testkit::Scratch::new(tag);
         (vec![format!("ssd:{},size=1M", d.display())], d)
     };
     let [lead, other] = crate::ranks_test::pair();
-    let ((k0, d0), (k1, d1)) = (ssd("mtpf0"), ssd("mtpf1"));
-    std::fs::create_dir_all(&d1).unwrap();
+    let ((k0, _d0), (k1, d1)) = (ssd("mtpf0"), ssd("mtpf1"));
     std::fs::write(d1.join("mtp"), b"x").unwrap();
     let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
     let f = std::thread::spawn(move || {
@@ -296,7 +295,7 @@ fn spec_kv_startup() {
     );
     // SSD attaches, slot skew fails, and parse errors agree.
     let [lead, other] = crate::ranks_test::pair();
-    let ((k0, d2), (k1, d3)) = (ssd("mtpok0"), ssd("mtpok1"));
+    let ((k0, _d2), (k1, _d3)) = (ssd("mtpok0"), ssd("mtpok1"));
     let (r1, s1, p1) = (paged.clone(), s.clone(), p.clone());
     let f = std::thread::spawn(move || {
         let (mut e, mut d) = open_spec_pair(&other, &r1, &r1);
@@ -332,9 +331,6 @@ fn spec_kv_startup() {
         b0.contains("rank 1:") && b1.contains("rank 1:"),
         "{b0} | {b1}"
     );
-    for dir in [d0, d1, d2, d3] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 #[test]
 fn draft_head_recipe() {
@@ -372,10 +368,6 @@ fn draft_head_rejects() {
     let t = Arc::new(Turns::new(tessera_routes::mocks::RULES));
     let sl = Default::default();
     let st = Progress::default().step("l", Unit::Items, None);
-    let info = Info {
-        name: "m".into(),
-        context: 16,
-    };
-    let l = super::Load::new(&o, info, &sl, st, None, &t);
+    let l = super::Load::new(&o, crate::loading_test::INFO, &sl, st, None, &t);
     assert!(super::mtp::open(&l, host_settings()).is_err_and(|e| e.contains("headless")));
 }

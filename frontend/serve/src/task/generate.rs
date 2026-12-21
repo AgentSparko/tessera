@@ -25,15 +25,6 @@ use tessera_tokenize::hf::Hf;
 /// Explicit sidecar vision checkpoint path.
 pub(super) const VISION_PATH: Flag = Flag::text("--vision-path", "<path>");
 
-/// A recall limit flag, which must be above zero.
-const fn recall_limit(name: &'static str, value: &'static str) -> Flag {
-    let check = |v: &str| v.parse::<usize>().is_ok_and(|n| n > 0);
-    Flag {
-        check,
-        ..Flag::text(name, value)
-    }
-}
-
 super::serve_entry!("generate" {
     flags: &[
         Flag::switch("--guided"),
@@ -51,8 +42,8 @@ super::serve_entry!("generate" {
         crate::recall::TIER,
         Flag::count("--recall-lru-mb", "<MiB>"),
         Flag::text("--recall-embed", "<dir>"),
-        recall_limit("--recall-top-k", "<n>"),
-        recall_limit("--recall-max-chars", "<n>"),
+        crate::recall::TOP_K,
+        crate::recall::MAX_CHARS,
     ],
     open,
 });
