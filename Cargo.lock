@@ -2583,6 +2583,7 @@ dependencies = [
  "tessera-attention",
  "tessera-cuda-attention",
  "tessera-device",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kv",
@@ -2590,6 +2591,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
