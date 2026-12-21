@@ -8,7 +8,9 @@ const COMPUTE = ["exact", "bf16"];
 const DRAFT_TOKENS = 256;
 // Kept row forms for `--kv-dtype`.
 const KEPT_FORMS = ["f32", "bf16", "fp8", "int4", "nvfp4"];
-const ENGINE = ["batch", "kv", "spec", "cuda_l2_persist"];
+const ENGINE = ["batch", "kv", "spec", "cuda_l2_persist", "l2_strip", "metal_replay"];
+// Exact engine keys whose family name collides with a linear kernel (`lanes`).
+const ENGINE_KEYS = ["lanes:router"];
 const RANKED = ["ranks", "arx_sum", "grid_sum", "p2p_sum", "shard"];
 const BUNDLE_MAX_ROUNDS = 6;
 const BUNDLE_KERNEL_GAIN = 0.02;
@@ -21,6 +23,8 @@ const SKIP_NOTE_EVERY = 10;
 const ENGINE_BYTES_GRID = [0, 8192, 12288, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 524288, 1048576];
 const ENGINE_MIB_GRID = [0, 128, 256, 512, 1024, 2048, 4096];
 const ENGINE_L2_MIB_GRID = [0, 4, 8, 12, 16, 24, 32, 48, 64];
+const ENGINE_L2_STRIP_MIB_GRID = [0, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256];
+const ENGINE_CHUNK_GRID = [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 const ENGINE_ROWS_GRID = [0, 64, 128, 256, 512, 1024, 1536, 2048, 4096, 8192, 16384];
 const ENGINE_SMALL_ROWS_GRID = [0, 4, 8, 16, 32, 64, 128, 256];
 const ENGINE_GRID_GRID = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 128, 256];
@@ -1480,10 +1484,16 @@ function engineKnobSpec(k, current) {
     if (k.kernel === "cuda_l2_persist") {
       most = Math.min(k.most, 64);
       candidates = ENGINE_L2_MIB_GRID.slice();
+    } else if (k.kernel === "l2_strip") {
+      most = Math.min(k.most, 256);
+      candidates = ENGINE_L2_STRIP_MIB_GRID.slice();
     } else {
       most = Math.min(k.most, hasDef ? Math.max(k.default * 8, 4096) : 4096);
       candidates = ENGINE_MIB_GRID.slice();
     }
+  } else if (/_chunk$/.test(name)) {
+    most = Math.min(k.most, hasDef ? Math.max(k.default * 8, 4096) : 4096);
+    candidates = ENGINE_CHUNK_GRID.slice();
   } else if (/_rows$/.test(name) || name === "rows") {
     most = Math.min(k.most, hasDef ? Math.max(k.default * 4, 16384) : 16384);
     candidates = (most <= 256 ? ENGINE_SMALL_ROWS_GRID : ENGINE_ROWS_GRID).slice();
@@ -1514,10 +1524,10 @@ function engineKnobs(ctx, filters) {
   const set = new Map(ctx.best.shape);
   const out = [];
   for (const k of ctx.schema.knobs || []) {
-    if (!kinds.includes(k.kernel)) continue;
+    const key = knobKey(k.kernel, k.name);
+    if (!kinds.includes(k.kernel) && !ENGINE_KEYS.includes(key)) continue;
     // Step rate cannot score spec depth acceptance changes.
     if (k.kernel === "spec") continue;
-    const key = knobKey(k.kernel, k.name);
     if (filters.length > 0 && !filters.some((f) => key === f || k.kernel === f)) continue;
     const current = set.has(key) ? set.get(key) : k.default;
     const spec = engineKnobSpec(k, current);
@@ -1546,9 +1556,19 @@ function commActive(ctx, kernel) {
   return !fams.some((f) => /_sum(_|:|$)/.test(f));
 }
 
+// Whether a backend-specific engine family matches the server backend.
+function engineBackendActive(ctx, kernel) {
+  const backend = String((ctx.schema && ctx.schema.backend) || "").toLowerCase();
+  if (!backend) return true;
+  if (kernel.startsWith("cuda_")) return backend === "cuda";
+  if (kernel.startsWith("metal_")) return backend === "metal";
+  return true;
+}
+
 function stageEngine(ctx, filters) {
   for (const knob of engineKnobs(ctx, filters)) {
     if (budgetLeft(ctx) <= 0) break;
+    if (!engineBackendActive(ctx, knob.kernel) && !filters.includes(knob.key) && !filters.includes(knob.kernel)) continue;
     if (!commActive(ctx, knob.kernel) && !filters.includes(knob.key)) continue;
     const lossyState = checkLossy(ctx, knob, filters, knob.key);
     if (lossyState === "skip") continue;

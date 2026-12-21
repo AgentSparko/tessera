@@ -6,17 +6,26 @@ const DEFAULT_GUARD_MAX_DROP = 0.015;
 const MAX_CANDIDATES = 12;
 const LOSSY_KNOBS = new Set([
   "a4",
+  "a8",
+  "a8_scale",
   "fp8_q",
   "fp8_mma",
   "fp8_score",
   "mx8",
   "mx8_f16",
   "tc_mx8",
+  "gqa_mx8",
+  "mla_mx8",
+  "qt_mx8",
+  "mx8_tc",
+  "mx8_tc_min_rpe",
   "fast_math",
+  "fast_exp2",
+  "fast_tanh",
+  "fast_sig",
   "down_acc",
   "atomic_mix",
-  "a8",
-  "a8_scale",
+  "pf_atomic_mix",
   "w8a16_rows",
 ]);
 const FILLER =
