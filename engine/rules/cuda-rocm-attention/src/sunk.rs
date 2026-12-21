@@ -120,25 +120,30 @@ impl SunkSpec {
     fn smem(&self) -> usize {
         let meta = (BQ * 4) * 4;
         if self.cuda {
+            let has_rel = self.m.rel_win > 0;
             let bf16_bk = cuda_bk(self.m.width, false);
             let q_bf16 = if self.m.width >= 256 {
                 WARPS * 12 * 32 * 16
             } else {
                 0
             };
-            let bf16_total =
-                2 * bf16_bk * self.m.width * 2 + q_bf16 + (BQ + bf16_bk) * 16 * 2 + bf16_bk * 13;
+            let rel_bf16 = if has_rel { (BQ + bf16_bk) * 16 * 2 } else { 0 };
+            let bf16_total = 2 * bf16_bk * self.m.width * 2 + q_bf16 + rel_bf16 + bf16_bk * 13;
             let fp8_bk = cuda_bk(self.m.width, true);
             let fp8_q_sk = if self.m.width >= 256 {
                 1
             } else {
                 self.m.width / 32
             };
+            let rel_fp8 = if has_rel {
+                WARPS * 32 * 16 + (BQ + fp8_bk) * 16 * 2
+            } else {
+                0
+            };
             let fp8_total = 2 * fp8_bk * self.m.width
                 + WARPS * fp8_q_sk * 32 * 16
-                + WARPS * 32 * 16
                 + BQ * 4
-                + (BQ + fp8_bk) * 16 * 2
+                + rel_fp8
                 + fp8_bk * 13;
             let body = if self.m.width >= 256 {
                 if self.fp8_mma { fp8_total } else { bf16_total }
@@ -176,8 +181,11 @@ impl SunkSpec {
             } else {
                 "CS_MIN_BLOCKS"
             };
-            let defs = self.min_blocks.map(|mb| (name, mb));
-            cuda_sunk_source_with(self.entry, defs)
+            let defs = [
+                self.min_blocks.map(|mb| (name, mb)),
+                (self.m.rel_win == 0).then_some(("CS_NO_REL", 1)),
+            ];
+            cuda_sunk_source_with(self.entry, defs.into_iter().flatten())
         } else {
             let bias_def = self
                 .m

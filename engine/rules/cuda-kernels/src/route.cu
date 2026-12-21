@@ -761,4 +761,215 @@ ROUTE_WIDE_ENTRY(rocm_route_wide, false)
 // Streaming fused router or top-k for wide BF16 rows.
 ROUTE_WIDE_ENTRY(rocm_route_wide_bf16, true)
 
+#if defined(TESSERA_CUDA)
+namespace {
+
+TESSERA_FN void route_push_top2(
+    float& v1, u32& i1, float& v2, u32& i2, float v, u32 idx, float neg_inf) {
+    if (!(v > neg_inf) || idx == i1 || idx == i2) return;
+    if (route_better(v, idx, v1, i1)) { v2 = v1; i2 = i1; v1 = v; i1 = idx; }
+    else if (route_better(v, idx, v2, i2)) { v2 = v; i2 = idx; }
+}
+
+struct NoAuxGroupSmem {
+    float gscore[32], drop[32], w_sc[2][2];
+    u32 w_ord[2][2], w_idx[2][2];
+};
+
+}  // namespace
+
+// 2-warp NoAux group-limited MoE router for up to 512 experts.
+extern "C" __global__ __launch_bounds__(2u * TESSERA_LANES) void cuda_noaux_group_route(
+    const float* in_scores, const u8* bias, float* out_gates, u32* out_ids,
+    float route_scale, float steep, float drop_val,
+    u32 rows, u32 groups, u32 group_size, u32 group_best, u32 keep_groups, u32 k,
+    u32 flags, u32 mask_flags) {
+    u32 row = blockIdx.x;
+    if (row >= rows) return;
+    __shared__ NoAuxGroupSmem sm;
+    const u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, width = groups * group_size;
+    const u32 has_bias = flags & 1u, bias_bf16 = (flags >> 1u) & 1u, in_bf16 = (flags >> 2u) & 1u;
+    const u32 scores_bf16 = (flags >> 3u) & 1u, add_bf16 = (flags >> 4u) & 1u;
+    const u32 unit_bf16 = (flags >> 5u) & 1u, out_bf16 = (flags >> 6u) & 1u;
+    const u32 write_ids = (flags >> 7u) & 1u, apply_sigmoid = (flags >> 8u) & 1u;
+    const u32 mean_bf16 = mask_flags & 1u, score_bf16 = (mask_flags >> 1u) & 1u;
+    const u32 kept_bf16 = (mask_flags >> 2u) & 1u, best_bf16 = (mask_flags >> 3u) & 1u;
+    const u32 kept_take_bf16 = (mask_flags >> 4u) & 1u, drop_bf16 = (mask_flags >> 5u) & 1u;
+    const u32 mask_add_bf16 = (mask_flags >> 6u) & 1u, take_bf16 = (mask_flags >> 7u) & 1u;
+    const u32 floor_bf16 = (mask_flags >> 8u) & 1u;
+    const u32 sg_shift = (groups <= 8u) ? 3u : ((groups <= 16u) ? 2u : 1u);
+    const u32 sub_lanes = 1u << sg_shift, g = tid >> sg_shift, sg = tid & (sub_lanes - 1u);
+    const bool active_grp = (g < groups);
+    const float neg_inf = route_neg_inf();
+    const u64 base = u64(row) * width, out_base = u64(row) * k;
+
+    float reg_sc[8], reg_bv[8], t1_v = neg_inf, t2_v = neg_inf;
+    u32 t1_i = 0xffffffffu, t2_i = 0xffffffffu;
+    const bool fast_8x64 = (groups == 8u) && (group_size == 64u)
+        && ((reinterpret_cast<u64>(in_scores) & 15u) == 0u);
+    if (fast_8x64) {
+        const u32 idx_base = tid << 3u;
+        if (in_bf16 != 0u) {
+            uint4 v = *reinterpret_cast<const uint4*>(
+                reinterpret_cast<const u16*>(in_scores) + base + idx_base);
+            u32 w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (u32 j = 0u; j < 8u; j++)
+                reg_sc[j] = prim::from_bf16(u16(w[j >> 1u] >> ((j & 1u) << 4u)));
+        } else {
+            float4 v0 = *reinterpret_cast<const float4*>(in_scores + base + idx_base);
+            float4 v1 = *reinterpret_cast<const float4*>(in_scores + base + idx_base + 4u);
+            reg_sc[0] = v0.x; reg_sc[1] = v0.y; reg_sc[2] = v0.z; reg_sc[3] = v0.w;
+            reg_sc[4] = v1.x; reg_sc[5] = v1.y; reg_sc[6] = v1.z; reg_sc[7] = v1.w;
+        }
+    }
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 local = (sg << 3u) + j;
+        if (fast_8x64 || (active_grp && local < group_size)) {
+            u32 idx = g * group_size + local;
+            float sc = fast_8x64 ? reg_sc[j] : route_score_at(in_scores, base + idx, in_bf16);
+            if (apply_sigmoid != 0u) {
+                sc = 1.0f / (1.0f + expf(-sc));
+                if (scores_bf16 != 0u) sc = prim::round_bf16(sc);
+            }
+            reg_sc[j] = sc;
+            float bv = (has_bias != 0u) ? route_add_bias(sc, bias, idx, bias_bf16, add_bf16) : sc;
+            reg_bv[j] = bv;
+            route_push_top2(t1_v, t1_i, t2_v, t2_i, bv, local, neg_inf);
+        } else {
+            reg_sc[j] = 0.0f; reg_bv[j] = neg_inf;
+        }
+    }
+
+    // Phase 1: sub-group warp-shuffle reduction for per-group top-2 sum.
+#pragma unroll
+    for (int mask = 1; mask <= 4; mask <<= 1) {
+        float ov1 = __shfl_xor_sync(0xffffffffu, t1_v, mask);
+        u32 oi1 = __shfl_xor_sync(0xffffffffu, t1_i, mask);
+        float ov2 = __shfl_xor_sync(0xffffffffu, t2_v, mask);
+        u32 oi2 = __shfl_xor_sync(0xffffffffu, t2_i, mask);
+        if (u32(mask) < sub_lanes) {
+            route_push_top2(t1_v, t1_i, t2_v, t2_i, ov1, oi1, neg_inf);
+            route_push_top2(t1_v, t1_i, t2_v, t2_i, ov2, oi2, neg_inf);
+        }
+    }
+    if (active_grp && sg == 0u) {
+        float b0 = (t1_i < group_size) ? t1_v : 0.0f, b1 = (t2_i < group_size) ? t2_v : 0.0f;
+        if (best_bf16 != 0u) { b0 = prim::round_bf16(b0); b1 = prim::round_bf16(b1); }
+        float g_mean = (group_best == 2u) ? ((b0 + b1) * 0.5f) : b0;
+        if (mean_bf16 != 0u) g_mean = prim::round_bf16(g_mean);
+        float g_score = (group_best == 2u) ? (g_mean * 2.0f) : g_mean;
+        if (score_bf16 != 0u) g_score = prim::round_bf16(g_score);
+        sm.gscore[g] = g_score;
+    }
+    prim::block_sync();
+
+    // Warp 0 computes the kept-group floor and drop mask.
+    if (warp == 0u) {
+        float cur = (lane < groups) ? sm.gscore[lane] : neg_inf, best_kept = neg_inf;
+        bool any_kept = false;
+        for (u32 p = 0u; p < keep_groups; p++) {
+            float bv = (cur > neg_inf) ? cur : neg_inf;
+            u32 bi = (cur > neg_inf) ? lane : 0xffffffffu;
+            route_wave_best(bv, bi);
+            bool valid = (bi < groups);
+            if (valid && lane == bi) cur = neg_inf;
+            float picked = valid ? bv : 0.0f;
+            if (kept_take_bf16 != 0u) picked = prim::round_bf16(picked);
+            float neg_p = -picked;
+            if (kept_bf16 != 0u) neg_p = prim::round_bf16(neg_p);
+            if (neg_p > neg_inf && (!any_kept || neg_p > best_kept)) {
+                best_kept = neg_p; any_kept = true;
+            }
+        }
+        float floor_val = any_kept ? best_kept : 0.0f;
+        if (floor_bf16 != 0u) floor_val = prim::round_bf16(floor_val);
+        if (lane < groups) {
+            float t = fminf(fmaxf((sm.gscore[lane] + floor_val) * steep, -1.0f), 0.0f);
+            float d = t * drop_val;
+            if (drop_bf16 != 0u) d = prim::round_bf16(d);
+            sm.drop[lane] = d;
+        }
+    }
+    prim::block_sync();
+
+    // Apply the drop mask and run top-k across 2 warps.
+    float my_drop = active_grp ? sm.drop[g] : 0.0f, cur_sc = 0.0f;
+    u32 reg_ord[8], cur_ord = 0u, cur_idx = 0xffffffffu, cur_slot = 0u;
+#pragma unroll
+    for (u32 j = 0u; j < 8u; j++) {
+        u32 local = (sg << 3u) + j;
+        if (active_grp && local < group_size) {
+            u32 idx = g * group_size + local;
+            float mv = reg_bv[j] + my_drop;
+            if (mask_add_bf16 != 0u) mv = prim::round_bf16(mv);
+            u32 o = (mv > neg_inf) ? route_f32_ord(mv) : 0u;
+            reg_ord[j] = o;
+            if (o > cur_ord) { cur_ord = o; cur_idx = idx; cur_sc = reg_sc[j]; cur_slot = j; }
+        } else reg_ord[j] = 0u;
+    }
+
+    float my_sc = 0.0f;
+    u32 my_idx = width;
+    bool my_valid = false;
+    for (u32 p = 0u; p < k; p++) {
+        u32 w_ord = route_warp_ext_u32<false>(cur_ord);
+        u32 win_packed = (w_ord != 0u)
+            ? route_warp_ext_u32<true>((cur_ord == w_ord) ? ((cur_idx << 5u) | lane) : 0xffffffffu)
+            : 0xffffffffu;
+        u32 w_idx = (w_ord != 0u) ? (win_packed >> 5u) : 0xffffffffu;
+        float w_sc = (w_ord != 0u) ? route_lane(cur_sc, win_packed & 31u) : 0.0f;
+        u32 buf = p & 1u;
+        if (lane == 0u) { sm.w_ord[buf][warp] = w_ord; sm.w_idx[buf][warp] = w_idx; sm.w_sc[buf][warp] = w_sc; }
+        prim::block_sync();
+        u32 o0 = sm.w_ord[buf][0], o1 = sm.w_ord[buf][1];
+        u32 i0 = sm.w_idx[buf][0], i1 = sm.w_idx[buf][1];
+        float s0 = sm.w_sc[buf][0], s1 = sm.w_sc[buf][1];
+        bool take1 = (o1 > o0) || (o1 == o0 && o1 != 0u && i1 < i0);
+        u32 g_ord = take1 ? o1 : o0, g_idx = take1 ? i1 : i0;
+        float g_sc = take1 ? s1 : s0;
+        if (g_ord != 0u && cur_ord == g_ord && cur_idx == g_idx) {
+            u32 old_slot = cur_slot;
+            cur_ord = 0u; cur_idx = 0xffffffffu; cur_sc = 0.0f;
+#pragma unroll
+            for (u32 j = 0u; j < 8u; j++) {
+                if (j == old_slot) reg_ord[j] = 0u;
+                if (reg_ord[j] > cur_ord) {
+                    cur_ord = reg_ord[j]; cur_idx = g * group_size + (sg << 3u) + j;
+                    cur_sc = reg_sc[j]; cur_slot = j;
+                }
+            }
+        }
+        if (warp == 0u) {
+            bool valid = (g_ord != 0u);
+            float sc_p = valid ? ((take_bf16 != 0u) ? prim::round_bf16(g_sc) : g_sc) : 0.0f;
+            if (lane == p) { my_valid = valid; my_sc = sc_p; my_idx = valid ? g_idx : width; }
+        }
+    }
+
+    // Phase 4: normalize picked scores by ordered sum and scale.
+    if (warp == 0u) {
+        float sum = 0.0f;
+        if ((k & 3u) == 0u && k <= 32u) {
+            u32 s = (lane << 2u) & 31u;
+            float x0 = route_lane(my_sc, s), x1 = route_lane(my_sc, (s + 1u) & 31u);
+            float x2 = route_lane(my_sc, (s + 2u) & 31u), x3 = route_lane(my_sc, (s + 3u) & 31u);
+            float chunk = ((lane << 2u) + 3u < k) ? ((x0 + x1) + (x2 + x3)) : 0.0f;
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) chunk += __shfl_xor_sync(0xffffffffu, chunk, mask);
+            sum = chunk;
+        } else {
+            for (u32 p = 0u; p < k; p++) sum += route_lane(my_sc, p);
+        }
+        if (lane < k) {
+            if (write_ids != 0u) out_ids[out_base + lane] = my_idx;
+            route_store_norm_gate(
+                out_gates, out_base + lane, my_valid ? my_sc : 0.0f, sum, route_scale,
+                unit_bf16, out_bf16);
+        }
+    }
+}
+#endif
+
 #endif

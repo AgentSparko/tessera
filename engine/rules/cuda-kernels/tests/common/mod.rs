@@ -98,6 +98,17 @@ pub fn sig_gate(heads: u64, width: u64, eps: f32, max_rows: u64) -> Graph {
         max_rows,
     })
 }
+/// Shifts input 0 by `shift` bytes into a new buffer.
+pub fn shift_input(plan: &mut Plan, shift: usize) {
+    let buf = plan.buffers.len() as u32;
+    plan.buffers.push(plan.inputs[0].bytes() + shift);
+    if !plan.zones.is_empty() {
+        plan.zones.push(0);
+    }
+    for loc in [&mut plan.inputs[0], &mut plan.steps[0].reads[0]] {
+        (loc.buffer, loc.offset) = (buf, shift);
+    }
+}
 /// Fixed source of `step` for `backend`, or empty if made.
 pub fn step_text_for(step: &Step, backend: Backend) -> &'static str {
     match step.kernel.source() {

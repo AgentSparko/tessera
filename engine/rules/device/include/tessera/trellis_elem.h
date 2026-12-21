@@ -218,14 +218,24 @@ TESSERA_FN void store_bfrag_mx8(u32* tile, u32 row, u32 lane, const float v[4]) 
 }
 
 // Blackwell m16n8k32 MXFP8 MMA with scale byte/lane selectors.
+#define TESSERA_MMA_MX8_BT(AT)                                                                      \
+    const u16 z = 0u;                                                                               \
+    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32." AT        \
+        ".e4m3.f32.ue8m0 "                                                                          \
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};" \
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])                                            \
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),                         \
+          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bid), "h"(tid))
+
 TESSERA_FN void mma_mx8_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
-    const u16 z = 0u;
-    asm("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]),
-          "r"(sa), "h"(z), "h"(z), "r"(sb), "h"(bid), "h"(tid));
+    TESSERA_MMA_MX8_BT("e4m3");
 }
+
+// Blackwell m16n8k32 E2M1xE4M3 MMA with scale byte/lane selectors.
+TESSERA_FN void mma_mx8_e2m1_bt(float d[4], const u32 a[4], const u32 b[2], u32 sa, u32 sb, u16 bid, u16 tid) {
+    TESSERA_MMA_MX8_BT("e2m1");
+}
+#undef TESSERA_MMA_MX8_BT
 
 // Preloads and transposes 4-K-slice scale words across quad lanes.
 template <u32 NT, bool PARTIAL = false>

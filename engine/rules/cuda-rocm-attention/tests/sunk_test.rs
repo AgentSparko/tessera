@@ -262,3 +262,32 @@ fn sunk_bounds_knobs() {
         kt(&g2, &sz2, base, be, rule).check_scoped(spec, pfx, &cases);
     }
 }
+
+#[test]
+fn cuda_sunk_no_rel() {
+    let g_norel = sunk_graph(256, 16, 4, 128, Mask::Causal, 0, false);
+    let g_rel = sunk_graph(256, 16, 4, 128, Mask::Causal, 64, true);
+    let sz = [(Context, 128), (Rows, 128)];
+    let dev = cuda_dev(cuda_gpu("sm_121"), Compute::Bf16, BF16_FORM);
+    let s_norel = common::rule_step(
+        &lower(&g_norel, 0, &sz, &dev).unwrap(),
+        "flash_sunk_cuda",
+        None,
+    )
+    .clone();
+    let s_rel = common::rule_step(
+        &lower(&g_rel, 0, &sz, &dev).unwrap(),
+        "flash_sunk_cuda",
+        None,
+    )
+    .clone();
+    let src_norel = common::fixed_src(s_norel.kernel.source(), Backend::Cuda);
+    let src_rel = common::fixed_src(s_rel.kernel.source(), Backend::Cuda);
+    assert!(src_norel.contains("#define CS_NO_REL 1\n"));
+    assert!(!src_rel.contains("#define CS_NO_REL 1\n"));
+    assert_eq!(
+        s_rel.kernel.needs().group_bytes - s_norel.kernel.needs().group_bytes,
+        4096
+    );
+    assert_ne!(s_norel.kernel.load_key(), s_rel.kernel.load_key());
+}

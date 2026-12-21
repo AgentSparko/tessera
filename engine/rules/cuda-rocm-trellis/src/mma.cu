@@ -41,7 +41,7 @@ constexpr u32 PTR_RED_THREADS = 32u;
 #endif
 #endif
 #ifndef DTR_T2_BLK
-#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if (defined(MMA_ONLY_M1F) || defined(MMA_ONLY_DTR_PMCGX) || defined(MMA_ONLY_DTR_K4)) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 #define DTR_T2_BLK 4
 #else
 #define DTR_T2_BLK 2

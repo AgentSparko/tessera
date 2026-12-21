@@ -5,6 +5,11 @@ using namespace tessera;
 #if defined(TESSERA_CUDA)
 namespace {
 constexpr u32 CS_WARPS = 4u, CS_BQ = CS_WARPS * 16u, CS_THREADS = CS_WARPS * 32u;
+#ifdef CS_NO_REL
+constexpr bool CS_HAS_REL = false;
+#else
+constexpr bool CS_HAS_REL = true;
+#endif
 template <u32 D, bool USE_FP8>
 constexpr u32 CS_BK_V = (D >= 256u) ? (USE_FP8 ? 64u : 16u) : 64u;
 constexpr u32 CS_RD = 16u, CS_NONE = 0xffffffffu;

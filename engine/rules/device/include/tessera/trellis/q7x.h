@@ -510,31 +510,39 @@ static __device__ void by_q7x(u32 k4, A&&... a) {
 
 #if TESSERA_TRELLIS_NATIVE_MX8
 
-// Packs four 6-bit popcounts into four E4M3 bytes.
-TESSERA_FN u32 pack_q7x_e4m3(u32 c) {
+// Packs four 6-bit popcounts into E4M3 or E2M1 bytes.
+template <bool E2M1 = false>
+TESSERA_FN u32 pack_q7x_mx(u32 c) {
     u32 t = c | (c >> 4u);
+    if constexpr (E2M1) return prmt(0x00283034u, 0x00141008u, prmt(t, 0u, 0x4420u));
     return prmt(0x00B8C0C4u, 0x00444038u, prmt(t, 0u, 0x4420u));
 }
 
-// Decodes one shifted q7x state into four E4M3 bytes.
-TESSERA_FN u32 decode_q7x_e4m3x4(u32 x) {
-    return pack_q7x_e4m3(swar3_counts(x));
+// Packs four 6-bit popcounts into four E4M3 bytes.
+TESSERA_FN u32 pack_q7x_e4m3(u32 c) { return pack_q7x_mx<false>(c); }
+
+// Decodes one shifted q7x state with POPC on sm_120+.
+template <bool E2M1 = false>
+TESSERA_FN u32 decode_q7x_mx_lo(u32 x0) {
+#if defined(TESSERA_Q7X_POPC) ? TESSERA_Q7X_POPC : (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
+    u32 w1 = __umulhi(x0, PMUL1X_1), w2 = __umulhi(x0, PMUL1X_2);
+    u32 c = __popc(w1 & 0x3Fu) | (__popc(w1 & 0x3F00u) << 8u) |
+            (__popc(w2 & 0x3Fu) << 16u) | (__popc(w2 & 0x3F00u) << 24u);
+    return pack_q7x_mx<E2M1>(c);
+#else
+    return pack_q7x_mx<E2M1>(swar3_counts(x0));
+#endif
 }
+
+// Decodes one shifted q7x state into four E4M3 bytes.
+TESSERA_FN u32 decode_q7x_e4m3x4(u32 x) { return pack_q7x_mx<false>(swar3_counts(x)); }
 
 // Decodes one warp-register q7x tile into two E4M3x4 registers.
 template <u32 K4>
 TESSERA_FN void decode_tile_q7x_e4m3_reg(const u32 raw[], u32 u, const word_map& wm, u32& r_lo,
                                          u32& r_hi) {
     u32 hi = q7x_shfl_hi<K4>(raw, u, wm);
-#if defined(TESSERA_Q7X_POPC) ? TESSERA_Q7X_POPC : (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
-    u32 x0 = hi & 0xFFFFF000u;
-    u32 w1 = __umulhi(x0, PMUL1X_1), w2 = __umulhi(x0, PMUL1X_2);
-    u32 c = __popc(w1 & 0x3Fu) | (__popc(w1 & 0x3F00u) << 8u) |
-            (__popc(w2 & 0x3Fu) << 16u) | (__popc(w2 & 0x3F00u) << 24u);
-    r_lo = pack_q7x_e4m3(c);
-#else
-    r_lo = decode_q7x_e4m3x4(hi & 0xFFFFF000u);
-#endif
+    r_lo = decode_q7x_mx_lo<false>(hi & 0xFFFFF000u);
     r_hi = decode_q7x_e4m3x4((hi << K4) & 0xFFFFF000u);
 }
 
@@ -624,46 +632,78 @@ TESSERA_FN void kloop_q7x_mx8(const u8* gb, u64 sG, u32 blk_per, u32 active_ti, 
 }
 #endif
 
-// Decodes one staged q7x tile into two E4M3x4 registers.
-template <u32 K4>
+// Decodes one staged q7x tile into two MX8/E2M1 registers.
+template <u32 K4, bool E2M1 = false>
 TESSERA_FN void decode_tile_q7x_e4m3(const u32* tw, const word_map& wm, u32& r_lo, u32& r_hi) {
-    u32 a = tw[wm.i0], b = tw[wm.i1];
-    u32 hi = shf_l(b, a, wm.sh);
-#if defined(TESSERA_Q7X_POPC) ? TESSERA_Q7X_POPC : (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200)
-    u32 x0 = hi & 0xFFFFF000u;
-    u32 w1 = __umulhi(x0, PMUL1X_1), w2 = __umulhi(x0, PMUL1X_2);
-    u32 c = __popc(w1 & 0x3Fu) | (__popc(w1 & 0x3F00u) << 8u) |
-            (__popc(w2 & 0x3Fu) << 16u) | (__popc(w2 & 0x3F00u) << 24u);
-    r_lo = pack_q7x_e4m3(c);
-#else
-    r_lo = decode_q7x_e4m3x4(hi & 0xFFFFF000u);
-#endif
-    r_hi = decode_q7x_e4m3x4((hi << K4) & 0xFFFFF000u);
+    u32 hi = shf_l(tw[wm.i1], tw[wm.i0], wm.sh);
+    r_lo = decode_q7x_mx_lo<E2M1>(hi & 0xFFFFF000u);
+    r_hi = pack_q7x_mx<E2M1>(swar3_counts((hi << K4) & 0xFFFFF000u));
 }
 
-// Decodes one 64-tile q7x block with MXFP8 MMA.
-template <u32 K4, u32 NT, bool PARTIAL = false>
+// Runs one interleaved q7x unpack stage during pipelined MMA.
+template <u32 K4, bool E2M1, u32 NT>
+TESSERA_FN void q7x_pipe_step(u32 step, const u32* tw0, const u32* tw1, const word_map& wm,
+                              u32& hi0, u32& hi1, u32 fa_n[4]) {
+    if (step == 0u) hi0 = shf_l(tw0[wm.i1], tw0[wm.i0], wm.sh);
+    if (step == 1u) fa_n[0] = decode_q7x_mx_lo<E2M1>(hi0 & 0xFFFFF000u);
+    if (step == 2u) {
+        fa_n[1] = pack_q7x_mx<E2M1>(swar3_counts((hi0 << K4) & 0xFFFFF000u));
+        hi1 = shf_l(tw1[wm.i1], tw1[wm.i0], wm.sh);
+    }
+    if (step == 3u) {
+        fa_n[2] = decode_q7x_mx_lo<E2M1>(hi1 & 0xFFFFF000u);
+        if constexpr (NT == 4u)
+            fa_n[3] = pack_q7x_mx<E2M1>(swar3_counts((hi1 << K4) & 0xFFFFF000u));
+    }
+    if constexpr (NT > 4u) {
+        if (step == 4u) fa_n[3] = pack_q7x_mx<E2M1>(swar3_counts((hi1 << K4) & 0xFFFFF000u));
+    }
+}
+
+// Decodes one 64-tile q7x block with MXFP8/E2M1xE4M3 MMA.
+template <u32 K4, u32 NT, bool PARTIAL = false, bool PIPE_W = false>
 TESSERA_FN void blk_mma_mx8_q7x(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                                 const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
+#if defined(TESSERA_Q7X_E2M1)
+    constexpr bool E2M1 = (TESSERA_Q7X_E2M1 != 0);
+#else
+    constexpr bool E2M1 = true;
+#endif
     constexpr u32 TW = 2u * K4, NQ = (NT + 3u) >> 2u;
-    u32 sb4[NQ];
+    constexpr bool DO_PIPE = PIPE_W && !PARTIAL && NT >= 4u;
+    u32 sb4[NQ], fa[4];
     load_sb4_mx8<NT, PARTIAL>(btab, lane, sb4, active_ti);
+    if constexpr (DO_PIPE) {
+        decode_tile_q7x_e4m3<K4, E2M1>(wtiles + j * TW, wm, fa[0], fa[1]);
+        decode_tile_q7x_e4m3<K4, E2M1>(wtiles + (8u + j) * TW, wm, fa[2], fa[3]);
+    }
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
-        u32 u0 = p << 1u, u1 = u0 + 1u, fa[4];
-        decode_tile_q7x_e4m3<K4>(wtiles + (u0 * 8u + j) * TW, wm, fa[0], fa[1]);
-        decode_tile_q7x_e4m3<K4>(wtiles + (u1 * 8u + j) * TW, wm, fa[2], fa[3]);
+        u32 fa_n[4], hi0 = 0u, hi1 = 0u, step = 0u;
+        const u32* tw_next = wtiles + (((p + 1u) << 1u) * 8u + j) * TW;
+        if constexpr (!DO_PIPE) {
+            u32 u0 = p << 1u;
+            decode_tile_q7x_e4m3<K4, E2M1>(wtiles + (u0 * 8u + j) * TW, wm, fa[0], fa[1]);
+            decode_tile_q7x_e4m3<K4, E2M1>(wtiles + ((u0 + 1u) * 8u + j) * TW, wm, fa[2], fa[3]);
+        }
 #pragma unroll
         for (u32 t_i = 0u; t_i < 4u; t_i++) {
 #pragma unroll
             for (u32 q = 0u; q < NQ; q++) {
                 u32 ti = (q << 2u) + t_i;
                 if (ti >= NT || (PARTIAL && ti >= active_ti)) continue;
-                const u32* tile = btab + ti * MX8_TILE;
-                uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+                uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
                 u32 fb[2] = {b2.x, b2.y};
-                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                if constexpr (E2M1) mma_mx8_e2m1_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                else mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                if constexpr (DO_PIPE) {
+                    if (p < 3u) q7x_pipe_step<K4, E2M1, NT>(step, tw_next, tw_next + 8u * TW, wm, hi0, hi1, fa_n);
+                    step++;
+                }
             }
+        }
+        if constexpr (DO_PIPE) {
+            if (p < 3u) { fa[0] = fa_n[0]; fa[1] = fa_n[1]; fa[2] = fa_n[2]; fa[3] = fa_n[3]; }
         }
     }
 }
@@ -672,7 +712,7 @@ template <u32 K, u32 BOOK, u32 NT, bool PARTIAL = false, bool PIPE_W = false>
 TESSERA_FN void blk_mma_mx8_b(const u32* wtiles, const u32* btab, u32 j, u32 lane,
                               const word_map& wm, float acc[NT][4], u32 active_ti = NT) {
     if constexpr (BOOK == BOOK_Q7X) {
-        blk_mma_mx8_q7x<K, NT, PARTIAL>(wtiles, btab, j, lane, wm, acc, active_ti);
+        blk_mma_mx8_q7x<K, NT, PARTIAL, PIPE_W>(wtiles, btab, j, lane, wm, acc, active_ti);
     } else if constexpr ((K % 2u) == 0u) {
         blk_mma_mx8<K / 2u, BOOK, NT, PARTIAL, false, PIPE_W>(wtiles, btab, j, lane, wm, acc,
                                                               active_ti);
