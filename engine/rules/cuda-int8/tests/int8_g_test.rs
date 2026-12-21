@@ -9,7 +9,7 @@ use tessera_graph::{DType, Dim, DimName::Rows, Graph, Op};
 use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_linear as _;
-use tessera_lower::form::{BF16_FORM, named};
+use tessera_lower::form::{ActDtype, BF16_FORM, named};
 use tessera_lower::{Device, Limits, Pins, Platform, Settings, Source, lower};
 use tessera_run_device::testing::runs;
 use tessera_testkit::{Noise, graphs::linear, max_abs_diff};
@@ -31,25 +31,39 @@ fn served(n: &str, g: usize, r: usize, k: usize) -> bool {
     (r <= 8 && k.is_multiple_of(g)) || (r > 8 && n != "int8_g128" && k.is_multiple_of(g))
 }
 
-fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usize) {
+fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usize, a8: bool) {
     let form = named(name).unwrap();
     let wv: Vec<f32> = (0..n * k).map(|_| rng.draw() * 0.05).collect();
     let w = Tensor::f32(vec![n, k], form.roundtrip(&wv));
-    for (r, bf16) in [
-        (1, false),
-        (3, true),
-        (8, false),
-        (12, true),
-        (24, false),
-        (48, true),
-        (64, true),
-        (70, false),
-        (130, true),
-    ] {
+    let cases: &[(usize, bool)] = if a8 {
+        &[
+            (24, false),
+            (48, true),
+            (64, true),
+            (130, true),
+            (140, false),
+        ]
+    } else {
+        &[
+            (1, false),
+            (3, true),
+            (8, false),
+            (12, true),
+            (24, false),
+            (48, true),
+            (64, true),
+            (70, false),
+            (130, true),
+        ]
+    };
+    for &(r, bf16) in cases {
         let xr: Vec<f32> = (0..r * k).map(|_| rng.draw()).collect();
         let x = Tensor::f32(vec![r, k], BF16_FORM.roundtrip(&xr));
         let want = run(&graph(k, n, false), from_ref(&w), 0, from_ref(&x)).unwrap();
         let mut pins = Pins::default().pin("w", form);
+        if a8 {
+            pins.act_dtypes.dense = ActDtype::Int8;
+        }
         if bf16 {
             pins = pins.activations(BF16_FORM).outputs(BF16_FORM);
         }
@@ -59,15 +73,34 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         let ours = served(name, g, r, k);
         let narrow = ours && r <= 8 && n < 16 * dev.platform.units as usize;
         assert!(hit == ours || narrow, "{name} r={r}");
+        if a8 {
+            assert!(
+                plan.steps
+                    .iter()
+                    .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8")
+            );
+        }
         let xin = match bf16 {
             true => Tensor::from_bytes(vec![r, k], DType::Bf16, &BF16_FORM.pack(&xr)),
             false => x,
         };
         let mut rr = tessera_run::open(plan, set).unwrap();
         rr.load(0, w.view()).unwrap();
-        let out = rr.run(&[xin.view()]).unwrap().remove(0);
-        let diff = max_abs_diff(want[0].floats().unwrap(), &out.view().to_f32().unwrap());
-        assert!(diff <= [2e-3, 0.05][bf16 as usize], "{name} r={r}");
+        let got = rr
+            .run(&[xin.view()])
+            .unwrap()
+            .remove(0)
+            .view()
+            .to_f32()
+            .unwrap();
+        let ref_v = want[0].floats().unwrap();
+        let diff = max_abs_diff(ref_v, &got);
+        let limit = if a8 {
+            0.12
+        } else {
+            [2e-3, 0.05][bf16 as usize]
+        };
+        assert!(diff <= limit, "{name} a8={a8} r={r} diff={diff:.4}");
     }
 }
 
@@ -145,6 +178,7 @@ fn int8_g_parity() {
         assert_eq!(got, entry, "r={r} n={n}");
         assert!(src.contains(def), "r={r} n={n} missing {def}");
     }
+    check_a8_lower(&p121);
     let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
     let Some(set) = runs().into_iter().find(cuda) else {
         return;
@@ -152,9 +186,85 @@ fn int8_g_parity() {
     let mut rng = Noise(0);
     for (k, n) in [(2048, 3072), (1152, 132)] {
         for (fi, name) in forms.into_iter().enumerate() {
-            check(&set, &mut rng, k, n, name, 16 << fi);
+            check(&set, &mut rng, k, n, name, 16 << fi, false);
         }
     }
-    check(&set, &mut rng, 736, 704, "q8_0", 32);
-    check(&set, &mut rng, 2432, 7168, "q8_0", 32);
+    check(&set, &mut rng, 736, 704, "q8_0", 32, false);
+    check(&set, &mut rng, 2432, 7168, "q8_0", 32, false);
+    for (name, g, k, n) in [
+        ("q8_0", 32, 2048, 3072),
+        ("q8_0", 32, 736, 704),
+        ("q8_0", 32, 2432, 7168),
+        ("int8_g64", 64, 2048, 3072),
+        ("int8_g64", 64, 1152, 132),
+    ] {
+        check(&set, &mut rng, k, n, name, g, true);
+    }
+}
+
+fn check_a8_lower(plat: &Platform) {
+    let pin = |name: &str| {
+        let mut p = Pins::default()
+            .pin("w", named(name).unwrap())
+            .activations(BF16_FORM)
+            .outputs(BF16_FORM);
+        p.act_dtypes.dense = ActDtype::Int8;
+        p
+    };
+    for (name, r, want) in [
+        ("q8_0", 12u64, false),
+        ("q8_0", 24, true),
+        ("q8_0", 512, true),
+        ("int8_g64", 64, true),
+        ("int8_g16", 512, false),
+        ("int8_g128", 512, false),
+    ] {
+        let dev = Device::default().on(plat.clone()).pinned(pin(name));
+        let p = lower(&graph(2048, 512, true), 0, &[(Rows, r)], &dev).unwrap();
+        assert_eq!(
+            p.steps
+                .iter()
+                .any(|s| s.kernel.name() == "cuda_int8_g_prep_a8"),
+            want,
+            "{name} r={r}"
+        );
+        if want {
+            let step = p
+                .steps
+                .iter()
+                .find(|s| s.kernel.name() == "cuda_int8_g")
+                .unwrap();
+            let Source::Fixed { text, .. } = step.kernel.source() else {
+                panic!()
+            };
+            assert!(text.0[Backend::Cuda as usize].contains("#define I8G_A8 1"));
+        }
+    }
+    let mut g = graph(2048, 512, true);
+    g.weights.push(g.weights[0].clone());
+    let mut w1 = g
+        .nodes
+        .iter()
+        .find(|u| matches!(u.op, Op::Weight(_)))
+        .unwrap()
+        .clone();
+    w1.op = Op::Weight(1);
+    let w1_id = tessera_graph::NodeId(g.nodes.len() as u32);
+    g.nodes.push(w1);
+    let mut mm1 = g
+        .nodes
+        .iter()
+        .find(|u| matches!(u.op, Op::Matmul))
+        .unwrap()
+        .clone();
+    mm1.args[1] = w1_id;
+    let mm1_id = tessera_graph::NodeId(g.nodes.len() as u32);
+    g.nodes.push(mm1);
+    let mut out1 = g.entries[0].outputs[0].clone();
+    out1.node = mm1_id;
+    g.entries[0].outputs.push(out1);
+    let dev = Device::default().on(plat.clone()).pinned(pin("q8_0"));
+    let p = lower(&g, 0, &[(Rows, 512)], &dev).unwrap();
+    let count = |n| p.steps.iter().filter(|s| s.kernel.name() == n).count();
+    assert_eq!((count("cuda_int8_g_prep_a8"), count("cuda_int8_g")), (1, 2));
 }

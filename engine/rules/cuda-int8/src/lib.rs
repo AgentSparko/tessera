@@ -7,12 +7,14 @@ mod grouped_mx4_prep;
 pub use grouped_mx4::match_swiglu_pair;
 pub use grouped_mx4_prep::{MixMatch, PickSite, match_mix, match_mx4_pick_any};
 
-use tessera_device::{Backend, cuda_rule, needs};
+use tessera_device::{Backend, cuda_rule, f32_only, needs};
 use tessera_device::{form_bf16 as plain_bf16, match_matmul};
 use tessera_graph::Order;
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{ActDtype, Load as Stored};
 use tessera_lower::module::Target;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Ops, Shape, Source, Step, T, Tree};
+use tessera_lower::{
+    Arg, Draft, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, Tree,
+};
 use tessera_lower::{GUESS, load_key};
 
 const SRC: &str = include_str!("int8_g.cu");
@@ -30,7 +32,8 @@ tessera_device::device_module!(
             (
                 "prefill_util.cuh",
                 include_str!("../../cuda-linear/src/prefill_util.cuh")
-            )
+            ),
+            ("int8_g_a8.cuh", include_str!("int8_g_a8.cuh"))
         ]
     )
 );
@@ -80,6 +83,8 @@ tessera_lower::knob_table! {
     fast_pipe = 1, knob 0..=1;
     pipe_min_rows = 129, knob 1..=4096;
     pipe_min_rows = 1, chip "sm_121";
+    a8, knob 0..=1, unset;
+    a8_min_rows = 17, knob 1..=4096;
 }
 
 /// Each int8 group form and its group size.
@@ -159,7 +164,7 @@ fn entry_for(m: usize, mode: Mode, ks: usize, mt48: bool) -> &'static str {
     launches = kernel_launches,
     shape = kernel_shape(self),
     load = kernel_load,
-    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream))),
+    load_key = load_key((self.m, self.n, self.k, self.group, self.io, self.warps, self.rn, self.swizzle, self.mode, self.fast_pipe, self.ks, (self.small_blk, self.sm_cs, self.sm_mt48, self.sm_half_x, self.mv_stream, self.a8))),
 )]
 struct Int8G {
     m: usize,
@@ -180,6 +185,7 @@ struct Int8G {
     sm_mt48: bool,
     sm_half_x: bool,
     mv_stream: bool,
+    a8: bool,
     form: &'static dyn Stored,
 }
 
@@ -205,8 +211,13 @@ fn kernel_needs(k: &Int8G) -> Needs {
         Mode::Tall => {
             let row = k.stage_row();
             let stages = if k.fast_pipe { 2 } else { 1 };
-            let sx_cols = if k.fast_pipe { STAGE / 2 } else { STAGE };
-            let stage = stages * TILE[1] * row + TILE[0] * sx_cols * 2;
+            let x_bytes = if k.a8 {
+                TILE[0] * STAGE
+            } else {
+                let sx_cols = if k.fast_pipe { STAGE / 2 } else { STAGE };
+                TILE[0] * sx_cols * 2
+            };
+            let stage = stages * TILE[1] * row + x_bytes;
             Needs {
                 dynamic_shared: stage.max(64 * 132 * 4),
                 ..needs(Backend::Cuda, 0, 256)
@@ -221,8 +232,13 @@ fn kernel_needs(k: &Int8G) -> Needs {
                 1 => sm_n * k.stage_row(),
                 _ => sm_n * 2 * (STAGE + 2 * STAGE / k.group),
             };
-            let sx_cols = if k.sm_half_x { STAGE / 2 } else { STAGE };
-            let stage = sw_bytes + mt * sx_cols * 2;
+            let x_bytes = if k.a8 {
+                mt * STAGE
+            } else {
+                let sx_cols = if k.sm_half_x { STAGE / 2 } else { STAGE };
+                mt * sx_cols * 2
+            };
+            let stage = sw_bytes + x_bytes;
             let out = rk_w * mt * (sm_n + 4) * 4;
             needs(Backend::Cuda, stage.max(out), k.warps * 64)
         }
@@ -232,6 +248,7 @@ fn kernel_needs(k: &Int8G) -> Needs {
 
 fn kernel_accepts(k: &Int8G, input: usize, form: &dyn Stored) -> bool {
     match input {
+        0 if k.a8 => f32_only(k, form),
         0 => plain_bf16(form) == Some(k.io[0]),
         1 => form.name() == k.form.name(),
         _ => false,
@@ -267,13 +284,17 @@ fn kernel_source(k: &Int8G) -> Source {
     } else {
         STAGE
     };
+    if k.a8 {
+        defs.push(("I8G_A8", 1));
+    }
     if !k.k.is_multiple_of(tail_align) {
         defs.push(("I8G_TAIL", 1));
     }
-    for (flag, name) in k.io.into_iter().zip(["X_BF16", "Y_BF16"]) {
-        if flag {
-            defs.push((name, 1));
-        }
+    if k.io[0] && !k.a8 {
+        defs.push(("X_BF16", 1));
+    }
+    if k.io[1] {
+        defs.push(("Y_BF16", 1));
     }
     cuda_source_with(entry_for(k.m, k.mode, k.ks, k.sm_mt48), defs)
 }
@@ -444,6 +465,72 @@ fn pick_mv_splits(n: usize, k: usize, group: usize, warps: usize, rn: usize, tun
     (wave / nblk).clamp(1, tune.mv_max_splits().min(chunks))
 }
 
+/// Row-wise dynamic int8 activation quantizer shared across sibling matmuls.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = "cuda_int8_g_prep_a8",
+    sizes = [self.m, self.k],
+    work = self.m * self.k,
+    guess = GUESS * 0.01,
+    order = Order::PerConfig,
+    needs = needs(Backend::Cuda, 32, 256),
+    accepts = prep_a8_accepts,
+    emits = f32_only,
+    source = prep_a8_source(self),
+    launches = prep_a8_launches,
+    load = prep_a8_load,
+    load_key = load_key((self.m, self.k, self.x_bf16)),
+    shared,
+)]
+struct I8gA8Prep {
+    m: usize,
+    k: usize,
+    x_bf16: bool,
+}
+
+fn prep_a8_accepts(p: &I8gA8Prep, input: usize, form: &dyn Stored) -> bool {
+    input == 0 && plain_bf16(form) == Some(p.x_bf16)
+}
+
+fn prep_a8_source(p: &I8gA8Prep) -> Source {
+    let mut defs = Vec::new();
+    if p.x_bf16 {
+        defs.push(("X_BF16", 1));
+    }
+    cuda_source_with("tessera_i8g_a8_prep", defs)
+}
+
+fn prep_a8_launches(p: &I8gA8Prep, step: &Step) -> Vec<Launch> {
+    vec![Launch {
+        args: vec![step.read(0), step.out(), Arg::count(p.m), Arg::count(p.k)],
+        shape: Shape::Grid {
+            across: p.m,
+            down: 1,
+            threads: 256,
+        },
+    }]
+}
+
+fn prep_a8_load(p: &I8gA8Prep, _: usize) -> Option<Load> {
+    let x_w = if p.x_bf16 { 2 } else { 4 };
+    let k_pad = p.k.next_multiple_of(STAGE);
+    Some(Load {
+        threads: p.m * 256,
+        group: 256,
+        trips: p.k.div_ceil(256 * 8) as f64,
+        trip: Ops {
+            float: 16.0,
+            loads: 1.0,
+            width: 16.0,
+            ..Ops::default()
+        },
+        reads: vec![(p.m * p.k * x_w) as f64],
+        written: (p.m * (k_pad + 4)) as f64,
+        flight: 512.0,
+        ..Load::default()
+    })
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     for (name, group) in FORMS {
         let Some(site) = match_matmul(tree, at, name, group) else {
@@ -512,8 +599,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             Mode::Tall => 1,
         };
         let sm_ctas = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt) * ks;
+        let a8_want = tune
+            .a8()
+            .unwrap_or(usize::from(tree.act_dtypes.dense == ActDtype::Int8));
+        let a8 = a8_want != 0
+            && mode != Mode::Mv
+            && site.m >= tune.a8_min_rows()
+            && matches!(group, 32 | 64);
         let half_mode = tune.small_half_x();
         let sm_half_x = mode == Mode::Small
+            && !a8
             && mt >= 32
             && match half_mode {
                 1 => true,
@@ -527,6 +622,11 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             };
         let fast_pipe =
             tune.fast_pipe() != 0 && (mode != Mode::Tall || site.m >= tune.pipe_min_rows());
+        let small_blk = if a8 && mode == Mode::Small && sm_cs == 0 && mt == 64 {
+            tune.small_blk().min(2)
+        } else {
+            tune.small_blk()
+        };
         let kernel = Int8G {
             m: site.m,
             n: site.n,
@@ -539,20 +639,39 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             mode,
             fast_pipe,
             ks,
-            small_blk: tune.small_blk(),
+            small_blk,
             sm_cs,
             sm_mt48,
             sm_half_x,
             mv_stream: tune.mv_stream().unwrap_or(usize::from(sm121)) != 0,
+            a8,
             form: site.form,
         };
-        let mut draft = Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n);
+        let mut draft = if a8 {
+            Draft::new(
+                kernel,
+                [Read::Draft(0), Read::Node(site.w_t)],
+                site.m * site.n,
+            )
+        } else {
+            Draft::new(kernel, [site.x_t, site.w_t], site.m * site.n)
+        };
         if mode == Mode::Small && ks > 1 {
             let cnt = site.n.div_ceil(warps * 16) * site.m.div_ceil(mt);
             draft = draft.scratch(ks * site.m * site.n).counters(cnt);
         } else if mode == Mode::Mv && ks > 1 {
             let cnt = site.n.div_ceil(warps * rn);
             draft = draft.scratch(ks * site.m * site.n).counters(cnt);
+        }
+        if a8 {
+            let k_pad = site.k.next_multiple_of(STAGE);
+            let prep = I8gA8Prep {
+                m: site.m,
+                k: site.k,
+                x_bf16: site.x_bf16,
+            };
+            let prep_draft = Draft::new(prep, [site.x_t], site.m * (k_pad / 4) + site.m);
+            return Some(vec![prep_draft, draft]);
         }
         return Some(vec![draft]);
     }
