@@ -54,10 +54,10 @@ pub(crate) fn fetch(dir: &Path) -> Result<(), Error> {
             return Err(Error::Source(entry.path.clone(), "unsafe file path"));
         }
         let path = dir.join(&entry.path);
-        if size(&path) == Some(entry.size) {
+        if size(&path) == Some(entry.size) && sha256(&path)? == entry.sha256 {
             continue;
         }
-        if let Some(blob) = cached(settings.hub.as_deref(), entry) {
+        if let Some(blob) = cached(settings.hub.as_deref(), entry)? {
             link(&blob, &path)?;
             continue;
         }
@@ -79,13 +79,21 @@ fn size(path: &Path) -> Option<u64> {
 }
 
 /// The Hugging Face cache's copy of a model file.
-fn cached(hub: Option<&Path>, entry: &Entry) -> Option<PathBuf> {
-    let repo = &entry.source.as_ref()?.repo;
-    let blob = hub?
-        .join(format!("models--{}", repo.replace('/', "--")))
+fn cached(hub: Option<&Path>, entry: &Entry) -> Result<Option<PathBuf>, Error> {
+    let Some(source) = entry.source.as_ref() else {
+        return Ok(None);
+    };
+    let Some(hub) = hub else {
+        return Ok(None);
+    };
+    let blob = hub
+        .join(format!("models--{}", source.repo.replace('/', "--")))
         .join("blobs")
         .join(&entry.sha256);
-    (size(&blob) == Some(entry.size)).then_some(blob)
+    if size(&blob) != Some(entry.size) || sha256(&blob)? != entry.sha256 {
+        return Ok(None);
+    }
+    Ok(Some(blob))
 }
 
 fn link(blob: &Path, path: &Path) -> Result<(), Error> {

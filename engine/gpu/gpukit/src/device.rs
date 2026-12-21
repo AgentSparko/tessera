@@ -711,6 +711,14 @@ impl<D: Device> DeviceBuffer<D> {
         );
     }
 
+    fn checked_end(&self, at: usize, len: usize) -> usize {
+        let end = at
+            .checked_add(len)
+            .expect("device buffer copy offset overflow");
+        self.assert_fits(end);
+        end
+    }
+
     /// Host to device. Synchronous.
     pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
         self.assert_fits(bytes.len());
@@ -769,7 +777,7 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
     }
 
     fn upload(&mut self, at: usize, bytes: &[u8]) -> Result<(), tessera_mem::Error> {
-        self.assert_fits(at + bytes.len());
+        let end = self.checked_end(at, bytes.len());
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -777,19 +785,22 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
                 .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let dst = unsafe { std::slice::from_raw_parts_mut(host.as_ptr(), self.size) };
-            dst[at..at + bytes.len()].copy_from_slice(bytes);
+            dst[at..end].copy_from_slice(bytes);
             return Ok(());
         }
         self.check_sync()
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self.ptr + at as u64;
+        let ptr = self
+            .ptr
+            .checked_add(at as u64)
+            .expect("device buffer address overflow");
         self.ctx
             .upload(ptr, bytes)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))
     }
 
     fn download(&self, at: usize, out: &mut [u8]) -> Result<(), tessera_mem::Error> {
-        self.assert_fits(at + out.len());
+        let end = self.checked_end(at, out.len());
         if let Some(host) = self.host
             && (D::BACKEND != Backend::Metal || !self.ctx.capturing())
         {
@@ -797,12 +808,15 @@ impl<D: Device> tessera_mem::Backing for DeviceBuffer<D> {
                 .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
             // SAFETY: `host` covers `self.size` bytes, checked by `assert_fits`.
             let src = unsafe { std::slice::from_raw_parts(host.as_ptr(), self.size) };
-            out.copy_from_slice(&src[at..at + out.len()]);
+            out.copy_from_slice(&src[at..end]);
             return Ok(());
         }
         self.check_sync()
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))?;
-        let ptr = self.ptr + at as u64;
+        let ptr = self
+            .ptr
+            .checked_add(at as u64)
+            .expect("device buffer address overflow");
         self.ctx
             .download(ptr, out)
             .map_err(|e| tessera_mem::Error::Device(e.to_string()))

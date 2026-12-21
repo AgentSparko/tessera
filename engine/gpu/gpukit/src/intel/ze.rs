@@ -299,7 +299,23 @@ mod ipc {
                 let conn =
                     unsafe { libc::accept4(listen_fd, null_mut(), null_mut(), libc::SOCK_CLOEXEC) };
                 if conn >= 0 {
-                    send_handle(conn, &raw, fd);
+                    // Allow IPC only from peers of this user.
+                    let mut cred: libc::ucred = unsafe { zeroed() };
+                    let mut cred_len = size_of::<libc::ucred>() as libc::socklen_t;
+                    let authenticated = unsafe {
+                        libc::getsockopt(
+                            conn,
+                            libc::SOL_SOCKET,
+                            libc::SO_PEERCRED,
+                            (&mut cred as *mut libc::ucred).cast(),
+                            &mut cred_len,
+                        ) == 0
+                            && cred_len as usize == size_of::<libc::ucred>()
+                            && cred.uid == libc::geteuid()
+                    };
+                    if authenticated {
+                        send_handle(conn, &raw, fd);
+                    }
                     unsafe { libc::close(conn) };
                 }
             }

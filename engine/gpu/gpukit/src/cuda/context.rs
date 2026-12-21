@@ -126,6 +126,10 @@ pub struct Own {
     l2_persist: Mutex<L2PersistState>,
 }
 
+// SAFETY: driver context is thread-safe per device.
+unsafe impl Send for Own {}
+unsafe impl Sync for Own {}
+
 impl Context {
     /// Initialize the driver and open a context on one device.
     pub fn new(config: ContextConfig) -> Result<Self, Error> {

@@ -23,6 +23,21 @@ use tessera_kv::file_at::{RangeCache, check_extent, open_direct_map};
 pub use tessera_mem::ple::{PleRowFormat, TrellisScales};
 use tessera_mem::trellis::{self, Codebook};
 
+/// Checks that inverse row map is injective and in bounds.
+pub(super) fn valid_inv(rows_len: usize, filled: Option<usize>, inv: Option<&[u32]>) -> bool {
+    let Some(inv) = inv else {
+        return true;
+    };
+    if inv.len() != rows_len {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(inv.len());
+    inv.iter().all(|&dst| {
+        let dst = dst as usize;
+        filled.is_none_or(|n| dst < n) && seen.insert(dst)
+    })
+}
+
 /// Configuration for one on-disk n-gram embedding table.
 #[derive(Clone, Debug)]
 pub struct PleTable {
@@ -732,6 +747,12 @@ impl PleInner {
         inv: Option<&[u32]>,
         shard: Option<(usize, usize)>,
     ) -> io::Result<Vec<f32>> {
+        if !valid_inv(rows.len(), Some(filled), inv) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PLE inverse permutation",
+            ));
+        }
         let width = shard.map_or(self.embed_dim, |(_, w)| self.embed_dim / w);
         let (base, out_rows) = own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
         let mut out = vec![0.0f32; out_rows * width];

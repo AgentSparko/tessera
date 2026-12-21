@@ -28,8 +28,17 @@ fn whisper_mel_tables() {
 #[test]
 fn packs_one_second() {
     let (mel, frames) = log_mel(&tone());
-    let packed = pack_audio(&mel, frames, 50, 800, 1024, 512);
+    let packed = pack_audio(&mel, frames, 50, 800, 1024, 512).unwrap();
     assert_eq!(packed.real_frames, 13);
     assert_eq!(packed.frames, 13);
     assert_eq!(packed.into_tensors().len(), 8);
+}
+
+#[test]
+fn rejects_oversized_audio() {
+    let (mel, frames) = log_mel(&tone());
+    let err = pack_audio(&mel, frames, 50, 800, 1024, 1)
+        .err()
+        .expect("oversized audio must be rejected");
+    assert!(err.to_string().contains("audio needs 13 frames"));
 }

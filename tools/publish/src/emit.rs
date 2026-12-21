@@ -27,8 +27,18 @@ const SKIP: [&str; 4] = ["tests", "benches", "examples", "target"];
 /// The file name of the crates.io page text.
 pub(crate) const README: &str = "README.md";
 
+fn reject_destination_symlink(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(
+            format!("refusing to write through symlink {}", path.display()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// Writes `bytes` to `path` only when missing or changed.
 pub(crate) fn sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    reject_destination_symlink(path)?;
     if fs::read(path).is_ok_and(|have| have == bytes) {
         return Ok(());
     }
@@ -41,6 +51,7 @@ pub(crate) fn sync_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Copies `from` to `to` only when missing or changed.
 pub(crate) fn sync_copy(from: &Path, to: &Path) -> Result<()> {
+    reject_destination_symlink(to)?;
     let bytes = fs::read(from)?;
     if fs::read(to).is_ok_and(|have| have == bytes) {
         return Ok(());

@@ -216,7 +216,26 @@ pub(crate) fn longest_chunk(
 ) -> Vec<Tensor> {
     let pcm = vec![0.0; SAMPLE_RATE as usize * MAX_CHUNK_SECS];
     let (mel, frames) = log_mel(&pcm);
-    pack_audio(&mel, frames, n_window, n_window_infer, d_model, max_frames).into_tensors()
+    pack_audio(&mel, frames, n_window, n_window_infer, d_model, max_frames)
+        .expect("valid longest chunk")
+        .into_tensors()
+}
+
+fn audio_real_frames(mel_frames: usize, chunk_t: usize) -> Result<usize, Error> {
+    if chunk_t == 0 {
+        return Err("audio window must be positive".into());
+    }
+    let full = mel_frames / chunk_t;
+    let tail = mel_frames % chunk_t;
+    let mut frames = full
+        .checked_mul(cnn_len(chunk_t))
+        .ok_or("audio frame count overflow")?;
+    if tail != 0 {
+        frames = frames
+            .checked_add(cnn_len(tail))
+            .ok_or("audio frame count overflow")?;
+    }
+    Ok(frames)
 }
 
 /// Packs `[N_MELS, mel_frames]` into Qwen3-ASR audio encoder inputs.
@@ -227,8 +246,12 @@ pub(crate) fn pack_audio(
     n_window_infer: usize,
     d_model: usize,
     max_frames: usize,
-) -> PackedAudio {
-    let chunk_t = 2 * n_window;
+) -> Result<PackedAudio, Error> {
+    let chunk_t = n_window.checked_mul(2).ok_or("audio window overflow")?;
+    let real_frames = audio_real_frames(mel_frames, chunk_t)?;
+    if real_frames > max_frames {
+        return Err(format!("audio needs {real_frames} frames (max {max_frames})").into());
+    }
     let real_chunks = mel_frames.div_ceil(chunk_t);
     let mut chunk_lens = Vec::with_capacity(real_chunks);
     for c in 0..real_chunks {
@@ -307,7 +330,6 @@ pub(crate) fn pack_audio(
     }
 
     let valid_t: Vec<usize> = chunk_lens.iter().map(|&l| cnn_len(l)).collect();
-    let real_frames: usize = valid_t.iter().sum();
     let total_frames = if real_chunks > 1 {
         (n_chunks * t3).min(max_frames).max(real_frames)
     } else {
@@ -359,7 +381,7 @@ pub(crate) fn pack_audio(
         bounds.push(total_frames as u32);
     }
 
-    PackedAudio {
+    Ok(PackedAudio {
         real_frames,
         frames: total_frames,
         in_pix,
@@ -375,7 +397,7 @@ pub(crate) fn pack_audio(
         c3_mask,
         pos_embed,
         bounds,
-    }
+    })
 }
 
 fn build_asr_prompt(prompt: Option<&str>, language: Option<&str>) -> String {
@@ -417,14 +439,7 @@ impl Session for Windows {
             self.n_window_infer,
             self.d_model,
             self.max_frames,
-        );
-        if packed.real_frames > self.max_frames {
-            return Err(format!(
-                "audio needs {} frames (max {})",
-                packed.real_frames, self.max_frames
-            )
-            .into());
-        }
+        )?;
         let (real_frames, frames) = (packed.real_frames, packed.frames);
         let mut floats = run_job(tower, move |stages| stages.run(0, &packed.into_tensors()))?;
         let hidden = floats.len() / frames.max(1);

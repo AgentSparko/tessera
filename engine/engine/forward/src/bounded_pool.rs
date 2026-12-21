@@ -19,8 +19,22 @@ fn read_f32s(r: &mut impl Read, dst: &mut Vec<f32>) -> std::io::Result<()> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
     let n = u32::from_le_bytes(b) as usize;
-    let mut raw = vec![0u8; n * 4];
-    r.read_exact(&mut raw)?;
+    let bytes = n.checked_mul(4).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pool float length overflow",
+        )
+    })?;
+    // Read bounded size without preallocating untrusted length.
+    let mut raw = Vec::new();
+    let mut limited = r.take(bytes as u64);
+    limited.read_to_end(&mut raw)?;
+    if raw.len() != bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated pool float array",
+        ));
+    }
     dst.clear();
     dst.reserve(n);
     for c in raw.as_chunks::<4>().0 {
@@ -89,8 +103,16 @@ pub(crate) fn load_slot_pools(path: &Path, pools: &mut [Vec<HeadPool>]) -> std::
             read_f32s(&mut f, &mut hp.scratch.unit_k)?;
             let mut db = [0u8; 4];
             f.read_exact(&mut db)?;
-            let mut flags = vec![0u8; u32::from_le_bytes(db) as usize];
-            f.read_exact(&mut flags)?;
+            let n = u32::from_le_bytes(db) as usize;
+            let mut flags = Vec::new();
+            let mut limited = (&f).take(n as u64);
+            limited.read_to_end(&mut flags)?;
+            if flags.len() != n {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated pool flags",
+                ));
+            }
             hp.scratch.dirty = flags.into_iter().map(|v| v != 0).collect();
             hp.norms_ready = !hp.scratch.norms.is_empty();
         }

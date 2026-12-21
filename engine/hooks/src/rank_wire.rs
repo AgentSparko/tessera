@@ -179,6 +179,9 @@ pub fn decode_visual(bytes: &[u8]) -> Option<(u32, Option<VisualPrompt>)> {
     }
     let hidden = r.u32()? as usize;
     let n_spans = r.u32()? as usize;
+    if n_spans > r.0.len() / 24 {
+        return None;
+    }
     let mut spans = Vec::with_capacity(n_spans);
     for _ in 0..n_spans {
         spans.push(VisualSpan {

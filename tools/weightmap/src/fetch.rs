@@ -69,7 +69,9 @@ fn header(url: &str) -> Result<Got, String> {
     let mut got = get(url, Some((0, FIRST - 1)))?;
     let total = got.total.ok_or("no total size")?;
     let prefix = got.bytes.first_chunk::<8>().ok_or("short file")?;
-    let need = 8 + u64::from_le_bytes(*prefix);
+    let need = 8u64
+        .checked_add(u64::from_le_bytes(*prefix))
+        .ok_or("safetensors header length overflow")?;
     if need > total {
         return Err("header longer than the file".into());
     }
@@ -78,7 +80,9 @@ fn header(url: &str) -> Result<Got, String> {
         let rest = get(url, Some((have, need - 1)))?;
         got.bytes.extend(rest.bytes);
     }
-    got.bytes.truncate(need as usize);
+    got.bytes.truncate(
+        usize::try_from(need).map_err(|_| "header too large for this platform")?,
+    );
     if got.bytes.len() as u64 != need {
         return Err("short header".into());
     }

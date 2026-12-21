@@ -7,6 +7,8 @@ use crate::emit::{
     append_exports, clean, emit_members, is_package, prune, relative, resolve_mods, slash,
     sync_file,
 };
+#[cfg(unix)]
+use crate::emit::sync_copy;
 use crate::lint;
 use crate::meta::{Meta, Package, Target, load};
 use crate::plan::{Kind, Member, Out, Role};
@@ -32,6 +34,20 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_rejects_symlinks() {
+    let tmp = TempDir::new("symlink");
+    let root = &tmp.0;
+    let target = root.join("target");
+    let link = root.join("link");
+    fs::write(&target, b"original").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(sync_file(&link, b"changed").is_err());
+    assert!(sync_copy(&target, &link).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"original");
 }
 
 #[test]

@@ -174,8 +174,13 @@ pub(crate) fn read_npy(path: &Path) -> Result<Tokens, String> {
         other => return Err(fail(&format!("unsupported npy dtype `{other}`"))),
     };
     let data = &raw[data_at..];
-    let total = rows * seq_len;
-    if data.len() < total * width {
+    let total = rows
+        .checked_mul(seq_len)
+        .ok_or_else(|| fail("npy token shape overflow"))?;
+    let needed = total
+        .checked_mul(width)
+        .ok_or_else(|| fail("npy token byte length overflow"))?;
+    if data.len() < needed {
         return Err(fail("truncated npy token array"));
     }
     let mut ids = Vec::with_capacity(total);

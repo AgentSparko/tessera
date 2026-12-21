@@ -418,7 +418,7 @@ impl super::PleInner {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> bool {
-        if rows.is_empty() {
+        if rows.is_empty() || !super::valid_inv(rows.len(), None, inv) {
             return false;
         }
         let max_ctx = self
@@ -562,6 +562,9 @@ impl super::PleStore {
         if let Some(rows) = self.hint.take() {
             let filled = bucket(rows.len());
             let (own, inv) = plan(&rows, filled);
+            if !super::valid_inv(rows.len(), Some(filled), inv.as_deref()) {
+                return;
+            }
             self.prefetch_next_inv(rows, filled, own, inv);
         }
     }
@@ -628,7 +631,10 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) {
-        if rows.is_empty() || self.last_warm == rows {
+        if rows.is_empty()
+            || self.last_warm == rows
+            || !super::valid_inv(rows.len(), None, inv)
+        {
             return;
         }
         self.last_warm.clear();
@@ -671,6 +677,12 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> io::Result<tessera_interp::Tensor> {
+        if !super::valid_inv(rows.len(), Some(filled), inv) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid PLE inverse permutation",
+            ));
+        }
         self.last_warm.clear();
         if let Some(res) = self
             .state

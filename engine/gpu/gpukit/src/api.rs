@@ -127,7 +127,7 @@ pub struct ContextConfig {
 /// One backend's driver calls.
 pub trait Api: Sync + Sized + 'static {
     /// Device state beyond the shared parts.
-    type Own;
+    type Own: Send + Sync;
 
     const BACKEND: Backend;
 
