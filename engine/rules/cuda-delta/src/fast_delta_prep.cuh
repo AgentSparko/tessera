@@ -38,9 +38,15 @@ TESSERA_FN uint2 delta_ld_stream(const uint2* p, u64 pol) {
     asm("ld.global.nc.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;" : "=r"(o.x), "=r"(o.y) : "l"(p), "l"(pol));
     return o;
 }
+TESSERA_FN uint4 delta_ld_stream4(const uint4* p, u64 pol) {
+    uint4 o;
+    asm("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(o.x), "=r"(o.y), "=r"(o.z), "=r"(o.w) : "l"(p), "l"(pol));
+    return o;
+}
 #else
 TESSERA_FN u64 delta_pol_evict() { return 0ull; }
 TESSERA_FN uint2 delta_ld_stream(const uint2* p, u64) { return __ldg(p); }
+TESSERA_FN uint4 delta_ld_stream4(const uint4* p, u64) { return __ldg(p); }
 #endif
 
 template <bool KDA, bool IS_A>
@@ -144,6 +150,7 @@ TESSERA_FN void delta_prep_tc_pa(
     }
 }
 
+template <bool SWIZZLE_OUT>
 TESSERA_FN void delta_tri_tc(
     const u16 s_t16[32][32], const u16 s_gt[128][32], u16 s_out[32][128], u16* dst,
     u32 c_len, u32 lim, u32 tid, u32 warp, u32 lane) {
@@ -182,33 +189,54 @@ TESSERA_FN void delta_tri_tc(
     uint4* out = reinterpret_cast<uint4*>(dst);
     #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
-        u32 q = tid + i * 128u, row = q >> 4u, c8 = q & 15u;
-        out[q] = in[(row << 4u) | (c8 ^ (row & 7u))];
+        u32 q = tid + i * 128u;
+        if constexpr (SWIZZLE_OUT) {
+            out[q] = in[q];
+        } else {
+            u32 tile = q >> 7u, rem = q & 127u, row = rem >> 2u, c8 = (tile << 2u) | (rem & 3u);
+            out[q] = in[(row << 4u) | (c8 ^ (row & 7u))];
+        }
     }
 }
 
+TESSERA_FN uint4 delta_pack8(const float v[8]) {
+    return make_uint4(
+        delta_pack_bf16(v[0], v[1]), delta_pack_bf16(v[2], v[3]),
+        delta_pack_bf16(v[4], v[5]), delta_pack_bf16(v[6], v[7]));
+}
+TESSERA_FN void delta_unpack8(uint4 v, float out[8]) {
+    out[0] = __uint_as_float(v.x << 16u); out[1] = __uint_as_float(v.x & 0xFFFF0000u);
+    out[2] = __uint_as_float(v.y << 16u); out[3] = __uint_as_float(v.y & 0xFFFF0000u);
+    out[4] = __uint_as_float(v.z << 16u); out[5] = __uint_as_float(v.z & 0xFFFF0000u);
+    out[6] = __uint_as_float(v.w << 16u); out[7] = __uint_as_float(v.w & 0xFFFF0000u);
+}
+
 TESSERA_FN void delta_kda_stage(
-    const void* q, const void* k, const uint2 d_raw[8],
-    const float lp[4], const float tot[4],
+    const void* q, const void* k, const uint4 d_raw[4],
+    const float lp[8], const float tot[8],
     u16 s_qp[32][128], u16 s_kp[32][128], u16 s_kmo[32][128],
     u16* dst_QG, float* dst_glast,
-    u32 r0, u32 c_len, u32 kv_heads, u32 kh, u32 warp, u32 lane, u64 pol) {
-    u32 t_base = warp * 8u, c4 = lane << 2u;
-    float mid[4] = {0.5f * tot[0], 0.5f * tot[1], 0.5f * tot[2], 0.5f * tot[3]};
-    float em[4] = {__expf(mid[0]), __expf(mid[1]), __expf(mid[2]), __expf(mid[3])};
-    float cs[4] = {lp[0], lp[1], lp[2], lp[3]};
+    u32 r0, u32 c_len, u32 kv_heads, u32 kh, u32 hw, u32 hl, u64 pol) {
+    u32 t_base = hw << 2u, c8 = hl << 3u;
+    float mid[8], em[8], cs[8];
     #pragma unroll
-    for (u32 dt = 0u; dt < 8u; dt++) {
-        u32 t = t_base + dt, sw = delta_sw_k(t, c4);
-        uint2* qg_dst = reinterpret_cast<uint2*>(dst_QG + t * 128u + c4);
+    for (u32 e = 0u; e < 8u; e++) {
+        mid[e] = 0.5f * tot[e];
+        em[e] = __expf(mid[e]);
+        cs[e] = lp[e];
+    }
+    #pragma unroll
+    for (u32 dt = 0u; dt < 4u; dt++) {
+        u32 t = t_base + dt, sw = delta_sw_k(t, c8);
+        uint4* qg_dst = reinterpret_cast<uint4*>(dst_QG + t * 128u + sw);
         if (t < c_len) {
-            u64 qk_base = u64((r0 + t) * kv_heads + kh) * 128ull + c4;
-            float df[4], qf[4], kf[4], qpo[4], kpo[4], kmo[4], qgo[4];
-            delta_unpack_u2(d_raw[dt], df);
-            delta_unpack_u2(delta_ld_stream(reinterpret_cast<const uint2*>(static_cast<const u16*>(q) + qk_base), pol), qf);
-            delta_unpack_u2(delta_ld_stream(reinterpret_cast<const uint2*>(static_cast<const u16*>(k) + qk_base), pol), kf);
+            u64 qk_base = u64((r0 + t) * kv_heads + kh) * 128ull + c8;
+            float df[8], qf[8], kf[8], qpo[8], kpo[8], kmo[8], qgo[8];
+            delta_unpack8(d_raw[dt], df);
+            delta_unpack8(delta_ld_stream4(reinterpret_cast<const uint4*>(static_cast<const u16*>(q) + qk_base), pol), qf);
+            delta_unpack8(delta_ld_stream4(reinterpret_cast<const uint4*>(static_cast<const u16*>(k) + qk_base), pol), kf);
             #pragma unroll
-            for (u32 e = 0u; e < 4u; e++) {
+            for (u32 e = 0u; e < 8u; e++) {
                 cs[e] += df[e];
                 float dx = cs[e] - mid[e];
                 float ef = __expf(dx), ei;
@@ -220,18 +248,20 @@ TESSERA_FN void delta_kda_stage(
                 qpo[e] = qf[e] * ef; kpo[e] = kf[e] * ef;
                 kmo[e] = kf[e] * ei; qgo[e] = qpo[e] * em[e];
             }
-            *reinterpret_cast<uint2*>(&s_qp[t][sw]) = make_uint2(delta_pack_bf16(qpo[0], qpo[1]), delta_pack_bf16(qpo[2], qpo[3]));
-            *reinterpret_cast<uint2*>(&s_kp[t][sw]) = make_uint2(delta_pack_bf16(kpo[0], kpo[1]), delta_pack_bf16(kpo[2], kpo[3]));
-            *reinterpret_cast<uint2*>(&s_kmo[t][sw]) = make_uint2(delta_pack_bf16(kmo[0], kmo[1]), delta_pack_bf16(kmo[2], kmo[3]));
-            *qg_dst = make_uint2(delta_pack_bf16(qgo[0], qgo[1]), delta_pack_bf16(qgo[2], qgo[3]));
+            *reinterpret_cast<uint4*>(&s_qp[t][sw]) = delta_pack8(qpo);
+            *reinterpret_cast<uint4*>(&s_kp[t][sw]) = delta_pack8(kpo);
+            *reinterpret_cast<uint4*>(&s_kmo[t][sw]) = delta_pack8(kmo);
+            *qg_dst = delta_pack8(qgo);
         } else {
-            uint2 z = make_uint2(0u, 0u);
-            *reinterpret_cast<uint2*>(&s_qp[t][sw]) = z; *reinterpret_cast<uint2*>(&s_kp[t][sw]) = z;
-            *reinterpret_cast<uint2*>(&s_kmo[t][sw]) = z; *qg_dst = z;
+            uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&s_qp[t][sw]) = z; *reinterpret_cast<uint4*>(&s_kp[t][sw]) = z;
+            *reinterpret_cast<uint4*>(&s_kmo[t][sw]) = z; *qg_dst = z;
         }
     }
-    if (warp == 3u)
-        *reinterpret_cast<float4*>(dst_glast + c4) = make_float4(em[0] * em[0], em[1] * em[1], em[2] * em[2], em[3] * em[3]);
+    if (hw == 7u) {
+        *reinterpret_cast<float4*>(dst_glast + c8) = make_float4(em[0] * em[0], em[1] * em[1], em[2] * em[2], em[3] * em[3]);
+        *reinterpret_cast<float4*>(dst_glast + c8 + 4u) = make_float4(em[4] * em[4], em[5] * em[5], em[6] * em[6], em[7] * em[7]);
+    }
 }
 TESSERA_FN void delta_pack_kupd_kbg_kda(
     const u16 s_kmo[32][128], const u16 s_kp[32][128], const float s_rate[32],

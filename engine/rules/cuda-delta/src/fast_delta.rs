@@ -21,7 +21,11 @@ tessera_lower::knob_table! {
     scalar_wy = 1, chip "sm_120";
     scalar_wy = 1, chip "sm_121";
     prep_stream = 0, knob 0..=1;
-    prep_stream = 1, rows 1024..=u64::MAX, chip "sm_121";
+    prep_stream = 1, chip "sm_121";
+    rec_state_stream = 0, knob 0..=1;
+    rec_state_stream = 1, chip "sm_121";
+    rec_u_stream = 0, knob 0..=1;
+    rec_u_stream = 1, chip "sm_121";
     wy_min_blocks, knob 1..=4, unset;
     rec_min_blocks, knob 1..=4, unset;
     rec_v_tile = 32, knob 16..=32;
@@ -357,10 +361,17 @@ fn prep_launches(k: &FastDeltaPrep, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'static str, usize)> {
+fn rec_defs(
+    v_tile: usize,
+    bound: Option<(&'static str, usize)>,
+    state_stream: bool,
+    u_stream: bool,
+) -> Vec<(&'static str, usize)> {
     bound
         .into_iter()
         .chain((v_tile == 16).then_some(("FAST_DELTA_REC_V", 16)))
+        .chain(state_stream.then_some(("FAST_DELTA_REC_STATE", 1)))
+        .chain(u_stream.then_some(("FAST_DELTA_U_STREAM", 1)))
         .collect()
 }
 
@@ -374,10 +385,10 @@ fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'stati
     accepts = rec_accepts,
     emits = rec_emits,
     needs = delta_needs(if self.v_tile == 16 { 21120 } else { 29312 }, 128),
-    source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound)),
+    source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound, self.state_stream, self.u_stream)),
     launches = rec_launches,
     load = rec_load,
-    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, (self.v_tile, self.bound)),
+    load_key = rec_load_key(self.site.seqs, &self.site, self.keeping, self.bf16_mask, (self.v_tile, self.bound, self.state_stream, self.u_stream)),
     pdl,
 )]
 struct FastDeltaRec {
@@ -386,6 +397,8 @@ struct FastDeltaRec {
     bf16_mask: u32,
     v_tile: usize,
     bound: Option<(&'static str, usize)>,
+    state_stream: bool,
+    u_stream: bool,
 }
 
 fn rec_accepts(k: &FastDeltaRec, input: usize, form: &dyn Stored) -> bool {
@@ -478,6 +491,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             bf16_mask,
             v_tile,
             bound: rec_bound,
+            state_stream: tune.rec_state_stream() != 0,
+            u_stream: tune.rec_u_stream() != 0,
         };
         return Some(vec![d0, Draft::new(rec, reads, site.out())]);
     }
