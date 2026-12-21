@@ -16,11 +16,12 @@ mod fused;
 mod fused_test;
 
 pub use fused::sum_plan;
-use fused::{FUSED_MAX_WIDTH, Peers};
+use fused::{FUSED_MAX_WIDTH, P2pKnobs, Peers};
 pub(crate) use fused::{
     HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY,
-    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, intel_sched, intel_source, resident_payload,
-    resident_ranges, source,
+    VERIFY_ONE_SHOT_MAX, ack_offset, area_bytes, fast_sched, fast_sync_sched, intel_sched,
+    intel_source, lean_sched, lean_sum_on, p2p_fast_on, p2p_fast_sync_on, resident_payload,
+    resident_ranges, resolve_knobs, source,
 };
 
 const ENTRY: &str = "tessera_p2p_sum";
@@ -92,42 +93,12 @@ tessera_lower::knob_table! {
     sum_add_norm = 1, knob 0..=1;
     hc_post_sum = 1, knob 0..=1;
     fused_max_width = FUSED_MAX_WIDTH, knob 1..=MAX_BYTES as u64;
-}
-
-/// Rank-local launch knobs and group-wide schedule thresholds.
-pub(crate) struct P2pKnobs {
-    pub threads: u32,
-    pub grid: Option<usize>,
-    pub collect_grid: Option<usize>,
-    pub min_blocks: Option<usize>,
-    pub cross: [usize; 2],
-    pub intel_spins: usize,
-    pub one_shot_max: usize,
-    pub resident: bool,
-    pub sum_add_norm: bool,
-    pub hc_post_sum: bool,
-    pub fused_max_width: usize,
-}
-
-/// Chip-scoped knobs and one-shot cap. Protocols stay group-wide.
-pub(crate) fn resolve_knobs(knobs: &Knobs, arch: &str) -> P2pKnobs {
-    let scoped = crate::chip_knobs(knobs, arch);
-    let local = Tune::of(&scoped);
-    let group = Tune::of(knobs);
-    P2pKnobs {
-        threads: local.threads() as u32,
-        grid: local.grid(),
-        collect_grid: local.collect_grid(),
-        min_blocks: local.min_blocks(),
-        cross: [group.crossover(), group.scatter_crossover()],
-        intel_spins: local.intel_spins(),
-        one_shot_max: local.one_shot_max_bytes(),
-        resident: local.resident() != 0,
-        // Fusion changes the wire protocol, so it stays group-wide.
-        sum_add_norm: group.sum_add_norm() != 0,
-        hc_post_sum: group.hc_post_sum() != 0,
-        fused_max_width: group.fused_max_width(),
-    }
+    intel_lean_sum = 0, knob 0..=1;
+    intel_lean_sum = 1, chip "0xe223";
+    intel_p2p_fast = 0, knob 0..=1;
+    intel_p2p_fast = 1, chip "0xe223";
+    intel_p2p_fast_sync = 0, knob 0..=1;
+    intel_p2p_fast_sync = 1, chip "0xe223";
 }
 pub(crate) fn resolved_grids(resolved: &P2pKnobs, units: u32) -> (u32, u32) {
     let units = units.max(1);
@@ -275,6 +246,9 @@ pub struct P2p<D: Device> {
     /// Distinct sum paths already reported for this rank.
     seen_paths: u64,
     broken: bool,
+    lean_sum: bool,
+    p2p_fast: bool,
+    p2p_fast_sync: bool,
 }
 
 /// How long drop waits for peers' final acks.
@@ -527,6 +501,9 @@ where
             last: [0; 2],
             seen_paths: 0,
             broken: false,
+            lean_sum: resolved.lean_sum && lean_sum_on(),
+            p2p_fast: resolved.p2p_fast && p2p_fast_on(),
+            p2p_fast_sync: resolved.p2p_fast_sync && p2p_fast_sync_on(),
         })
     }
 
@@ -585,6 +562,9 @@ where
                 grid = grid.min(cap);
             }
         }
+        sched = lean_sched(sched, grid, self.lean_sum);
+        sched = fast_sched(sched, grid, self.ranks, self.p2p_fast);
+        sched = fast_sync_sched(sched, grid, self.ranks, self.p2p_fast_sync);
         Ok((sched, grid))
     }
 

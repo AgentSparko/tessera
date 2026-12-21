@@ -248,6 +248,11 @@ P2P_FN void sum_body(
     P2P_BEGIN(fault, seq_ptr, timeout_ticks, seq)
 
     bool io_bf16 = (sched & SCHED_IO_BF16) != 0u;
+#ifdef P2P_INTEL
+    bool lean = (sched & SCHED_LEAN_SUM) != 0u;
+    bool fast = (sched & SCHED_FAST_OS) != 0u;
+    bool fast_sync = (sched & SCHED_FAST_SYNC) != 0u;
+#endif
     sched &= SCHED_MASK;
     ulong mine = areas[me];
     bool pow2 = (nr & (nr - 1u)) == 0u;
@@ -314,8 +319,8 @@ P2P_FN void sum_body(
         // One CTA and one chunk for the one_shot path.
         else if (sched == 4u && blocks == 1u && n == total && n <= slot_elems(P2P_W_VAL)) {
             if (!P2P_W_CALL(one_shot)(areas, seq_ptr, mine, seq, me, nr, src, dst_buf, n,
-                                      lo4, hi4, al_src, al_dst, io_bf16, true P2P_SYNC_ARGS
-                                      P2P_TIMING_ARG P2P_W_ARG)) return;
+                                      lo4, hi4, al_src, al_dst, io_bf16, true, lean, fast,
+                                      fast_sync P2P_SYNC_ARGS P2P_TIMING_ARG P2P_W_ARG)) return;
             return;
         }
 #endif
