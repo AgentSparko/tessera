@@ -13,7 +13,7 @@ pub mod ds41_vision;
 pub mod plain;
 pub mod yolo26;
 
-pub use bounded::{bounded_compact_batch, bounded_reuse_prefix, frame};
+pub use bounded::{bounded_bias_gate, bounded_compact_batch, bounded_reuse_prefix, frame};
 pub use col_scale::check_col_scale;
 pub use composite::{fused, fused_mxfp8, fused_rank, kda_gates_lower, steppers_fuse, swapped};
 pub use golden::{Case, Check, Compare, Golden, LOGITS, Reference, Tolerance, golden};

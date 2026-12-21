@@ -2,10 +2,12 @@
 
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::testing::{host_settings, loopback_links, row, two_place};
-use tessera_engine::{BoundedKvMode, Engine, Recipe, Row, Weight};
+use tessera_engine::{BoundedKvConfig, BoundedKvMode, Engine, Recipe, Row, Weight};
 use tessera_models::decoder::{self, Scales};
+use tessera_models::gemma4;
+use tessera_models::mla;
 use tessera_models::shared::{Stack, Swiglu};
-use tessera_parity::{bounded_compact_batch, bounded_reuse_prefix, frame};
+use tessera_parity::{bounded_bias_gate, bounded_compact_batch, bounded_reuse_prefix, frame};
 use tessera_testkit::{Noise, max_abs_diff, weights};
 
 type Setup = (tessera_graph::Graph, Vec<Weight>);
@@ -45,7 +47,7 @@ fn reuse_prefix() {
 }
 
 /// A rank over `links`, or the engine alone.
-fn opened(links: Option<[Sockets; 2]>, mode: BoundedKvMode) -> Engine {
+fn opened(links: Option<[Sockets; 2]>, cfg: BoundedKvConfig) -> Engine {
     let (g, stored) = model(1, 16);
     let (recipe, settings) = (Recipe::default(), host_settings());
     let mut engine = match links {
@@ -53,9 +55,9 @@ fn opened(links: Option<[Sockets; 2]>, mode: BoundedKvMode) -> Engine {
             let control: Box<dyn Transport> = Box::new(control);
             let place = two_place(false);
             let at = (&recipe, &settings);
-            Engine::open_ranked_bounded(g, 2048, at, place, sums, control, frame(mode)).unwrap()
+            Engine::open_ranked_bounded(g, 2048, at, place, sums, control, cfg).unwrap()
         }
-        None => Engine::open_bounded(g, 2048, &recipe, &settings, frame(mode)).unwrap(),
+        None => Engine::open_bounded(g, 2048, &recipe, &settings, cfg).unwrap(),
     };
     engine.load(&stored).unwrap();
     engine
@@ -67,13 +69,21 @@ fn bounded_ranks() {
     let rows: Vec<Row> = (0..600)
         .map(|i| row(0, ((i * 7 + 3) % 60 + 1) as u32, i as u32))
         .collect();
-    for mode in [BoundedKvMode::Streaming, BoundedKvMode::Merge] {
+    let zero = BoundedKvConfig {
+        bias_scale: 0.0,
+        ..frame(BoundedKvMode::Merge)
+    };
+    for cfg in [
+        frame(BoundedKvMode::Streaming),
+        zero,
+        frame(BoundedKvMode::Merge),
+    ] {
         let [[s0, s1], [c0, c1]] = loopback_links();
         let follower = std::thread::spawn(move || {
-            opened(Some([s1, c1]), mode).follow().unwrap();
+            opened(Some([s1, c1]), cfg).follow().unwrap();
         });
-        let mut lead = opened(Some([s0, c0]), mode);
-        let mut alone = opened(None, mode);
+        let mut lead = opened(Some([s0, c0]), cfg);
+        let mut alone = opened(None, cfg);
         // The second pass starts from a reset slot.
         for _ in 0..2 {
             let (got, _) = lead.last_logits(&rows).unwrap();
@@ -93,4 +103,28 @@ fn bounded_ranks() {
         lead.dismiss().unwrap();
         follower.join().unwrap();
     }
+}
+
+#[test]
+fn bias_fast_attend() {
+    let mut ds = Stack::small(256, 128, 256);
+    (ds.max_seqs, ds.max_context, ds.layers, ds.heads) = (1, 2560, 1, 8);
+    let dcfg = decoder::Config {
+        stack: ds,
+        kv_heads: 2,
+        ..decoder::Config::qwen2_small()
+    };
+    let mut gcfg = gemma4::small();
+    (gcfg.stack.max_seqs, gcfg.stack.max_context, gcfg.per_layer) = (1, 2560, 0);
+    (gcfg.stack.layers, gcfg.first_shared) = (2, 2);
+    (gcfg.full_head_dim, gcfg.full_turned) = (512, 64);
+    let mut mcfg = mla::Config::deepseek_small();
+    mcfg.stack = Stack::sized([64, 128, 1, 16, 128, 128], 1, 2560);
+    (mcfg.dense_layers, mcfg.q_latent) = (1, 128);
+    (mcfg.nope, mcfg.rope, mcfg.latent) = (128, 64, 512);
+    bounded_bias_gate([
+        ("gqa128", decoder::stepper::<(), Swiglu<tessera_trace::Linear>>(&dcfg)),
+        ("gemma4", gemma4::stepper::<tessera_trace::Linear>(&gcfg)),
+        ("mla", mla::stepper::<mla::Moe>(&mcfg)),
+    ]);
 }

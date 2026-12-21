@@ -156,6 +156,14 @@ fn parallel_serial_exact() {
             s_ser.compact_slot_with(r_ser.as_mut(), 0, 1).unwrap();
             let sb = s_ser.feed_port(Role::SlotBias, 1, 1, None).unwrap();
             assert!(sb.floats().unwrap().iter().all(|&v| v == 0.0));
+            let mut rz = runner(&plan, true).0;
+            let mut sz = crate::bounded_compact::BoundedState::new(s_ser.plan.clone(), 1);
+            for scale in [0.0f32, 1.0] {
+                (sz.plan.config.bias_scale, sz.slots[0].t_frame) = (scale, CAP);
+                sz.compact_slot_with(rz.as_mut(), 0, 1).unwrap();
+                assert!(sz.feed_port(Role::SlotBias, 1, 1, None).is_err());
+            }
+            sz.reset_slot(0);
         }
     }
 }

@@ -532,7 +532,11 @@ impl BoundedState {
             .map(|l| l.rope.map(|spec| RopeTables::new(spec, &plan.config)))
             .collect();
         let slots = (0..num_slots).map(|_| SlotState::new(&plan)).collect();
-        let bias_len = num_slots * plan.config.c_max() * plan.total_bias_heads;
+        let bias_len = if plan.config.uses_slot_bias() {
+            num_slots * plan.config.c_max() * plan.total_bias_heads
+        } else {
+            0
+        };
         Self {
             plan,
             tables,
@@ -593,7 +597,7 @@ impl BoundedState {
 
     fn zero_bias(&mut self, slot: usize) {
         let heads = self.plan.total_bias_heads;
-        if heads == 0 {
+        if self.slot_bias.is_empty() || heads == 0 {
             return;
         }
         let stride = self.plan.config.c_max() * heads;
@@ -621,14 +625,23 @@ impl BoundedState {
                 };
                 Ok(Tensor::u32(vec![filled], data))
             }
-            Role::SlotBias => Ok(Tensor::f32(
-                vec![
-                    num_slots,
-                    self.plan.config.c_max(),
-                    self.plan.total_bias_heads,
-                ],
-                self.slot_bias.clone(),
-            )),
+            Role::SlotBias => {
+                let want = num_slots
+                    .checked_mul(self.plan.config.c_max())
+                    .and_then(|n| n.checked_mul(self.plan.total_bias_heads))
+                    .ok_or(Error::Rows)?;
+                if want == 0 || self.slot_bias.len() != want {
+                    return Err(Error::Rows);
+                }
+                Ok(Tensor::f32(
+                    vec![
+                        num_slots,
+                        self.plan.config.c_max(),
+                        self.plan.total_bias_heads,
+                    ],
+                    self.slot_bias.clone(),
+                ))
+            }
             _ => Err(Error::Rows),
         }
     }
@@ -940,7 +953,7 @@ impl BoundedState {
 
                 self.zero_bias(slot);
                 let scale = cfg.bias_scale;
-                if scale != 0.0 {
+                if scale > 0.0 && !self.slot_bias.is_empty() {
                     let heads = self.plan.total_bias_heads;
                     for (li, layer) in self.plan.layers.iter().enumerate() {
                         for hi in 0..layer.kv_heads {

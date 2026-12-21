@@ -83,6 +83,11 @@ impl BoundedKvConfig {
         self.fixed() + self.merged + self.window
     }
 
+    /// Whether attention consumes non-zero per-slot merge bias.
+    pub fn uses_slot_bias(&self) -> bool {
+        self.mode == BoundedKvMode::Merge && self.bias_scale > 0.0
+    }
+
     /// Checks 64-row page alignment and parameter bounds.
     pub fn validate(&self) -> Result<(), String> {
         let regions = [
@@ -603,7 +608,8 @@ pub(crate) fn apply_bounded_kv(
         graph.kept[layer.v_kept as usize].shape.0[1] = DimExpr::Dim(FRAME_CONTEXT);
     }
 
-    // Step 4: Prepend FramePositions, SlotBias, and bias slice nodes.
+    // Step 4: Prepend FramePositions and optional SlotBias slice nodes.
+    let use_bias = cfg.uses_slot_bias();
     let mut prefix: Vec<Node> = Vec::new();
     let mut frame_pos_by_entry: HashMap<u32, NodeId> = HashMap::new();
     let mut bias_slices_by_entry: HashMap<u32, Vec<NodeId>> = HashMap::new();
@@ -628,28 +634,30 @@ pub(crate) fn apply_bounded_kv(
         };
         let fp_ty = TensorType::new([DimName::Rows], DType::U32);
         frame_pos_by_entry.insert(entry, input(Role::FramePositions, fp_ty));
-        let sb_id = input(Role::SlotBias, bias_ty(total_bias_heads));
+        if use_bias {
+            let sb_id = input(Role::SlotBias, bias_ty(total_bias_heads));
 
-        let mut slices = Vec::with_capacity(layers.len());
-        if layers.len() == 1 {
-            slices.push(sb_id);
-        } else {
-            for layer in &layers {
-                let slice_id = NodeId(prefix.len() as u32);
-                prefix.push(Node {
-                    op: Op::View(View::Slice {
-                        axis: 2,
-                        start: DimExpr::Const(layer.bias_offset as u64),
-                        len: DimExpr::Const(layer.kv_heads as u64),
-                    }),
-                    args: vec![sb_id],
-                    ty: bias_ty(layer.kv_heads),
-                    numerics: None,
-                });
-                slices.push(slice_id);
+            let mut slices = Vec::with_capacity(layers.len());
+            if layers.len() == 1 {
+                slices.push(sb_id);
+            } else {
+                for layer in &layers {
+                    let slice_id = NodeId(prefix.len() as u32);
+                    prefix.push(Node {
+                        op: Op::View(View::Slice {
+                            axis: 2,
+                            start: DimExpr::Const(layer.bias_offset as u64),
+                            len: DimExpr::Const(layer.kv_heads as u64),
+                        }),
+                        args: vec![sb_id],
+                        ty: bias_ty(layer.kv_heads),
+                        numerics: None,
+                    });
+                    slices.push(slice_id);
+                }
             }
+            bias_slices_by_entry.insert(entry, slices);
         }
-        bias_slices_by_entry.insert(entry, slices);
     }
 
     let shift = prefix.len() as u32;
@@ -679,17 +687,19 @@ pub(crate) fn apply_bounded_kv(
         }
     }
 
-    // Step 5: Wire FramePositions and SlotBias into global layers only.
+    // Step 5: Wire FramePositions and optional SlotBias into global layers.
     for &(att_old, entry, owner_idx) in &post_readers {
         let att_id = map_old(att_old);
         let fp_id = frame_pos_by_entry[&entry];
-        let sb_slice = bias_slices_by_entry[&entry][owner_idx];
         let node = &mut graph.nodes[att_id.0 as usize];
         node.args[4] = fp_id;
-        if let Op::Attend(a) = &mut node.op {
-            a.slot_bias = true;
+        if use_bias {
+            let sb_slice = bias_slices_by_entry[&entry][owner_idx];
+            if let Op::Attend(a) = &mut node.op {
+                a.slot_bias = true;
+            }
+            node.args.push(sb_slice);
         }
-        node.args.push(sb_slice);
     }
 
     for &app_old in &global_appends {

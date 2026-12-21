@@ -129,8 +129,13 @@ pub(super) fn same(a: &dyn Run, b: &dyn Run, sa: &BoundedState, sb: &BoundedStat
     for &(_, slot) in &a.plan().kept {
         assert_eq!(a.held().bytes(slot).unwrap(), b.held().bytes(slot).unwrap());
     }
-    let bias = |s: &BoundedState| s.feed_port(Role::SlotBias, 1, 1, None).unwrap();
-    assert_eq!(bias(sa).floats().unwrap(), bias(sb).floats().unwrap());
+    if sa.plan.config.uses_slot_bias() {
+        let bias = |s: &BoundedState| s.feed_port(Role::SlotBias, 1, 1, None).unwrap();
+        assert_eq!(bias(sa).floats().unwrap(), bias(sb).floats().unwrap());
+    } else {
+        assert!(sa.feed_port(Role::SlotBias, 1, 1, None).is_err());
+        assert!(sb.feed_port(Role::SlotBias, 1, 1, None).is_err());
+    }
 }
 
 struct BulkRunner(Box<dyn Run>, bool, [usize; 3]);
