@@ -608,14 +608,13 @@ fn mx4_kn_bind_budget() {
         let mut next = Plan::default();
         (next.buffers, next.zones, next.weights) = (vec![2], vec![0], vec![weight0(slot)]);
         let estimated = r.base.held.plan_bytes(&next, |_, _| None);
-        let mx4 = r.mx4_kn.bytes();
-        let budget = estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4;
-        r.base.budget = Some(budget);
+        let (mx4, drop_saves) = (r.mx4_kn.bytes(), r.base.held.scratch_reclaimable(&next));
+        r.base.budget = Some(estimated + r.base.stage + r.tap_stage.alloc_bytes() + mx4);
         r.ctx.state().fail_alloc = fail_alloc;
         r.replan(&next).unwrap();
         assert!(!r.ctx.state().fail_alloc);
-        assert_eq!(r.base.held.total(), estimated);
-        // Retry reclaims MX4 after failed alloc.
+        assert_eq!(r.base.held.total(), estimated - if fail_alloc { drop_saves } else { 0 });
+        // Retry reclaims MX4 and unused scratch after failed alloc.
         assert_eq!(r.mx4_kn.bytes(), if fail_alloc { 0 } else { mx4 });
         assert_eq!(r.tap_stage.alloc_bytes(), 4096);
     }

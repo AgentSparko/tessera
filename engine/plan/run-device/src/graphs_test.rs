@@ -72,6 +72,11 @@ fn capture_oom_retries() {
     assert_eq!(ev.iter().filter(|e| **e == "capture_err").count(), 2);
     assert!(ev.iter().any(|e| e.starts_with("drop_graph:")), "{ev:?}");
     assert_eq!((ctx.counts().3, ctx.counts().4), (2, 2));
+    runner.replan(&scratch_plan(&[65_536, 65_536])).unwrap();
+    let (f0, mut next) = (ctx.counts().1, make_plan(vec![256, 512], vec![]));
+    (next.kept, next.kept_info) = (vec![(0, Slot::floats(1, 128))], vec![kept_info(1, 16, 128, 0)]);
+    ctx.state().fail_alloc = true;
+    assert!(runner.replan(&next).is_ok() && ctx.counts().1 >= f0 + 2);
 }
 fn ranked_plan(scratch_bytes: usize) -> Plan {
     let (a, b, c) = (Slot::floats(0, 4), Slot::floats(1, 4), Slot::floats(2, 8));

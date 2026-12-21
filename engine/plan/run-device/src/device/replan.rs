@@ -669,7 +669,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         && !(self.graphs.is_empty()
                             && self.evicted.is_empty()
                             && self.retired.is_empty()
-                            && self.mx4_kn.entries.is_empty())) =>
+                            && self.mx4_kn.entries.is_empty()
+                            && self.base.held.scratch_bytes() == 0)) =>
             {
                 // Free scratch or stash before retrying bind.
                 eprintln!("warning: buffer bind failed, freeing graphs and scratch: {e}");
@@ -682,7 +683,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 if let Some(pager) = &mut self.pager {
                     pager.unlend(self.ctx, None)?;
                 }
-                if self.base.held.grows_large_scratch(plan) {
+                if self.base.held.grows_large_scratch(plan)
+                    || (is_alloc_oom(&e) && self.base.held.scratch_bytes() > 0)
+                {
                     self.base.held.drop_scratch(&mut self.retired);
                 }
                 self.stash.clear();
