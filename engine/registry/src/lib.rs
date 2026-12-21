@@ -254,11 +254,27 @@ macro_rules! register {
         };
         $crate::register!(@symbols [$($key),+] $($name)+);
     };
-    (@symbols $keys:tt $part:ident :: $($rest:tt)+) => {
+    (@symbols $keys:tt $part:tt :: $($rest:tt)+) => {
         $crate::register!(@symbols $keys $($rest)+);
     };
     (@symbols [$($key:expr),+] $name:ident) => {
         $($crate::symbol!(concat!(stringify!($name), "$", $key));)+
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis $entry:ident in [$($name:tt)+]: $mode:ident $(($rank:expr))? <$ty:ty>,
+        $($key:expr),+ => $value:expr
+    ) => {
+        $crate::scatter! {
+            $(#[$meta])*
+            #[scatter($($name)+)]
+            $vis static $entry: $crate::Entry<$crate::$mode, $ty> = $crate::Entry {
+                keys: &[$($key),+],
+                mode: $crate::$mode $(($rank))?,
+                value: $value,
+            };
+        }
+        $crate::register!(@symbols [$($key),+] $($name)+);
     };
 }
 
