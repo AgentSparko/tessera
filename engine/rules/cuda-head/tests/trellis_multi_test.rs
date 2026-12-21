@@ -80,9 +80,20 @@ fn trellis_multi_evict_knobs() {
     }
     let mut wide = base.clone();
     wide.knobs.set(&format!("{RULE}:max_rows"), 40).unwrap();
-    for (r, nt, d) in [(24, 3, &base), (32, 4, &wide), (40, 5, &wide)] {
+    for (r, nt, db, ch, ds, d) in [
+        (1, 1, 0, 4, 0, &base),
+        (16, 2, 1, 2, 0, &base),
+        (24, 3, 1, 2, 1, &base),
+        (32, 4, 1, 2, 1, &wide),
+        (40, 5, 1, 1, 1, &wide),
+    ] {
         let h = probe(&g3, r, d, "tm_multi").0;
-        assert!(h.contains(&format!("#define TM_NT {nt}")));
+        assert!(
+            h.contains(&format!("#define TM_NT {nt}"))
+                && h.contains(&format!("#define TM_DB {db}"))
+                && h.contains(&format!("#define TM_CHUNK {ch}"))
+                && h.contains(&format!("#define TM_DUAL_STAGE {ds}"))
+        );
     }
     let p25 = lower(&g3, 0, &[(Rows, 25)], &base).unwrap();
     assert!(!p25.steps.iter().any(|s| s.rule == RULE));

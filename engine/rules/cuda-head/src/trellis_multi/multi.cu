@@ -39,6 +39,15 @@ constexpr u32 TM_THREADS = 256u;
 #ifndef TM_EVICT
 #define TM_EVICT 1
 #endif
+#ifndef TM_DB
+#define TM_DB 0
+#endif
+#ifndef TM_CHUNK
+#define TM_CHUNK ((TM_NT >= 4u) ? 1u : (4u / TM_NT))
+#endif
+#ifndef TM_DUAL_STAGE
+#define TM_DUAL_STAGE 0
+#endif
 
 namespace {
 
@@ -46,13 +55,23 @@ namespace {
 union alignas(16) tm_smem {
     struct { u32 btab[2048]; } k;
     float out[8u * TM_NT][128];
+    u32 is_last;
 };
 #else
-constexpr u32 TM_BTAB = (TM_NT > 4u) ? (TM_NT * 512u) : 2048u;
+constexpr u32 TM_BTAB = ((TM_NT * TM_CHUNK) > 4u) ? (TM_NT * TM_CHUNK * 512u) : 2048u;
+#if TM_DB
+union alignas(16) tm_smem {
+    struct { u32 btab[TM_BTAB]; u32 wtiles[2][256u * TM_K2]; } k;
+    float out[8u * TM_NT][128];
+    u32 is_last;
+};
+#else
 union alignas(16) tm_smem {
     struct { u32 btab[TM_BTAB]; u32 wtiles[256u * TM_K2]; } k;
     float out[8u * TM_NT][128];
+    u32 is_last;
 };
+#endif
 #endif
 
 #if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
@@ -123,6 +142,38 @@ static __device__ __forceinline__ bool tm_split_arrive(
     return is_last != 0u;
 }
 
+static __device__ __forceinline__ void tm_stage_chunk(
+    const trellis::x_t* x, const float* su, u32 ib0, u32 c0, u32 nb,
+    u32 k, u32 r0, u32 nr, u32 j, u32 lane, u32* btab) {
+    u32 wpb = 8u / nb, b = j / wpb, rb = j - b * wpb;
+    if (b >= nb || rb >= nr) return;
+    u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
+    float sc[4];
+    trellis::load4(su + col, sc);
+    u32 r = rb;
+#if TM_DUAL_STAGE
+    for (; r + wpb < nr; r += 2u * wpb) {
+        float v0[4], v1[4];
+        u32 r2 = r + wpb;
+        trellis::load_x4(x + u64(r0 + r) * k + col, v0);
+        trellis::load_x4(x + u64(r0 + r2) * k + col, v1);
+#pragma unroll
+        for (u32 i = 0u; i < 4u; i++) {
+            v0[i] *= sc[i];
+            v1[i] *= sc[i];
+        }
+        trellis::wht128(v0, trellis::INV_SQRT128);
+        trellis::wht128(v1, trellis::INV_SQRT128);
+        trellis::store_bfrag(btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane, v0);
+        trellis::store_bfrag(btab + ((r2 >> 3u) * nb + b) * 512u, r2 & 7u, lane, v1);
+    }
+#endif
+    for (; r < nr; r += wpb) {
+        trellis::stage_row<true>(x + u64(r0 + r) * k + col, sc,
+                                 btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
+    }
+}
+
 template <u32 K2, u32 BOOK, u32 NT>
 static __device__ __forceinline__ void tm_mma_tile(
     const trellis::x_t* x, const u8* w, const float* su, u32 ib0, u32 blk_per,
@@ -140,22 +191,27 @@ static __device__ __forceinline__ void tm_mma_tile(
                                         [&](u32 r) { return r0 + r; }, sm.k.btab);
         }, dst_acc);
 #else
-        constexpr u32 CHUNK = (NT >= 4u) ? 1u : (4u / NT);
+        constexpr u32 CHUNK = TM_CHUNK;
         constexpr bool EVICT = TM_EVICT != 0;
         bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
-        u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
+        u32 nw[trellis::blk_regs<K2>];
+        trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
+#if TM_DB
+        u32 buf = 0u;
+#endif
         for (u32 c0 = 0u; c0 < blk_per; c0 += CHUNK) {
             u32 nb = min(CHUNK, blk_per - c0);
             if (c0 > 0u) prim::block_sync();
-            u32 wpb = (nb <= 2u) ? (8u / nb) : 2u, b = j / wpb, rb = j - b * wpb;
-            if (b < nb && rb < nr) {
-                u32 col = ((ib0 + c0 + b) << 7u) + (lane << 2u);
-                float sc[4]; trellis::load4(su + col, sc);
-                for (u32 r = rb; r < nr; r += wpb)
-                    trellis::stage_row<true>(x + u64(r0 + r) * k + col, sc, sm.k.btab + ((r >> 3u) * nb + b) * 512u, r & 7u, lane);
-            }
+            tm_stage_chunk(x, su, ib0, c0, nb, k, r0, nr, j, lane, sm.k.btab);
+#if TM_DB
+            trellis::blk_stream_db_k2<K2, BOOK, NT, 256u * K2, EVICT>(
+                gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, buf,
+                sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+#else
             trellis::blk_stream_k2<K2, BOOK, NT, EVICT>(
-                gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles, sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+                gb, sG, c0, nb, blk_per, tid, j, aligned, wm, nw, sm.k.wtiles,
+                sm.k.btab + (lane << 1u), nb * 512u, dst_acc);
+#endif
         }
 #endif
     });
@@ -204,13 +260,12 @@ template <u32 PAIRS>
 static __device__ __forceinline__ bool tm_split_step(
     const trellis::x_t* x, const u8* w, const float* su, u32 ib0, u32 blk_per,
     u32 ob_loc, u32 n_loc, u32 k, u32 r0, u32 nr, u32 m, u32 ob, u32 p, u32 pair,
-    u32 tot, u32 ks, u32 tid, u32 col, u32 c, float* part, u32* cnt, u32& is_last,
-    tm_smem& sm) {
+    u32 tot, u32 ks, u32 tid, u32 col, u32 c, float* part, u32* cnt, tm_smem& sm) {
     float acc[TM_NT][4];
     tm_mma_tile<TM_K2, TM_BOOK, TM_NT>(x, w, su, ib0, blk_per, ob_loc, n_loc, k, r0, nr, sm, acc);
     u64 ps = u64(m) * 128u;
     tm_store_part<TM_NT>(acc, part + ((u64(ob) * ks + p) * PAIRS + pair) * ps, r0, m, col, c);
-    return tm_split_arrive(cnt, blockIdx.y * tot + ob, PAIRS * ks, tid, is_last);
+    return tm_split_arrive(cnt, blockIdx.y * tot + ob, PAIRS * ks, tid, sm.is_last);
 }
 
 static __device__ __forceinline__ void tm_sum_wht(
@@ -238,9 +293,6 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi(
     float* part, u32* cnt, u32 m, u32 k, u32 ks) {
     TESSERA_PDL();
     __shared__ tm_smem sm;
-#if TM_SPLIT
-    __shared__ u32 is_last;
-#endif
     u32 b0 = n0 >> 7u, b1 = n1 >> 7u, b2 = n2 >> 7u, tot = b0 + b1 + b2 + (n3 >> 7u);
     u32 ob = blockIdx.x % tot, p = blockIdx.x / tot, r0 = blockIdx.y * (8u * TM_NT);
     if (ob >= tot || p >= ks || r0 >= m) return;
@@ -254,7 +306,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi(
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u, base = (ob_loc << 7u) + (lane << 2u);
 #if TM_SPLIT
     if (!tm_split_step<1u>(x, w, su, ib0, blk_per, ob_loc, n_loc, k, r0, nr, m,
-                           ob, p, 0u, tot, ks, tid, col, c, part, cnt, is_last, sm)) return;
+                           ob, p, 0u, tot, ks, tid, col, c, part, cnt, sm)) return;
     float sc[4]; trellis::load4(sv + base, sc);
     u64 ps = u64(m) * 128u, ob_base = u64(ob) * ks * ps + (lane << 2u);
     for (u32 dr = j; dr < nr; dr += 8u) {
@@ -286,9 +338,6 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
     trellis::y_t* out, float* part, u32* cnt, u32 m, u32 n, u32 k, u32 ks) {
     TESSERA_PDL();
     __shared__ tm_smem sm;
-#if TM_SPLIT
-    __shared__ u32 is_last;
-#endif
     u32 nblk = n >> 7u, r0 = blockIdx.y * (8u * TM_NT);
 #if TM_SPLIT
     u32 pair = blockIdx.x & 1u, idx = blockIdx.x >> 1u, ob = idx % nblk, p = idx / nblk;
@@ -301,7 +350,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
     u32 col = (j << 4u) + (lane >> 2u), c = lane & 3u, base = (ob << 7u) + (lane << 2u);
 #if TM_SPLIT
     if (!tm_split_step<2u>(x, pair ? wu : wg, pair ? suu : sug, ib0, blk_per, ob, n, k, r0, nr, m,
-                           ob, p, pair, nblk, ks, tid, col, c, part, cnt, is_last, sm)) return;
+                           ob, p, pair, nblk, ks, tid, col, c, part, cnt, sm)) return;
     float sg[4], su[4]; trellis::load4(svg + base, sg); trellis::load4(svu + base, su);
     u64 ps = u64(m) * 128u, ob_base = u64(ob) * ks * ps * 2u + (lane << 2u);
     for (u32 dr = j; dr < nr; dr += 8u) {

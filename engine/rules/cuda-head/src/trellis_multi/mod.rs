@@ -38,6 +38,11 @@ tessera_lower::knob_table! {
     min_blocks = 4, rows 9..=16, chip "sm_121";
     min_blocks = 2, rows 17..=40, chip "sm_121";
     evict, knob 0..=1, unset;
+    db = 0, knob 0..=1;
+    db = 1, rows 9..=40, chip "sm_121";
+    chunk, knob 1..=8, unset;
+    dual_stage = 0, knob 0..=1;
+    dual_stage = 1, rows 17..=40, chip "sm_121";
 }
 
 /// Fused sibling or SwiGLU rotated trellis decode kernel.
@@ -64,6 +69,9 @@ tessera_lower::knob_table! {
             self.y_bf16,
             self.min_blocks,
             self.evict,
+            self.db,
+            self.chunk,
+            self.dual_stage,
         ),
         self.form.name(),
     )),
@@ -84,6 +92,9 @@ struct TrellisMulti {
     y_bf16: bool,
     min_blocks: Option<u32>,
     evict: Option<u32>,
+    db: bool,
+    chunk: u32,
+    dual_stage: bool,
     form: &'static dyn Stored,
 }
 
@@ -117,16 +128,26 @@ fn pick_tile(m: usize, swiglu: bool) -> usize {
     }
 }
 
+fn default_chunk(nt: usize, db: bool) -> u32 {
+    if db && matches!(nt, 3 | 4) {
+        2
+    } else if nt >= 4 {
+        1
+    } else {
+        (4 / nt) as u32
+    }
+}
+
 fn tm_needs(k: &TrellisMulti) -> Needs {
-    let base = if k.direct() {
+    let smem = if k.direct() {
         DIRECT_SMEM
     } else {
-        let btab = (k.tile / 8).max(4) * 512;
-        let k_bytes = (btab + 256 * k.k2 as usize) * 4;
+        let btab = ((k.tile / 8) * k.chunk as usize).max(4) * 512;
+        let wt = if k.db { 2 } else { 1 } * 256 * k.k2 as usize;
+        let k_bytes = (btab + wt) * 4;
         let out_bytes = k.tile * 128 * 4;
         k_bytes.max(out_bytes)
     };
-    let smem = base + usize::from(k.ks > 1) * 4;
     Needs {
         fp16_tile: true,
         ..cuda_needs(smem)
@@ -166,6 +187,9 @@ fn tm_kernel_source(k: &TrellisMulti) -> Source {
         ("TM_SPLIT", usize::from(k.ks > 1)),
         ("TM_DIRECT", usize::from(k.direct())),
         ("TM_SWIGLU", usize::from(k.swiglu)),
+        ("TM_DB", usize::from(k.db)),
+        ("TM_CHUNK", k.chunk as usize),
+        ("TM_DUAL_STAGE", usize::from(k.dual_stage)),
     ];
     defs.extend(k.min_blocks.map(|v| ("TM_MIN_BLK", v as usize)));
     defs.extend(k.evict.map(|v| ("TM_EVICT", v as usize)));
@@ -376,6 +400,11 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
         }
         let tile = pick_tile(gd.m, true);
         let ks = pick_ks(2 * gd.n, gd.k, true, tune);
+        let db = tune.db() != 0;
+        let chunk = tune
+            .chunk()
+            .map(|v| v as u32)
+            .unwrap_or_else(|| default_chunk(tile / 8, db));
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
@@ -390,6 +419,9 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
             y_bf16,
             min_blocks: tune.min_blocks().map(|v| v as u32),
             evict: tune.evict().map(|v| v as u32),
+            db,
+            chunk,
+            dual_stage: tune.dual_stage() != 0,
             form: gd.form,
         };
         let reads = [gd.x, gd.w, sug, svg, ud.w, suu, svu].map(Read::Node);
@@ -460,6 +492,11 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (_, first, _, _) = group[0];
     let tile = pick_tile(first.m, false);
     let ks = pick_ks(total_n, first.k, false, tune);
+    let db = tune.db() != 0;
+    let chunk = tune
+        .chunk()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| default_chunk(tile / 8, db));
     let mut ns = [0; MAX_OUTS];
     let mut reads = Vec::with_capacity(1 + 3 * group.len());
     reads.push(Read::Node(first.x));
@@ -481,6 +518,9 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         y_bf16: first.y_bf16,
         min_blocks: tune.min_blocks().map(|v| v as u32),
         evict: tune.evict().map(|v| v as u32),
+        db,
+        chunk,
+        dual_stage: tune.dual_stage() != 0,
         form: first.form,
     };
     let mut draft = Draft::new(kernel, reads, first.m * ns[0]);
