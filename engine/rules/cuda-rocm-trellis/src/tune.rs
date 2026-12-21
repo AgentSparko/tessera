@@ -75,6 +75,7 @@ dtr_knobs! {
     prep_min_blocks, knob 1..=16, unset;
     prep_stream_mb = 0, knob 0..=256;
     out_stream_mb = 8, knob 0..=256;
+    w_keep_l2 = 0, knob 0..=2;
     reduce_min_blocks, knob 1..=16, unset;
     mx8_f16 = 0, knob 0..=1;
     prep_norm_min_rows = 384, knob 1..=65536;
@@ -93,7 +94,8 @@ dtr_knobs! {
     split_min_blk_mid = 6, chip "sm_121";
     no_split_min_ob = 48, chip "sm_121";
     no_split_mid_max_ibs = 16, chip "sm_121";
-    prefill_swizzle = 8, chip "sm_121";
+    prefill_swizzle = 4, chip "sm_121";
+    w_keep_l2 = 1, chip "sm_121";
     prep_stream_mb = 20, chip "sm_121";
     tile8_min_groups = 64, chip "sm_121";
     out_stream_mb = 20, chip "sm_121";

@@ -48,6 +48,7 @@ constexpr u32 DTR_STRIDE = 8u * DTR_TILE;
 #endif
 #ifndef DTR_GEN4_BLK
 #define DTR_GEN4_BLK 2
+#define DTR_GEN4_DEFAULT 1
 #endif
 #ifndef DTR_GEN8_BLK
 #define DTR_GEN8_BLK 2

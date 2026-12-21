@@ -117,7 +117,8 @@ static __device__ __forceinline__ void dtr_kloop(
 #else
     u32 (*wtiles)[WW],
 #endif
-    u32 btab[BS][BW], float acc[NT][4], LoadX load_x, PreMma&& pre) {
+    u32 btab[BS][BW], float acc[NT][4], LoadX load_x, PreMma&& pre, bool keep_l2 = false) {
+    (void)keep_l2;
 #pragma unroll
     for (u32 ti = 0u; ti < NT; ti++) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
     if constexpr (BOOK == trellis::BOOK_Q7X) {
@@ -131,10 +132,10 @@ static __device__ __forceinline__ void dtr_kloop(
     } else if constexpr (BOOK == trellis::BOOK_MUL1 && BS == 2u && (K2 == 4u || K2 == 6u || K2 == 8u)) {
         if constexpr (K2 == 4u) {
             auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
-            trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_per, active_ti, j, lane, false, btab, acc, lx, pre);
+            trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_per, active_ti, j, lane, keep_l2, btab, acc, lx, pre);
         } else {
             constexpr u32 TB = 16u * K2, STEP = 256u * K2, HALF = 128u * K2;
-            const u8* wg = gb + j * TB + (lane << 2u); u64 pol = trellis::w_cache_pol(false);
+            const u8* wg = gb + j * TB + (lane << 2u); u64 pol = trellis::w_cache_pol(keep_l2);
             load_x(btab[0], 0u, 0u); matmul::cp_commit();
             u32 raw0[4], raw1[4]; bool w_ok = (K2 == 8u) || (lane < 24u);
 #pragma unroll
@@ -248,9 +249,16 @@ static __device__ __forceinline__ void dtr_pre_body(const float* xpre_f, const u
         constexpr bool FOLD_RBLK = (NT >= 8u && NT % 8u == 0u);
         u64 x_off = FOLD_RBLK ? (u64(rblk) * (NT / 8u) * blk_total + ib0) : u64(ib0);
         const u32* xpre_k = xpre + x_off * DTR_STRIDE;
+#if defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 2
+        bool keep_l2 = true;
+#elif defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 1
+        bool keep_l2 = (mb > 1u);
+#else
+        bool keep_l2 = false;
+#endif
         dtr_kloop<K2, BOOK, NT, S::BS, S::WW, S::HALF, S::BW>(gb, sG, aligned, blk_per, active_ti, tid, j, lane, wm, sm.k.wtiles, sm.k.btab, acc, [&](u32* dst, u32 c0, u32 half) {
             dtr_load_x<NT, S::HALF>(dst, xpre_k, c0, half, blk_total, FOLD_RBLK ? 0u : rblk, active_ti, tid);
-        }, trellis::no_rescale<NT>);
+        }, trellis::no_rescale<NT>, keep_l2);
     }
     u32 col = (j << 4u) + (lane >> 2u), rc = (lane & 3u) << 1u;
     if constexpr (SPLIT) {
@@ -413,11 +421,17 @@ DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #define DTR_PK2_BLK 3
 #elif defined(DTR_GEN8_DEFAULT) && DTR_PMCGX_PRE
 #define DTR_PK2_BLK 4
+#elif defined(DTR_GEN8_DEFAULT) && DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)
+#define DTR_PK2_BLK 3
 #else
 #define DTR_PK2_BLK DTR_GEN8_BLK
 #endif
 #else
+#if defined(DTR_GEN4_DEFAULT) && DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)
+#define DTR_PK2_BLK 3
+#else
 #define DTR_PK2_BLK DTR_GEN4_BLK
+#endif
 #endif
 #if defined(PRE_ONLY_ROT)
 #define DTR_PK2_BODY(K2, BOOK, NT) dtr_pre_body<K2, BOOK, NT, true, false, true>(DTR_PRE_A, mode, ks, sm)
