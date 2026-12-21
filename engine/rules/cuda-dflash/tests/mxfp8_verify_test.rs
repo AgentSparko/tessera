@@ -170,6 +170,14 @@ fn verify_wins() {
         let (e, t) = meta(&lo(512, 5120, m, true, 0, &dgb));
         assert!(e == es[usize::from(m <= 8) * 2 + 1] && t.contains("MV_ONE_CHUNK 1"));
     }
+    let (_, t_h) = meta(&lo(128, 7168, 7, true, 0, &d121));
+    assert!(t_h.contains("MV_ONE_HALF 1"));
+    let (_, t_px) = meta(&lo(384, 7168, 12, true, 0, &d121));
+    assert!(t_px.contains("MV_ONE_CHUNK 1") && t_px.contains("MV_PRE_X 1"));
+    let (_, t_k256) = meta(&lo(7168, 8448, 12, true, 0, &d121));
+    assert!(t_k256.contains("MV_K256 1") && t_k256.contains("MV_M16_BLK 5"));
+    let (_, t_120) = meta(&lo(384, 7168, 12, true, 0, &d120));
+    assert!(!t_120.contains("MV_PRE_X 1") && !t_120.contains("MV_ONE_HALF 1"));
 }
 
 #[test]

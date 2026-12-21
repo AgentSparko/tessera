@@ -38,7 +38,13 @@ tessera_lower::knob_table! {
     evict, knob 0..=3, unset;
     short_k = 0, knob 0..=1;
     short_k = 1, chip "sm_121";
-    splits, knob 1..=16, unset;
+    pre_x = 0, knob 0..=1;
+    pre_x = 1, chip "sm_121";
+    one_half_max_rows = 0, knob 0..=16;
+    one_half_max_rows = 8, chip "sm_121";
+    k256_min_blocks, knob 1..=6, unset;
+    k256_min_blocks = 5, chip "sm_121";
+    splits, knob 1..=32, unset;
     min_groups = 128, knob 1..=2048;
     min_groups = 192, chip "sm_120";
     target_groups = 192, knob 1..=2048;
@@ -55,7 +61,7 @@ tessera_lower::knob_table! {
     sk_m8_min_blocks, knob 1..=6, unset;
     sk_m8_min_blocks = 4, chip "sm_120";
     sk_m8_min_blocks = 4, chip "sm_121";
-    sk_m16_min_blocks, knob 1..=5, unset;
+    sk_m16_min_blocks, knob 1..=8, unset;
 }
 
 pub(super) fn is_mx8_form(form: &dyn Stored, k: usize) -> bool {
@@ -78,15 +84,32 @@ pub(super) fn one_chunk(k: usize, ks: usize) -> bool {
     ks > 1 && k.is_multiple_of(512) && ks == k / 512
 }
 
+pub(super) fn one_half(k: usize, ks: usize, planar: bool) -> bool {
+    !planar && ks > 1 && k.is_multiple_of(512) && ks == k / 256
+}
+
 pub(super) fn short_k_ok(k: usize, ks: usize, planar: bool) -> bool {
     !planar && ks == 1 && !k.is_multiple_of(512) && k <= 576
 }
 
+pub(super) fn is_k256(k: usize, planar: bool) -> bool {
+    !planar && k.is_multiple_of(256) && !k.is_multiple_of(512)
+}
+
 pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
-    let row = if planar { 132 } else { 140 };
+    if one_half(k, ks, planar) {
+        return 16 * 68 * 4 + 16;
+    }
+    let row = if planar {
+        132
+    } else if is_k256(k, planar) {
+        136
+    } else {
+        140
+    };
     let base = if one_chunk(k, ks) {
         16 * row * 4
-    } else if k.is_multiple_of(512) || planar {
+    } else if k.is_multiple_of(512) || planar || is_k256(k, planar) {
         2 * 16 * row * 4
     } else {
         2 * 16 * row * 4 + 32
@@ -95,16 +118,40 @@ pub(super) fn smem_bytes(k: usize, ks: usize, planar: bool) -> usize {
 }
 
 pub(super) fn pick_ks(n: usize, k: usize, tune: &VerifyTune<'_>) -> usize {
+    pick_ks_for(0, n, k, false, tune)
+}
+
+pub(super) fn pick_ks_for(
+    m: usize,
+    n: usize,
+    k: usize,
+    planar: bool,
+    tune: &VerifyTune<'_>,
+) -> usize {
     let nchunks = (k / 32).div_ceil(16);
     if nchunks <= 1 {
         return 1;
     }
     if let Some(s) = tune.splits() {
-        return s.min(nchunks).max(1);
+        let hi = if !planar && k.is_multiple_of(512) && s == k / 256 {
+            s
+        } else {
+            nchunks
+        };
+        return s.min(hi).max(1);
     }
     let nb = n.div_ceil(BN);
     if nb == 0 || nb >= tune.min_groups() || nchunks < 4 {
         return 1;
+    }
+    if !planar
+        && k.is_multiple_of(512)
+        && m > 0
+        && m <= tune.one_half_max_rows()
+        && nb <= 8
+        && nchunks <= 16
+    {
+        return k / 256;
     }
     let cap = (nchunks / tune.min_chunks()).clamp(1, 16);
     let want = tune.target_groups().div_ceil(nb).clamp(1, cap);
@@ -123,7 +170,12 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     }
     let nblk = k / 32;
     let nchunks = nblk.div_ceil(16);
-    if ks == 0 || ks > nchunks {
+    let max_ks = if k.is_multiple_of(512) {
+        k / 256
+    } else {
+        nchunks
+    };
+    if ks == 0 || ks > max_ks {
         return None;
     }
     let nb = n.div_ceil(BN);
@@ -171,6 +223,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
             self.min_blocks,
             self.early,
             self.short_k,
+            self.pre_x,
         ),
     )),
     pdl,
@@ -187,6 +240,7 @@ struct CudaMxfp8Verify {
     min_blocks: Option<u32>,
     early: bool,
     short_k: bool,
+    pre_x: bool,
 }
 
 fn ver_smem(k: &CudaMxfp8Verify) -> usize {
@@ -243,7 +297,10 @@ fn ver_source(k: &CudaMxfp8Verify) -> Source {
         (k.mode == 0, "MV_PLAIN"),
         (k.mid_bf16, "MV_MID_BF16"),
         (k.dims[2].is_multiple_of(512), "MV_K512"),
+        (!k.short_k && is_k256(k.dims[2], planar), "MV_K256"),
         (one_chunk(k.dims[2], k.ks), "MV_ONE_CHUNK"),
+        (one_half(k.dims[2], k.ks, planar), "MV_ONE_HALF"),
+        (k.pre_x && one_chunk(k.dims[2], k.ks), "MV_PRE_X"),
         (k.short_k, "MV_SHORT_K"),
         (k.early, "MV_EARLY"),
         (planar, "MV_PLANAR"),
@@ -296,11 +353,19 @@ pub(super) fn mv_load(
 ) -> Option<Load> {
     let x_e = if x_bf16 { 2 } else { 4 };
     let (m_pad, k512) = (if m <= 8 { 8 } else { 16 }, kk.is_multiple_of(512));
-    let fast = k512 || planar;
-    let trips = (kk as f64 / (512.0 * ks as f64)).max(1.0);
+    let half = one_half(kk, ks, planar);
+    let fast = k512 || planar || is_k256(kk, planar);
+    let step_k = if half { 256 } else { 512 };
+    let trips = (kk as f64 / (step_k as f64 * ks as f64)).max(1.0);
     let nt = if m <= 8 { 1.0 } else { 2.0 };
-    let x_loads = 8.0 * nt * (m as f64 / m_pad as f64);
-    let w_loads = if fast { 4.125 } else { 4.25 };
+    let x_loads = if half { 4.0 } else { 8.0 } * nt * (m as f64 / m_pad as f64);
+    let w_loads = if half {
+        2.0625
+    } else if fast {
+        4.125
+    } else {
+        4.25
+    };
     let (sk_st, sk_fl, sk_sp) = if ks > 1 {
         let pe = (m * BN) as f64 / (THREADS as f64 * trips);
         (pe, pe, 1.0 / (THREADS as f64 * trips))
@@ -308,22 +373,28 @@ pub(super) fn mv_load(
         (0.0, 0.0, 0.0)
     };
     let trip = Ops {
-        float: 8.0 * nt + sk_fl,
-        int: 8.0 + if fast { 4.0 } else { 8.0 },
+        float: (if half { 4.0 } else { 8.0 }) * nt + sk_fl,
+        int: (if half { 4.0 } else { 8.0 }) + if fast { 4.0 } else { 8.0 },
         special: sk_sp,
         loads: w_loads + x_loads,
         stores: sk_st,
         width: (w_loads * 16.0 + x_loads * (4 * x_e) as f64) / (w_loads + x_loads),
         fresh: 1.0,
-        shared: if fast { 4.0 } else { 6.0 },
-        held: match (m <= 8, one_chunk(kk, ks), ks > 1) {
+        shared: if half {
+            2.0
+        } else if fast {
+            4.0
+        } else {
+            6.0
+        },
+        held: match (m <= 8, one_chunk(kk, ks) || half, ks > 1) {
             (true, true, _) => 48.0,
             (true, false, true) => 96.0,
             (true, false, false) => 77.0,
             (false, true, _) => 64.0,
             (false, false, _) => 113.0,
         },
-        fp8_flops: (2 * BN * m_pad * 512 / THREADS) as f64,
+        fp8_flops: (2 * BN * m_pad * step_k / THREADS) as f64,
         ..Ops::default()
     };
     Some(Load {
@@ -485,10 +556,18 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let mb = epi.mode != 0 && mid_bf16(tree, at, [Some(site.x_t), Some(site.w_t), epi.other])?;
     let tune = VerifyTune::at(&tree.knobs, plan_target(tree, site.m));
-    let ks = pick_ks(site.n, site.k, &tune);
+    let planar = site.form.name() == "mxfp8p";
+    let ks = pick_ks_for(site.m, site.n, site.k, planar, &tune);
     check_bounds(site.m, site.n, site.k, ks)?;
     let w_bytes = site.form.bytes(site.n * site.k);
-    let min_blocks = pick_min_blocks(&tune, site.m, site.k, ks, w_bytes);
+    let short_k = tune.short_k() != 0 && short_k_ok(site.k, ks, planar);
+    let min_blocks = if ks == 1 && !short_k && is_k256(site.k, planar) {
+        tune.k256_min_blocks()
+            .map(|v| v as u32)
+            .or_else(|| pick_min_blocks(&tune, site.m, site.k, ks, w_bytes))
+    } else {
+        pick_min_blocks(&tune, site.m, site.k, ks, w_bytes)
+    };
     let kernel = CudaMxfp8Verify {
         dims: [site.m, site.n, site.k],
         ks,
@@ -499,7 +578,8 @@ fn propose_verify(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         evict: tune.evict().map(|v| v as u32),
         min_blocks,
         early: tree.weighed(site.w_t),
-        short_k: tune.short_k() != 0 && short_k_ok(site.k, ks, site.form.name() == "mxfp8p"),
+        short_k,
+        pre_x: tune.pre_x() != 0,
     };
     let reads = [site.x_t, site.w_t].into_iter().chain(epi.other);
     let mut draft = Draft::new(kernel, reads, site.m * site.n);
