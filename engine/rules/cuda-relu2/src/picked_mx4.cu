@@ -800,8 +800,21 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
 #endif
 
 #if !defined(PMX4_KIND) || PMX4_KIND == 5
+#if defined(PMX4_PLANAR) && PMX4_PLANAR == 1 && defined(PMX4_DGRP_BN128) && PMX4_DGRP_BN128 == 1
+#define PMX4_DGRP_WIDE 1
+constexpr u32 PMX4_DGRP_THREADS = 256u;
+#if defined(PMX4_BLK_SET)
+constexpr u32 PMX4_DGRP_BLK = PMX4_BLK;
+#else
+constexpr u32 PMX4_DGRP_BLK = 2u;
+#endif
+#else
+#define PMX4_DGRP_WIDE 0
+constexpr u32 PMX4_DGRP_THREADS = PMX4_THREADS;
+constexpr u32 PMX4_DGRP_BLK = PMX4_BLK;
+#endif
 // Expert-grouped BM=4 MXFP4 down_proj + weighted mix kernel.
-extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_dgrp(
+extern "C" __global__ __launch_bounds__(PMX4_DGRP_THREADS, PMX4_DGRP_BLK) void ds41_pmx4_dgrp(
     const mma::x_t* x, const u8* w, const void* gates, const u32* meta, mma::y_t* out, u32 n, u32 k,
     u32 count, u32 stride, u32 offset, u32 top_k, u32 max_tiles, u32 g_bf16) {
     TESSERA_PDL();
@@ -816,14 +829,19 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
         return;
     }
     __shared__ __align__(16) mma::x_t sm_x[4][576];
+#if PMX4_DGRP_WIDE
+    __shared__ __align__(16) u32 sm_q[8][16 * 18 * 4];
+    __shared__ __align__(16) u8 sm_s[8][16 * 18];
+#else
     __shared__ __align__(16) u32 sm_w[PMX4_WARPS][164];
     __shared__ __align__(16) float sm_out[4][64];
+#endif
     __shared__ u32 sm_tok[4];
     __shared__ float sm_gw[4];
     u32 tile_idx = blockIdx.y;
     if (tile_idx >= meta[0]) return;
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
-    u32 col_cta = blockIdx.x << 6u;
+    u32 col_cta = blockIdx.x << (PMX4_DGRP_WIDE ? 7u : 6u);
     if (col_cta >= n) return;
     u32 e = meta[1u + 3u * tile_idx];
     if (e == count) return;
@@ -838,13 +856,29 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     }
     if (k <= 576u) {
         u32 chunks8 = k >> 3u;
-        for (u32 idx = tid; idx < nr * chunks8; idx += PMX4_THREADS) {
+        for (u32 idx = tid; idx < nr * chunks8; idx += PMX4_DGRP_THREADS) {
             u32 r = idx / chunks8, c8 = (idx - r * chunks8) << 3u;
             u32 p_idx = order[start + r];
             pmx4_cp_x8(&sm_x[r][c8], x + u64(p_idx) * u64(k) + c8);
         }
     }
     prim::block_sync();
+#if PMX4_DGRP_WIDE
+    u32 col_w = col_cta + (warp << 4u), k_blks = k >> 5u, row0 = offset + col_w;
+    if (nr == 1u) {
+        pmx4_dgrp_bn128<1u>(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, w, out, n, k_blks, e, row0,
+                            stride, col_w, lane);
+    } else if (nr == 2u) {
+        pmx4_dgrp_bn128<2u>(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, w, out, n, k_blks, e, row0,
+                            stride, col_w, lane);
+    } else if (nr == 3u) {
+        pmx4_dgrp_bn128<3u>(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, w, out, n, k_blks, e, row0,
+                            stride, col_w, lane);
+    } else {
+        pmx4_dgrp_bn128<4u>(sm_q[warp], sm_s[warp], sm_x, sm_tok, sm_gw, w, out, n, k_blks, e, row0,
+                            stride, col_w, lane);
+    }
+#else
     u32 row0 = offset + col_cta + (warp << 4u);
     if (nr == 1u) {
         pmx4_dgrp_finish<1u>(sm_w[warp], sm_x, sm_out, sm_gw, x, w, order, start, n, k, e, row0,
@@ -863,6 +897,7 @@ extern "C" __global__ __launch_bounds__(PMX4_THREADS, PMX4_BLK) void ds41_pmx4_d
     if (warp < nr) {
         pmx4_add64(out, u64(sm_tok[warp]) * u64(n) + u64(col_cta), sm_out[warp], n - col_cta, lane);
     }
+#endif
 }
 #endif
 

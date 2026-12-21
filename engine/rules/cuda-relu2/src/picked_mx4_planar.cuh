@@ -310,6 +310,132 @@ static __device__ __forceinline__ void pmx4_dgrp_planar(
     }
 }
 
+static __device__ __forceinline__ void pmx4_red16(
+    mma::y_t* out, u64 base, float v, u32 nc, u32 lane) {
+#if defined(Y_BF16)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    float v1 = __shfl_down_sync(0xFFFFFFFFu, v, 2u);
+    u32 p0 = mma::f32x2_to_bf16x2(v, v1);
+    u32 p1 = __shfl_down_sync(0xFFFFFFFFu, p0, 4u);
+    u32 p2 = __shfl_down_sync(0xFFFFFFFFu, p0, 8u);
+    u32 p3 = __shfl_down_sync(0xFFFFFFFFu, p1, 8u);
+    u32 c = lane >> 1u;
+    if ((lane & 15u) == 0u && c < nc) {
+        u16* dst = reinterpret_cast<u16*>(out) + base + u64(c);
+        if ((reinterpret_cast<u64>(dst) & 15ull) == 0ull) {
+            asm volatile("red.global.add.noftz.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                         :: "l"(dst), "r"(p0), "r"(p1), "r"(p2), "r"(p3) : "memory");
+        } else {
+            asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst), "r"(p0) : "memory");
+            asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 2u), "r"(p1) : "memory");
+            asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 4u), "r"(p2) : "memory");
+            asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(dst + 6u), "r"(p3) : "memory");
+        }
+    }
+#else
+    u32 c = lane >> 1u;
+    if ((lane & 1u) == 0u && c < nc) mma::store_y(out, base + u64(c), v);
+#endif
+#else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    float v1 = __shfl_down_sync(0xFFFFFFFFu, v, 2u);
+    float v2 = __shfl_down_sync(0xFFFFFFFFu, v, 4u);
+    float v3 = __shfl_down_sync(0xFFFFFFFFu, v, 6u);
+    u32 c = lane >> 1u;
+    if ((lane & 7u) == 0u && c < nc) {
+        float* dst = reinterpret_cast<float*>(out) + base + u64(c);
+        if ((reinterpret_cast<u64>(dst) & 15ull) == 0ull) {
+            asm volatile("red.global.v4.f32.add [%0], {%1,%2,%3,%4};"
+                         :: "l"(dst), "f"(v), "f"(v1), "f"(v2), "f"(v3) : "memory");
+        } else {
+            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(dst), "f"(v) : "memory");
+            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(dst + 1u), "f"(v1) : "memory");
+            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(dst + 2u), "f"(v2) : "memory");
+            asm volatile("red.global.add.f32 [%0], %1;" :: "l"(dst + 3u), "f"(v3) : "memory");
+        }
+    }
+#else
+    u32 c = lane >> 1u;
+    if ((lane & 1u) == 0u && c < nc) {
+        float* dst = reinterpret_cast<float*>(out) + base + u64(c);
+        asm volatile("red.global.add.f32 [%0], %1;" :: "l"(dst), "f"(v) : "memory");
+    }
+#endif
+#endif
+}
+
+template <u32 NR>
+static __device__ __forceinline__ void pmx4_dgrp_bn128(
+    u32* sm_q, u8* sm_s, const mma::x_t (*sm_x)[576], const u32* sm_tok, const float* sm_gw,
+    const u8* w, mma::y_t* out, u32 n, u32 k_blks, u32 e, u32 row0, u32 stride, u32 col_w,
+    u32 lane) {
+    if (col_w >= n) return;
+    u32 nc = min(16u, n - col_w);
+    u64 q_rb = u64(k_blks) << 4u, s_rb = u64(k_blks);
+    u64 exp_off = u64(e) * u64(stride) * (q_rb + s_rb);
+    const u8* qp = w + exp_off + u64(row0) * q_rb;
+    const u8* sp = w + exp_off + u64(stride) * q_rb + u64(row0) * s_rb;
+    u32 n_qv4 = nc * k_blks, n_sv4 = n_qv4 >> 4u;
+    uint4 sv = (lane < n_sv4) ? pmx4_planar_ld_q(sp, lane) : make_uint4(0u, 0u, 0u, 0u);
+    u32 i = lane;
+#pragma unroll 1
+    for (; i + 64u < n_qv4; i += 96u) {
+        uint4 v0 = pmx4_planar_ld_q(qp, i);
+        uint4 v1 = pmx4_planar_ld_q(qp, i + 32u);
+        uint4 v2 = pmx4_planar_ld_q(qp, i + 64u);
+        *reinterpret_cast<uint4*>(sm_q + (i << 2u)) = v0;
+        *reinterpret_cast<uint4*>(sm_q + ((i + 32u) << 2u)) = v1;
+        *reinterpret_cast<uint4*>(sm_q + ((i + 64u) << 2u)) = v2;
+    }
+    for (; i < n_qv4; i += 32u) {
+        *reinterpret_cast<uint4*>(sm_q + (i << 2u)) = pmx4_planar_ld_q(qp, i);
+    }
+    if (lane < n_sv4) *reinterpret_cast<uint4*>(sm_s + (lane << 4u)) = sv;
+    __syncwarp();
+    u32 c = lane >> 1u, half = lane & 1u;
+    u32 row_blk = ((c < nc) ? c : 0u) * k_blks;
+    float acc[NR];
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) acc[r] = 0.0f;
+    u32 n_steps = k_blks >> 1u;
+#pragma unroll 1
+    for (u32 step = 0u; step < n_steps; step++) {
+        u32 bi = (step << 1u) + half;
+        u32 bidx = row_blk + bi;
+        float sc = pmx4_e8m0(sm_s[bidx]);
+        uint4 qv = *reinterpret_cast<const uint4*>(sm_q + (bidx << 2u));
+        if (half) {
+            u32 t0 = qv.x; qv.x = qv.z; qv.z = t0;
+            u32 t1 = qv.y; qv.y = qv.w; qv.w = t1;
+        }
+        float bsum[NR];
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) bsum[r] = 0.0f;
+        auto do_sub = [&](u32 q, u32 sub) {
+            float4 w0, w1;
+            pmx4_decode8_raw(q, w0, w1);
+            u32 col = (bi << 5u) + ((sub ^ (half << 1u)) << 3u);
+#pragma unroll
+            for (u32 r = 0u; r < NR; r++) {
+                float4 xa, xb;
+                pmx4_ld_x8(&sm_x[r][col], xa, xb);
+                bsum[r] += pmx4_dot8(w0, w1, xa, xb);
+            }
+        };
+        do_sub(qv.x, 0u);
+        do_sub(qv.y, 1u);
+        do_sub(qv.z, 2u);
+        do_sub(qv.w, 3u);
+#pragma unroll
+        for (u32 r = 0u; r < NR; r++) acc[r] = fmaf(sc, bsum[r], acc[r]);
+    }
+#pragma unroll
+    for (u32 r = 0u; r < NR; r++) {
+        float v = (acc[r] + __shfl_xor_sync(0xFFFFFFFFu, acc[r], 1u)) * sm_gw[r];
+        pmx4_red16(out, u64(sm_tok[r]) * u64(n) + u64(col_w), v, nc, lane);
+    }
+}
+
 static __device__ __forceinline__ void pmx4_dmix_planar(
     u32* sm, const mma::x_t* x, const u8* w, const u32* ids, const void* gates, u32 tok, u32 k,
     u32 count, u32 stride, u32 row0, u32 top_k, u32 first, u32 g_bf16, u32 lane, float& tot0,
