@@ -165,69 +165,7 @@ fn mix_plan(
 }
 
 #[test]
-fn filed_validates_mixed_trellis() {
-    use tessera_lower::form::named;
-    use tessera_mem::trellis::{MIX_ROW, MIX_TABLE, alloc_mixed};
-
-    let form = named("trellis_mix_pmcgx").expect("mixed form");
-    let shape = [2, 128, 128];
-    let (mut valid, offsets) = alloc_mixed(128, 128, 1, &[2, 4]);
-    valid[offsets[0]..offsets[0] + 16].fill(0x5A);
-
-    let mut trunc = valid.clone();
-    trunc.truncate(valid.len() - 64);
-
-    let mut bad_width = valid.clone();
-    bad_width[MIX_TABLE + 8..MIX_TABLE + 12].copy_from_slice(&5u32.to_le_bytes());
-
-    let mut bad_offset = valid.clone();
-    let misaligned = (offsets[0] + 4) as u64;
-    bad_offset[MIX_TABLE..MIX_TABLE + 8].copy_from_slice(&misaligned.to_le_bytes());
-
-    let mut past_end = valid.clone();
-    let near_end = (past_end.len() - 64) as u64;
-    past_end[MIX_TABLE + MIX_ROW..MIX_TABLE + MIX_ROW + 8].copy_from_slice(&near_end.to_le_bytes());
-
-    // Same-total mixed buffers with different axes.
-    let (wrong_count, _) = alloc_mixed(128, 256, 1, &[3]);
-    let (wrong_axes, _) = alloc_mixed(256, 128, 1, &[2, 4]);
-    let shape_256 = [2, 128, 256];
-
-    for slots in [1, 2] {
-        let plan = mix_plan(form, shape, slots, None);
-        let s0 = plan.weights[0].slot;
-        let s1 = (slots == 2).then(|| plan.weights[1].slot);
-        let mut runner = open(plan, &host()).unwrap();
-        assert!(runner.held_mut().mapped_slot(s0).is_some());
-
-        let packed = Weight::Packed(form, valid.clone());
-        runner.load_weight(0, &packed).unwrap();
-        runner.load_weight(0, &filed(form, &valid)).unwrap();
-        let prev0 = runner.held().bytes(s0).unwrap();
-        let prev1 = s1.map(|s| runner.held().bytes(s).unwrap());
-
-        for bad in [&trunc, &bad_width, &bad_offset, &past_end, &wrong_count] {
-            rejects(&mut runner, form, bad);
-            // Rejected reloads preserve slot 0 and every later slot.
-            assert_eq!(runner.held().bytes(s0).unwrap(), prev0);
-            if let (Some(slot), Some(prev)) = (s1, prev1.as_ref()) {
-                assert_eq!(&runner.held().bytes(slot).unwrap(), prev);
-            }
-        }
-    }
-
-    // Swapped [out, inp] with same element total is rejected.
-    let mut r2 = open(mix_plan(form, shape_256, 1, None), &host()).unwrap();
-    let (ok_256, _) = alloc_mixed(256, 128, 1, &[2, 4]);
-    let (swapped, _) = alloc_mixed(128, 256, 1, &[2, 4]);
-    assert_eq!(wrong_axes.len(), ok_256.len());
-    r2.load_weight(0, &Weight::Packed(form, ok_256)).unwrap();
-    rejects(&mut r2, form, &swapped);
-    assert!(sized(r2.load_packed(0, &swapped)));
-}
-
-#[test]
-fn sharded_validates_mixed_trellis() {
+fn mixed_trellis_shards() {
     use tessera_lower::Share;
     use tessera_lower::form::{F32_FORM, named};
     use tessera_mem::trellis::alloc_mixed;

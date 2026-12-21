@@ -12,9 +12,10 @@ use tessera_codegen::kept::Layout;
 use tessera_engine_settings::Backend;
 use tessera_graph::Mask;
 
+use tessera_registry::adopt;
 #[doc(hidden)]
 pub use tessera_registry::register;
-pub use tessera_registry::{adopt, scatter};
+pub use tessera_registry::scatter;
 
 /// The sizes one attention works over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

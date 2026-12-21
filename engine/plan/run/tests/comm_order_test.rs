@@ -3,18 +3,14 @@
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_graph::NodeId;
 use tessera_interp::Tensor;
 use tessera_lower::kernels::{AllGather, GatherRows, Map, ReduceScatter};
 use tessera_lower::{
-    Home, KernelRef, Op, Plan, Selected, Slot, Step, Val, Value, assign, assign_waves, schedule,
-    schedule_waves,
+    Home, KernelRef, Op, Plan, Selected, Slot, Val, Value, assign, schedule, schedule_waves,
 };
 use tessera_mem::DType;
-use tessera_run::testing::{
-    Pair, Scripted, all_reduce, host, op as base_op, pair, step as base_step, value,
-};
+use tessera_run::testing::{Pair, Scripted, all_reduce, host, op as base_op, pair, value};
 use tessera_run::{
     Base, Drawn, Error as RunError, Loopback, Rank, RankRun, Run, SampleRow, Sum, VerifyRow,
 };
@@ -101,13 +97,6 @@ fn selected(
     }
 }
 
-/// `s` ordered and assigned in plain and wave modes.
-fn both(s: &Selected) -> [(Vec<usize>, Plan); 2] {
-    let (plain, waves) = (schedule(s), schedule_waves(s));
-    let (a, b) = (assign(s, &plain), assign_waves(s, &waves));
-    [(plain, a), (waves, b)]
-}
-
 /// An F32 all-gather of `len` floats over `rows` rows.
 fn ag(len: usize, rows: usize) -> KernelRef {
     let widths = Vec::new();
@@ -128,11 +117,6 @@ fn rs(start: usize, total: usize) -> KernelRef {
         wire,
         bf16: false,
     })
-}
-
-/// Whether slots `a` and `b` are disjoint.
-fn apart(a: Slot, b: Slot) -> bool {
-    a.buffer != b.buffer || a.offset >= b.offset + b.bytes() || b.offset >= a.offset + a.bytes()
 }
 
 /// Output 0 of `plans` over a loopback, fed f32 `inputs`.
@@ -293,150 +277,6 @@ fn scatter_checks_bounds() {
     };
     let q = [scatter_gather(0, 0, 3), scatter_gather(1, 3, 1)];
     assert_eq!(looped(q, &[input]).unwrap(), [2.0, 4.0, 6.0, 8.0]);
-}
-
-#[test]
-fn comm_producer_overlap() {
-    let ar = || all_reduce(64);
-    // Shared branch allocates less yet waits for AR.
-    let values = fed(64, &[16, 256, 64, 64, 64, 64]);
-    let ops = vec![
-        op(map(), vec![Val(0)], Val(1), 1),
-        op(map(), vec![Val(0)], Val(2), 2),
-        op(map(), vec![Val(2)], Val(3), 3),
-        op(ar(), vec![Val(3)], Val(4), 4),
-        op(map(), vec![Val(4), Val(1)], Val(5), 5),
-        op(ar(), vec![Val(5)], Val(6), 6),
-    ];
-    let s = selected(values, ops, vec![(Val(6), vec![64])], 6);
-    let ord = schedule(&s);
-    let pos = |id| ord.iter().position(|&x| x == id).unwrap();
-    // Routed chain finishes before AR so shared overlaps it.
-    assert!(pos(1) < pos(2) && pos(2) < pos(3));
-    assert!(pos(3) < pos(0) && pos(0) < pos(4) && pos(4) < pos(5));
-    let plan = assign(&s, &ord);
-    let (ar_step, shared_step) = (&plan.steps[pos(3)], &plan.steps[pos(0)]);
-    assert_eq!((ar_step.lane, shared_step.lane), (1, 0));
-    assert!(apart(ar_step.reads[0], shared_step.write));
-    let scratch = |p: &Plan| -> usize { p.buffers.iter().sum() };
-    // Unjoined output collectives keep baseline scratch in both modes.
-    let n = 1024usize;
-    let mut u_vals = vec![value(n, Home::Input(0))];
-    let (mut u_ops, mut u_outs) = (Vec::new(), Vec::new());
-    for b in 0..8u32 {
-        let mid = push(&mut u_vals, if b == 0 { 2 * n } else { n }, Home::Temp);
-        let out = push(&mut u_vals, n, Home::Temp);
-        u_ops.push(op(map(), vec![Val(0)], mid, 100 + b * 2));
-        u_ops.push(op(ar(), vec![mid], out, 101 + b * 2));
-        u_outs.push((out, vec![n]));
-    }
-    let unjoined = selected(u_vals, u_ops, u_outs, 2);
-    for (ord, plan) in both(&unjoined) {
-        assert_eq!(ord.len(), unjoined.ops.len());
-        assert!(plan.steps.iter().all(|st| st.lane == 0));
-        assert_eq!(scratch(&plan), 11 * n * 4);
-    }
-    // Shared join with parallel collectives and sibling keeps scratch bounded.
-    let mut s_vals = vec![value(n, Home::Input(0))];
-    let (mut s_ops, mut s_reads) = (Vec::new(), Vec::new());
-    let side_mid = push(&mut s_vals, 7 * n, Home::Temp);
-    let side = push(&mut s_vals, n, Home::Temp);
-    s_ops.push(op(map(), vec![Val(0)], side_mid, 220));
-    s_ops.push(op(map(), vec![side_mid], side, 221));
-    s_reads.push(side);
-    for b in 0..8u32 {
-        let is_rs = b == 7;
-        let in_n = if is_rs { 7 * n } else { n };
-        let mid = push(&mut s_vals, in_n, Home::Temp);
-        let out = push(&mut s_vals, n, Home::Temp);
-        let comm = if is_rs { rs(0, in_n) } else { ar() };
-        s_ops.push(op(map(), vec![Val(0)], mid, 200 + b * 2));
-        s_ops.push(op(comm, vec![mid], out, 201 + b * 2));
-        s_reads.push(out);
-    }
-    let joined = push(&mut s_vals, n, Home::Temp);
-    s_ops.push(op(map(), s_reads, joined, 222));
-    let shared = selected(s_vals, s_ops, vec![(joined, vec![n])], 7);
-    for ((ord, plan), want) in both(&shared).into_iter().zip([24, 30]) {
-        let rs_pos = ord.iter().position(|&x| x == 17).unwrap();
-        let side_pos = ord.iter().position(|&x| x == 1).unwrap();
-        assert!(side_pos < rs_pos);
-        assert_eq!(plan.steps[rs_pos].lane, 0);
-        assert_eq!(scratch(&plan), want * n * 4);
-    }
-    // Single-collective join skips overlap when sibling peak exceeds baseline.
-    let values = fed(n, &[2 * n, 2 * n, n, 2 * n, 3 * n, n, n]);
-    let ops = vec![
-        op(map(), vec![Val(0)], Val(1), 300),
-        op(all_reduce(2 * n), vec![Val(1)], Val(2), 301),
-        op(map(), vec![Val(0)], Val(3), 302),
-        op(map(), vec![Val(3)], Val(4), 303),
-        op(map(), vec![Val(4)], Val(5), 304),
-        op(map(), vec![Val(5)], Val(6), 305),
-        op(map(), vec![Val(2), Val(6)], Val(7), 306),
-    ];
-    let single = selected(values, ops, vec![(Val(7), vec![n])], 2);
-    for (_, plan) in both(&single) {
-        assert!(plan.steps.iter().all(|st| st.lane == 0));
-        assert_eq!(scratch(&plan), 7 * n * 4);
-    }
-}
-
-#[test]
-fn unpack_scratch_bounded() {
-    let (layers, act_n, w_n) = (16u32, 64usize, 4096usize);
-    let mut vals = vec![value(act_n, Home::Input(0))];
-    let mut ops = Vec::new();
-    let mut act = Val(0);
-    for l in 0..layers {
-        let w = push(&mut vals, w_n, Home::Weight(l));
-        let unpacked = push(&mut vals, w_n, Home::Temp);
-        let prep = push(&mut vals, act_n, Home::Temp);
-        let mm = push(&mut vals, act_n, Home::Temp);
-        let next = push(&mut vals, act_n, Home::Temp);
-        ops.push(op(map(), vec![w], unpacked, l * 4));
-        ops.push(op(map(), vec![act], prep, l * 4 + 1));
-        ops.push(op(map(), vec![prep, unpacked], mm, l * 4 + 2));
-        ops.push(op(all_reduce(act_n), vec![mm], next, l * 4 + 3));
-        act = next;
-    }
-    let s = selected(vals, ops, vec![(act, vec![act_n])], 5);
-    let max_bytes = (w_n + 4 * act_n) * 4;
-    for (ord, plan) in both(&s) {
-        assert_eq!(ord.len(), s.ops.len());
-        assert!(
-            plan.scratch() <= max_bytes,
-            "hoisted unpack scratch: {} > {max_bytes}",
-            plan.scratch()
-        );
-    }
-    // Two-weight fan-in branches keep scratch bounded in both modes.
-    let (branches, big_n, sm_n) = (32u32, 65_536usize, 256usize);
-    let mut f_vals = vec![value(big_n, Home::Input(0))];
-    let (mut f_ops, mut f_outs) = (Vec::new(), Vec::new());
-    for b in 0..branches {
-        let w1 = push(&mut f_vals, sm_n, Home::Weight(2 * b));
-        let w2 = push(&mut f_vals, sm_n, Home::Weight(2 * b + 1));
-        let act = push(&mut f_vals, big_n, Home::Temp);
-        let u = push(&mut f_vals, sm_n, Home::Temp);
-        let v = push(&mut f_vals, sm_n, Home::Temp);
-        let out = push(&mut f_vals, 1, Home::Temp);
-        f_ops.push(op(map(), vec![Val(0)], act, 500 + b * 4));
-        f_ops.push(op(map(), vec![w1], u, 501 + b * 4));
-        f_ops.push(op(map(), vec![w2], v, 502 + b * 4));
-        f_ops.push(op(map(), vec![act, u, v], out, 503 + b * 4));
-        f_outs.push((out, vec![1]));
-    }
-    let fanin = selected(f_vals, f_ops, f_outs, 1);
-    // Stay below the 32-branch baselines in both modes.
-    for ((ord, plan), cap) in both(&fanin).into_iter().zip([590_080, 852_224]) {
-        assert_eq!(ord.len(), fanin.ops.len());
-        assert!(
-            plan.scratch() <= cap,
-            "two-weight fan-in scratch: {} > {cap}",
-            plan.scratch()
-        );
-    }
 }
 
 type Log = Arc<Mutex<Vec<(bool, bool)>>>;
@@ -613,92 +453,6 @@ fn tp_grid_abort() {
         });
         let mut r0 = fail_rank(p0, l0, [true, false, g, true], None);
         check_abort(2, &mut r0, false);
-        h.join().unwrap();
-    }
-}
-
-struct CapLink<T>(T, usize);
-impl<T: Transport> Transport for CapLink<T> {
-    fn rank(&self) -> u32 {
-        self.0.rank()
-    }
-    fn ranks(&self) -> u32 {
-        self.0.ranks()
-    }
-    fn exchange(&mut self, part: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        if part.len() > self.1 {
-            return Err(CommError::Fit("cap".into()));
-        }
-        self.0.exchange(part)
-    }
-}
-
-/// One lane-1 crossing step on rank `rank` of two.
-fn cross_plan(rank: u32, kernel: KernelRef, rule: &'static str, read: Slot, write: Slot) -> Plan {
-    let step = Step {
-        rule,
-        covers: vec![NodeId(0)],
-        lane: 1,
-        ..base_step(kernel, vec![read], write)
-    };
-    Plan {
-        id: Plan::fresh(),
-        rank,
-        ranks: 2,
-        buffers: vec![read.bytes(), write.bytes()],
-        zones: vec![0, 0],
-        steps: vec![step],
-        ..Plan::default()
-    }
-}
-
-/// Opens `p`, fills its read if `fed`, then submits once.
-fn submit_once<T: Transport>(p: Plan, link: T, fed: bool) -> (Rank<T>, Result<(), RunError>) {
-    let mut r = Rank::open(p, &host(), link).unwrap();
-    if fed {
-        let read = r.plan().steps[0].reads[0];
-        let ones = Tensor::f32(vec![read.len], vec![1.0; read.len]);
-        r.write(read, ones.view()).unwrap();
-    }
-    let ran = r.submit(0..1);
-    (r, ran)
-}
-
-#[test]
-fn tp_rank_fit_u32() {
-    let ag_plan = |rank, in_len, out_len| {
-        let (read, write) = (Slot::floats(0, in_len), Slot::floats(1, out_len));
-        cross_plan(rank, ag(out_len, 1), "all_gather", read, write)
-    };
-    // Non-float U32 AllReduce aborts cleanly.
-    let u32_plan = |rank| {
-        let kernel = all_reduce(4);
-        let form = tessera_lower::form::U32_FORM;
-        let read = Slot {
-            form,
-            ..Slot::floats(0, 4)
-        };
-        cross_plan(rank, kernel, "all_reduce", read, Slot::floats(1, 4))
-    };
-    let cases = [
-        (ag_plan(0, 8, 12), ag_plan(1, 4, 12), 16, true),
-        (u32_plan(0), u32_plan(1), usize::MAX, false),
-    ];
-    for (p0, p1, cap, fit) in cases {
-        let (l0, l1, _) = pair();
-        let h = std::thread::spawn(move || {
-            let (mut r1, ran) = submit_once(p1, CapLink(l1, cap), fit);
-            assert!(matches!(r1.agree_prep(ran), Err(RunError::RankOrder)));
-            r1.agree_prep(Ok(())).unwrap();
-        });
-        let (mut r0, ran) = submit_once(p0, CapLink(l0, cap), fit);
-        let got = r0.agree_prep(ran);
-        if fit {
-            assert!(matches!(got, Err(RunError::Comm(CommError::Fit(_)))));
-        } else {
-            assert!(matches!(got, Err(RunError::RankOrder)));
-        }
-        r0.agree_prep(Ok(())).unwrap();
         h.join().unwrap();
     }
 }

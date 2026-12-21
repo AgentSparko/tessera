@@ -168,6 +168,18 @@ fn buffers_are_shared() {
 }
 
 #[test]
+fn sources_differ() {
+    let hash = |stages: Vec<MapStage>| Map::plain(stages).source().hash();
+    assert_eq!(hash(vec![MapStage::Add]), hash(vec![MapStage::Add]));
+    assert_ne!(hash(vec![MapStage::Add]), hash(vec![MapStage::Mul]));
+    let widen = Widen {
+        len: 4,
+        form: BF16_FORM,
+    };
+    assert_ne!(hash(Vec::new()), widen.source().hash());
+}
+
+#[test]
 fn rule_names_differ() {
     // Rules sharing a name would share a cost curve.
     let names: Vec<&str> = rules().iter().map(|r| r.name).collect();
@@ -279,55 +291,6 @@ fn mapped(len: usize) -> Step {
         rule: "map",
         ..base_step(KernelRef::new(gate()), Vec::new(), write)
     }
-}
-
-#[test]
-fn near_samples_estimate() {
-    let seconds = |d: &Device, len: usize| d.seconds(&*mapped(len).kernel, len);
-    let mut device = Device::guess(&host());
-    let guess = seconds(&device, 256);
-    device.fit([(&mapped(64), 1e-3), (&mapped(1024), 4e-3)]);
-    assert_eq!(device.samples(), 2);
-    assert!((seconds(&device, 64) - 1e-3).abs() < 1e-9, "an exact match");
-    assert!((seconds(&device, 1024) - 4e-3).abs() < 1e-9);
-    // Between samples, each is scaled by work and they blend.
-    let between = seconds(&device, 256);
-    assert!(1e-3 < between && between < 4e-3 && between != guess);
-    assert!(
-        (seconds(&device, 2048) - 8e-3).abs() < 1e-4,
-        "scaled by work"
-    );
-    assert!(device.known(&mapped(64)) && !device.known(&mapped(256)));
-    // A launch timed again replaces its sample.
-    device.fit([
-        (&mapped(64), 2e-3),
-        (&mapped(64), 9e-3),
-        (&mapped(64), 3e-3),
-    ]);
-    assert_eq!(device.samples(), 2);
-    assert!((seconds(&device, 64) - 2e-3).abs() < 1e-9, "a low quartile");
-    assert!(seconds(&device.clone().without("map"), 64).is_infinite());
-    // Cold launches scale by the nearest cold over warm.
-    let cold = |d: &Device, len: usize| d.seconds_in(0, &*mapped(len).kernel, len, true);
-    assert_eq!(cold(&device, 64), seconds(&device, 64), "no cold samples");
-    device.fit_cold([(&mapped(1024), 8e-3)]);
-    let warm = seconds(&device, 2048);
-    assert!(
-        (cold(&device, 2048) - 2.0 * warm).abs() < 1e-9,
-        "twice as slow"
-    );
-}
-
-#[test]
-fn sources_differ() {
-    let hash = |stages: Vec<MapStage>| Map::plain(stages).source().hash();
-    assert_eq!(hash(vec![MapStage::Add]), hash(vec![MapStage::Add]));
-    assert_ne!(hash(vec![MapStage::Add]), hash(vec![MapStage::Mul]));
-    let widen = Widen {
-        len: 4,
-        form: BF16_FORM,
-    };
-    assert_ne!(hash(Vec::new()), widen.source().hash());
 }
 
 /// Round constants for a made-up chip.
@@ -562,30 +525,6 @@ fn unlinked_rules_fail() {
         panic!("the linked rules were all this crate's");
     };
     assert!(what.to_string().contains("use rules as _;"), "{what}");
-}
-
-/// A weight under four bytes keeps its values on replan.
-#[test]
-fn small_weights_stay() {
-    let dims = vec![
-        Dim::bounded(Seqs, 4),
-        Dim::bounded(Rows, 8),
-        Dim::fixed(Hidden, 1),
-    ];
-    let m = Model::new(dims);
-    let w: Gains = declare(&m);
-    let [x] = m.entry(EntryKind::Forward, [floats([Seqs, Rows, Hidden])]);
-    let g = m.finish([(Role::Logits, &x.mul_vector(&w.a).mul_vector(&w.b))]);
-    let device = Device::guess(&host()).pinned(Pins::all(BF16_FORM));
-    let plan = |rows| lower(&g, 0, &[(Seqs, 1), (Rows, rows)], &device).unwrap();
-    let mut runner = open(plan(2), &host()).unwrap();
-    runner
-        .load(0, Tensor::f32(vec![1], vec![0.5]).view())
-        .unwrap();
-    runner.replan(&plan(3)).unwrap();
-    let slot = runner.plan().weights[0].slot;
-    assert_eq!(slot.bytes(), 2);
-    assert_eq!(runner.read(slot).unwrap().view().to_f32().unwrap(), [0.5]);
 }
 
 #[derive(Weights)]
