@@ -25,6 +25,8 @@ tessera_lower::knob_table! {
     warps, knob 1..=32, unset;
     min_groups, knob 1..=4, unset;
     gather_last = 1, knob 0..=1;
+    stream_ld = 0, knob 0..=2;
+    stream_ld = 1, chip "sm_121";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +37,7 @@ struct KarV8Cfg {
     cache: usize,
     j_bf16: bool,
     l_bf16: bool,
+    stream_ld: usize,
 }
 
 fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
@@ -79,6 +82,7 @@ fn pick_v8(site: &KarSite, v8: &KarV8Tune) -> Option<KarV8Cfg> {
         cache,
         j_bf16,
         l_bf16,
+        stream_ld: v8.stream_ld(),
     })
 }
 
@@ -199,8 +203,8 @@ impl KimiAttnRes {
 
     fn group_bytes(&self) -> usize {
         let warps = self.warps();
-        // Shared buffers: `red_dot`, `red_sq`, `rms_red`, `s_wt`, and flags.
-        (4 * (warps * 65 + 34)).next_multiple_of(16)
+        // Shared buffers: `red_dot`, `red_sq`, `rms_red`, `s_wt`, and `s_bad_mask`.
+        (4 * (warps * 65 + 33)).next_multiple_of(16)
     }
 }
 
@@ -218,6 +222,7 @@ fn kar_source(k: &KimiAttnRes) -> Source {
             ("KAR_CACHE", c.cache),
             ("KAR_V8_J_BF16", usize::from(c.j_bf16)),
             ("KAR_V8_L_BF16", usize::from(c.l_bf16)),
+            ("KAR_V8_STREAM_LD", c.stream_ld),
         ],
     )
 }

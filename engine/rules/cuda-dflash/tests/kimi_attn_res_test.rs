@@ -91,15 +91,23 @@ fn kar_lower_parity() {
     ] {
         let p = lower(&kar_graph(8, 7168, n, dt, mix), 0, &[(Rows, 1024)], &dev).unwrap();
         let s = p.steps.iter().find(|s| s.rule == RULE).unwrap();
-        let Source::Fixed { entry, .. } = s.kernel.source() else {
+        let Source::Fixed { text, entry } = s.kernel.source() else {
             panic!("fixed")
         };
         assert_eq!((s.kernel.name(), entry), (want, "kar_mix_v8"));
+        assert!(format!("{text:?}").contains("KAR_V8_STREAM_LD 1u"));
     }
+    let g = kar_graph(4, 7168, true, DType::Bf16, 0);
+    let mut ov = dev.clone();
+    ov.knobs.parse("kimi_attn_res_v8:stream_ld=0").unwrap();
+    let op = lower(&g, 0, &[(Rows, 512)], &ov).unwrap();
+    assert!(matches!(
+        op.steps[0].kernel.source(),
+        Source::Fixed { text, .. } if format!("{text:?}").contains("KAR_V8_STREAM_LD 0u")
+    ));
     for k in ["warps=8", "trips=7", "min_groups=3"] {
         dev.knobs.parse(&format!("kimi_attn_res:{k}")).unwrap();
     }
-    let g = kar_graph(4, 7168, true, DType::Bf16, 0);
     let mtl = Device::default().on(Platform::preset("metal", "applegpu_g15s").unwrap());
     let mp = lower(&g, 0, &[(Rows, 16)], &mtl).unwrap();
     assert!(mp.steps.iter().all(|s| s.rule != RULE));
