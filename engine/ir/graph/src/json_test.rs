@@ -1,4 +1,4 @@
-use crate::verify_test::{mlp, push};
+use crate::testing::{mlp, push};
 use crate::*;
 
 fn with_scale(scale: f32) -> Graph {

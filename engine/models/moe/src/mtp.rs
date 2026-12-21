@@ -1,10 +1,8 @@
 //! Multi-Token Prediction (MTP) one-layer MLA drafter.
 
 use crate::mla::{self, Attention, Config, INDEX_LAYERS, Index, Routed};
-use tessera_graph::{
-    Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Row, Sharded, Shares, Stage,
-    VerifyError, shard_mode, verify,
-};
+use tessera_graph::{Graph, NodeId, Op, Parts, PathSeg, Placement, Row, Stage, VerifyError, verify};
+use tessera_graph_passes::{MoeShard, Sharded, Shares, shard_mode};
 use tessera_models_core::dflash_shard::{adopt_split, insert_stage, shard_topk, split_weight};
 use tessera_models_core::shared::Indexer;
 use tessera_models_core::shared::{Steps, base_step_ports, port};

@@ -6,13 +6,7 @@ use super::{
     Fit, Shares, down_matmul, gathered, insert, misfit, open, returns, retype,
     shard_gathered_scales, whole_weight,
 };
-use crate::dims::DimExpr;
-use crate::infer::{TypeError, poly, same};
-use crate::node::{Graph, Node, NodeId, Op, Row, Select};
-use crate::numerics::Numerics;
-use crate::parts::Parts;
-use crate::stages::Stage;
-use crate::types::{EpPart, Placement, TensorType};
+use tessera_graph::{DimExpr, EpPart, Graph, Node, NodeId, Numerics, Op, Parts, Placement, Row, Select, Stage, TensorType, TypeError, poly, same};
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -532,19 +526,19 @@ pub(super) fn preserves_lead(g: &Graph, node: &Node, pos: usize, arg: NodeId, r:
         return false;
     }
     match &node.op {
-        Op::View(crate::node::View::Expand { axis, .. }) => {
+        Op::View(tessera_graph::View::Expand { axis, .. }) => {
             src.len() == dst.len() && *axis as usize >= r
         }
-        Op::View(crate::node::View::Slice { axis, start, .. }) => {
+        Op::View(tessera_graph::View::Slice { axis, start, .. }) => {
             src.len() == dst.len()
                 && (*axis as usize >= r
                     || same(&g.dims, start, &DimExpr::Const(0)).unwrap_or(false))
         }
-        Op::View(crate::node::View::Permute(p)) => {
+        Op::View(tessera_graph::View::Permute(p)) => {
             src.len() == dst.len() && p.len() > r && (0..r).all(|k| p[k] == k as u32)
         }
-        Op::View(crate::node::View::Reshape(_)) => true,
-        Op::View(crate::node::View::Concat) | Op::Row(_) => src.len() == dst.len(),
+        Op::View(tessera_graph::View::Reshape(_)) => true,
+        Op::View(tessera_graph::View::Concat) | Op::Row(_) => src.len() == dst.len(),
         Op::Cast(to) => to.is_float() && src.len() == dst.len(),
         Op::Matmul => src.len() == dst.len() + usize::from(pos == 1),
         Op::Mean(axis) | Op::Max(axis) => src.len() == dst.len() + 1 && *axis as usize >= r,
@@ -644,7 +638,7 @@ fn overlap_weight_of(g: &Graph, mut id: NodeId) -> Option<u32> {
     loop {
         match &g.node(id).op {
             Op::Weight(w) => return Some(*w),
-            Op::View(crate::node::View::Slice { axis, .. }) if *axis != 0 => {
+            Op::View(tessera_graph::View::Slice { axis, .. }) if *axis != 0 => {
                 id = g.node(id).args[0]
             }
             _ => return None,
@@ -674,7 +668,7 @@ fn only_overlap_gathers(g: &Graph, w: u32, ok: impl Fn(NodeId) -> bool) -> bool 
             }
             match &n.op {
                 Op::Select(Select::Gather) if n.args[0] == cur && ok(NodeId(j as u32)) => {}
-                Op::View(crate::node::View::Slice { axis, .. })
+                Op::View(tessera_graph::View::Slice { axis, .. })
                     if *axis != 0 && n.args == [cur] =>
                 {
                     stack.push(NodeId(j as u32));
@@ -865,7 +859,7 @@ pub(super) fn route_overlap(g: &Graph, extra: u32, fit: &Fit) -> Graph {
             let ty = &g.node(down_ids).ty;
             let fits_ids = max_ids.is_some_and(|n| n <= (u32::MAX - 256) as u64);
             (ty.placement == Placement::Replicated
-                && ty.dtype == crate::types::DType::U32
+                && ty.dtype == tessera_graph::DType::U32
                 && fits_ids)
                 .then(|| mix_overlap_weights(g, id, down_w, down_ids).map(|(ws, gs)| (e, ws, gs)))
                 .flatten()

@@ -429,7 +429,7 @@ struct Route {
     ids_rank: usize,
 }
 
-pub(crate) fn check_routes(g: &Graph) -> Result<(), VerifyError> {
+pub fn check_routes(g: &Graph) -> Result<(), VerifyError> {
     let mut routes: Vec<Option<Route>> = Vec::with_capacity(g.nodes.len());
     for (i, n) in g.nodes.iter().enumerate() {
         let at = |error| VerifyError {

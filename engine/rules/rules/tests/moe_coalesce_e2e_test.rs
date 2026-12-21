@@ -1,8 +1,5 @@
-use tessera_graph::{
-    Act, Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, Node, NodeId,
-    Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage,
-    TensorType, View, Weight, coalesce_moe_sums, shard_aligned, verify,
-};
+use tessera_graph::{Act, Composite, DType, Dim, DimExpr, DimName::*, Entry, EntryKind, Graph, Node, NodeId, Numerics, Op, Output, Parts, PathSeg, Placement, Port, Region, Role, Row, Shape, Stage, TensorType, View, Weight, verify};
+use tessera_graph_passes::{coalesce_moe_sums, shard_aligned};
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Site, ZoneKind, lower};

@@ -6,7 +6,8 @@ use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_knobs, rel_l2, shard4};
 use tessera_cuda_linear as _;
 use tessera_cuda_relu2 as _;
 use tessera_device::{Backend, flatten_for, flatten_local};
-use tessera_graph::{DimName::Rows, Graph, MoeShard, Op, PathSeg, Placement};
+use tessera_graph::{DimName::Rows, Graph, Op, PathSeg, Placement};
+use tessera_graph_passes::MoeShard;
 use tessera_interp::Tensor;
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{

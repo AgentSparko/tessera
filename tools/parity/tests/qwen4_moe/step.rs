@@ -7,7 +7,8 @@ use tessera_engine::testing::{check_chunked, host_settings, open_target, push_ro
 use tessera_engine::{PleConfig, PleStore, Tensor};
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
-use tessera_graph::{DType, DimName, Graph, MoeShard, Parts, shard_mode};
+use tessera_graph::{DType, DimName, Graph, Parts};
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_lower::form::{BF16_FORM, F32_FORM, named};
 use tessera_lower::kernels::AllReduce;
 use tessera_lower::{Cluster, Compute, Device, Pins, Platform, Recipe, ZoneKind, lower};

@@ -6,7 +6,8 @@ use common::{R2Cfg, entry_of, ergo_moe_graph, l2, r2_device, r2_knobs, rel_l2, s
 use tessera_cuda_relu2::RELU2_COMMON;
 use tessera_device::{Backend, flatten_local};
 use tessera_graph::DimName::Rows;
-use tessera_graph::{Graph, MoeShard, Op, Stage};
+use tessera_graph::{Graph, Op, Stage};
+use tessera_graph_passes::MoeShard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::{Load, named};
 use tessera_lower::{Arg, Compute, Device, Limits, Plan, Platform, Settings, Weight, lower};

@@ -1,6 +1,7 @@
 //! Mistral 5 MTP graph parity, unembed entry, and TP/EP sharding.
 
-use tessera_graph::{DimName, MoeShard, Parts, PathSeg, Placement, Role, shard_mode, verify};
+use tessera_graph::{DimName, Parts, PathSeg, Placement, Role, verify};
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::{Store, Tensor as T, run, run_kept, run_parts};
 use tessera_models_moe::mistral5::{
     Config, Moe, RotatedMoe, mtp_config, mtp_stepper, mtp_stepper_host_embed, mtp_tap_layer,

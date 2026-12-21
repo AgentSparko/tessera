@@ -1,10 +1,7 @@
 //! Tensor-parallel sharding for DFlash, DFlash2 and KFly drafters.
 
-use tessera_graph::{
-    DType, DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Placement, Row as GraphRow,
-    Select, Shape, Sharded, Shares, Stage, TensorType, VerifyError, View, adopt_split as fit_split,
-    shard_mode, verify,
-};
+use tessera_graph::{DType, DimExpr, Graph, Node, NodeId, Numerics, Op, Parts, PathSeg, Placement, Row as GraphRow, Select, Shape, Stage, TensorType, VerifyError, View, verify};
+use tessera_graph_passes::{Sharded, Shares, adopt_split as fit_split, shard_mode};
 
 pub fn insert_stage(g: &mut Graph, at: NodeId, stage: Stage) {
     let new = NodeId(at.0 + 1);

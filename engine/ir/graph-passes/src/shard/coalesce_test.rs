@@ -1,4 +1,5 @@
-use crate::verify_test::push;
+use tessera_graph::testing::push;
+use tessera_graph::*;
 use crate::*;
 use DimName::*;
 

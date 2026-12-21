@@ -85,9 +85,11 @@ macro_rules! metric {
 }
 pub use tessera_graph as graph;
 pub use tessera_graph::{
-    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, MoeShard, Op, Outer, Parts, PathSeg,
-    Placement, Role, Shape, layers, same_text, shard_mode,
+    Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
+    Role, Shape, layers, same_text,
 };
+pub use tessera_graph_passes as graph_passes;
+pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
 pub use tessera_lower::kept::LAYOUTS;
@@ -321,7 +323,7 @@ impl Engine {
         let uncoalesced = if let Some(place) = place {
             let split_g = place.split(&graph, (&recipe.pins, &recipe.sums, &device.knobs))?;
             device = place.device(device);
-            graph = tessera_graph::coalesce_moe_sums(&split_g, place.parts.ranks());
+            graph = tessera_graph_passes::coalesce_moe_sums(&split_g, place.parts.ranks());
             Some(split_g)
         } else {
             None

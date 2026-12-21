@@ -1,7 +1,8 @@
 //! Attention splits by tensor, the experts by matrix.
 
 use super::{SPEC, STEPPER, small};
-use tessera_graph::{Parts, Placement, Stage, shard};
+use tessera_graph::{Parts, Placement, Stage};
+use tessera_graph_passes::shard;
 use tessera_interp::{Tensor, run, run_parts};
 use tessera_lower::{Device, lower};
 use tessera_models::decoder::{Config, Moe, Scales, program, stepper};

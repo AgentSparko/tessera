@@ -1,7 +1,5 @@
-use tessera_graph::{
-    EntryKind, Graph, MoeShard, NodeId, Op, Parts, PathSeg, Placement, Role, Row, Stage, View,
-    own_rows, own_rows_attn, shard_mode, trim, verify,
-};
+use tessera_graph::{EntryKind, Graph, NodeId, Op, Parts, PathSeg, Placement, Role, Row, Stage, View, trim, verify};
+use tessera_graph_passes::{MoeShard, own_rows, own_rows_attn, shard_mode};
 use tessera_models_moe::mla::{Config, Moe, RotatedMoe, stepper, stepper_host_embed};
 use tessera_models_moe::mtp::{config, headless_host_embed, headless_stepper, shard, tap_layer};
 

@@ -3,7 +3,8 @@
 use super::{device, model};
 use std::path::Path;
 use tessera_graph::DimName::{Context, Seqs};
-use tessera_graph::{Graph, PathSeg, shard};
+use tessera_graph::{Graph, PathSeg};
+use tessera_graph_passes::shard;
 use tessera_interp::{Tensor, run};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Reads, Weight, lower};

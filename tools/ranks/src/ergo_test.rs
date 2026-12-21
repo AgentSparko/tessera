@@ -1,7 +1,8 @@
 //! Verifies six-rank Ergo crossing-op ordering and ragged parity.
 
 use super::device;
-use tessera_graph::{DType, DimName, Parts, own_rows, shard_mode};
+use tessera_graph::{DType, DimName, Parts};
+use tessera_graph_passes::{own_rows, shard_mode};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, FP8_FORM, named};
 use tessera_lower::{

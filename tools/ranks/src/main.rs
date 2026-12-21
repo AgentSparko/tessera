@@ -15,7 +15,8 @@ use tessera_frontend_comm::{
     CAPACITY, Sums, meet, p2p, ports, shared, shm, sum_wire_flag, sums_flag,
 };
 use tessera_graph::DimName::{Context, Seqs};
-use tessera_graph::{DType, shard_aligned};
+use tessera_graph::DType;
+use tessera_graph_passes::shard_aligned;
 use tessera_interp::Tensor;
 use tessera_lower::{Cluster, Device, Knobs, Pick, ZoneKind, lower};
 use tessera_models::preset;
@@ -331,7 +332,7 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         true => tessera_graph::Parts::even(ranks),
         false => tessera_graph::Parts(args.parts.clone()),
     };
-    let tessera_graph::Sharded {
+    let tessera_graph_passes::Sharded {
         graph: sharded,
         whole,
     } = shard_aligned(&g, &parts, &pins.shares(&g))?;

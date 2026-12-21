@@ -1,4 +1,5 @@
-use crate::verify_test::push;
+use tessera_graph::testing::push;
+use tessera_graph::*;
 use crate::*;
 use DimName::*;
 use Placement::*;
@@ -495,4 +496,105 @@ fn low_rank_sum_order() {
     let s = shard(&g, &Parts::even(2)).unwrap();
     let (p0, p1) = (Placement::split(0), Placement::split(1));
     assert_eq!(placements(&s.graph), [p0, p1, p0, p1], "{:?}", s.whole);
+}
+
+#[test]
+fn gather_heavy_threshold() {
+    let mut g = Graph::new(vec![
+        Dim::bounded(Rows, 64),
+        Dim::fixed(Hidden, 6144),
+        Dim::fixed(Ffn, 576),
+    ]);
+    let w_ty = TensorType::new([Ffn, Hidden], DType::F32);
+    g.weights.push(Weight {
+        path: vec![PathSeg::Field("kv_a".into())],
+        ty: w_ty.clone(),
+    });
+    g.nodes = vec![
+        Node {
+            op: Op::Input { entry: 0, port: 0 },
+            args: vec![],
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+            numerics: None,
+        },
+        Node {
+            op: Op::Weight(0),
+            args: vec![],
+            ty: w_ty,
+            numerics: None,
+        },
+        Node {
+            op: Op::Matmul,
+            args: vec![NodeId(0), NodeId(1)],
+            ty: TensorType::new([Rows, Ffn], DType::F32),
+            numerics: Some(Numerics::default()),
+        },
+        Node {
+            op: Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
+            args: vec![NodeId(2)],
+            ty: TensorType::new([Rows, Ffn], DType::F32),
+            numerics: Some(Numerics::default()),
+        },
+    ];
+    g.entries.push(Entry {
+        kind: EntryKind::Forward,
+        inputs: vec![Port {
+            role: Role::Tokens,
+            ty: TensorType::new([Rows, Hidden], DType::F32),
+        }],
+        outputs: vec![Output {
+            node: NodeId(3),
+            role: Role::Logits,
+        }],
+    });
+    let (parts, all) = (Parts::even(4), |_: u32, _: &[usize], _: usize, _: usize| {
+        true
+    });
+    let ag = Op::Row(Row(vec![Stage::AllGather]));
+    let base = shard_mode(&g, &parts, &all, MoeShard::Tp).unwrap();
+    let def = shard_with(&g, &parts, &all, MoeShard::Tp, DEFAULT_MIN_GATHER_ELEMS).unwrap();
+    assert_eq!(
+        (DEFAULT_MIN_GATHER_ELEMS, &def.graph, &def.whole),
+        (3_500_000, &base.graph, &base.whole)
+    );
+    for cut in [1_000_000, 3_500_000, 3_538_944] {
+        let s = shard_with(&g, &parts, &all, MoeShard::Tp, cut).unwrap();
+        assert_eq!((&s.graph, &s.whole), (&base.graph, &base.whole));
+        assert_eq!(
+            s.graph.weights[0].ty.placement,
+            Split {
+                axis: 0,
+                groups: 18
+            }
+        );
+        assert_eq!(s.graph.nodes.iter().filter(|n| n.op == ag).count(), 1);
+    }
+    let rep = shard_with(&g, &parts, &all, MoeShard::Tp, 4_000_000).unwrap();
+    assert_eq!(rep.graph.weights[0].ty.placement, Replicated);
+    assert_eq!(rep.graph.nodes.iter().filter(|n| n.op == ag).count(), 0);
+}
+
+/// Sharding leaves an inserted sum outside a named composite.
+#[test]
+fn named_leaves_sum() {
+    let mut g = tessera_graph::testing::mlp();
+    let (start, end) = (NodeId(7), NodeId(10));
+    let mut r = Region {
+        kind: Composite::Mlp,
+        start,
+        end,
+        inputs: g.reads(start, end),
+        outputs: vec![NodeId(9)],
+        named: None,
+    };
+    let ports = [("h", 6), ("up", 3), ("down", 4)].map(|(p, n)| (p, NodeId(n)));
+    name_region(&g, &mut r, "probe", &ports, &["y"], &[], &[]).expect("a named region");
+    let want = r.named.as_ref().unwrap().body;
+    g.regions.push(r);
+    let s = shard(&g, &Parts::even(2)).unwrap().graph;
+    assert_eq!(body_hash(&s, &s.regions[0]), want);
+    assert_eq!(
+        s.node(s.regions[0].end).op,
+        Op::Row(Row(vec![Stage::AllReduce]))
+    );
 }

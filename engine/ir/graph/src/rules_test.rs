@@ -143,10 +143,10 @@ fn decode_and_constants() {
 
 #[test]
 fn weights_and_fields_checked() {
-    let mut g = crate::verify_test::mlp();
+    let mut g = crate::testing::mlp();
     g.weights[1].ty.shape = Shape::from([Rows]);
     assert_eq!(verify(&g).unwrap_err().error.kind, ErrorKind::Shape);
-    let text = crate::verify_test::mlp().to_json();
+    let text = crate::testing::mlp().to_json();
     let v = format!("\"version\": {VERSION},");
     let extra = text.replacen(&v, &format!("{v} \"extra\": 0,"), 1);
     assert!(matches!(
@@ -396,7 +396,7 @@ fn biased_step(sinks: TensorType) -> Graph {
     // Slots and positions follow the picks ungathered.
     g.entries[0].inputs[3].role = Role::Candidates;
     g.entries[0].inputs[4].role = Role::Candidates;
-    let node = crate::verify_test::push(&mut g, op, &ids);
+    let node = crate::testing::push(&mut g, op, &ids);
     g.entries[0].outputs.push(Output {
         role: Role::Logits,
         node,
@@ -508,7 +508,7 @@ fn slot_bias_infer() {
     g.entries[0].inputs[3].role = Role::Slots;
     g.entries[0].inputs[4].role = Role::FramePositions;
     g.entries[0].inputs[5].role = Role::SlotBias;
-    let node = crate::verify_test::push(&mut g, ragged, &ids);
+    let node = crate::testing::push(&mut g, ragged, &ids);
     g.entries[0].outputs.push(Output {
         role: Role::Logits,
         node,
@@ -673,80 +673,4 @@ fn ssm_typing_and_sharding() {
             .kind,
         ErrorKind::DType
     );
-}
-
-#[test]
-fn gather_heavy_threshold() {
-    let mut g = Graph::new(vec![
-        Dim::bounded(Rows, 64),
-        Dim::fixed(Hidden, 6144),
-        Dim::fixed(Ffn, 576),
-    ]);
-    let w_ty = TensorType::new([Ffn, Hidden], DType::F32);
-    g.weights.push(Weight {
-        path: vec![PathSeg::Field("kv_a".into())],
-        ty: w_ty.clone(),
-    });
-    g.nodes = vec![
-        Node {
-            op: Op::Input { entry: 0, port: 0 },
-            args: vec![],
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-            numerics: None,
-        },
-        Node {
-            op: Op::Weight(0),
-            args: vec![],
-            ty: w_ty,
-            numerics: None,
-        },
-        Node {
-            op: Op::Matmul,
-            args: vec![NodeId(0), NodeId(1)],
-            ty: TensorType::new([Rows, Ffn], DType::F32),
-            numerics: Some(Numerics::default()),
-        },
-        Node {
-            op: Op::Row(Row(vec![Stage::Rms { eps: 1e-6 }])),
-            args: vec![NodeId(2)],
-            ty: TensorType::new([Rows, Ffn], DType::F32),
-            numerics: Some(Numerics::default()),
-        },
-    ];
-    g.entries.push(Entry {
-        kind: EntryKind::Forward,
-        inputs: vec![Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows, Hidden], DType::F32),
-        }],
-        outputs: vec![Output {
-            node: NodeId(3),
-            role: Role::Logits,
-        }],
-    });
-    let (parts, all) = (Parts::even(4), |_: u32, _: &[usize], _: usize, _: usize| {
-        true
-    });
-    let ag = Op::Row(Row(vec![Stage::AllGather]));
-    let base = shard_mode(&g, &parts, &all, MoeShard::Tp).unwrap();
-    let def = shard_with(&g, &parts, &all, MoeShard::Tp, DEFAULT_MIN_GATHER_ELEMS).unwrap();
-    assert_eq!(
-        (DEFAULT_MIN_GATHER_ELEMS, &def.graph, &def.whole),
-        (3_500_000, &base.graph, &base.whole)
-    );
-    for cut in [1_000_000, 3_500_000, 3_538_944] {
-        let s = shard_with(&g, &parts, &all, MoeShard::Tp, cut).unwrap();
-        assert_eq!((&s.graph, &s.whole), (&base.graph, &base.whole));
-        assert_eq!(
-            s.graph.weights[0].ty.placement,
-            Split {
-                axis: 0,
-                groups: 18
-            }
-        );
-        assert_eq!(s.graph.nodes.iter().filter(|n| n.op == ag).count(), 1);
-    }
-    let rep = shard_with(&g, &parts, &all, MoeShard::Tp, 4_000_000).unwrap();
-    assert_eq!(rep.graph.weights[0].ty.placement, Replicated);
-    assert_eq!(rep.graph.nodes.iter().filter(|n| n.op == ag).count(), 0);
 }

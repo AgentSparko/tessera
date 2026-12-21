@@ -1,9 +1,8 @@
 //! Hy4-flash built-in 0.85B DFly2 speculative drafter (`model.dfly_layers.*`).
 
 use crate::hy4::Config as TargetConfig;
-use tessera_graph::{
-    Graph, MoeShard, Parts, Placement, Sharded, Shares, VerifyError, shard_mode, verify,
-};
+use tessera_graph::{Graph, Parts, Placement, VerifyError, verify};
+use tessera_graph_passes::{MoeShard, Sharded, Shares, shard_mode};
 use tessera_models_core::dflash_shard::shard_topk;
 use tessera_models_core::keys::{At, Keys};
 use tessera_models_core::shared::{NOPE, ROPE, Swiglu, join_rows, part};

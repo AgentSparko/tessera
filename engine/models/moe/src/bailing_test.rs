@@ -141,7 +141,8 @@ fn schedule_tail_is_mla() {
 #[test]
 fn mtp_drafter_shares_head() {
     use crate::bailing_mtp;
-    use tessera_graph::{MoeShard, Parts, PathSeg};
+    use tessera_graph::{Parts, PathSeg};
+    use tessera_graph_passes::MoeShard;
     let mut c = Config::small();
     c.base.stack.taps = vec![bailing_mtp::tap_layer(&c)];
     let t = stepper::<Moe>(&c);

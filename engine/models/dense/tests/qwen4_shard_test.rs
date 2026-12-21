@@ -1,10 +1,8 @@
 //! TP sharding regressions for Qwen 3.8, DFlash and MTP.
 
 use tessera_graph::DimName::{Context, Embedding, Hidden, Picks, Rows, Segments, Seqs, Vocab};
-use tessera_graph::{
-    DType, Dim, DimExpr, DimName, EntryKind, Graph, MoeShard, NodeId, Op, Outer, Parts, PathSeg,
-    Placement, Port, Role, Select, Sharded, Stage, TensorType, View, shard_mode,
-};
+use tessera_graph::{DType, Dim, DimExpr, DimName, EntryKind, Graph, NodeId, Op, Outer, Parts, PathSeg, Placement, Port, Role, Select, Stage, TensorType, View};
+use tessera_graph_passes::{MoeShard, Sharded, shard_mode};
 use tessera_interp::{Tensor, run, run_parts, run_ranks};
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Cache, Cluster, Device, Pins, Settings, T, Term, Tree, Wants, lower};

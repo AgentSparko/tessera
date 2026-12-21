@@ -6,11 +6,7 @@ use super::{
     Fit, Whole, adopt, insert, insert_sum, misfit, misfit_node, overlay_weight, retype_node,
     whole_weight,
 };
-use crate::infer::{TypeError, infer, poly};
-use crate::node::{Graph, Node, NodeId, Op, PathSeg, Row};
-use crate::numerics::Numerics;
-use crate::stages::Stage;
-use crate::types::{Placement, TensorType};
+use tessera_graph::{Graph, Node, NodeId, Numerics, Op, PathSeg, Placement, Row, Stage, TensorType, TypeError, infer, poly};
 
 /// Retype edits recorded during one incremental pass.
 #[derive(Default)]
@@ -248,7 +244,7 @@ pub(super) fn adopt_tx(
                 .iter()
                 .any(|(i, old)| is_ep(g.nodes[*i].ty.placement) || is_ep(old.placement));
         if need_check {
-            crate::verify::check_routes(g).map_err(|e| e.to_string())
+            tessera_graph::check_routes(g).map_err(|e| e.to_string())
         } else {
             Ok(())
         }
@@ -824,7 +820,7 @@ fn reaches_entry_out(g: &Graph, target: NodeId) -> bool {
                 return true;
             }
             match &g.node(cur).op {
-                Op::View(crate::node::View::Reshape(_)) => cur = g.node(cur).args[0],
+                Op::View(tessera_graph::View::Reshape(_)) => cur = g.node(cur).args[0],
                 _ => return false,
             }
         }

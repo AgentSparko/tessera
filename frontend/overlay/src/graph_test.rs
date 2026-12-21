@@ -1,6 +1,7 @@
 use crate::{GraphOverlay, apply_overlays};
 use tessera_engine::graph::DimName::Rows;
-use tessera_engine::graph::{Composite, Dim, NodeId, Op, Parts, PathSeg, Region, shard, verify};
+use tessera_engine::graph::{Composite, Dim, NodeId, Op, Parts, PathSeg, Region, verify};
+use tessera_engine::graph_passes::shard;
 
 #[test]
 fn applies_and_shards_overlays() {

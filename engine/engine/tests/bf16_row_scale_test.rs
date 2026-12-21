@@ -4,9 +4,8 @@ use tessera_engine::qwen4_exp::{Config, Moe, stepper};
 use tessera_engine::{Settings, Tensor};
 use tessera_engine_settings::Backend;
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
-use tessera_graph::{
-    Composite, DType, Dim, DimExpr, Graph, MoeShard, Op, Parts, PathSeg, TensorType, shard_mode,
-};
+use tessera_graph::{Composite, DType, Dim, DimExpr, Graph, Op, Parts, PathSeg, TensorType};
+use tessera_graph_passes::{MoeShard, shard_mode};
 use tessera_interp::run;
 use tessera_lower::form::{BF16_FORM as BF, named};
 use tessera_lower::{

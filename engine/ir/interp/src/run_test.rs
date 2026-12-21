@@ -171,7 +171,8 @@ fn moe_fixture(experts: usize, hid: usize, ffn: usize, with_rms: bool) -> (Graph
 
 #[test]
 fn overlap_balance_parity() {
-    use tessera_graph::{MoeShard, Parts, Placement, shard_mode};
+    use tessera_graph::{Parts, Placement};
+    use tessera_graph_passes::{MoeShard, shard_mode};
     let p4 = Parts::even(4);
     for (experts, ranks, extra) in [(16, 4, 2), (20, 6, 1), (14, 6, 1)] {
         let ((g, ws), p) = (moe_fixture(experts, 4, 4, true), Parts::even(ranks));
@@ -210,7 +211,8 @@ fn overlap_balance_parity() {
 
 #[test]
 fn ragged_grid_parity() {
-    use tessera_graph::{EpPart, MoeShard, Outer, Parts, Placement, shard_mode};
+    use tessera_graph::{EpPart, Outer, Parts, Placement};
+    use tessera_graph_passes::{MoeShard, shard_mode};
     let (g, ws) = moe_fixture(14, 4, 1536, false);
     let (xi, p6) = (fill_seq(vec![2, 4], 0.03), Parts::even(6));
     let want = run(&g, &ws, 0, std::slice::from_ref(&xi)).unwrap();
@@ -249,7 +251,8 @@ fn ragged_grid_parity() {
 
 #[test]
 fn ssm_tp_sharding_matches() {
-    use tessera_graph::{Parts, PathSeg, Placement, shard};
+    use tessera_graph::{Parts, PathSeg, Placement};
+    use tessera_graph_passes::shard;
     use tessera_trace::{Act, Dim, Linear, Model, Port, Weights};
     let m = Model::new(vec![
         Dim::bounded(Seqs, 2),

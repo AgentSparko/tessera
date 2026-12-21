@@ -601,7 +601,7 @@ fn blocks(dims: &[Dim], width: &DimExpr, block: u32) -> Result<bool, TypeError> 
 }
 
 /// Whether a whole-row stage maps zero rows to zeros.
-pub(crate) fn keeps_zero(s: &Stage) -> bool {
+pub fn keeps_zero(s: &Stage) -> bool {
     match *s {
         Stage::Rms { eps } | Stage::RmsNorm { eps } => eps > 0.0,
         Stage::L2Clip { .. } => true,

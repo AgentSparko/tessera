@@ -6,10 +6,8 @@ use tessera_engine::testing::{float_weights, host_settings, row, two_place};
 use tessera_engine::{Allowed, Engine, Recipe, Steps, split_batch};
 use tessera_gpukit::platform::Platform;
 use tessera_graph::DimName::*;
-use tessera_graph::{
-    DType, Dim, EntryKind, Graph, MoeShard, Op, Parts, PathSeg, Placement, Port, Role, Stage,
-    TensorType, own_rows, shard, shard_with, trim, verify,
-};
+use tessera_graph::{DType, Dim, EntryKind, Graph, Op, Parts, PathSeg, Placement, Port, Role, Stage, TensorType, trim, verify};
+use tessera_graph_passes::{MoeShard, own_rows, shard, shard_with};
 use tessera_interp::{Tensor as IT, run as eval_graph};
 use tessera_lower::form::{BF16_FORM, F32_FORM};
 use tessera_lower::{Cluster, Device, Pins, Settings, Wants, ZoneKind, lower_upto};
