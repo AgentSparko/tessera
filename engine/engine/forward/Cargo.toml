@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Runs forward graphs and individual graph steps"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-engine-hooks = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-graph = { workspace = true }

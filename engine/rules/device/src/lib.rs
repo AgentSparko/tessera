@@ -1,6 +1,6 @@
 //! Device headers for recipe kernels, and the import scanner.
 
-pub mod abi;
+tessera_automod::dir!("src", skip = ["flatten"]);
 /// The matmul epilogue mode word that `epilogue.h` reads.
 pub mod epilogue {
     pub use crate::layout::{
@@ -63,18 +63,6 @@ pub mod epilogue {
     }
 }
 mod flatten;
-#[cfg(test)]
-mod flatten_test;
-#[cfg(test)]
-mod forms_test;
-pub mod layout;
-#[cfg(test)]
-mod layout_test;
-pub mod proxy;
-#[cfg(test)]
-mod proxy_test;
-pub mod resident;
-pub mod trellis_form;
 
 use std::collections::BTreeMap;
 use std::path::Path;

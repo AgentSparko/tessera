@@ -284,10 +284,7 @@ fn kv_rolls_back() {
     let current = paged.clone();
     let ssd = |rank: u32| {
         let dir = format!("{}-kvrb{rank}", std::process::id());
-        vec![format!(
-            "ssd:{},size=1M",
-            tessera_testkit::scratch(&dir).display()
-        )]
+        vec![format!("ssd:{},size=1M", tessera_testkit::scratch(&dir).display())]
     };
     let (mine, theirs) = (ranked(lead, ssd(0)), ranked(other, ssd(1)));
     let follower = std::thread::spawn(move || {

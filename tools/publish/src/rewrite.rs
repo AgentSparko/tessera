@@ -76,6 +76,11 @@ fn rewrite_toks(src: &str, toks: &[Token], moves: &Moves) -> Result<(String, boo
             i = next;
             continue;
         }
+        if let Some(edit) = automod_test(src, &t, i, moves) {
+            edits.push(edit);
+            i += 1;
+            continue;
+        }
         let edit = if let Some(e) = in_crate(&t, i, moves) {
             uses_crate = true;
             Some(e)
@@ -88,6 +93,29 @@ fn rewrite_toks(src: &str, toks: &[Token], moves: &Moves) -> Result<(String, boo
         i += 1;
     }
     Ok((apply(src, edits)?, uses_crate))
+}
+
+/// Passes `moves.test_feature` to `tessera_automod::dir!(...)` in lint shards.
+fn automod_test(src: &str, t: &Cursor, i: usize, m: &Moves) -> Option<Edit> {
+    let feat = m.test_feature?;
+    if !t.is(i, "tessera_automod")
+        || !t.punct(i + 1, ':')
+        || !t.punct(i + 2, ':')
+        || !t.is(i + 3, "dir")
+        || !t.punct(i + 4, '!')
+        || t.tok(i + 5) != Some(&Tok::Open)
+        || &src[t.0[i + 5].at.clone()] != "("
+    {
+        return None;
+    }
+    let close = skip_group(t.0, i + 5) - 1;
+    let at = t.0[close].at.start;
+    let sep = if close > i + 6 && t.punct(close - 1, ',') {
+        " "
+    } else {
+        ", "
+    };
+    Some((at..at, format!("{sep}test_feature = \"{feat}\"")))
 }
 
 /// Rewrites `#[cfg(test)]` and `#[cfg(all(test, ...))]` to `moves.test_feature`.

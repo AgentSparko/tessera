@@ -1,20 +1,6 @@
 //! Tensor-Core MLA, GQA, and Lightning Indexer rules for CUDA.
 
-#[cfg(test)]
-mod attend_test;
-mod flash512;
-mod flash_mma;
-mod flash_mma512;
-mod gqa512;
-mod group_index;
-mod group_tree;
-mod indexer;
-mod norm_rope;
-mod split_q;
-mod stage;
-#[cfg(test)]
-mod stage_test;
-mod tune;
+tessera_automod::dir!("src", private);
 
 #[cfg(test)]
 use indexer::check_indexer;

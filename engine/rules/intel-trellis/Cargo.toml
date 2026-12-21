@@ -10,6 +10,7 @@ description = "Intel Xe2 EXLR8 trellis decode rules"
 testutil = ["dep:tessera-testkit"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }

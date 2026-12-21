@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA MoE kernels: fused ReLU^2 trellis and picked MXFP4"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-cuda-int8 = { workspace = true }
 tessera-cuda-linear = { workspace = true }
 tessera-cuda-rocm-trellis = { workspace = true }

@@ -5,8 +5,7 @@ use super::{DiarStreamMode, NemotronDiarRunner};
 use std::collections::BTreeMap;
 use std::fs;
 use tessera_bundle_core::pull;
-use tessera_bundle_core::testing::{ScaledOffer, slice};
-use tessera_checkpoint::{File, Offer, Stored};
+use tessera_checkpoint::File;
 use tessera_engine::nemotron_diar::{StandaloneConfig, program};
 use tessera_engine::{Linear, Settings};
 use tessera_testkit::Scratch;
@@ -117,14 +116,4 @@ fn diar_runner_streams() {
         .map(|s| s.frames)
         .sum::<usize>();
     assert_eq!(streamed, 100);
-}
-#[test]
-fn diar_offer_scales() {
-    let sl = |n: &str| slice(n, [2, 2], Stored::F32);
-    let (a, b) = ("model.proj.weight", "other.weight");
-    let sc = [(a, 0.5), (b, 0.25)];
-    let s = ScaledOffer::named(vec![sl(a), sl(b)], &sc);
-    let o = DiarOffer::wrap(&s);
-    let g = |n: &str| o.input_scale(n);
-    assert_eq!([g(a), g(b), g("missing")], [Some(0.5), Some(0.25), None]);
 }

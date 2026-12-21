@@ -2,13 +2,7 @@
 
 use crate::Kernel;
 
-mod collective;
-mod join;
-mod map;
-mod reduce_max;
-mod scatter;
-mod stage;
-mod widen;
+tessera_automod::dir!("src/kernels", private);
 
 pub use collective::{AllGather, AllReduce, GatherRows, ReduceScatter};
 pub use join::Join;

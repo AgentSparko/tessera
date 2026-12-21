@@ -1,30 +1,10 @@
 //! Reads weights from safetensors, GGUF and PyTorch files.
 
-mod file;
-#[cfg(test)]
-mod file_test;
-mod gguf;
-#[cfg(test)]
-mod gguf_test;
-mod gguf_write;
+tessera_automod::dir!("src", private, skip = ["hessian", "offer", "testing"]);
 pub mod hessian;
-#[cfg(test)]
-mod hessian_test;
-mod marker;
 mod offer;
-#[cfg(test)]
-mod offer_test;
-mod pickle;
-#[cfg(test)]
-mod pickle_test;
-mod quant;
-mod st_write;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
-mod torch;
-#[cfg(test)]
-mod torch_test;
-mod zip;
 
 pub use file::{Error, File, ShardOverrides, Shards, is_fitq_release};
 pub use gguf::{Gguf, GgufType, Meta};

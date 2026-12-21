@@ -7,5 +7,6 @@ publish.workspace = true
 description = "Builds graphs by running model descriptions"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-trace-derive = { workspace = true }

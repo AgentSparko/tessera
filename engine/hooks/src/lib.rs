@@ -8,37 +8,13 @@ use tessera_graph::Role;
 use tessera_lower::Slot;
 use tessera_run::{Profile, Run};
 
-pub mod coalesce;
-pub mod entries;
-pub mod guide;
-#[cfg(test)]
-mod guide_test;
-pub mod gumbel;
-pub mod kept;
-#[cfg(test)]
-mod kept_test;
-pub mod lanes;
-pub mod marks;
+tessera_automod::dir!(
+    "src",
+    skip = ["place", "slot_snaps", "taps", "wire_test", "yoco"]
+);
 mod place;
-pub mod ple;
-#[cfg(test)]
-mod ple_test;
-pub mod rank_wire;
-#[cfg(test)]
-mod rank_wire_test;
-pub mod recipe_key;
-#[cfg(test)]
-mod recipe_key_test;
-pub mod sample;
-#[cfg(test)]
-mod sample_test;
 mod slot_snaps;
-#[cfg(test)]
-mod slot_snaps_test;
 mod taps;
-#[cfg(test)]
-mod taps_test;
-pub mod visual;
 mod yoco;
 
 pub use coalesce::{
@@ -980,7 +956,5 @@ pub struct DraftProbe<'a> {
     pub name: String,
 }
 
-#[cfg(test)]
-mod bucket_test;
 #[cfg(all(test, target_pointer_width = "64"))]
 mod wire_test;

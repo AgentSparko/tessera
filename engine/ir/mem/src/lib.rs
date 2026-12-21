@@ -8,24 +8,14 @@
 mod backend;
 pub mod block;
 mod buffer;
-pub mod ec_mxfp8;
-#[cfg(test)]
-mod ec_mxfp8_test;
-pub mod fitq;
-#[cfg(test)]
-mod fitq_test;
+tessera_automod::dir!(
+    "src",
+    skip = [
+        "backend", "block", "buffer", "form", "layout", "tensor", "trellis", "view", "words"
+    ]
+);
 pub mod form;
 mod layout;
-pub mod mxfp4p;
-pub mod mxfp8;
-pub mod ops;
-pub mod ple;
-pub mod rocmfpx;
-#[cfg(test)]
-mod rocmfpx_test;
-pub mod screen;
-#[cfg(test)]
-mod screen_test;
 mod tensor;
 pub mod trellis;
 mod view;
@@ -54,12 +44,3 @@ pub enum Error {
 pub(crate) fn mismatch<T>(what: impl fmt::Display) -> Result<T, Error> {
     Err(Error::Mismatch(what.to_string()))
 }
-
-#[cfg(test)]
-mod block_test;
-#[cfg(test)]
-mod mem_test;
-#[cfg(test)]
-mod mxfp8_test;
-#[cfg(test)]
-mod trellis_test;

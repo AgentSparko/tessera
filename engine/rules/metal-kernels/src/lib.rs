@@ -1,18 +1,6 @@
 //! Metal argmax, attention residual, batched matmul, convolution and rope kernels.
 
-mod argmax;
-mod attn_res;
-mod batched;
-mod dflash_bridge_metal;
-mod flash_metal;
-mod hc_mix_metal;
-mod hc_post_metal;
-mod neighbours;
-mod norm_gate_metal;
-mod rope;
-mod route;
-mod ssm_metal;
-mod wide_residual_metal;
+tessera_automod::dir!("src", private);
 
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::module::included_text as kernel_text;

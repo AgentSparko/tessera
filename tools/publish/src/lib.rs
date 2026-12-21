@@ -1,17 +1,8 @@
 //! Merges workspace crates into the crates that go to crates.io.
 
-mod dist;
-mod emit;
-mod lint;
-mod manifest;
-mod meta;
-mod plan;
+tessera_automod::dir!("src", private, skip = ["rewrite", "rewrite_test"]);
 mod rewrite;
-mod shard;
-mod tokens;
 
-#[cfg(test)]
-mod emit_test;
 #[cfg(test)]
 mod rewrite_test;
 

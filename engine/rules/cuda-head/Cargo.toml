@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA screened LM head: INT4 screen, exact BF16 pick"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-cuda-linear = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }

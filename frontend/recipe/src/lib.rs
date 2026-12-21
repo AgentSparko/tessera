@@ -1,41 +1,8 @@
 //! A recipe: weights, lowering choices and serve flags.
 
-mod build;
-mod catalog;
-#[cfg(test)]
-mod catalog_test;
-mod dense;
-#[cfg(test)]
-mod dense_test;
-mod hub;
-#[cfg(test)]
-mod hub_test;
+tessera_automod::dir!("src", private, skip = ["kindling", "profile", "v2"]);
 pub mod kindling;
-#[cfg(test)]
-mod kindling_test;
-#[cfg(test)]
-mod lib_test;
-mod live;
-#[cfg(test)]
-mod live_test;
-mod loader;
-#[cfg(test)]
-mod loader_test;
-mod magnet;
-#[cfg(test)]
-mod magnet_test;
-mod manifest;
 pub mod profile;
-#[cfg(test)]
-mod profile_test;
-#[cfg(test)]
-mod resolve_test;
-mod source;
-#[cfg(test)]
-mod source_test;
-mod tuned;
-#[cfg(test)]
-mod tuned_test;
 pub mod v2;
 
 pub use catalog::{Catalog, Miss, Pick};

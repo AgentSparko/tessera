@@ -1,15 +1,6 @@
 //! Persistent-grid collectives and the resident whole-step decoder.
 
-pub mod arx;
-pub mod p2p;
-#[cfg(test)]
-mod p2p_test;
-pub mod sums;
-#[cfg(test)]
-mod sums_test;
-pub mod whole;
-#[cfg(test)]
-mod whole_test;
+tessera_automod::dir!("src");
 
 use tessera_device::resident;
 use tessera_lower::Knobs;

@@ -2,12 +2,7 @@
 
 use tessera_lower::form::Load as Stored;
 
-mod conv;
-mod delta_metal;
-mod hh;
-mod kda;
-mod tree_conv;
-mod tree_hh;
+tessera_automod::dir!("src", private);
 
 pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     match form.name() {

@@ -1,18 +1,13 @@
 //! Times kernels on this machine and stores what they cost.
 
-pub mod bench;
+tessera_automod::dir!(
+    "src",
+    skip = ["grid", "routing", "watch_args", "watch_report"]
+);
 mod grid;
-pub mod guided;
-pub mod kernels;
-pub mod plans;
-pub mod probe;
 mod routing;
-pub mod sweep;
-pub mod watch;
 mod watch_args;
 mod watch_report;
-#[cfg(test)]
-mod watch_test;
 
 // Linking the crates registers their rules.
 use tessera_rules as _;
@@ -322,6 +317,3 @@ pub fn headroom(chip: &dyn Chip, timed: &[(Step, f64)]) -> Vec<Headroom> {
     }
     by.into_values().collect()
 }
-
-#[cfg(test)]
-mod calibrate_test;

@@ -1,15 +1,8 @@
 //! Registered kernel knobs, bases and backend files.
 
 pub mod form;
-#[cfg(test)]
-mod form_test;
-#[cfg(test)]
-mod knobs_test;
+tessera_automod::dir!("src", skip = ["form", "module"]);
 pub mod module;
-pub mod recipe;
-pub mod table;
-#[cfg(test)]
-mod table_test;
 
 pub use table::{Entry, Target};
 #[doc(hidden)]

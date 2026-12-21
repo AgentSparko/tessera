@@ -17,6 +17,7 @@ name = "tessera-calibrate"
 path = "src/main.rs"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-bundle = { workspace = true }
 tessera-codegen = { workspace = true }

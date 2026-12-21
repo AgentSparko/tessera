@@ -24,24 +24,8 @@ use tessera_lower::{Cache, Device};
 use tessera_run::{CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, Run, open};
 use tessera_run_device as _;
 
-mod bounded;
-mod owned;
-mod pick;
-#[cfg(test)]
-mod pick_test;
-mod ple;
-mod ranks;
-#[cfg(test)]
-mod ranks_test;
-mod retune;
-#[cfg(test)]
-mod retune_test;
-mod schedule;
-mod target;
-#[cfg(test)]
-mod target_test;
+tessera_automod::dir!("src", private, skip = ["testing"]);
 pub mod testing;
-mod tree;
 
 pub use guide::{
     Allowed, Edit, FEW, Fault, Guide, Move, Penalties, Prefix, Program, Scoped, Stacked, Term,
@@ -290,10 +274,6 @@ tessera_lower::knob_table! {
 pub fn yolo_batch(knobs: &Knobs) -> usize {
     Yolo26Knobs::of(knobs).gpu_max_batch()
 }
-
-mod kv_pool;
-#[cfg(test)]
-mod schedule_test;
 
 impl Engine {
     /// Opens a runner for `graph` with room for `context` rows.

@@ -1,15 +1,7 @@
 //! CUDA MXFP8 and linear lowering rules.
 
-mod batched;
-mod bf16_n256;
-#[cfg(test)]
-mod bounds_test;
-mod gemv_mxfp8;
-mod mxfp8_decode;
-mod mxfp8_k32;
-mod mxfp8_narrow;
+tessera_automod::dir!("src", private, skip = ["mxfp8_prefill"]);
 pub mod mxfp8_prefill;
-mod nvfp4;
 
 pub use gemv_mxfp8::match_clamped_relu2;
 pub use tessera_device::form_bf16 as plain_bf16;

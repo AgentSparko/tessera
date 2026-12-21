@@ -1,22 +1,6 @@
 //! RDNA 3/3.5 ROCm linear matmul and MoE rules.
 
-mod e4m3;
-#[cfg(test)]
-mod epi_test;
-mod gemv;
-mod mm;
-mod moe;
-mod moe_glu;
-mod moe_shared;
-#[cfg(test)]
-mod moe_test;
-mod picked_mxfp4;
-#[cfg(test)]
-mod picked_mxfp4_test;
-#[cfg(test)]
-mod rocm_test;
-#[cfg(test)]
-mod softcap_test;
+tessera_automod::dir!("src", private);
 
 use tessera_device::cuda_prefixed;
 use tessera_lower::Source;

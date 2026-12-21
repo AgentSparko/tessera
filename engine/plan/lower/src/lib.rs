@@ -5,19 +5,16 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-mod assign;
-mod cache;
+tessera_automod::dir!(
+    "src",
+    private,
+    skip = ["cache_test", "kernels", "rule", "sites"]
+);
 #[cfg(any(test, feature = "testing"))]
 pub mod cache_test;
-mod cost;
-mod error;
 pub mod kernels;
-mod recipe;
 pub mod rule;
-mod schedule;
-mod select;
 pub mod sites;
-mod tree;
 
 pub use assign::{assign, assign_side, assign_waves, router_side};
 pub use cache::{Cache, CacheKey};

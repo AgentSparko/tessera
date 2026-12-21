@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Latent-attention and routed-expert families"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-bundle-core = { workspace = true }
 tessera-engine = { workspace = true }
 tessera-checkpoint = { workspace = true }

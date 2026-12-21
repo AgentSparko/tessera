@@ -13,6 +13,7 @@ rocm = ["tessera-run/rocm", "tessera-device/rocm", "tessera-device-grid/rocm"]
 intel = ["tessera-run/intel", "tessera-device-grid/intel"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-codec = { workspace = true }
 tessera-codec-ds41 = { workspace = true }

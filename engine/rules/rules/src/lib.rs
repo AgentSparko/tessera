@@ -38,15 +38,5 @@ use tessera_rocm_linear as _;
 use tessera_tree_attn as _;
 use tessera_tree_kda as _;
 
-mod bf16_multi;
-mod dwconv;
-mod gdn_ab;
+tessera_automod::dir!("src", private, skip = ["grouped"]);
 pub mod grouped;
-mod mxfp8_multi;
-mod near_bf16;
-mod picked_bf16;
-mod q8_multi;
-mod q8_pf;
-mod resid_gate_norm;
-mod resid_gate_small;
-mod rocm_batched;

@@ -1,30 +1,7 @@
 //! Runs lowered plans on a live GPU.
 
-mod device;
-mod frame;
-#[cfg(test)]
-mod graphs_test;
-mod kv;
-#[cfg(test)]
-mod kv_test;
-mod lanes;
-#[cfg(test)]
-mod lanes_test;
-mod mx4_kn;
-mod paged;
-#[cfg(test)]
-mod paged_test;
-mod rank;
-#[cfg(test)]
-mod router_lane_test;
-#[cfg(test)]
-mod runtime_test;
-mod tap_stage;
-#[cfg(test)]
-mod tap_stage_test;
+tessera_automod::dir!("src", private, skip = ["testing"]);
 pub mod testing;
-#[cfg(test)]
-mod tiny_test;
 
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;

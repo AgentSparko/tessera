@@ -1,19 +1,9 @@
 //! Chat templates, and parsers for the replies a model writes.
 
-mod config;
-#[cfg(test)]
-mod config_test;
+tessera_automod::dir!("src", private, skip = ["dialect", "native", "response"]);
 mod dialect;
-mod marks;
-#[cfg(test)]
-mod marks_test;
 mod native;
-mod parts;
-#[cfg(test)]
-mod parts_test;
-mod pyfloat;
 mod response;
-mod template;
 
 pub use config::ChatSettings;
 pub use dialect::{DIALECTS, Dialect};

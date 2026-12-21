@@ -1,13 +1,6 @@
 //! Patterns rules recognize at tree nodes, one type each.
 
-mod attend;
-mod chain;
-mod coded;
-mod gather;
-mod matmul;
-mod near;
-mod stage;
-mod top;
+tessera_automod::dir!("src/sites", private);
 
 pub use attend::{Attend, Delta, GroupIndex, Hits, Ssm};
 pub use chain::Chain;

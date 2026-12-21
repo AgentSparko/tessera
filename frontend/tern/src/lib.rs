@@ -1,30 +1,7 @@
 //! Tern views for the `tesserax` command.
 
-mod blocks;
-mod board;
-mod compose;
-#[cfg(test)]
-mod compose_test;
-mod page;
-#[cfg(test)]
-mod page_test;
-mod shown;
-#[cfg(test)]
-mod shown_test;
-mod state;
-#[cfg(test)]
-mod state_test;
-mod status;
-#[cfg(test)]
-mod status_test;
-mod steps;
-#[cfg(test)]
-mod steps_test;
-mod tune;
+tessera_automod::dir!("src", private, skip = ["tune_state"]);
 pub mod tune_state;
-#[cfg(test)]
-mod tune_test;
-mod ui;
 
 pub use ui::{Ended, connect, leave};
 

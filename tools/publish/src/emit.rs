@@ -721,7 +721,30 @@ impl RewriteCtx<'_> {
             include: &include,
             test_feature,
         };
-        rewrite_all(&text, &moves).map_err(|e| format!("{}: {e}", path.display()))
+        let rew = rewrite_all(&text, &moves).map_err(|e| format!("{}: {e}", path.display()))?;
+        if text.contains("tessera_automod::dir!")
+            && let Some(parent) = path.parent()
+            && let Ok(entries) = fs::read_dir(parent)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || name.starts_with('_') || p == path {
+                    continue;
+                }
+                if p.is_file()
+                    && name.ends_with(".rs")
+                    && !matches!(name, "lib.rs" | "main.rs" | "mod.rs")
+                {
+                    extra_rs.borrow_mut().push(clean(&p));
+                } else if p.is_dir() && p.join("mod.rs").is_file() {
+                    extra_rs.borrow_mut().push(clean(&p.join("mod.rs")));
+                }
+            }
+        }
+        Ok(rew)
     }
 
     /// A new `include!` path for a file outside the crate.

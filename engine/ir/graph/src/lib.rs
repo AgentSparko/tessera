@@ -1,22 +1,7 @@
 //! The model graph: typed nodes, symbolic shapes, a JSON form.
 
-mod chain;
-mod dims;
-mod infer;
-mod json;
-mod node;
-mod numerics;
-mod ops;
-mod own;
-mod parts;
-mod regions;
-mod scalar;
-mod select;
-mod shard;
+tessera_automod::dir!("src", private, skip = ["stages"]);
 mod stages;
-mod trim;
-mod types;
-mod verify;
 
 pub use chain::layers;
 pub use dims::{Dim, DimExpr, DimName, Shape, Size, same_text};
@@ -40,18 +25,3 @@ pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
 pub use types::{DType, EpPart, Outer, Placement, TensorType};
 pub use verify::{VerifyError, verify};
-
-#[cfg(test)]
-mod dims_test;
-#[cfg(test)]
-mod json_test;
-#[cfg(test)]
-mod regions_test;
-#[cfg(test)]
-mod rules_test;
-#[cfg(test)]
-mod scalar_test;
-#[cfg(test)]
-mod shard_test;
-#[cfg(test)]
-mod verify_test;

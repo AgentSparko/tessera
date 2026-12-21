@@ -7,6 +7,7 @@ publish.workspace = true
 description = "CUDA MXFP8 and linear lowering rules and kernels"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-composites = { workspace = true }
 tessera-cuda-kernels = { workspace = true }
 tessera-device = { workspace = true }

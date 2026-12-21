@@ -7,9 +7,9 @@ use std::path::Path;
 
 /// Arguments parsed from `dir!(...)`.
 struct Args {
-    path: String,
     private: bool,
     skip: BTreeSet<String>,
+    test_feature: Option<String>,
 }
 
 /// Emits `mod` items for `*.rs` files and `mod.rs` subdirectories.
@@ -21,21 +21,27 @@ pub fn dir(input: TokenStream) -> TokenStream {
     }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "proc-macro reads Cargo manifest dir"
-)]
 fn expand(input: TokenStream) -> Result<TokenStream, String> {
     let args = parse_args(input)?;
-    let root = std::env::var("CARGO_MANIFEST_DIR")
-        .map_err(|_| "CARGO_MANIFEST_DIR is not set".to_string())?;
-    let dir = Path::new(&root).join(&args.path);
-    let mods = scan_dir(&dir, &args.skip)?;
+    let file = Span::call_site()
+        .local_file()
+        .ok_or_else(|| "cannot determine calling source file".to_string())?;
+    let dir = file
+        .parent()
+        .ok_or_else(|| format!("calling file `{}` has no parent", file.display()))?;
+    let mods = scan_dir(dir, &args.skip)?;
 
     let mut out = String::new();
     for name in mods {
         if name.ends_with("_test") {
-            out.push_str("#[cfg(test)]\nmod ");
+            match &args.test_feature {
+                Some(feat) => {
+                    out.push_str("#[cfg(feature = \"");
+                    out.push_str(feat);
+                    out.push_str("\")]\nmod ");
+                }
+                None => out.push_str("#[cfg(test)]\nmod "),
+            }
         } else if args.private {
             out.push_str("mod ");
         } else {
@@ -91,11 +97,11 @@ fn parse_args(input: TokenStream) -> Result<Args, String> {
     if tokens.is_empty() {
         return Err("expected directory path string literal".to_string());
     }
-    let path = parse_string(&tokens[0])?;
+    let _path = parse_string(&tokens[0])?;
     let mut args = Args {
-        path,
         private: false,
         skip: BTreeSet::new(),
+        test_feature: None,
     };
     let mut i = 1;
     while i < tokens.len() {
@@ -118,6 +124,16 @@ fn parse_args(input: TokenStream) -> Result<Args, String> {
                     _ => return Err("expected `[...]` after `skip =`".to_string()),
                 };
                 parse_skip(group.stream(), &mut args.skip)?;
+                i += 1;
+            }
+            TokenTree::Ident(id) if id.to_string() == "test_feature" => {
+                i += 1;
+                expect_punct(&tokens, i, '=')?;
+                i += 1;
+                let Some(tok) = tokens.get(i) else {
+                    return Err("expected string literal after `test_feature =`".to_string());
+                };
+                args.test_feature = Some(parse_string(tok)?);
                 i += 1;
             }
             other => return Err(format!("unexpected argument `{other}`")),

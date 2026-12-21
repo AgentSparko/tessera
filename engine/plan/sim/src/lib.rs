@@ -5,11 +5,7 @@
     reason = "the workspace dead code check removes unused is_empty"
 )]
 
-mod cost;
-mod known;
-mod nvidia;
-mod pool;
-mod zone;
+tessera_automod::dir!("src", private);
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +112,3 @@ pub trait Chip: std::fmt::Debug + Send + Sync {
     /// Every constant the model reads, by name.
     fn constants(&self) -> Vec<(&'static str, Const)>;
 }
-
-#[cfg(test)]
-mod sim_test;

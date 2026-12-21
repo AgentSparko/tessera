@@ -1,10 +1,6 @@
 //! Mocks of each trait, and a client for the routes.
-mod chat;
-mod detect;
-mod embed;
-mod generator;
+tessera_automod::dir!("src/mocks", private, skip = ["image"]);
 mod image;
-mod tokens;
 use crate::http::{Body, Request, Response};
 use crate::responses::MemoryStore;
 use crate::{Fault, Model, Models, Slot, route};

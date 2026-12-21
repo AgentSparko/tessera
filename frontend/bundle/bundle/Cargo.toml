@@ -7,6 +7,7 @@ publish.workspace = true
 description = "A Hugging Face model directory as graph, weights and tokenizer"
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-bundle-core = { workspace = true }
 tessera-bundle-dense = { workspace = true }
 tessera-bundle-draft = { workspace = true }

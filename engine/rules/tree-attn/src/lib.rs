@@ -1,14 +1,6 @@
 //! Tree-topology attention, tree-causal mask, and KV compaction rules.
 
-mod common;
-mod cpu;
-mod cuda_compact;
-mod cuda_gqa;
-mod cuda_indexer;
-mod cuda_mla;
-mod group_tree;
-mod metal_compact;
-mod metal_gqa;
+tessera_automod::dir!("src", private);
 
 /// Builds `[Rows, 3]` tree masks `[base, lo, hi]` from parents.
 pub fn tree_meta(base: u32, parents: &[i32]) -> Vec<u32> {

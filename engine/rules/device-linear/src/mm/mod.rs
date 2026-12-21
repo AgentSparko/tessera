@@ -11,11 +11,7 @@ use tessera_linear::io::{
 use tessera_linear::{
     Epi, MatmulBase, MmDims, check_mm_base_f16, match_cuda_site, match_f16_site, match_mm_site,
 };
-mod multi;
-mod mx8;
-mod norm;
-mod reduce;
-mod tune;
+tessera_automod::dir!("src/mm", private);
 
 use tune::{
     Bf16SkTune, Bf16Tune, Int4SkTune, Int4Tune, Mxfp8SkTune, Mxfp8Tune, bf16_ks, fit_splits,

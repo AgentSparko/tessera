@@ -13,6 +13,7 @@ rocm = ["tessera-run/rocm", "tessera-gpukit/rocm"]
 intel = ["tessera-run/intel", "tessera-gpukit/intel"]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-run = { workspace = true }
 tessera-steps = { workspace = true }
 tessera-engine-settings = { workspace = true }

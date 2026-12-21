@@ -1,15 +1,6 @@
 //! Fish Audio Drama-3 (`fish_omni`) directory loading and architecture registration.
 
-#[cfg(test)]
-mod drama3_test;
-mod prefix;
-mod runner;
-#[cfg(test)]
-mod runner_test;
-mod sample;
-#[cfg(test)]
-mod sample_test;
-mod sliced;
+tessera_automod::dir!("src/family/drama3", private);
 
 pub use runner::{Drama3Meta, Drama3Runner};
 pub use sample::FrameSampling;

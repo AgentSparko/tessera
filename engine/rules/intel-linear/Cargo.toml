@@ -17,6 +17,7 @@ testutil = [
 ]
 
 [dependencies]
+tessera-automod = { workspace = true }
 tessera-attention = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }

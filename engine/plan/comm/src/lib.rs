@@ -1,26 +1,8 @@
 //! Moves bytes between ranks over handles the front end opened.
 
-mod arx;
-#[cfg(test)]
-mod arx_test;
-mod control;
-mod fabric;
-mod ibv;
-mod link;
-mod memory;
-mod pace;
-mod pin;
-mod pin_cpu;
-#[cfg(test)]
-mod pin_cpu_test;
-mod shared;
-mod shm;
+tessera_automod::dir!("src", private, skip = ["socket_link"]);
 #[cfg(test)]
 mod socket_link;
-mod sockets;
-mod verbs;
-mod verbs_lane;
-mod verbs_link;
 
 pub use arx::{ArxLink, ArxMem, single_lane_for};
 pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
@@ -196,14 +178,3 @@ pub enum Error {
     #[error("link: {0}")]
     Link(String),
 }
-
-#[cfg(test)]
-mod comm_test;
-#[cfg(test)]
-mod fabric_test;
-#[cfg(test)]
-mod ibv_test;
-#[cfg(test)]
-mod pace_test;
-#[cfg(test)]
-mod shared_test;
