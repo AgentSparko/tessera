@@ -275,6 +275,30 @@ fn delta_dec_lowering() {
             (s0, sc)
         );
     }
+    let src_of = |d: &Device| {
+        let p = low(&g_vd, &[(Rows, 4)], d);
+        let Source::Fixed { text, .. } = p.steps[0].kernel.source() else {
+            panic!()
+        };
+        let hdr = format!("{text:?}");
+        let pre = hdr.split("#line 1 ").next().unwrap_or(&hdr).to_owned();
+        (pre, p.steps[0].kernel.load_key())
+    };
+    let (s121, k121) = src_of(&dev);
+    let (s_off, k_off) = src_of(&tuned(
+        &dev,
+        &[
+            "cuda_delta_dec_fast:fast_exp=0",
+            "cuda_delta_dec_fast:evict=0",
+        ],
+    ));
+    let (s120, _) = src_of(&cuda_dev("sm_120", Compute::Bf16));
+    assert!(s121.contains("DDEC_FAST_EXP 1") && s121.contains("DDEC_EVICT 2") && k121 != k_off);
+    assert!(
+        !s_off.contains("DDEC_FAST_EXP")
+            && !s_off.contains("DDEC_EVICT")
+            && !s120.contains("DDEC_EVICT")
+    );
 }
 
 /// Live CUDA parity across F32, BF16, mixed, resets, and peeks.
