@@ -81,7 +81,7 @@ fn cuda_epi_selection() {
         .on(gb10.clone())
         .pinned(Pins::default().pin("w", BF16_FORM));
     let (sk, bf) = ("tessera_mm_bf16_sk", "tessera_mm_bf16");
-    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, bf)]
+    for (k, n, m, d, w) in cases![(6144, 128, 4096, &d121, wide); (6144, 256, 4096, &d121, wide); (6144, 512, 4096, &d121, big); (7168, 224, 24, &d121, sk); (7168, 224, 48, &d121, sk); (7168, 224, 48, &dev, "tessera_mm_bf64_sk"); (7168, 512, 32, &d121, sk); (7168, 768, 16, &d121, bf); (7168, 224, 24, &dev, bf)]
     {
         check_ent(k, n, m, None, false, true, d, w);
     }

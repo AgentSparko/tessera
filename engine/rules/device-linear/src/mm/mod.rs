@@ -726,9 +726,9 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
             (MmKind::Bf16, 1)
         }
         "bf16" if k.is_multiple_of(16) => {
-            let steps = k.div_ceil(32);
-            let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
-                .unwrap_or_else(|| r64_ks(m, n, steps));
+            let (sk, s) = (Bf16SkTune::at(&tree.knobs, target), k.div_ceil(32));
+            let ks = fit_splits(sk.splits(), s)
+                .unwrap_or_else(|| r64_ks(m, n, s, sk.bf64_narrow_splits()));
             let big = x_bf16
                 && n.is_multiple_of(16)
                 && m >= 256
@@ -747,14 +747,12 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 && m >= 128
                 && n >= 128
                 && m.div_ceil(128) * n.div_ceil(128) >= 48;
-            (
-                if big {
-                    MmKind::Bf16Big
-                } else {
-                    MmKind::Bf16Tall
-                },
-                1,
-            )
+            let knd = if big {
+                MmKind::Bf16Big
+            } else {
+                MmKind::Bf16Tall
+            };
+            (knd, 1)
         }
         "f16" => return Some(Err(format!("k={k} is not a multiple of 16 for f16"))),
         "mxfp8p" if !k.is_multiple_of(512) => {
@@ -925,12 +923,10 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         let ks = if is_f16(site.form) {
             1
         } else {
-            let steps = site.k.div_ceil(32);
-            fit_splits(
-                Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m)).splits(),
-                steps,
-            )
-            .unwrap_or_else(|| r64_ks(site.m, site.n, steps))
+            let sk = Bf16SkTune::at(&tree.knobs, crate::plan_target(tree, site.m));
+            let s = site.k.div_ceil(32);
+            fit_splits(sk.splits(), s)
+                .unwrap_or_else(|| r64_ks(site.m, site.n, s, sk.bf64_narrow_splits()))
         };
         site.rebind(tree, if ks > 1 { Bf16TallSplit } else { Bf16Tall }, ks);
     }

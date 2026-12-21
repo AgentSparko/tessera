@@ -23,10 +23,10 @@ tessera_lower::knob_table! {
     bf16_split_groups, knob 0..=2048, unset;
     bf16_split_groups = 24, chip "sm_121";
     bf16_split_groups = 36, rows 17..=32, chip "sm_121";
-    split_max_rows = 16, knob 1..=32;
-    split_max_rows = 32, chip "sm_121";
+    split_max_rows = 16, knob 1..=64;
+    split_max_rows = 48, chip "sm_121";
     target_groups = 320, knob 1..=2048;
-    target_groups = 128, chip "sm_121";
+    target_groups = 96, chip "sm_121";
     min_blocks, knob 1..=16, unset;
     ks2_min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
@@ -40,7 +40,9 @@ tessera_lower::knob_table! {
 
 tessera_lower::knob_table! {
     kernel "fast_mm_bf16_sk" as Bf16SkTune;
-    splits, knob 1..=16, unset;
+    splits, knob 1..=32, unset;
+    bf64_narrow_splits = 8, knob 1..=32;
+    bf64_narrow_splits = 16, chip "sm_121";
     min_blocks, knob 1..=16, unset;
     bf64_min_blocks, knob 1..=3, unset;
     reduce_min_blocks, knob 1..=16, unset;
