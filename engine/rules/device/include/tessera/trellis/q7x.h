@@ -537,38 +537,132 @@ TESSERA_FN u32 decode_q7x_mx_lo(u32 x0) {
 // Decodes one shifted q7x state into four E4M3 bytes.
 TESSERA_FN u32 decode_q7x_e4m3x4(u32 x) { return pack_q7x_mx<false>(swar3_counts(x)); }
 
-// Decodes one warp-register q7x tile into two E4M3x4 registers.
-template <u32 K4>
+// Decodes one warp-register q7x tile into two MX8/E2M1 registers.
+template <u32 K4, bool E2M1 = true>
 TESSERA_FN void decode_tile_q7x_e4m3_reg(const u32 raw[], u32 u, const word_map& wm, u32& r_lo,
                                          u32& r_hi) {
     u32 hi = q7x_shfl_hi<K4>(raw, u, wm);
-    r_lo = decode_q7x_mx_lo<false>(hi & 0xFFFFF000u);
-    r_hi = decode_q7x_e4m3x4((hi << K4) & 0xFFFFF000u);
+    r_lo = decode_q7x_mx_lo<E2M1>(hi & 0xFFFFF000u);
+    r_hi = pack_q7x_mx<E2M1>(swar3_counts((hi << K4) & 0xFFFFF000u));
 }
 
-// Direct warp-register q7x MXFP8 MMA with interleaved next-block prefetch.
+// Packs four 6-bit popcounts into low-16-bit E2M1 nibbles.
+TESSERA_FN u32 pack_q7x_e2m1_n4(u32 c) {
+    u32 t = c | (c >> 4u);
+    u32 b = prmt(0x000A0C0Du, 0x00050402u, prmt(t, 0u, 0x4420u));
+    return (b & 0xFu) | ((b >> 4u) & 0xF0u) | ((b >> 8u) & 0xF00u) | ((b >> 12u) & 0xF000u);
+}
+
+// Direct warp-register q7x MXFP4 MMA with interleaved next-block prefetch.
+template <u32 K4, u32 NT_EFF, bool PARTIAL = false>
+TESSERA_FN void blk_mma_mx4_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
+                                       u32 lane, const word_map& wm, u32 raw[], float acc[][4],
+                                       u32 active_ti = NT_EFF) {
+    constexpr u32 NQ = (NT_EFF + 3u) >> 2u;
+    u32 sb4[NQ];
+    load_sb4_mx8<NT_EFF, PARTIAL>(btab, lane, sb4, active_ti);
+    auto dec = [&](u32 u, u32& n_lo, u32& n_hi) {
+        u32 hi = q7x_shfl_hi<K4>(raw, u, wm);
+        n_lo = pack_q7x_e2m1_n4(swar3_counts(hi & 0xFFFFF000u));
+        n_hi = pack_q7x_e2m1_n4(swar3_counts((hi << K4) & 0xFFFFF000u));
+    };
+#pragma unroll
+    for (u32 p = 0u; p < 2u; p++) {
+        u32 u0 = p << 2u, l0, h0, l1, h1, l2, h2, l3, h3;
+        dec(u0 + 0u, l0, h0);
+        dec(u0 + 1u, l1, h1);
+        dec(u0 + 2u, l2, h2);
+        if (has_nxt && K4 == 5u && p == 0u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
+        if (has_nxt && K4 == 5u && p == 1u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
+        dec(u0 + 3u, l3, h3);
+        if (has_nxt) {
+            if constexpr (K4 == 5u) {
+                if (p == 1u) raw[2] = q7x_load_part<K4, 2u>(wg_nxt, lane, pol);
+            } else {
+                if (p == 0u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
+                if (p == 1u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
+            }
+        }
+        u32 fa[4] = { l0 | (l1 << 16u), h0 | (h1 << 16u), l2 | (l3 << 16u), h2 | (h3 << 16u) };
+#pragma unroll
+        for (u32 t_i = 0u; t_i < 4u; t_i++) {
+#pragma unroll
+            for (u32 q = 0u; q < NQ; q++) {
+                u32 ti = (q << 2u) + t_i;
+                if (ti >= NT_EFF || (PARTIAL && ti >= active_ti)) continue;
+                uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
+                u32 fb[2] = {b2.x, b2.y};
+                mma_mxf4_k64_bt(acc[ti], fa, fb, 0x7F7F7F7Fu, sb4[q], u16(p), u16(t_i));
+            }
+        }
+    }
+}
+
+template <u32 K4>
+TESSERA_FN void q7x_prefetch_p4(const u8* wg_nxt, u32 lane, u64 pol, u32 p, u32 raw[]) {
+    if constexpr (K4 == 5u) {
+        if (p == 1u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
+        if (p == 2u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
+        if (p == 3u) raw[2] = q7x_load_part<K4, 2u>(wg_nxt, lane, pol);
+    } else {
+        if (p == 1u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
+        if (p == 3u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
+    }
+}
+
+// Direct warp-register q7x INT8 MMA with interleaved next-block prefetch.
+template <u32 K4, u32 NT_EFF, bool PARTIAL = false>
+TESSERA_FN void blk_mma_s8_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
+                                      u32 lane, const word_map& wm, u32 raw[], float acc[][4],
+                                      u32 active_ti = NT_EFF) {
+    u32 t = lane & 3u;
+    auto dec = [&](u32 u, u32& r_lo, u32& r_hi) {
+        u32 hi = q7x_shfl_hi<K4>(raw, u, wm);
+        r_lo = (swar3_counts(hi & 0xFFFFF000u) + 0x7D7D7D7Du) ^ 0x80808080u;
+        r_hi = (swar3_counts((hi << K4) & 0xFFFFF000u) + 0x7D7D7D7Du) ^ 0x80808080u;
+    };
+#pragma unroll
+    for (u32 p = 0u; p < 4u; p++) {
+        u32 u0 = p << 1u, fa[4];
+        dec(u0, fa[0], fa[1]);
+        dec(u0 + 1u, fa[2], fa[3]);
+        if (has_nxt) q7x_prefetch_p4<K4>(wg_nxt, lane, pol, p, raw);
+#pragma unroll
+        for (u32 ti = 0u; ti < NT_EFF; ti++) {
+            if (PARTIAL && ti >= active_ti) continue;
+            const u32* tile = btab + ti * MX8_TILE;
+            uint2 b2 = *reinterpret_cast<const uint2*>(tile + p * 64u + (lane << 1u));
+            u32 fb[2] = {b2.x, b2.y};
+            int id[4] = {0, 0, 0, 0};
+            mma_s8_k32(id, fa, fb);
+            u32 sp = (tile + 256u)[p * 4u + t];
+            float sc0 = __uint_as_float((sp & 0xFFFFu) << 16u);
+            float sc1 = __uint_as_float(sp & 0xFFFF0000u);
+            acc[ti][0] += float(id[0]) * sc0; acc[ti][1] += float(id[1]) * sc1;
+            acc[ti][2] += float(id[2]) * sc0; acc[ti][3] += float(id[3]) * sc1;
+        }
+    }
+}
+
+// Direct warp-register q7x MXFP8/E2M1xE4M3 MMA with interleaved next-block prefetch.
 template <u32 K4, u32 NT_EFF, bool PARTIAL = false>
 TESSERA_FN void blk_mma_mx8_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
                                        u32 lane, const word_map& wm, u32 raw[], float acc[][4],
                                        u32 active_ti = NT_EFF) {
+#if defined(TESSERA_Q7X_E2M1)
+    constexpr bool E2M1 = (TESSERA_Q7X_E2M1 != 0);
+#else
+    constexpr bool E2M1 = true;
+#endif
     constexpr u32 NQ = (NT_EFF + 3u) >> 2u;
     u32 sb4[NQ];
     load_sb4_mx8<NT_EFF, PARTIAL>(btab, lane, sb4, active_ti);
 #pragma unroll
     for (u32 p = 0u; p < 4u; p++) {
         u32 u0 = p << 1u, u1 = u0 + 1u, fa[4];
-        decode_tile_q7x_e4m3_reg<K4>(raw, u0, wm, fa[0], fa[1]);
-        decode_tile_q7x_e4m3_reg<K4>(raw, u1, wm, fa[2], fa[3]);
-        if (has_nxt) {
-            if constexpr (K4 == 5u) {
-                if (p == 1u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
-                if (p == 2u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
-                if (p == 3u) raw[2] = q7x_load_part<K4, 2u>(wg_nxt, lane, pol);
-            } else {
-                if (p == 1u) raw[0] = q7x_load_part<K4, 0u>(wg_nxt, lane, pol);
-                if (p == 3u) raw[1] = q7x_load_part<K4, 1u>(wg_nxt, lane, pol);
-            }
-        }
+        decode_tile_q7x_e4m3_reg<K4, E2M1>(raw, u0, wm, fa[0], fa[1]);
+        decode_tile_q7x_e4m3_reg<K4, E2M1>(raw, u1, wm, fa[2], fa[3]);
+        if (has_nxt) q7x_prefetch_p4<K4>(wg_nxt, lane, pol, p, raw);
 #pragma unroll
         for (u32 q = 0u; q < NQ; q++) {
 #pragma unroll
@@ -577,10 +671,25 @@ TESSERA_FN void blk_mma_mx8_q7x_direct(const u8* wg_nxt, bool has_nxt, u64 pol, 
                 if (ti >= NT_EFF || (PARTIAL && ti >= active_ti)) continue;
                 uint2 b2 = *reinterpret_cast<const uint2*>(btab + ti * MX8_TILE + p * 64u + (lane << 1u));
                 u32 fb[2] = {b2.x, b2.y};
-                mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                if constexpr (E2M1) mma_mx8_e2m1_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
+                else mma_mx8_bt(acc[ti], fa, fb, 127u, sb4[q], u16(p), u16(t_i));
             }
         }
     }
+}
+
+// Dispatches direct warp-register q7x MXFP8/MXFP4/INT8 MMA.
+template <u32 K4, u32 NT_EFF, bool PARTIAL = false>
+TESSERA_FN void blk_mma_q7x_direct_act(const u8* wg_nxt, bool has_nxt, u64 pol, const u32* btab,
+                                       u32 lane, const word_map& wm, u32 raw[], float acc[][4],
+                                       u32 active_ti = NT_EFF) {
+#if defined(PF_Q7X_ACT) && PF_Q7X_ACT == 1
+    blk_mma_mx4_q7x_direct<K4, NT_EFF, PARTIAL>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc, active_ti);
+#elif defined(PF_Q7X_ACT) && PF_Q7X_ACT == 2
+    blk_mma_s8_q7x_direct<K4, NT_EFF, PARTIAL>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc, active_ti);
+#else
+    blk_mma_mx8_q7x_direct<K4, NT_EFF, PARTIAL>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc, active_ti);
+#endif
 }
 
 // Dispatches direct warp-register q7x MXFP8 MMA.
@@ -589,15 +698,15 @@ TESSERA_FN void run_mma_q7x_mx8(const u8* wg_nxt, bool has_nxt, u64 pol, const u
                                 const word_map& wm, u32 active_ti, u32 raw[], float acc[NT][4]) {
     if constexpr (PADDED_TI && (NT == 2u || NT == 4u || NT == 8u || NT == 16u)) {
         constexpr u32 S = (NT >= 8u) ? (NT >> 2u) : 1u;
-        if (active_ti <= S) blk_mma_mx8_q7x_direct<K4, S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
-        else if constexpr (NT == 2u) blk_mma_mx8_q7x_direct<K4, 2u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
-        else if (active_ti <= 2u * S) blk_mma_mx8_q7x_direct<K4, 2u * S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
-        else if (active_ti <= 3u * S) blk_mma_mx8_q7x_direct<K4, 3u * S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
-        else blk_mma_mx8_q7x_direct<K4, NT>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        if (active_ti <= S) blk_mma_q7x_direct_act<K4, S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        else if constexpr (NT == 2u) blk_mma_q7x_direct_act<K4, 2u>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        else if (active_ti <= 2u * S) blk_mma_q7x_direct_act<K4, 2u * S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        else if (active_ti <= 3u * S) blk_mma_q7x_direct_act<K4, 3u * S>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        else blk_mma_q7x_direct_act<K4, NT>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
     } else if (active_ti < NT) {
-        blk_mma_mx8_q7x_direct<K4, NT, true>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc, active_ti);
+        blk_mma_q7x_direct_act<K4, NT, true>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc, active_ti);
     } else {
-        blk_mma_mx8_q7x_direct<K4, NT, false>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
+        blk_mma_q7x_direct_act<K4, NT, false>(wg_nxt, has_nxt, pol, btab, lane, wm, raw, acc);
     }
 }
 
@@ -638,13 +747,6 @@ TESSERA_FN void decode_tile_q7x_e4m3(const u32* tw, const word_map& wm, u32& r_l
     u32 hi = shf_l(tw[wm.i1], tw[wm.i0], wm.sh);
     r_lo = decode_q7x_mx_lo<E2M1>(hi & 0xFFFFF000u);
     r_hi = pack_q7x_mx<E2M1>(swar3_counts((hi << K4) & 0xFFFFF000u));
-}
-
-// Packs four 6-bit popcounts into low-16-bit E2M1 nibbles.
-TESSERA_FN u32 pack_q7x_e2m1_n4(u32 c) {
-    u32 t = c | (c >> 4u);
-    u32 b = prmt(0x000A0C0Du, 0x00050402u, prmt(t, 0u, 0x4420u));
-    return (b & 0xFu) | ((b >> 4u) & 0xF0u) | ((b >> 8u) & 0xF00u) | ((b >> 12u) & 0xF000u);
 }
 
 // Decodes one q7x tile into low-16-bit E2M1 nibbles.

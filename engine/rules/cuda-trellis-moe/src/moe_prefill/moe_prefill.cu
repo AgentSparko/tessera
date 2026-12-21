@@ -305,7 +305,7 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
     u32 g_cstep = (g_in ? 64u : (hidden >> 1u)) * TB, u_cstep = (u_in ? 64u : (hidden >> 1u)) * TB;
 #endif
     if (tid < pt.nr) sm.k.rids[tid] = pt.xslot[tid] / repeat;
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)g_aln; (void)u_aln;
         const u8* wg_g = trellis::q7x_warp_ptr<K2>(g_base, j, lane);
         const u8* wg_u = trellis::q7x_warp_ptr<K2>(u_base, j, lane);
@@ -381,13 +381,12 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
         }
     }
 #else
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)g_aln; (void)u_aln;
-        const u8* wg_g = trellis::q7x_warp_ptr<K2>(g_base, j, lane);
-        const u8* wg_u = trellis::q7x_warp_ptr<K2>(u_base, j, lane);
         u32 raw_w[trellis::q7x_reg_count<K2>];
         pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
-        trellis::q7x_load_blk<K2>(wg_g, lane, wpol, raw_w);
+        const u8* wg_g = pf_q7x_open<K2>(g_base, j, lane, wpol, raw_w);
+        const u8* wg_u = trellis::q7x_warp_ptr<K2>(u_base, j, lane);
         for (u32 blk = 0u; blk < nblk; blk++) {
             matmul::cp_wait0(); prim::block_sync();
             pf_cp_btab(sm.k.btab[1], pt.xslot + (u64(blk) * 2ull + 1ull) * PF_STRIDE, tid, pt.active_ti);
@@ -400,6 +399,12 @@ static __device__ __forceinline__ void pf_fc1_interleaved(
             }
             pf_run_mma_q7x<K2>(wg_g, more, wpol, sm.k.btab[1], lane, pt.active_ti, wm, raw_w, au);
         }
+    } else if constexpr (BOOK == trellis::BOOK_Q7X && K2 <= 4u && pf_wt_db<WW>) {
+        pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti);
+        pf_q7x_pair_loop<K2, BOOK, true>(
+            g_base, u_base, g_stride, u_stride, g_aln, u_aln, pt.xslot, 2u * nblk,
+            tid, j, lane, pt.active_ti, pt.keep_l2, wpol, wm,
+            sm.k.wtiles[0], sm.k.wtiles[1], sm.k.btab[0], sm.k.btab[1], ag, au);
     } else {
         u32 pref[trellis::blk_regs_b<K2, BOOK>];
         pf_cp_btab(sm.k.btab[0], pt.xslot, tid, pt.active_ti); pf_ld_w<K2, BOOK>(g_base, tid, g_aln, pt.keep_l2, wpol, pref);
@@ -455,11 +460,10 @@ template <u32 K2, u32 BOOK, u32 WW> static __device__ __forceinline__ void pf_fc
     trellis::word_map wm = trellis::book_map_b<K2, BOOK, PF_MX8 != 0>(lane);
     u64 wpol = pf_wpol(keep_l2);
     pf_cp_btab<false>(sm.k.btab[0], xslot + u64(slot_id) * PF_STRIDE, tid, active_ti);
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)aln;
-        const u8* wg = trellis::q7x_warp_ptr<K2>(base, j, lane);
         u32 raw_w[trellis::q7x_reg_count<K2>];
-        trellis::q7x_load_blk<K2>(wg, lane, wpol, raw_w);
+        const u8* wg = pf_q7x_open<K2>(base, j, lane, wpol, raw_w);
         for (u32 blk = 0u; blk < nblk; blk++) {
             u32 cur = blk & 1u; bool more = (blk + 1u < nblk);
             matmul::cp_wait0(); prim::block_sync();
@@ -487,7 +491,7 @@ template <u32 K2, u32 BOOK, u32 WW> static __device__ __forceinline__ void pf_fc
 #define PF_HALF_P const u32* xslot, const u8* w, const u8* mat, u32 hidden, u32 ffn, u32 c, u32 slot_id, u32 k2, u32 active_ti, bool keep_l2, u32 tid, u32 j, u32 lane, pf_fc1_smem<trellis::runtime_words>& sm, float acc[PF_NT][4]
 #define PF_HALF_A xslot, w, mat, hidden, ffn, c, slot_id, active_ti, keep_l2, tid, j, lane, sm, acc
 template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_bits(PF_HALF_P) {
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         if (k2 == 3u) pf_fc1_half<3u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 4u) pf_fc1_half<4u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 5u) pf_fc1_half<5u, BOOK, trellis::runtime_words>(PF_HALF_A); else __trap();
     } else if (k2 == 4u) pf_fc1_half<4u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 6u) pf_fc1_half<6u, BOOK, trellis::runtime_words>(PF_HALF_A); else if (k2 == 8u) pf_fc1_half<8u, BOOK, trellis::runtime_words>(PF_HALF_A); else __trap();
 }
@@ -497,7 +501,7 @@ template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_bits(PF_HALF_P
 template <u32 K2, u32 BOOK = trellis::BOOK_PMCGX> static __device__ __noinline__ void pf_fc1_pair(PF_PR_P) { pf_fc1_interleaved<K2, BOOK, trellis::runtime_words>(PF_PR_A); }
 template <u32 BOOK> static __device__ __forceinline__ void pf_fc1_pair_go(PF_PR_P) {
     #define PF_P(K2) pf_fc1_pair<K2, BOOK>(PF_PR_A)
-    if constexpr (BOOK == trellis::BOOK_Q7X) { if (pt.g_ek == 3u) PF_P(3u); else if (pt.g_ek == 4u) PF_P(4u); else if (pt.g_ek == 5u) PF_P(5u); else __trap(); return; }
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) { if (pt.g_ek == 3u) PF_P(3u); else if (pt.g_ek == 4u) PF_P(4u); else if (pt.g_ek == 5u) PF_P(5u); else __trap(); return; }
     if constexpr (!PF_MX8 && BOOK == trellis::BOOK_MUL1_F16) {
         if constexpr (trellis::runtime_words >= 3072u) { if (pt.g_ek == 12u) { PF_P(12u); return; } }
         if constexpr (trellis::runtime_words >= 2560u) { if (pt.g_ek == 10u) { PF_P(10u); return; } }
@@ -586,7 +590,7 @@ PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_NAME2(k, PF_ONLY_K), _mul1)), PF_ONLY
 PF_FC1_BOOK(mul1, trellis::BOOK_MUL1)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 6 && defined(PF_ONLY_K2)
-PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_Q7X_TAG, _q7x)), PF_ONLY_K2, trellis::BOOK_Q7X, 0u)
+PF_FC1_FAST(PF_XFN(PF_NAME3(PF_FC1_PFX, PF_Q7X_TAG, _q7x)), PF_ONLY_K2, trellis::BOOK_Q7X, PF_Q7X_WW(PF_ONLY_K2))
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 6 && !defined(PF_ONLY_K2))
 PF_FC1_BOOK(q7x, trellis::BOOK_Q7X)
@@ -719,12 +723,11 @@ static __device__ __forceinline__ void pf_down_body(
     u64 wpol = pf_wpol(pt.keep_l2);
     bool two = DUAL && pt.has1;
     pf_cp_btab(sm.k.btab[0], dslot, tid, pt.active_ti);
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         (void)aln;
-        const u8* wg0 = trellis::q7x_warp_ptr<K2>(base0, j, lane);
-        const u8* wg1 = wg0 + ob_step;
         u32 raw_w[trellis::q7x_reg_count<K2>];
-        trellis::q7x_load_blk<K2>(wg0, lane, wpol, raw_w);
+        const u8* wg0 = pf_q7x_open<K2>(base0, j, lane, wpol, raw_w);
+        const u8* wg1 = wg0 + ob_step;
         for (u32 c = 0u; c < chunks; c++) {
             u32 cur = c & 1u, nxt = cur ^ 1u; bool more = c + 1u < chunks;
             matmul::cp_wait0(); prim::block_sync();
@@ -738,6 +741,18 @@ static __device__ __forceinline__ void pf_down_body(
                 if (more) wg0 += stride;
                 pf_run_mma_q7x<K2>(wg0, more, wpol, sm.k.btab[cur], lane, pt.active_ti, wm, raw_w, acc1);
             }
+        }
+    } else if constexpr (BOOK == trellis::BOOK_Q7X && K2 <= 4u && pf_dn_wt_db<WW, DUAL>) {
+        if (!two) {
+            pf_q7x_pair_loop<K2, BOOK, false>(
+                base0, base0 + stride, 2ull * stride, 2ull * stride, aln, aln, dslot, chunks,
+                tid, j, lane, pt.active_ti, pt.keep_l2, wpol, wm,
+                sm.k.wtiles[0], sm.k.wtiles[1], sm.k.btab[0], sm.k.btab[1], acc0, acc0);
+        } else {
+            pf_q7x_dual_loop<K2, BOOK>(
+                base0, stride, ob_step, aln, dslot, chunks,
+                tid, j, lane, pt.active_ti, pt.keep_l2, wpol, wm,
+                sm.k.wtiles[0], sm.k.wtiles[1], sm.k.btab[0], sm.k.btab[1], acc0, acc1);
         }
     } else {
         u32 pref[trellis::blk_regs_b<K2, BOOK>];
@@ -794,7 +809,7 @@ static __device__ __forceinline__ void pf_down_body(
 #define PF_DN_A down_pre_f, down_w, down_sv, wts, signs_out, out, n, ffn, k_top, flags, pt, sm, o
 template <u32 K2, u32 BOOK, bool DUAL> static __device__ __noinline__ void pf_down_run(PF_DN_P(DUAL)) { pf_down_body<K2, BOOK, DUAL, trellis::runtime_words>(PF_DN_A); }
 template <u32 BOOK, bool DUAL> static __device__ __forceinline__ void pf_down_bits(PF_DN_P(DUAL)) {
-    if constexpr (BOOK == trellis::BOOK_Q7X) {
+    if constexpr (BOOK == trellis::BOOK_Q7X && PF_Q7X_DIRECT) {
         if (pt.ek == 3u) pf_down_run<3u, BOOK, DUAL>(PF_DN_A); else if (pt.ek == 4u) pf_down_run<4u, BOOK, DUAL>(PF_DN_A); else if (pt.ek == 5u) pf_down_run<5u, BOOK, DUAL>(PF_DN_A); else __trap();
     } else if (pt.ek == 4u) pf_down_run<4u, BOOK, DUAL>(PF_DN_A); else if (pt.ek == 6u) pf_down_run<6u, BOOK, DUAL>(PF_DN_A);
     else if (pt.ek == 8u) pf_down_run<8u, BOOK, DUAL>(PF_DN_A); else __trap();
@@ -864,7 +879,7 @@ PF_DN_EMITX(PF_NAME3(k, PF_ONLY_K, _mul1), PF_ONLY_K2, trellis::BOOK_MUL1, 256u 
 PF_DN_EMIT_B(mul1, trellis::BOOK_MUL1)
 #endif
 #if defined(PF_ONLY_BOOK) && PF_ONLY_BOOK == 6 && defined(PF_ONLY_K2)
-PF_DN_EMITX(PF_NAME2(PF_Q7X_TAG, _q7x), PF_ONLY_K2, trellis::BOOK_Q7X, 0u)
+PF_DN_EMITX(PF_NAME2(PF_Q7X_TAG, _q7x), PF_ONLY_K2, trellis::BOOK_Q7X, PF_Q7X_WW(PF_ONLY_K2))
 #endif
 #if !defined(PF_ONLY_BOOK) || (PF_ONLY_BOOK == 6 && !defined(PF_ONLY_K2))
 PF_DN_EMIT_B(q7x, trellis::BOOK_Q7X)

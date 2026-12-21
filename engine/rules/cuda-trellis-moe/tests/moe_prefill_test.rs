@@ -726,16 +726,28 @@ fn pf_fuse_and_swizzle() {
             "{got:?}"
         );
     }
-    // Kimi q7x on sm_121: bm=16/32, fused prep, single_ob, swizzle=4.
+    // Kimi q7x on sm_121: SMEM wtiles bm<=32, direct bm=64.
     let kimi_q7x = moe_graph(spec_dims(896, 16, 3584, 1536, 3584), None);
     for (rows, bm_def) in [(512u64, "#define PF_BM 16"), (1024, "#define PF_BM 32")] {
         let p = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", rows, &[]);
-        let got = entries(&p, |_| true);
-        assert!(!got.contains(&"pf_prep2"), "rows={rows}: {got:?}");
-        assert_entries("kimi_q7x", &p, &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"]);
-        assert!(has_def(&p, "pf_fc1f1_k1_q7x", bm_def), "rows={rows}");
-        assert!(sw_is(&p, "pf_dn1_k1_q7x", 4), "rows={rows}");
+        assert_entries(
+            "kimi_q7x",
+            &p,
+            &["pf_prep2", "pf_fc1_k1_q7x", "pf_dn1_k1_q7x"],
+        );
+        assert!(has_def(&p, "pf_fc1_k1_q7x", bm_def), "rows={rows}");
+        assert!(
+            has_def(&p, "pf_fc1_k1_q7x", "#define PF_Q7X_SMEM 1")
+                && has_def(&p, "pf_fc1_k1_q7x", "#define PF_FC1_BLK 3")
+                && has_def(&p, "pf_dn1_k1_q7x", "#define PF_Q7X_SMEM 1")
+                && sw_is(&p, "pf_dn1_k1_q7x", 4),
+            "rows={rows}"
+        );
     }
+    let p_64 = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", 2048, &[]);
+    assert!(!has_def(&p_64, "pf_fc1_k1_q7x", "#define PF_Q7X_SMEM 1"));
+    let p_f1 = pk(&gb10, &kimi_q7x, "trellis_k1_q7x", 512, &["fuse_q7x=1"]);
+    assert_entries("kimi_q7x_f1", &p_f1, &["pf_fc1f1_k1_q7x", "pf_dn1_k1_q7x"]);
 }
 /// A user `pre_min_rows` or `pre_min_rows_per_expert` always wins.
 #[test]
@@ -947,6 +959,11 @@ fn pf_compact_scales() {
     let mut cases: Vec<(usize, &str, &[&str])> = vec![
         (1, "picked_trellis_decode", &[]),
         (128, MOE_PF, &["fuse_prep=0", "ordered=1"]),
+        (
+            128,
+            MOE_PF,
+            &["fuse_prep=0", "ordered=1", "q7x_smem_max_bm=64"],
+        ),
         (128, MOE_PF, &["fuse_prep=1", "ordered=1"]),
     ];
     if ctx.1.row.as_ref().and_then(|r| r.mxfp8_tile).is_some() {

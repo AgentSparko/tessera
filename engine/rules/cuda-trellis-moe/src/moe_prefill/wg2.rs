@@ -186,7 +186,13 @@ const PF_K2: [[&str; 5]; 4] = [
 ];
 
 /// Entry `slot` (fc1, fc1f1, fc1f2, dn1, dn2) for `codes`.
-pub(crate) fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -> Pick {
+pub(crate) fn pf_pick(
+    slot: usize,
+    codes: &[(u32, u32)],
+    mx8: bool,
+    bm: usize,
+    q7x_smem: bool,
+) -> Pick {
     let pick = |pair: [&'static str; 2]| pair[usize::from(!mx8)];
     let (k2, book) = codes[0];
     let uniform = codes.iter().all(|&c| c == (k2, book));
@@ -206,6 +212,7 @@ pub(crate) fn pf_pick(slot: usize, codes: &[(u32, u32)], mx8: bool, bm: usize) -
         .chain(one.map(|f| (f.0, f.1[slot], f.2)))
         .find(|f| f.0 == (book, k2));
     if uniform && let Some((_, entry, ww)) = fast {
+        let ww = if mx8 && book == 6 && !q7x_smem { 0 } else { ww };
         return Pick::new(entry, pf_smem(slot, mx8, bm, ww), book, Some(k2));
     }
     let one_book = |f: &(u32, _)| codes.iter().all(|&(_, b)| b == f.0);

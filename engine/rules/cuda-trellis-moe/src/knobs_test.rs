@@ -101,7 +101,7 @@ fn book_entries() {
     };
     let chk_pf = |book: u32, k2: u32, mx8: bool, tag: &str, want_k: Option<usize>| {
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
-            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64);
+            let p = pf_pick(slot, &[(k2, book); 3], mx8, 64, false);
             let want = format!("{pfx}_{tag}");
             chk_prune(p, &want, (push_pf_prune, "PF"), [book, k2], want_k);
         }
@@ -126,7 +126,7 @@ fn book_entries() {
         chk_pf(5, k2, true, &format!("{tag}_mul1f"), wk);
         for (slot, pfx) in PF_SLOTS.iter().enumerate() {
             let want = format!("{pfx}_{pk2}");
-            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64).entry, want);
+            assert_eq!(pf_pick(slot, &[(k2, 5); 3], false, 64, false).entry, want);
         }
     }
     for (codes, want) in [

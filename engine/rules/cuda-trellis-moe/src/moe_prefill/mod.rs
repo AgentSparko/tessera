@@ -98,6 +98,9 @@ tessera_lower::knob_table! {
     down_btab_l1 = 0, knob 0..=1;
     down_acc = 0, knob 0..=2;
     fast_math = 1, knob 0..=1;
+    fuse_q7x = 1, knob 0..=1;
+    q7x_smem_max_bm = 0, knob 0..=64;
+    q7x_fc1_blocks, knob 1..=4, unset;
     min_rows_per_expert_f16 = 2, chip "sm_70";
     bm = 32, chip "sm_70";
     min_rows_per_expert = 1, chip "sm_120";
@@ -118,6 +121,9 @@ tessera_lower::knob_table! {
     fuse_wide_max_rpe = 24, chip "sm_121";
     down_pipe_w = 1, chip "sm_121";
     down_btab_l1 = 1, chip "sm_121";
+    fuse_q7x = 0, chip "sm_121";
+    q7x_smem_max_bm = 32, chip "sm_121";
+    q7x_fc1_blocks = 3, chip "sm_121";
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -134,10 +140,10 @@ struct PfBase {
     evict: Option<u8>,
 }
 impl PfBase {
-    fn key(self) -> ([usize; 4], u8, u32, Option<u32>, Option<u8>) {
+    fn key(self) -> ([usize; 4], u16, u32, Option<u32>, Option<u8>) {
         (
             [self.rows, self.count, self.first, self.bm],
-            u8::from(self.mx8) | (self.down_opts << 1) | (self.q7x_act << 5),
+            u16::from(self.mx8) | (u16::from(self.down_opts) << 1) | (u16::from(self.q7x_act) << 8),
             self.flags,
             self.min_blocks,
             self.evict,
@@ -264,6 +270,11 @@ fn pf_source(
     };
     add(!b.mx8, "PF_FORCE_FP16", 1);
     add(b.q7x_act != 0, "PF_Q7X_ACT", b.q7x_act as usize);
+    add(
+        (b.down_opts & 8) != 0 && b.mx8 && kind >= 2 && !b.wg2(),
+        "PF_Q7X_SMEM",
+        1,
+    );
     add(b.bm != PF_BM_DEFAULT, "PF_BM", b.bm);
     add(b.wg2() && kind >= 2, "PF_THREADS", PF_WG2_THREADS);
     add(extra != 0 && kind == 2, "PF_FUSE_PREP", 1);
@@ -302,7 +313,13 @@ fn pf_source(
     moe_prefill_source_with(p.entry, defs)
 }
 fn fc1_entry(k: &PfFc1) -> Pick {
-    pf_pick(k.fuse_prep as usize, &k.codes, k.b.mx8, k.b.bm)
+    pf_pick(
+        k.fuse_prep as usize,
+        &k.codes,
+        k.b.mx8,
+        k.b.bm,
+        (k.b.down_opts & 8) != 0,
+    )
 }
 fn fc1_key(k: &PfFc1) -> u64 {
     tessera_lower::load_key((
@@ -455,7 +472,13 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
     )
 }
 fn down_entry(k: &PfDown) -> Pick {
-    pf_pick(3 + usize::from(k.dual_ob), &[k.code], k.b.mx8, k.b.bm)
+    pf_pick(
+        3 + usize::from(k.dual_ob),
+        &[k.code],
+        k.b.mx8,
+        k.b.bm,
+        (k.b.down_opts & 8) != 0,
+    )
 }
 fn down_key(k: &PfDown) -> u64 {
     tessera_lower::load_key((

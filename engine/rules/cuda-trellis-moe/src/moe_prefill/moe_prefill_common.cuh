@@ -269,4 +269,97 @@ static __device__ __forceinline__ void pf_scale_rot(const float xv[4], const flo
 #define PF_FP_G
 #endif
 
+#if defined(PF_Q7X_SMEM) && PF_Q7X_SMEM != 0
+constexpr bool PF_Q7X_DIRECT = false;
+#define PF_Q7X_WW(K2) (128u * (K2))
+#else
+constexpr bool PF_Q7X_DIRECT = true;
+#define PF_Q7X_WW(K2) 0u
+#endif
+template <u32 K2>
+static __device__ __forceinline__ const u8* pf_q7x_open(const u8* base, u32 j, u32 lane, u64 wpol, u32 raw[]) {
+    const u8* wg = trellis::q7x_warp_ptr<K2>(base, j, lane);
+    trellis::q7x_load_blk<K2>(wg, lane, wpol, raw);
+    return wg;
+}
+template <u32 K2>
+static __device__ __forceinline__ void pf_ld_q7x2(
+    const u8* p0, const u8* p1, bool has1, u32 tid, bool aln0, bool aln1, bool keep_l2, u64 pol, u32 pref[4]) {
+    bool hi = tid >= 128u;
+    u32 lt = tid & 127u;
+    if (lt >= 32u * K2 || (hi && !has1)) return;
+    pf_ld_w<K2, trellis::BOOK_Q7X>(hi ? p1 : p0, lt, hi ? aln1 : aln0, keep_l2, pol, pref);
+}
+template <u32 K2>
+static __device__ __forceinline__ void pf_st_q7x_half(const u32 pref[4], u32 tid, bool want_hi, u32* dst) {
+    if ((tid >= 128u) != want_hi) return;
+    trellis::blk_store_q7x<K2>(pref, tid & 127u, dst);
+}
+template <u32 K2>
+static __device__ __forceinline__ void pf_st_q7x2(const u32 pref[4], u32 tid, bool has1, u32* dst0, u32* dst1) {
+    pf_st_q7x_half<K2>(pref, tid, false, dst0);
+    if (has1) pf_st_q7x_half<K2>(pref, tid, true, dst1);
+}
+// Runs paired q7x SMEM weight loads with double-buffered MMA.
+template <u32 K2, u32 BOOK, bool EVEN>
+static __device__ __forceinline__ void pf_q7x_pair_loop(
+    const u8* p0, const u8* p1, u64 step0, u64 step1, bool aln0, bool aln1,
+    const u32* slot, u32 n, u32 tid, u32 j, u32 lane, u32 active_ti, bool keep_l2, u64 wpol,
+    const trellis::word_map& wm, u32* w0, u32* w1, u32* b0, u32* b1,
+    float acc0[PF_NT][4], float acc1[PF_NT][4]) {
+    u32 pref[4];
+    bool init1 = EVEN || (n > 1u);
+    pf_ld_q7x2<K2>(p0, p1, init1, tid, aln0, aln1, keep_l2, wpol, pref);
+    pf_st_q7x2<K2>(pref, tid, init1, w0, w1);
+    matmul::cp_wait0(); prim::block_sync();
+    for (u32 i = 0u; i < n; i += 2u) {
+        bool has1 = EVEN || (i + 1u < n), has2 = i + 2u < n, has3 = EVEN ? has2 : (i + 3u < n);
+        if (has1) pf_cp_btab(b1, slot + u64(i + 1u) * PF_STRIDE, tid, active_ti);
+        if (has2) {
+            p0 += step0; p1 += step1;
+            pf_ld_q7x2<K2>(p0, p1, has3, tid, aln0, aln1, keep_l2, wpol, pref);
+        }
+        pf_run_mma<K2, BOOK>(w0, b0, j, lane, active_ti, wm, acc0);
+        if (!has1) continue;
+        matmul::cp_wait0(); prim::block_sync();
+        if (has2) {
+            pf_st_q7x_half<K2>(pref, tid, false, w0);
+            pf_cp_btab(b0, slot + u64(i + 2u) * PF_STRIDE, tid, active_ti);
+        }
+        pf_run_mma<K2, BOOK>(w1, b1, j, lane, active_ti, wm, acc1);
+        if (has2) {
+            matmul::cp_wait0(); prim::block_sync();
+            if (has3) pf_st_q7x_half<K2>(pref, tid, true, w1);
+        }
+    }
+}
+// Runs dual-OB q7x SMEM weight loads with double-buffered MMA.
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void pf_q7x_dual_loop(
+    const u8* base0, u64 stride, u64 ob_step, bool aln, const u32* dslot, u32 chunks,
+    u32 tid, u32 j, u32 lane, u32 active_ti, bool keep_l2, u64 wpol, const trellis::word_map& wm,
+    u32* w0, u32* w1, u32* b0, u32* b1, float acc0[PF_NT][4], float acc1[PF_NT][4]) {
+    u32 pref[4];
+    pf_ld_q7x2<K2>(base0, base0 + ob_step, true, tid, aln, aln, keep_l2, wpol, pref);
+    pf_st_q7x2<K2>(pref, tid, true, w0, w1);
+    matmul::cp_wait0(); prim::block_sync();
+    for (u32 c = 0u; c < chunks; c++) {
+        u32* bcur = (c & 1u) ? b1 : b0;
+        u32* bnxt = (c & 1u) ? b0 : b1;
+        bool more = c + 1u < chunks;
+        if (more) {
+            pf_cp_btab(bnxt, dslot + u64(c + 1u) * PF_STRIDE, tid, active_ti);
+            base0 += stride;
+            pf_ld_q7x2<K2>(base0, base0 + ob_step, true, tid, aln, aln, keep_l2, wpol, pref);
+        }
+        pf_run_mma<K2, BOOK>(w0, bcur, j, lane, active_ti, wm, acc0);
+        pf_run_mma<K2, BOOK>(w1, bcur, j, lane, active_ti, wm, acc1);
+        if (more) {
+            prim::block_sync();
+            pf_st_q7x2<K2>(pref, tid, true, w0, w1);
+            matmul::cp_wait0(); prim::block_sync();
+        }
+    }
+}
+
 #endif  // TESSERA_CUDA

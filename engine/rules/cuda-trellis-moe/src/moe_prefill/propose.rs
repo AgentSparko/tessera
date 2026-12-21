@@ -240,7 +240,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         max_fuse
     };
     let rpe_ok = if mx8 {
-        m.total_rows <= hi
+        m.total_rows <= hi && (q7x_ok || tune.fuse_q7x() != 0)
     } else {
         f16_hi.is_none_or(|v| m.total_rows <= ex.saturating_mul(v))
     };
@@ -259,9 +259,21 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         u8::from(can_fuse) * set.map_or(auto_f, |v| v as u8)
     };
     let fused = fuse_prep != 0;
+    let q7x_smem = mx8
+        && !wg2
+        && !fused
+        && bm <= tune.q7x_smem_max_bm()
+        && codes.iter().all(|&(_, b)| is_q7x(b));
+    let q7x_fc1_blk = (q7x_smem && bm <= 32)
+        .then(|| tune.q7x_fc1_blocks().map(|v| v as u32))
+        .flatten();
     let f3 =
         (!mx8 && bm <= 32 && !fused && m.gk2 == 3 && m.uk2 == 3 && m.gbook == m.ubook).then_some(3);
-    let fc1_min_blocks = tune.fc1_min_blocks().map(|v| v as u32).or(f3);
+    let fc1_min_blocks = tune
+        .fc1_min_blocks()
+        .map(|v| v as u32)
+        .or(q7x_fc1_blk)
+        .or(f3);
     let mut fc1_reads = vec![
         if fused {
             Read::Node(m.x_in)
@@ -296,7 +308,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         Draft::new(
             PfFc1 {
                 b: PfBase {
-                    down_opts: u8::from(tune.fast_math() != 0) << 2,
+                    down_opts: (u8::from(tune.fast_math() != 0) << 2) | (u8::from(q7x_smem) << 3),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),
@@ -319,7 +331,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             PfDown {
                 b: PfBase {
                     down_opts: u8::from(tune.down_pipe_w() != 0)
-                        | (u8::from(tune.down_btab_l1() != 0) << 1),
+                        | (u8::from(tune.down_btab_l1() != 0) << 1)
+                        | (u8::from(q7x_smem) << 3),
                     ..base(down_flags, down_min_blocks, evict)
                 },
                 down_form: m.down.form,
