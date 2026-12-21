@@ -759,8 +759,13 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         f @ ("mxfp8" | "mxint8" | "mxfp8p") if n.is_multiple_of(16) && k.is_multiple_of(256) => {
             let set = fit_splits(Mxfp8SkTune::at(&tree.knobs, target).splits(), k / 256);
             let mx_tune = Mxfp8Tune::at(&tree.knobs, target);
-            // The f16 path spills at 32 rows: tiles take over.
-            if f == "mxint8" && m > 16 {
+            // Above 64 rows on SM80+ (16 pre-SM80), use tiles.
+            let mxi8_cap = if tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80) {
+                64
+            } else {
+                16
+            };
+            if f == "mxint8" && m > mxi8_cap {
                 let steps = k / 32;
                 let ks = fit_splits(Bf16SkTune::at(&tree.knobs, target).splits(), steps)
                     .unwrap_or_else(|| mxi8_ks(m, n, steps));

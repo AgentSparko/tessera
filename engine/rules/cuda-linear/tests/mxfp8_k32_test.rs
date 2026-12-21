@@ -590,8 +590,8 @@ fn mm_mxfp8_k32_parity() {
     }
     let gw = mm_graph(6144, 320, None);
     for (m, knobs, entry) in [
-        (1, &[][..], "mk_mm_m1"),
-        (4, &[][..], "mk_mm_m4"),
+        (1, &[][..], "mk_mm_s1"),
+        (4, &[][..], "mk_mm_s4"),
         (64, &[][..], "mk_mm_tc"),
         (129, &["mm_128_min_ctas=0"][..], "mk_mm128_tc"),
     ] {
@@ -653,9 +653,24 @@ fn mxfp8_k32_knobs_scope() {
     assert_eq!(step_entry(&step(&g_hc, 64, &dev_n16_64)), "mk_hc4_m64_tc");
     let g_mm_wide = mm_graph(6144, 320, None);
     assert_eq!(
-        [8u64, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
-        ["mk_mm_m16", "mk_mm_tc", "mk_mm128_tc"]
+        [1u64, 3, 8, 24, 65].map(|r| step_entry(&step(&g_mm_wide, r, &base))),
+        [
+            "mk_mm_s1",
+            "mk_mm_s4",
+            "mk_mm_m16",
+            "mk_mm_tc",
+            "mk_mm128_tc"
+        ]
     );
+    let g_sd = mm_graph(4096, 320, None);
+    let sd3 = step(&g_sd, 3, &base);
+    assert_eq!(step_entry(&sd3), "mk_mm_s4");
+    assert_eq!(
+        sd3.kernel.shape(),
+        Some(tessera_lower::Shape::grid((512, 1), 64))
+    );
+    let g_lk = mm_graph(256, 800, None);
+    assert_eq!(step_entry(&step(&g_lk, 3, &base)), "mk_mm_m4");
     assert_eq!(step_entry(&step(&g_mm, 65, &base)), "mk_mm_tc");
     let base_mm128 = kn(&base, &["mm_128_min_ctas=0"]);
     let dev_lo = kn(&base_mm128, &["m128_min_rows=33"]);

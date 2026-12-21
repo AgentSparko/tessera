@@ -15,6 +15,7 @@ pub(crate) const SRC: &str = include_str!("mxfp8_k32.cu");
 
 const STR_WARPS: usize = 4;
 const STR_THREADS: usize = STR_WARPS * 32;
+const SHORT_THREADS: usize = 64;
 const M16_THREADS: usize = 64;
 const TC_THREADS: usize = 128;
 const MM_TC_THREADS: usize = 256;
@@ -98,6 +99,8 @@ tessera_lower::kernel_module! {
 enum ExecMode {
     M1,
     M4,
+    ShortM1,
+    ShortM4,
     M8,
     M16,
     Tc,
@@ -113,15 +116,18 @@ enum ExecMode {
 
 impl ExecMode {
     fn pick(
-        m: usize,
-        out_cols: usize,
+        [m, out_cols, k]: [usize; 3],
         hc: usize,
         allow_tc: bool,
         allow_a16: bool,
         hc_mix: bool,
         d: DispatchTune,
     ) -> Self {
-        if m == 1 {
+        if !hc_mix && k <= 512 && m == 1 {
+            Self::ShortM1
+        } else if !hc_mix && k <= 512 && m <= 4 {
+            Self::ShortM4
+        } else if m == 1 {
             Self::M1
         } else if m <= 4 {
             Self::M4
@@ -176,6 +182,7 @@ impl ExecMode {
             Self::Tc if !hc_mix => MM_TC_THREADS,
             Self::Tc | Self::Hc4M16Tc | Self::Hc4M32Tc | Self::Hc4M64Tc => TC_THREADS,
             Self::M16 => M16_THREADS,
+            Self::ShortM1 | Self::ShortM4 => SHORT_THREADS,
             Self::M1 | Self::M4 | Self::M8 => STR_THREADS,
         }
     }
@@ -184,6 +191,7 @@ impl ExecMode {
         match (self, hc_mix) {
             (Self::M1, false) => 4_864,
             (Self::M1, true) | (Self::M4 | Self::M8, _) => 2_176,
+            (Self::ShortM1 | Self::ShortM4, _) => 4_320,
             (Self::M16, true) => [6_048, 11_232][usize::from(bw)],
             (Self::M16, false) => [6_048, 8_032][usize::from(bw)],
             (Self::Hc4M16Tc, _) => [14_720, 13_984][usize::from(bw)],
@@ -211,6 +219,8 @@ impl ExecMode {
             (Self::Tc, true) => "mk_hc_tc",
             (Self::M1, false) => "mk_mm_m1",
             (Self::M4, false) => "mk_mm_m4",
+            (Self::ShortM1, _) => "mk_mm_s1",
+            (Self::ShortM4, _) => "mk_mm_s4",
             (Self::M8, false) => "mk_mm_m8",
             (Self::M16, false) => "mk_mm_m16",
             (Self::Tc, false) => "mk_mm_tc",
@@ -223,6 +233,8 @@ impl ExecMode {
             Self::M1 if !hc_mix => Shape::grid((out_cols.div_ceil(STR_WARPS * 2), m), STR_THREADS),
             Self::M1 => Shape::grid((out_cols.div_ceil(STR_WARPS), m), STR_THREADS),
             Self::M4 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(4)), STR_THREADS),
+            Self::ShortM1 => Shape::grid((out_cols.div_ceil(8), m), SHORT_THREADS),
+            Self::ShortM4 => Shape::grid((out_cols.div_ceil(8), m.div_ceil(4)), SHORT_THREADS),
             Self::M8 => Shape::grid((out_cols.div_ceil(STR_WARPS), m.div_ceil(8)), STR_THREADS),
             Self::M16 => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), M16_THREADS),
             Self::Hc4M16Tc => Shape::grid((out_cols.div_ceil(16), m.div_ceil(16)), TC_THREADS),
@@ -572,7 +584,7 @@ fn propose_hc_up(tree: &Tree, at: T, port: &'static base::Port) -> Option<Vec<Dr
     let allow_a16 = allow_tc && has_bf16_mma(tree);
     let target = plan_target(tree, m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(m, h, hc, allow_tc, allow_a16, true, dispatch);
+    let mode = ExecMode::pick([m, h, k], hc, allow_tc, allow_a16, true, dispatch);
     check_grid(mode.grid(m, h, true))?;
     let kernel = HcUpMixMx8 {
         m,
@@ -601,7 +613,7 @@ fn propose_mm_k32(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let allow_a16 = allow_tc && has_bf16_mma(tree);
     let target = plan_target(tree, site.m);
     let dispatch = DispatchTune::at(&tree.knobs, target);
-    let mode = ExecMode::pick(site.m, site.n, 1, allow_tc, allow_a16, false, dispatch);
+    let mode = ExecMode::pick([site.m, site.n, site.k], 1, allow_tc, allow_a16, false, dispatch);
     check_grid(mode.grid(site.m, site.n, false))?;
     let kernel = MmMx8K32 {
         m: site.m,
