@@ -576,7 +576,9 @@ static __device__ __forceinline__ void dec_down_body(
     const u32* bbase = down_btab + u64(slot) * chunks * bstride;
 
     uint4 b4 = make_uint4(0u, 0u, 0u, 0u);
-    if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
+    if constexpr (!(DEC_DOWN_PAR != 0 && BOOK == trellis::BOOK_Q7X && DEC_Q7X_SMEM != 0 && K2 <= 4u && !DUAL)) {
+        if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase)[tid];
+    }
     u32 ob1 = ob0 + 1u;
     u64 local1 = (DUAL && has1) ? (input_side ? (u64(ob1) * 64u) : (u64(ob1) * (ffn >> 1u))) : local0;
     const u8* gb0 = base0;
@@ -617,6 +619,45 @@ static __device__ __forceinline__ void dec_down_body(
                 else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg0, more, pol, xb, 512u, lane, wm, raw_w, acc0);
             }
             bbuf ^= 1u;
+        }
+    } else if constexpr (DEC_DOWN_PAR != 0 && !DUAL && BOOK == trellis::BOOK_Q7X && DEC_Q7X_SMEM != 0 && K2 <= 4u) {
+        u32 nw[trellis::blk_regs_b<K2, BOOK>];
+        bool hi = (tid >= 128u);
+        u32 ltid = tid & 127u;
+        u32 pair_chunks = chunks & ~1u;
+        bool aln_p = aln0 && ((sG & 15ull) == 0ull);
+        if (pair_chunks > 0u) {
+            const u8* gb = base0 + (hi ? sG : 0ull);
+            trellis::blk_load_b<K2, BOOK, EVICT>(gb, ltid, aln_p, nw);
+            if (ltid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + (hi ? bstride : 0u))[ltid];
+            for (u32 c = 0u; c < pair_chunks; c += 2u) {
+                u32* w0 = sm.k.wtiles[bbuf];
+                u32* w1 = w0 + WT_WORDS;
+                u32* b0 = sm.k.btab[bbuf];
+                u32* b1 = b0 + 512u;
+                trellis::blk_store_b<K2, BOOK>(nw, ltid, hi ? w1 : w0);
+                if (ltid < n_v4) reinterpret_cast<uint4*>(hi ? b1 : b0)[ltid] = b4;
+                prim::block_sync();
+                if (c + 2u < pair_chunks) {
+                    gb += 2ull * sG;
+                    trellis::blk_load_b<K2, BOOK, EVICT>(gb, ltid, aln_p, nw);
+                    if (ltid < n_v4) {
+                        b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 2u + u32(hi)) * bstride)[ltid];
+                    }
+                }
+                dec_down_mma<K2, BOOK>(w0, b0, j, lane, !compact, wm, acc0);
+                dec_down_mma<K2, BOOK>(w1, b1, j, lane, !compact, wm, acc0);
+                bbuf ^= 1u;
+            }
+        }
+        if ((chunks & 1u) != 0u) {
+            if (pair_chunks > 0u) prim::block_sync();
+            trellis::blk_load_b<K2, BOOK, EVICT>(base0 + u64(pair_chunks) * sG, tid, aln0, nw);
+            if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + u64(pair_chunks) * bstride)[tid];
+            trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[0]);
+            if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[0])[tid] = b4;
+            prim::block_sync();
+            dec_down_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[0], j, lane, !compact, wm, acc0);
         }
     } else {
         u32 nw[trellis::blk_regs_b<K2, BOOK>];

@@ -83,6 +83,8 @@ tessera_lower::knob_table! {
     compact_one = 1, knob 0..=1;
     q7x_smem = 0, knob 0..=1;
     fast_math = 0, knob 0..=1;
+    gu_par = 0, knob 0..=1;
+    down_par = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fc1_gu_min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
@@ -113,6 +115,11 @@ tessera_lower::knob_table! {
     q7x_smem = 1, chip "sm_121";
     fast_math = 1, chip "sm_121";
     fused_gu_min_rows = 2, chip "sm_121";
+    fc1_gu_min_blocks = 4, chip "sm_121";
+    gu_par = 1, chip "sm_121";
+    down_par = 1, chip "sm_121";
+    batch_sk_lo = 192, chip "sm_121";
+    batch_sk_hi = 384, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +134,8 @@ pub(crate) struct DecKnobs {
     wide_blk: Option<usize>,
     pub(crate) q7x_smem: bool,
     pub(crate) fast_math: bool,
+    pub(crate) gu_par: bool,
+    pub(crate) down_par: bool,
 }
 impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
@@ -141,6 +150,8 @@ impl DecKnobs {
             wide_blk: tune.wide_min_blocks(),
             q7x_smem: tune.q7x_smem() != 0,
             fast_math: tune.fast_math() != 0,
+            gu_par: tune.gu_par() != 0,
+            down_par: tune.down_par() != 0,
         }
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
@@ -178,6 +189,13 @@ impl DecKnobs {
         }
         if self.fast_math && matches!(kind, 1 | 4) {
             defs.push(("DEC_FAST_MATH", 1));
+        }
+        let q7x = self.q7x_smem && p.book == 6;
+        if self.gu_par && kind == 4 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
+            defs.push(("DEC_GU_PAR", 1));
+        }
+        if self.down_par && kind == 2 && q7x && p.k2 == Some(4) {
+            defs.push(("DEC_DOWN_PAR", 1));
         }
     }
 }
@@ -356,7 +374,8 @@ fn fc1_pick(k: &DecFc1) -> Pick {
             4 => "dec_fc1_gu_k1_q7x_v3",
             _ => "dec_fc1_gu_k1p25_q7x_v3",
         };
-        let smem = dec_smem(128 * k.gk2 as usize)[0] + 96;
+        let wt = 128 * k.gk2 as usize * if k.knobs.gu_par && k.gk2 <= 4 { 2 } else { 1 };
+        let smem = dec_smem(wt)[0] + 96;
         return Pick::new(entry, smem, k.gbook, Some(k.gk2));
     }
     q7x_pick_smem(
@@ -376,7 +395,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -565,7 +584,12 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
 }
 fn down_pick(k: &DecDown) -> Pick {
     let slot = 1 + usize::from(k.dual_ob);
-    q7x_pick_smem(dec_pick(slot, &[(k.dk2, k.dbook)]), slot, k.knobs.q7x_smem)
+    let mut p = q7x_pick_smem(dec_pick(slot, &[(k.dk2, k.dbook)]), slot, k.knobs.q7x_smem);
+    if !k.dual_ob && k.knobs.down_par && k.knobs.q7x_smem && p.book == 6 && k.dk2 == 4 {
+        let wt = 2 * 128 * k.dk2 as usize;
+        p.smem = (2 * wt + 4 * 512) * 4 + 32;
+    }
+    p
 }
 /// Fused decode trellis down projection, rows or atomic mix.
 #[derive(Clone, Copy, Debug, Kernel)]
@@ -582,7 +606,7 @@ fn down_pick(k: &DecDown) -> Pick {
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots],
-        (self.dual_ob, self.flags, self.down_form.name()),
+        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.down_form.name()),
     )),
     unproven,
     pdl,

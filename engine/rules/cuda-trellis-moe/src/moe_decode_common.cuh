@@ -141,6 +141,12 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_FAST_MATH
 #define DEC_FAST_MATH 0
 #endif
+#ifndef DEC_GU_PAR
+#define DEC_GU_PAR 0
+#endif
+#ifndef DEC_DOWN_PAR
+#define DEC_DOWN_PAR 0
+#endif
 #define DEC_Q7X_WT(K2) (DEC_Q7X_SMEM ? (128u * (K2)) : 0u)
 // Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
 #define DEC_CAT3(a, b, c) a##b##c
@@ -156,9 +162,22 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #endif
 #endif
 
+#if DEC_GU_PAR && defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 4
+#define DEC_FC1_WT_M 2u
+#else
+#define DEC_FC1_WT_M 1u
+#endif
+#if DEC_DOWN_PAR && defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 2
+#define DEC_DN_WT_M 2u
+#define DEC_DN_BT_M 2u
+#else
+#define DEC_DN_WT_M 1u
+#define DEC_DN_BT_M 1u
+#endif
+
 template <u32 WT_WORDS>
 union alignas(16) dec_fc1_smem {
-    struct { u32 btab[2048], wtiles[2][WT_WORDS]; } k;
+    struct { u32 btab[2048], wtiles[2][DEC_FC1_WT_M * WT_WORDS]; } k;
     float out[8][128];
 };
 template <>
@@ -169,7 +188,7 @@ union alignas(16) dec_fc1_smem<0u> {
 
 template <u32 WT_WORDS>
 union alignas(16) dec_down_smem {
-    struct { u32 wtiles[2][WT_WORDS], btab[2][512]; } k;
+    struct { u32 wtiles[2][DEC_DN_WT_M * WT_WORDS], btab[2][DEC_DN_BT_M * 512u]; } k;
     float out[8][128];
 };
 template <>
