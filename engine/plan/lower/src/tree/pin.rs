@@ -650,7 +650,7 @@ pub(super) fn lower_row(
         let stage_form = match n.ty.dtype.is_float() {
             true if exact
                 || keep_f32
-                || (matches!(stage, Stage::AllGather)
+                || (crossing(stage)
                     && stage_role.is_none()
                     && tree.node(cur).form.name() != "bf16") =>
             {

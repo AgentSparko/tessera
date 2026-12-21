@@ -184,3 +184,94 @@ fn two_shm() {
     both(|r| shm(&path, r, 2, 1 << 16).unwrap());
     let _ = std::fs::remove_file(&path);
 }
+
+/// Non-bf16 inputs keep f32 across crossing stages.
+#[test]
+fn crossing_keeps_f32() {
+    use tessera_graph::{Composite, NodeId, Op, Placement as P, Region, Row, Stage as S, verify};
+    use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
+    use tessera_lower::{Pins, Site};
+    use tessera_run::testing::host;
+    use tessera_testkit::graphs::push_node;
+    use tessera_trace::{EntryKind, Model, Port, Role};
+    let wire = Some(Numerics {
+        wire: Some(DType::Bf16),
+        ..Default::default()
+    });
+    let ty = |sh: &[u64], p| {
+        let mut t = TensorType::new(sh.iter().map(|&d| d.into()).collect::<Vec<_>>(), DType::F32);
+        t.placement = p;
+        t
+    };
+    let pins = Pins::default().activations(BF).site(Site::Residual, F3);
+    let pins = pins.site(Site::Norm, F3);
+    let (rep, sp) = (P::Replicated, P::Split { axis: 1, groups: 2 });
+    let [tr, tp, to] = [rep, P::Partial, P::Owned { axis: 0 }].map(|p| ty(&[4, 16], p));
+    let row = |s| Op::Row(Row(vec![s]));
+    let (add, rms) = (row(S::Add), row(S::RmsNorm { eps: 1e-6 }));
+    let check = |g: &Graph, p: Pins, cross: &str, want, casts| {
+        verify(g).unwrap();
+        let dev = Device::guess(&host()).favoring("map").pinned(p);
+        let plan = lower(g, 0, &[], &dev.ranked(vec![0, 0]).as_rank(0)).unwrap();
+        let st = &plan.steps;
+        let cnt = |k| st.iter().filter(|s| s.kernel.name() == k).count();
+        assert_eq!((cnt("narrow"), cnt("widen")), casts, "{cross}");
+        for s in st {
+            for (i, r) in s.reads.iter().enumerate() {
+                assert!(s.kernel.accepts(i, r.form), "{cross} {i}");
+            }
+        }
+        let s = st.iter().find(|s| s.kernel.name() == cross).unwrap();
+        assert_eq!((s.reads[0].form, s.write.form), (want, want), "{cross}");
+        (s.clone(), plan)
+    };
+    let (m0, m1) = (ty(&[4, 2, 16], P::Partial), ty(&[4, 2], rep));
+    let (k0, k1) = (ty(&[4, 16], sp), ty(&[16, 16], sp));
+    let cases = [
+        (m0, m1, Op::Mix(1), S::AllReduce, "mix"),
+        (tp.clone(), tp.clone(), add.clone(), S::ReduceScatter, "map"),
+        (to.clone(), ty(&[16], rep), rms, S::GatherRows, "rms_norm"),
+        (k0, k1, Op::Matmul, S::AllReduce, ""),
+    ];
+    for (idx, (t0, t1, op, stage, prod)) in cases.into_iter().enumerate() {
+        let (mid_ty, c_ty, cross) = match stage {
+            S::GatherRows => (&to, &tr, "gather_rows"),
+            S::ReduceScatter => (&tp, &to, "reduce_scatter"),
+            _ => (&tp, &tr, "all_reduce"),
+        };
+        let (m, role) = (Model::new(vec![]), Role::Tokens);
+        let ps = [t0, t1, c_ty.clone()].map(|ty| Port { role, ty });
+        let [_, _, c] = m.entry(EntryKind::Forward, ps);
+        let mut g = m.finish([(Role::Logits, &c)]);
+        let ab = vec![NodeId(0), NodeId(1)];
+        let mid = push_node(&mut g, op, ab.clone(), mid_ty.clone());
+        if g.nodes[mid.0 as usize].op != add {
+            g.nodes[mid.0 as usize].numerics = Some(Numerics::default());
+        }
+        if idx == 0 {
+            let r = Region::new(Composite::Moe, [mid, NodeId(mid.0 + 1)], ab, vec![mid]);
+            g.regions.push(r);
+        }
+        let cr = push_node(&mut g, row(stage), vec![mid], c_ty.clone());
+        g.nodes[cr.0 as usize].numerics = wire;
+        let out = push_node(&mut g, add.clone(), vec![cr, NodeId(2)], c_ty.clone());
+        g.entries[0].outputs[0].node = out;
+        let want = [BF, F3][(!prod.is_empty()) as usize];
+        let (s, p) = check(&g, pins.clone(), cross, want, (0, 0));
+        if !prod.is_empty() {
+            let src = p.steps.iter().find(|t| t.kernel.name() == prod).unwrap();
+            let tail = p.steps.last().unwrap();
+            assert!(src.write == s.reads[0] && tail.reads.contains(&s.write));
+            assert_eq!(tail.write.form, F3);
+        } else {
+            let mm = p.steps.iter().find(|st| st.write == s.reads[0]).unwrap();
+            assert!(mm.write.form == BF && mm.kernel.emits(BF));
+            assert!(s.kernel.accepts(0, BF) && s.kernel.emits(BF));
+        }
+        if idx == 0 {
+            g.entries[0].outputs[0].node = cr;
+            let (_, rp) = check(&g, pins.clone().outputs(BF), cross, F3, (1, 0));
+            assert_eq!(rp.outputs[0].slot.form, BF);
+        }
+    }
+}

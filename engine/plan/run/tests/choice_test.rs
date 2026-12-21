@@ -575,3 +575,131 @@ fn uneven_allgather_dispatches() {
     assert!(!grid_cross(step, 0x100, 0x200, &mut dec).unwrap());
     assert_eq!(dec.4, 0);
 }
+
+/// Shared f32 gathers adapt per consumer form without round-trips.
+#[test]
+fn shared_gather_mixed_forms() {
+    use tessera_graph::{Entry, Output, Placement, Row, verify};
+    use tessera_lower::Site;
+    use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
+
+    let ty = |sh: &[u64], placement| TensorType {
+        placement,
+        ..TensorType::new(
+            sh.iter().copied().map(Into::into).collect::<Vec<_>>(),
+            DType::F32,
+        )
+    };
+    let (rep, own) = (Placement::Replicated, Placement::Owned { axis: 0 });
+    let (to, tr) = (ty(&[4, 128], own), ty(&[4, 128], rep));
+    let pins = Pins::default()
+        .activations(BF)
+        .outputs(BF)
+        .site(Site::Residual, F3)
+        .site(Site::Logits, F3);
+    let dev = Device::guess(&host())
+        .favoring("map")
+        .pinned(pins)
+        .ranked(vec![0, 0])
+        .as_rank(0);
+
+    for (pin_first, want_reads) in [(false, ("f32", "bf16")), (true, ("bf16", "f32"))] {
+        let mut g = Graph::new(Vec::new());
+        let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], to.clone());
+        let y = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], to.clone());
+        let src = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Add])),
+            vec![x, y],
+            to.clone(),
+        );
+        let gather = |g: &mut Graph| {
+            let id = push_node(
+                g,
+                Op::Row(Row(vec![Stage::GatherRows])),
+                vec![src],
+                tr.clone(),
+            );
+            g.nodes[id.0 as usize].numerics = Some(Numerics {
+                wire: Some(DType::F32),
+                ..Default::default()
+            });
+            id
+        };
+        let (g0, g1, g2) = (gather(&mut g), gather(&mut g), gather(&mut g));
+        let add = push_node(
+            &mut g,
+            Op::Row(Row(vec![Stage::Add])),
+            vec![g0, g1],
+            tr.clone(),
+        );
+        let tapped = if pin_first { g0 } else { g1 };
+        g.entries.push(Entry {
+            kind: EntryKind::Forward,
+            inputs: vec![
+                Port {
+                    role: Role::Tokens,
+                    ty: to.clone(),
+                },
+                Port {
+                    role: Role::Tokens,
+                    ty: to.clone(),
+                },
+            ],
+            outputs: vec![
+                Output {
+                    role: Role::Logits,
+                    node: add,
+                },
+                Output {
+                    role: Role::Taps,
+                    node: tapped,
+                },
+                Output {
+                    role: Role::Taps,
+                    node: g2,
+                },
+            ],
+        });
+        verify(&g).unwrap();
+        let plan = lower(&g, 0, &[], &dev).unwrap();
+        let cnt = |k| plan.steps.iter().filter(|s| s.kernel.name() == k).count();
+        assert_eq!(cnt("gather_rows"), 1, "pin_first={pin_first}");
+        assert_eq!(cnt("narrow"), 1, "pin_first={pin_first}");
+        assert_eq!(cnt("widen"), 0, "pin_first={pin_first}");
+        for step in &plan.steps {
+            for (i, r) in step.reads.iter().enumerate() {
+                assert!(
+                    step.kernel.accepts(i, r.form),
+                    "pin_first={pin_first} step={} input={i} form={}",
+                    step.kernel.name(),
+                    r.form.name(),
+                );
+            }
+        }
+        let add_step = plan
+            .steps
+            .iter()
+            .rfind(|s| s.kernel.name() == "map")
+            .expect("add map step");
+        assert_eq!(
+            (add_step.reads[0].form.name(), add_step.reads[1].form.name()),
+            want_reads,
+            "pin_first={pin_first}",
+        );
+        assert_eq!(add_step.write.form, F3, "pin_first={pin_first}");
+        assert_eq!(
+            add_step.reads[usize::from(pin_first)],
+            named_step(&plan, "gather_rows").write,
+            "pin_first={pin_first}",
+        );
+        assert_eq!(
+            add_step.reads[usize::from(!pin_first)],
+            plan.outputs[1].slot,
+            "pin_first={pin_first}",
+        );
+        assert_eq!(plan.outputs[1].slot.form, BF, "pin_first={pin_first}");
+        assert_eq!(plan.outputs[2].slot.form, BF, "pin_first={pin_first}");
+        assert_eq!(plan.outputs[1].slot, plan.outputs[2].slot);
+    }
+}
