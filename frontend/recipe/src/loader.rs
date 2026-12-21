@@ -31,10 +31,11 @@ const WAIT: u64 = 60;
 const TTL: u64 = 300;
 
 /// Interval between lease renewals.
-#[cfg(not(test))]
-const RENEW: Duration = Duration::from_secs(60);
-#[cfg(test)]
-const RENEW: Duration = Duration::from_millis(15);
+const RENEW: Duration = if cfg!(test) {
+    Duration::from_millis(15)
+} else {
+    Duration::from_secs(60)
+};
 
 /// How long the saved state may lag a ready answer.
 const LAG: Duration = Duration::from_secs(5);
