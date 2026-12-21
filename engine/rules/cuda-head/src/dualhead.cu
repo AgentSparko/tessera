@@ -32,6 +32,15 @@ TESSERA_FN void dh_better(float v, u32 i, float& bv, u32& bi) {
     }
 }
 
+// Monotone post-matmul scaling and clamped softcap, matching `map.rs`.
+TESSERA_FN float dh_post(float v, float s0, float s1, u32 use_tanh, float s2) {
+    if (s0 != 1.0f) v *= s0;
+    if (s1 != 1.0f) v *= s1;
+    if (use_tanh != 0u) v = tanhf(fminf(fmaxf(v, -8.0f), 8.0f));
+    if (s2 != 1.0f) v *= s2;
+    return v;
+}
+
 // Folds (value, index) pairs across the warp, then the block.
 template <u32 WARPS>
 TESSERA_FN void dh_block_best(float& bv, u32& bi, float* sv, u32* si) {
@@ -125,7 +134,7 @@ TESSERA_FN float dh_exact_one(const u16* w, const u8* x, u32 x_bf16, u32 k, u32 
 template <bool SPLIT_AB>
 TESSERA_FN void dh_screen_body(
     const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
-    u32 pairs) {
+    u32 pairs, float s0, float s1, u32 use_tanh, float s2) {
     extern __shared__ float xn[];
     __shared__ float floors[DH_MASK * DH_WARPS];
     __shared__ u32 floor_at[DH_MASK * DH_WARPS];
@@ -219,10 +228,17 @@ TESSERA_FN void dh_screen_body(
                         out[a_off + idx] = __float_as_uint(a);
                         out[a_off + u64(rows) * n + idx] = __float_as_uint(wide ? -dh_neg_inf() : b);
                     } else {
-                        out[idx] = __float_as_uint(wide ? -dh_neg_inf() : a + b);
+                        float hi = a + b;
+                        bool bad_hi = wide || (cert && !isfinite(hi));
+                        float u = dh_post(hi, s0, s1, use_tanh, s2);
+                        if (cert && use_tanh != 0u) u += fmaf(fabsf(u), 1e-6f, 0x1p-126f);
+                        out[idx] = __float_as_uint(bad_hi ? -dh_neg_inf() : u);
                     }
                     u32 at = warp * DH_MASK + r0 + r;
-                    if (pairs != 0u) dh_better(a, i0 + v, floors[at], floor_at[at]);
+                    if (pairs != 0u) {
+                        float fv = (SPLIT_AB || cert) ? a : dh_post(a, s0, s1, use_tanh, s2);
+                        dh_better(fv, i0 + v, floors[at], floor_at[at]);
+                    }
                 }
             }
         }
@@ -253,21 +269,21 @@ TESSERA_FN void dh_screen_body(
 
 extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen(
     const u8* x, const u8* w, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16, float step, float slack,
-    u32 pairs) {
-    dh_screen_body<false>(x, w, out, rows, n, k, x_bf16, step, slack, pairs);
+    u32 pairs, float s0, float s1, u32 use_tanh, float s2) {
+    dh_screen_body<false>(x, w, out, rows, n, k, x_bf16, step, slack, pairs, s0, s1, use_tanh, s2);
 }
 
 // Split INT4 logits and error bounds, keeping BF16 rows bound.
 extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_screen_ab(
     const u8* x, const u8* w, const u16* /*bf16*/, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16,
     float step, float slack, u32 pairs) {
-    dh_screen_body<true>(x, w, out, rows, n, k, x_bf16, step, slack, pairs);
+    dh_screen_body<true>(x, w, out, rows, n, k, x_bf16, step, slack, pairs, 1.0f, 1.0f, 0u, 1.0f);
 }
 
 // Rescore: exact BF16 logits of candidates, best pair per tile.
 extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
     const u8* x, const u16* w, const u32* screen, const u32* floors, u32* pairs, u32 rows, u32 n,
-    u32 k, u32 x_bf16) {
+    u32 k, u32 x_bf16, float s0, float s1, u32 use_tanh, float s2) {
     __shared__ float sv[DH_MASK * DH_WARPS];
     __shared__ u32 si[DH_MASK * DH_WARPS];
     u32 warp = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
@@ -294,7 +310,9 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
                 float acc[DH_ROWS];
                 dh_exact(w, x + r0 * xr, x_bf16, min(rows - r0, u32(DH_ROWS)), sub, k, g + j, acc);
                 for (u32 r = 0u; r < DH_ROWS && r0 + r < rows && lane == 0u; r++) {
-                    if ((sub >> r) & 1u) dh_better(acc[r], g + j, bv[r0 + r], bi[r0 + r]);
+                    if ((sub >> r) & 1u) {
+                        dh_better(dh_post(acc[r], s0, s1, use_tanh, s2), g + j, bv[r0 + r], bi[r0 + r]);
+                    }
                 }
             }
         }
@@ -313,7 +331,7 @@ extern "C" __global__ __launch_bounds__(DH_THREADS) void dh_rescore(
 // Seed: exact BF16 floor from the best INT4 row.
 extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_seed(
     const u8* x, const u16* w, const u32* pairs, u32* out, u32 rows, u32 n, u32 k, u32 x_bf16,
-    u32 tiles, u32 skip) {
+    u32 tiles, u32 skip, float s0, float s1, u32 use_tanh, float s2) {
     __shared__ float sv[DH_FIN_WARPS];
     __shared__ u32 si[DH_FIN_WARPS];
     u32 r = blockIdx.x;
@@ -327,7 +345,7 @@ extern "C" __global__ __launch_bounds__(DH_FIN_THREADS) void dh_seed(
     float floor = dh_neg_inf();
     if (bi < n && (threadIdx.x >> 5u) == 0u) {
         u64 xr = u64(k) * (x_bf16 != 0u ? 2u : 4u);
-        floor = dh_exact_one(w, x + u64(r) * xr, x_bf16, k, bi);
+        floor = dh_post(dh_exact_one(w, x + u64(r) * xr, x_bf16, k, bi), s0, s1, use_tanh, s2);
     }
     if (threadIdx.x == 0u) out[r] = __float_as_uint(floor);
 }
