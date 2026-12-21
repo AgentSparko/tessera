@@ -158,12 +158,19 @@ static __device__ __forceinline__ void dec_fc1_body(
         bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
         u32 step_k = c_one ? DEC_COMPACT_CHUNK : CHUNK;
         constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X) && (DEC_Q7X_SMEM == 0);
-        bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
+        constexpr bool FC1_PAR = (DEC_FC1_PAR != 0) && (BOOK == trellis::BOOK_Q7X) && (DEC_Q7X_SMEM != 0) && (K2 <= 4u);
+        bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull && (!FC1_PAR || (sG & 15ull) == 0ull);
         u32 nw[Q7X ? 1u : trellis::blk_regs_b<K2, BOOK>]; u32 buf = 0u;
         const u8* wg = nullptr; u64 pol = 0ull; u32 raw_w[Q7X ? trellis::q7x_reg_count<K2> : 1u];
+        bool fhi = (tid >= 128u);
+        u32 fltid = tid & 127u;
+        u32 f_pairs = ((step_k & 1u) == 0u) ? ((k_end - k_start) & ~1u) : 0u;
+        const u8* fgb = gb + (fhi ? sG : 0ull);
         if constexpr (Q7X) {
             wg = trellis::q7x_warp_ptr<K2>(gb, j, lane); pol = trellis::q7x_wpol(!EVICT);
             trellis::q7x_load_blk<K2>(wg, lane, pol, raw_w);
+        } else if constexpr (FC1_PAR) {
+            if (f_pairs > 0u) trellis::blk_load_b<K2, BOOK, EVICT>(fgb, fltid, aligned, nw);
         } else trellis::blk_load_b<K2, BOOK, EVICT>(gb, tid, aligned, nw);
         for (u32 c0 = k_start; c0 < k_end; c0 += step_k) {
             u32 nb = min(step_k, k_end - c0);
@@ -198,6 +205,38 @@ static __device__ __forceinline__ void dec_fc1_body(
                     if (c_one) trellis::blk_mma_q7x_direct<K2, 1u, true>(wg, has_nxt, pol, xb, 64u, lane, wm, raw_w, acc);
                     else trellis::blk_mma_q7x_direct<K2, 1u, false>(wg, has_nxt, pol, xb, nb * 512u, lane, wm, raw_w, acc);
                     xb += c_one ? 64u : 512u;
+                }
+            } else if constexpr (FC1_PAR) {
+                const u32* xb = sm.k.btab + (c_one ? 0u : (lane << 1u));
+                u32 xstep = c_one ? 64u : 512u;
+                u32 g = 0u;
+                for (; g + 1u < nb && (c0 - k_start) + g < f_pairs; g += 2u) {
+                    u32* w0 = sm.k.wtiles[buf];
+                    u32* w1 = w0 + WT_WORDS;
+                    trellis::blk_store_b<K2, BOOK>(nw, fltid, fhi ? w1 : w0);
+                    prim::block_sync();
+                    if ((c0 - k_start) + g + 2u < f_pairs) {
+                        fgb += 2ull * sG;
+                        trellis::blk_load_b<K2, BOOK, EVICT>(fgb, fltid, aligned, nw);
+                    }
+                    if (c_one) {
+                        dec_mma_compact<K2, BOOK>(w0, xb, j, lane, wm, acc);
+                        dec_mma_compact<K2, BOOK>(w1, xb + xstep, j, lane, wm, acc);
+                    } else {
+                        trellis::blk_mma_b<K2, BOOK, 1u>(w0, xb, nb * 512u, j, wm, acc);
+                        trellis::blk_mma_b<K2, BOOK, 1u>(w1, xb + xstep, nb * 512u, j, wm, acc);
+                    }
+                    xb += 2u * xstep;
+                    buf ^= 1u;
+                }
+                for (; g < nb; g++) {
+                    if (g > 0u) prim::block_sync();
+                    trellis::blk_load_b<K2, BOOK, EVICT>(gb + u64((c0 - k_start) + g) * sG, tid, aligned, nw);
+                    trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[0]);
+                    prim::block_sync();
+                    if (c_one) dec_mma_compact<K2, BOOK>(sm.k.wtiles[0], xb, j, lane, wm, acc);
+                    else trellis::blk_mma_b<K2, BOOK, 1u>(sm.k.wtiles[0], xb, nb * 512u, j, wm, acc);
+                    xb += xstep;
                 }
             } else {
                 const u32* xb = sm.k.btab + (c_one ? 0u : (lane << 1u));
@@ -552,6 +591,69 @@ static __device__ __forceinline__ void dec_down_epilogue(
 #endif
 }
 
+template <u32 K2, u32 BOOK, u32 WT_WORDS, bool PRELOAD>
+static __device__ __forceinline__ void dec_down_par(
+    const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 blk_chunks, u32 chunks, u32 n_v4,
+    bool hi, u32 ltid, bool aln_p, bool compact, u32 j, u32 lane, const trellis::word_map& wm,
+    dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    constexpr u32 S = DEC_WIDE_PAR ? 2u : 1u, STEP = 2u * S;
+    constexpr bool EVICT = DEC_EVICT != 0;
+    u32 nw[S][trellis::blk_regs_b<K2, BOOK>];
+    uint4 bv[PRELOAD ? 1u : S];
+    if constexpr (PRELOAD) {
+        u32 ck = threadIdx.x >> 4u, sub = threadIdx.x & 15u;
+        if (ck < chunks) {
+            reinterpret_cast<uint4*>(sm.k.btab[0] + ck * 64u)[sub] =
+                reinterpret_cast<const uint4*>(bbase + u64(ck) * bstride)[sub];
+        }
+    }
+    const u8* gb = base0 + (hi ? sG : 0ull);
+#pragma unroll
+    for (u32 q = 0u; q < S; q++) {
+        trellis::blk_load_b<K2, BOOK, EVICT>(gb + u64(2u * q) * sG, ltid, aln_p, nw[q]);
+        if constexpr (!PRELOAD) {
+            bv[q] = (ltid < n_v4)
+                ? reinterpret_cast<const uint4*>(bbase + u64(2u * q + u32(hi)) * bstride)[ltid]
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+    u32 bbuf = 0u;
+    for (u32 c = 0u; c < blk_chunks; c += STEP) {
+        u32* w0 = sm.k.wtiles[bbuf];
+        u32* b0 = sm.k.btab[bbuf];
+#pragma unroll
+        for (u32 q = 0u; q < S; q++) {
+            trellis::blk_store_b<K2, BOOK>(nw[q], ltid, w0 + (2u * q + u32(hi)) * WT_WORDS);
+            if constexpr (!PRELOAD) {
+                if (ltid < n_v4) reinterpret_cast<uint4*>(b0 + (2u * q + u32(hi)) * 512u)[ltid] = bv[q];
+            }
+        }
+        prim::block_sync();
+        if (c + STEP < blk_chunks) {
+            gb += u64(STEP) * sG;
+#pragma unroll
+            for (u32 q = 0u; q < S; q++) {
+                trellis::blk_load_b<K2, BOOK, EVICT>(gb + u64(2u * q) * sG, ltid, aln_p, nw[q]);
+                if constexpr (!PRELOAD) {
+                    if (ltid < n_v4) {
+                        bv[q] = reinterpret_cast<const uint4*>(
+                            bbase + u64(c + STEP + 2u * q + u32(hi)) * bstride)[ltid];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (u32 m = 0u; m < STEP; m++) {
+            if constexpr (PRELOAD) {
+                dec_mma_compact<K2, BOOK>(w0 + m * WT_WORDS, sm.k.btab[0] + (c + m) * 64u, j, lane, wm, acc0);
+            } else {
+                dec_down_mma<K2, BOOK>(w0 + m * WT_WORDS, b0 + m * 512u, j, lane, !compact, wm, acc0);
+            }
+        }
+        bbuf ^= 1u;
+    }
+}
+
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_body(
     const u32* down_btab, const u8* down_w, const u8* mat, const void* down_sv, const void* wts,
@@ -621,40 +723,26 @@ static __device__ __forceinline__ void dec_down_body(
             bbuf ^= 1u;
         }
     } else if constexpr (DEC_DOWN_PAR != 0 && !DUAL && BOOK == trellis::BOOK_Q7X && DEC_Q7X_SMEM != 0 && K2 <= 4u) {
-        u32 nw[trellis::blk_regs_b<K2, BOOK>];
-        bool hi = (tid >= 128u);
-        u32 ltid = tid & 127u;
-        u32 pair_chunks = chunks & ~1u;
-        bool aln_p = aln0 && ((sG & 15ull) == 0ull);
-        if (pair_chunks > 0u) {
-            const u8* gb = base0 + (hi ? sG : 0ull);
-            trellis::blk_load_b<K2, BOOK, EVICT>(gb, ltid, aln_p, nw);
-            if (ltid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + (hi ? bstride : 0u))[ltid];
-            for (u32 c = 0u; c < pair_chunks; c += 2u) {
-                u32* w0 = sm.k.wtiles[bbuf];
-                u32* w1 = w0 + WT_WORDS;
-                u32* b0 = sm.k.btab[bbuf];
-                u32* b1 = b0 + 512u;
-                trellis::blk_store_b<K2, BOOK>(nw, ltid, hi ? w1 : w0);
-                if (ltid < n_v4) reinterpret_cast<uint4*>(hi ? b1 : b0)[ltid] = b4;
-                prim::block_sync();
-                if (c + 2u < pair_chunks) {
-                    gb += 2ull * sG;
-                    trellis::blk_load_b<K2, BOOK, EVICT>(gb, ltid, aln_p, nw);
-                    if (ltid < n_v4) {
-                        b4 = reinterpret_cast<const uint4*>(bbase + u64(c + 2u + u32(hi)) * bstride)[ltid];
-                    }
-                }
-                dec_down_mma<K2, BOOK>(w0, b0, j, lane, !compact, wm, acc0);
-                dec_down_mma<K2, BOOK>(w1, b1, j, lane, !compact, wm, acc0);
-                bbuf ^= 1u;
+        constexpr u32 STEP = DEC_WIDE_PAR ? 4u : 2u;
+        bool hi = (tid >= 128u), aln_p = aln0 && ((sG & 15ull) == 0ull);
+        u32 ltid = tid & 127u, blk_chunks = chunks & ~(STEP - 1u);
+        if (blk_chunks > 0u) {
+            if (DEC_WIDE_PAR && compact && chunks <= 16u) {
+                dec_down_par<K2, BOOK, WT_WORDS, true>(
+                    base0, bbase, sG, bstride, blk_chunks, chunks, n_v4, hi, ltid, aln_p, compact,
+                    j, lane, wm, sm, acc0);
+            } else {
+                dec_down_par<K2, BOOK, WT_WORDS, false>(
+                    base0, bbase, sG, bstride, blk_chunks, chunks, n_v4, hi, ltid, aln_p, compact,
+                    j, lane, wm, sm, acc0);
             }
         }
-        if ((chunks & 1u) != 0u) {
-            if (pair_chunks > 0u) prim::block_sync();
-            trellis::blk_load_b<K2, BOOK, EVICT>(base0 + u64(pair_chunks) * sG, tid, aln0, nw);
-            if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + u64(pair_chunks) * bstride)[tid];
-            trellis::blk_store_b<K2, BOOK>(nw, tid, sm.k.wtiles[0]);
+        u32 nw_tail[trellis::blk_regs_b<K2, BOOK>];
+        for (u32 c = blk_chunks; c < chunks; c++) {
+            if (blk_chunks > 0u || c > blk_chunks) prim::block_sync();
+            trellis::blk_load_b<K2, BOOK, EVICT>(base0 + u64(c) * sG, tid, aln0, nw_tail);
+            if (tid < n_v4) b4 = reinterpret_cast<const uint4*>(bbase + u64(c) * bstride)[tid];
+            trellis::blk_store_b<K2, BOOK>(nw_tail, tid, sm.k.wtiles[0]);
             if (tid < n_v4) reinterpret_cast<uint4*>(sm.k.btab[0])[tid] = b4;
             prim::block_sync();
             dec_down_mma<K2, BOOK>(sm.k.wtiles[0], sm.k.btab[0], j, lane, !compact, wm, acc0);

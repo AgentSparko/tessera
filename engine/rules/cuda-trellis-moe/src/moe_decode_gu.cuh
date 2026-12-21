@@ -162,7 +162,7 @@ static __device__ __forceinline__ void dec_gu_kstep(
 
 static __device__ __forceinline__ void dec_gu_stage_x(
     const void* x, const void* signs_in, const void* gate_su, const void* up_su, u32 hidden,
-    u32 repeat, u32 flags, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8], u32 c0, u32 nb,
+    u32 repeat, u32 flags, u32 slot, u32 raw, u32 nr, u32 my_rid, u32 c0, u32 nb,
     bool c_one, u32 j, u32 lane, u32* btab) {
     u32 wpb = c_one ? 1u : (8u / nb);
     u32 sub = j / wpb, r_base = j - sub * wpb;
@@ -179,7 +179,8 @@ static __device__ __forceinline__ void dec_gu_stage_x(
     dec_load_scale4(gate_su, su_off, gsu_m, gsu4);
     dec_load_scale4(up_su, su_off, usu_m, usu4);
     for (u32 r = r_base; r < nr; r += wpb) {
-        u32 xr = (grouped ? sm_rids[r] : slot) / repeat;
+        u32 rid = __shfl_sync(0xFFFFFFFFu, my_rid, r);
+        u32 xr = (grouped ? rid : slot) / repeat;
         float v[4];
         trellis::load_e4_as(x, u64(xr) * hidden + col, x_bf16, v);
         if (has_sg) {
@@ -218,7 +219,61 @@ static __device__ __forceinline__ void dec_gu_stage_x(
     }
 }
 
-#if DEC_GU_PAR
+#if DEC_GU_PAR && DEC_WIDE_PAR
+template <u32 K2, u32 BOOK, u32 WT_WORDS, bool C_ONE>
+static __device__ __forceinline__ u32 dec_gu_kstep_par2(
+    const u8*& wb, u32 wsG, u32 c0, u32 nb, u32 blk_per, u32 ltid, u32 u_off, u32 j, u32 lane,
+    bool aln, const trellis::word_map& wm, u32* nw0, u32* nw1, u32 wbuf,
+    dec_fc1_smem<WT_WORDS>& sm, float acc_g[1][4], float acc_u[1][4]) {
+    constexpr bool EVICT = DEC_EVICT != 0;
+    constexpr u32 STEP = C_ONE ? 64u : 512u;
+    u32* wt_base = &sm.k.wtiles[0][0];
+    u32 g = 0u;
+#pragma unroll 1
+    for (; g + 1u < nb; g += 2u) {
+        u32* wg_sm = wt_base + wbuf * (4u * WT_WORDS);
+        trellis::blk_store_b<K2, BOOK>(nw0, ltid, wg_sm + u_off);
+        trellis::blk_store_b<K2, BOOK>(nw1, ltid, wg_sm + 2u * WT_WORDS + u_off);
+        prim::block_sync();
+        if (c0 + g + 2u < blk_per) {
+            wb += 2u * wsG;
+            trellis::blk_load_b<K2, BOOK, EVICT>(wb, ltid, aln, nw0);
+            if (c0 + g + 3u < blk_per) {
+                trellis::blk_load_b<K2, BOOK, EVICT>(wb + wsG, ltid, aln, nw1);
+            }
+        }
+        const u32* xbg = sm.k.btab + g * STEP + (C_ONE ? 0u : (lane << 1u));
+        if constexpr (C_ONE) {
+            dec_mma_compact_pair<K2, BOOK>(wg_sm, wg_sm + WT_WORDS, xbg, xbg + 1024u, j, lane, wm,
+                                           acc_g, acc_u);
+            dec_mma_compact_pair<K2, BOOK>(wg_sm + 2u * WT_WORDS, wg_sm + 3u * WT_WORDS,
+                                           xbg + STEP, xbg + STEP + 1024u, j, lane, wm, acc_g,
+                                           acc_u);
+        } else {
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm, xbg, nb, j, lane, wm, acc_g);
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm + WT_WORDS, xbg + 1024u, nb, j, lane, wm, acc_u);
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm + 2u * WT_WORDS, xbg + STEP, nb, j, lane, wm, acc_g);
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm + 3u * WT_WORDS, xbg + STEP + 1024u, nb, j, lane, wm, acc_u);
+        }
+        wbuf ^= 1u;
+    }
+    if (g < nb) {
+        u32* wg_sm = wt_base + wbuf * (4u * WT_WORDS);
+        trellis::blk_store_b<K2, BOOK>(nw0, ltid, wg_sm + u_off);
+        prim::block_sync();
+        const u32* xbg = sm.k.btab + g * STEP + (C_ONE ? 0u : (lane << 1u));
+        if constexpr (C_ONE) {
+            dec_mma_compact_pair<K2, BOOK>(wg_sm, wg_sm + WT_WORDS, xbg, xbg + 1024u, j, lane, wm,
+                                           acc_g, acc_u);
+        } else {
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm, xbg, nb, j, lane, wm, acc_g);
+            dec_gu_mma<K2, BOOK, false>(K2, wg_sm + WT_WORDS, xbg + 1024u, nb, j, lane, wm, acc_u);
+        }
+        wbuf ^= 1u;
+    }
+    return wbuf;
+}
+#elif DEC_GU_PAR
 template <u32 K2, u32 BOOK, u32 WT_WORDS, bool C_ONE>
 static __device__ __forceinline__ u32 dec_gu_kstep_par(
     const u8*& wb, u32 wsG, u32 c0, u32 nb, u32 blk_per, u32 ltid, u32 u_off, u32 j, u32 lane,
@@ -249,7 +304,7 @@ template <u32 K2, u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_gu_body(
     u32 gek, u32 uek, const void* x, const void* signs_in, const u8* gate_w, const u8* gate_mat,
     const void* gate_su, const u8* up_w, const u8* up_mat, const void* up_su, u32 hidden, u32 ffn,
-    u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8],
+    u32 repeat, u32 flags, u32 c, u32 slot, u32 raw, u32 nr, u32 my_rid,
     dec_fc1_smem<WT_WORDS>& sm) {
     constexpr bool EVICT = DEC_EVICT != 0;
     constexpr u32 REGS = (K2 == 0u) ? trellis::blk_regs_b<8u, BOOK> : trellis::blk_regs_b<K2, BOOK>;
@@ -269,7 +324,15 @@ static __device__ __forceinline__ void dec_gu_body(
     trellis::word_map wmu = (K2 != 0u || uek == gek) ? wmg : dec_gu_map<K2, BOOK>(uek, lane);
     u32 step_k = c_one ? 8u : 2u;
     u32 nw[REGS];
-#if DEC_GU_PAR
+#if DEC_GU_PAR && DEC_WIDE_PAR
+    u32 nw1[REGS];
+    u32 u_off = (tid >= 128u) ? WT_WORDS : 0u;
+    u32 ltid = tid & 127u, wbuf = 0u;
+    const u8* wb = (tid >= 128u) ? ub : gb;
+    u32 wsG = (tid >= 128u) ? usG : gsG;
+    trellis::blk_load_b<K2, BOOK, EVICT>(wb, ltid, aln, nw);
+    if (1u < blk_per) trellis::blk_load_b<K2, BOOK, EVICT>(wb + wsG, ltid, aln, nw1);
+#elif DEC_GU_PAR
     u32 u_off = (tid >= 128u) ? WT_WORDS : 0u;
     u32 ltid = tid & 127u, wbuf = 0u;
     const u8* wb = (tid >= 128u) ? ub : gb;
@@ -282,9 +345,19 @@ static __device__ __forceinline__ void dec_gu_body(
     for (u32 c0 = 0u; c0 < blk_per; c0 += step_k) {
         u32 nb = min(step_k, blk_per - c0);
         if (c0 > 0u) prim::block_sync();
-        dec_gu_stage_x(x, signs_in, gate_su, up_su, hidden, repeat, flags, slot, raw, nr, sm_rids,
+        dec_gu_stage_x(x, signs_in, gate_su, up_su, hidden, repeat, flags, slot, raw, nr, my_rid,
                        c0, nb, c_one, j, lane, sm.k.btab);
-#if DEC_GU_PAR
+#if DEC_GU_PAR && DEC_WIDE_PAR
+        if (c_one) {
+            wbuf = dec_gu_kstep_par2<K2, BOOK, WT_WORDS, true>(
+                wb, wsG, c0, nb, blk_per, ltid, u_off, j, lane, aln, wmg, nw, nw1, wbuf, sm, acc_g,
+                acc_u);
+        } else {
+            wbuf = dec_gu_kstep_par2<K2, BOOK, WT_WORDS, false>(
+                wb, wsG, c0, nb, blk_per, ltid, u_off, j, lane, aln, wmg, nw, nw1, wbuf, sm, acc_g,
+                acc_u);
+        }
+#elif DEC_GU_PAR
         if (c_one) {
             wbuf = dec_gu_kstep_par<K2, BOOK, WT_WORDS, true>(
                 wb, wsG, c0, nb, blk_per, ltid, u_off, j, lane, aln, wmg, nw, wbuf, sm, acc_g,
@@ -332,25 +405,32 @@ static __device__ __forceinline__ void dec_gu_body(
 #define DEC_FC1_GU_FAST(NAME, K2, BOOK, WT_WORDS, BLK)                                           \
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_GU_ARGS) {           \
         TESSERA_PDL();                                                                           \
-        __shared__ dec_fc1_smem<WT_WORDS> sm; __shared__ u32 sm_rids[8];                         \
-        __shared__ dec_gu_prep sm_pa;                                                            \
+        __shared__ dec_fc1_smem<WT_WORDS> sm;                                                    \
         u32 c = blockIdx.x, slot = blockIdx.y; dec_slot dsg;                                     \
+        bool grouped = (flags & DEC_GROUPED) != 0u;                                              \
         if (!dec_resolve_slot(gate_w, meta, slot, c == 0u, total_rows, ffn, hidden, count,       \
-                              first, K2, BOOK, (flags & DEC_GROUPED) != 0u, sm_rids, dsg))       \
+                              first, K2, BOOK, grouped, nullptr, dsg))                           \
             return;                                                                              \
+        u32 lane = threadIdx.x & 31u, my_rid = 0u;                                               \
+        if (grouped && lane < dsg.nr) {                                                          \
+            u32 max_t = min(total_rows, (total_rows >> 3u) + count + 1u);                        \
+            my_rid = meta[1u + 3u * max_t + dsg.row0 + lane];                                    \
+        }                                                                                        \
         u32 uek;                                                                                 \
         const u8* umat = trellis::expert_mat_b(up_w, ffn, hidden, K2, BOOK, dsg.b, uek);         \
         if constexpr ((K2) != 0u) {                                                              \
             if (c == 0u && threadIdx.x == 0u) trellis::note_hit(up_w, dsg.b);                    \
         }                                                                                        \
-        if (threadIdx.x == 0u) {                                                                 \
-            sm_pa = {gate_sv, up_sv, down_su, down_btab, ffn, flags, c, slot, dsg.raw, dsg.nr,   \
-                     up_cap, gate_cap};                                                          \
-        }                                                                                        \
         dec_gu_body<K2, BOOK, WT_WORDS>(                                                         \
             dsg.ek, uek, x, signs_in, gate_w, dsg.mat, gate_su, up_w, umat, up_su, hidden, ffn,  \
-            repeat, flags, c, slot, dsg.raw, dsg.nr, sm_rids, sm);                               \
-        dec_gu_finish(&sm_pa, sm.k.btab);                                                        \
+            repeat, flags, c, slot, dsg.raw, dsg.nr, my_rid, sm);                                \
+        dec_gu_prep* sm_pa = reinterpret_cast<dec_gu_prep*>(sm.k.wtiles);                        \
+        if (threadIdx.x == 0u) {                                                                 \
+            *sm_pa = {gate_sv, up_sv, down_su, down_btab, ffn, flags, c, slot, dsg.raw, dsg.nr,  \
+                      up_cap, gate_cap};                                                         \
+        }                                                                                        \
+        prim::block_sync();                                                                      \
+        dec_gu_finish(sm_pa, sm.k.btab);                                                         \
     }
 
 #if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 0 && defined(DEC_ONLY_K2) && defined(DEC_ONLY_K)

@@ -85,6 +85,8 @@ tessera_lower::knob_table! {
     fast_math = 0, knob 0..=1;
     gu_par = 0, knob 0..=1;
     down_par = 0, knob 0..=1;
+    fc1_par = 0, knob 0..=1;
+    wide_par = 0, knob 0..=1;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
     fused_gu_books = 0, knob 0..=1;
@@ -120,11 +122,13 @@ tessera_lower::knob_table! {
     q7x_smem = 1, chip "sm_121";
     fast_math = 1, chip "sm_121";
     fused_gu_min_rows = 2, chip "sm_121";
-    fc1_gu_min_blocks = 4, chip "sm_121";
+    fc1_gu_min_blocks = 3, chip "sm_121";
     gu_par = 1, chip "sm_121";
     down_par = 1, chip "sm_121";
+    fc1_par = 1, chip "sm_121";
+    wide_par = 1, chip "sm_121";
     batch_sk_lo = 192, chip "sm_121";
-    batch_sk_hi = 384, chip "sm_121";
+    batch_sk_hi = 640, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +145,8 @@ pub(crate) struct DecKnobs {
     pub(crate) fast_math: bool,
     pub(crate) gu_par: bool,
     pub(crate) down_par: bool,
+    pub(crate) fc1_par: bool,
+    pub(crate) wide_par: bool,
     pub(crate) fused_gu_all: bool,
 }
 impl DecKnobs {
@@ -158,6 +164,8 @@ impl DecKnobs {
             fast_math: tune.fast_math() != 0,
             gu_par: tune.gu_par() != 0,
             down_par: tune.down_par() != 0,
+            fc1_par: tune.fc1_par() != 0,
+            wide_par: tune.wide_par() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
@@ -209,6 +217,16 @@ impl DecKnobs {
         }
         if self.down_par && kind == 2 && q7x && p.k2 == Some(4) {
             defs.push(("DEC_DOWN_PAR", 1));
+        }
+        if self.fc1_par && kind == 1 && q7x && p.k2.is_some_and(|k2| k2 <= 4) {
+            defs.push(("DEC_FC1_PAR", 1));
+        }
+        if self.wide_par
+            && q7x
+            && p.k2 == Some(4)
+            && ((kind == 4 && self.gu_par) || (kind == 2 && self.down_par))
+        {
+            defs.push(("DEC_WIDE_PAR", 1));
         }
     }
 }
@@ -457,15 +475,20 @@ fn fc1_pick(k: &DecFc1) -> Pick {
         )
     {
         if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
-            p.smem = dec_smem(256 * k.gk2 as usize)[0] + 96;
+            let mult = if k.knobs.wide_par && k.gk2 == 4 { 4 } else { 2 };
+            p.smem = (2048 + 2 * mult * 128 * k.gk2 as usize) * 4;
         }
         return p;
     }
-    q7x_pick_smem(
+    let mut p = q7x_pick_smem(
         dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]),
         0,
         k.knobs.q7x_smem,
-    )
+    );
+    if k.knobs.fc1_par && k.knobs.q7x_smem && p.book == 6 && k.gk2 <= 4 {
+        p.smem = dec_smem(2 * 128 * k.gk2 as usize)[0];
+    }
+    p
 }
 
 /// Fused decode split-K rotated trellis gate, up, and SwiGLU prep.
@@ -478,7 +501,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -669,8 +692,9 @@ fn down_pick(k: &DecDown) -> Pick {
     let slot = 1 + usize::from(k.dual_ob);
     let mut p = q7x_pick_smem(dec_pick(slot, &[(k.dk2, k.dbook)]), slot, k.knobs.q7x_smem);
     if !k.dual_ob && k.knobs.down_par && k.knobs.q7x_smem && p.book == 6 && k.dk2 == 4 {
-        let wt = 2 * 128 * k.dk2 as usize;
-        p.smem = (2 * wt + 4 * 512) * 4 + 32;
+        let mult = if k.knobs.wide_par { 4 } else { 2 };
+        let wt = mult * 128 * k.dk2 as usize;
+        p.smem = (2 * wt + 2 * mult * 512) * 4 + 32;
     }
     p
 }
@@ -689,7 +713,7 @@ fn down_pick(k: &DecDown) -> Pick {
     work = self.max_slots * self.out_dim * self.ffn,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.out_dim, self.ffn, self.count, self.k_top, self.max_slots],
-        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.down_form.name()),
+        (self.dual_ob, self.flags, self.knobs.q7x_smem, self.knobs.down_par, self.knobs.wide_par, self.down_form.name()),
     )),
     unproven,
     pdl,

@@ -97,6 +97,28 @@ static __device__ __forceinline__ void dec_mma_compact(
     }
 }
 
+template <u32 K2, u32 BOOK>
+static __device__ __forceinline__ void dec_mma_compact_pair(
+    const u32* wg, const u32* wu, const u32* xbg, const u32* xbu, u32 j, u32 lane,
+    const trellis::word_map& wm, float acc_g[1][4], float acc_u[1][4]) {
+    constexpr u32 TW = trellis::tile_words_b<K2, BOOK>;
+    bool act = (lane < 4u);
+    const u32* pg = xbg + (lane << 1u);
+    const u32* pu = xbu + (lane << 1u);
+#pragma unroll
+    for (u32 u = 0u; u < 8u; u++) {
+        u32 fg[4], fu[4];
+        trellis::decode_tile_b<K2, BOOK>(wg + (u * 8u + j) * TW, wm, fg);
+        uint2 bg = act ? *reinterpret_cast<const uint2*>(pg + u * 8u) : make_uint2(0u, 0u);
+        u32 fbg[2] = {bg.x, bg.y};
+        trellis::mma_m16n8k16(acc_g[0], fg, fbg);
+        trellis::decode_tile_b<K2, BOOK>(wu + (u * 8u + j) * TW, wm, fu);
+        uint2 bu = act ? *reinterpret_cast<const uint2*>(pu + u * 8u) : make_uint2(0u, 0u);
+        u32 fbu[2] = {bu.x, bu.y};
+        trellis::mma_m16n8k16(acc_u[0], fu, fbu);
+    }
+}
+
 static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, const float v[4]) {
     u32 ks = lane >> 2u, q = lane & 3u, reg = q >> 1u, cl = (q & 1u) << 1u;
     u32* p = tab + (ks * 8u + cl * 2u + reg);
@@ -111,7 +133,7 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #define DEC_COMPACT_CHUNK 8u
 #endif
 #ifndef DEC_K3_BLK
-#define DEC_K3_BLK 4
+#define DEC_K3_BLK (DEC_WIDE_PAR ? 3 : 4)
 #endif
 #ifndef DEC_FC1_K3_BLK
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
@@ -150,6 +172,12 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #ifndef DEC_DOWN_PAR
 #define DEC_DOWN_PAR 0
 #endif
+#ifndef DEC_FC1_PAR
+#define DEC_FC1_PAR 0
+#endif
+#ifndef DEC_WIDE_PAR
+#define DEC_WIDE_PAR 0
+#endif
 #define DEC_Q7X_WT(K2) (DEC_Q7X_SMEM ? (128u * (K2)) : 0u)
 // Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
 #define DEC_CAT3(a, b, c) a##b##c
@@ -166,13 +194,15 @@ static __device__ __forceinline__ void dec_store_compact(u32* tab, u32 lane, con
 #endif
 
 #if DEC_GU_PAR && defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 4
+#define DEC_FC1_WT_M (DEC_WIDE_PAR ? 4u : 2u)
+#elif DEC_FC1_PAR && defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 1
 #define DEC_FC1_WT_M 2u
 #else
 #define DEC_FC1_WT_M 1u
 #endif
 #if DEC_DOWN_PAR && defined(DEC_ONLY_KIND) && DEC_ONLY_KIND == 2
-#define DEC_DN_WT_M 2u
-#define DEC_DN_BT_M 2u
+#define DEC_DN_WT_M (DEC_WIDE_PAR ? 4u : 2u)
+#define DEC_DN_BT_M (DEC_WIDE_PAR ? 4u : 2u)
 #else
 #define DEC_DN_WT_M 1u
 #define DEC_DN_BT_M 1u
@@ -215,8 +245,10 @@ static __device__ __forceinline__ bool dec_resolve_slot(
         u32 b = td[0], off = td[1], nr = td[2];
         if (b >= count) return false;
         const u32* rids = meta + 1u + 3u * max_t + off;
-        if (tid < nr) sm_rids[tid] = rids[tid];
-        prim::block_sync();
+        if (sm_rids != nullptr) {
+            if (tid < nr) sm_rids[tid] = rids[tid];
+            prim::block_sync();
+        }
         ds.b = b; ds.raw = b; ds.row0 = off; ds.nr = nr;
         if (k2 != 0u && mark_hit && tid == 0u && (slot == 0u || td[-3] != b)) trellis::note_hit(w, b);
     } else {
