@@ -19,9 +19,9 @@ pub use kernel::{
     COMMIT, Collective, Crossing, Keeping, Kernel, KernelRef, KeyPart, Needs, PEEK, Resident, Ring,
     RowPlan, SourceKey, kernel_identity, load_key, source_key,
 };
+pub use order::{peak, schedule, schedule_waves, strip_l2};
 pub use plan::{
     KeptInfo, Loaded, Output, Plan, Scratch, Share, Slot, Step, WeightShare, pack_shape, slot_span,
 };
-pub use schedule::OpMeta;
-pub use strip::{StripOp, StripVal, build_strip_plan};
-pub use tessera_codegen::{form, guards};
+pub use selected::{Home, Op, QSA_SCREEN_TAG, Selected, Val, Value, qsa_screen_kept};
+pub use tessera_codegen::{form, guards, prelude};

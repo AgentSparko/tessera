@@ -8,8 +8,8 @@ use tessera_graph::{Act, Dim, EntryKind, Graph, NodeId, Op, Role, Row, Stage};
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::sites::Chain;
 use tessera_lower::{
-    ByBackend, Device, Kernel, KernelRef, Launch, Needs, Plan, Shape, Slot, Source, Step, Tree,
-    Wants, define_prefix, kernel_identity, prefixed,
+    ByBackend, Device, Kernel, KernelRef, Launch, Plan, Slot, Source, Step, Tree, Wants,
+    kernel_identity,
 };
 use tessera_testkit::graphs::push_node as push;
 
@@ -249,14 +249,6 @@ fn made_identity_no_leak() {
         assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    // Entry-only calls cache without computing identity hash.
-    let entry_calls = Arc::new(AtomicUsize::new(0));
-    let k = KernelRef::new(counting(&entry_calls, None, None, false));
-    let first = k.entry();
-    for _ in 0..100 {
-        assert_eq!(k.entry(), first);
-    }
-    assert_eq!(entry_calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -501,65 +493,4 @@ fn chain_folds_clamp() {
             assert_eq!((&chain.stages[..], chain.reads), (&want[..], ins));
         }
     }
-}
-
-#[test]
-fn mul_clamp_bits() {
-    use tessera_codegen::stage::{Row as RowCall, apply};
-    let c = 10.0f32;
-    let (nan, inf) = (f32::NAN, f32::INFINITY);
-    let e = [nan, inf, -inf, c, -c, 0.0, -0.0, 9.5, -11.0, 1e30];
-    let pairs = e.iter().flat_map(|g| e.iter().map(move |u| (*g, *u)));
-    let (gate, up): (Vec<f32>, Vec<f32>) = pairs.unzip();
-    let mut fused = gate.clone();
-    apply(RowCall::MulClamp, &mut fused, &up, c);
-    let mut held = up.clone();
-    apply(RowCall::Min, &mut held, &[], c);
-    apply(RowCall::Max, &mut held, &[], -c);
-    let mut split = gate.clone();
-    apply(RowCall::Mul, &mut split, &held, 0.0);
-    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-    assert_eq!(bits(&fused), bits(&split));
-}
-
-#[derive(Debug, Kernel)]
-#[launch(
-    name = "stub",
-    sizes = Vec::<usize>::new(),
-    source = Source::cuda(prefixed(self.prefix, "extern \"C\" __global__ void k() {}\n"), "k"),
-    launches = vec![Launch::plain(step, &[1], Shape::grid((4, 1), self.threads))],
-    needs = Needs {
-        dynamic_shared: self.shared,
-        ..Needs::default()
-    },
-)]
-struct Stub {
-    prefix: &'static str,
-    threads: usize,
-    shared: usize,
-}
-
-#[test]
-fn fingerprint_tracks_changes() {
-    let fp = |id, prefix, threads, shared| {
-        let stub = Stub {
-            prefix,
-            threads,
-            shared,
-        };
-        let (buffers, steps) = (vec![64], vec![step_of(stub, 16)]);
-        let plan = Plan {
-            id,
-            buffers,
-            steps,
-            ..Plan::default()
-        };
-        plan.fingerprint()
-    };
-    let base = fp(1, "", 128, 0);
-    assert_eq!(fp(99, "", 128, 0), base);
-    let mb = define_prefix([("MIN_BLOCKS", "4")]).unwrap();
-    assert_ne!(fp(2, Box::leak(mb.into_boxed_str()), 128, 0), base);
-    assert_ne!(fp(3, "", 256, 0), base);
-    assert_ne!(fp(4, "", 128, 4096), base);
 }

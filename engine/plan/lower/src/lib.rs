@@ -16,7 +16,7 @@ pub mod kernels;
 pub mod rule;
 pub mod sites;
 
-pub use assign::{assign, assign_side, assign_waves, router_side};
+pub use assign::{assign, assign_side, assign_waves, router_side, schedule_waves};
 pub use cache::{Cache, CacheKey};
 pub use cost::{ASKERS, Ask, Device, UNPROVEN};
 pub use error::{Size, Uncovered, Unsupported};
@@ -26,7 +26,6 @@ pub use recipe::{
     Scoped, Wires, find_knob, knob_faults, knobs, labels, register_knob,
 };
 pub use rule::{Attn, Draft, Propose, Read, Rule, linked, plan_target, rules};
-pub use schedule::{peak, schedule, schedule_waves};
 pub use select::{Home, Op, Report, Selected, Val, Value, select};
 pub use select::{QSA_SCREEN_TAG, qsa_screen_kept, report_to};
 pub use tessera_codegen::{Dialect, Precision, Terms, hip_tiles, ir, kept, prelude, terms};
@@ -45,8 +44,8 @@ pub use tessera_sim::{Cluster, Fit, Link, Tag, Zone, ZoneKind};
 pub use tessera_steps::{
     Arg, COMMIT, Collective, Extent, GUESS, Keeping, KeptInfo, Kernel, KernelRef, KeyPart, Launch,
     Loaded, Needs, Output, PEEK, Plan, Resident, RowPlan, Shape, Share, Slot, Source, SourceKey,
-    Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, prefixed, small, source,
-    source_key,
+    Step, ToArg, WeightShare, define_prefix, kernel_identity, load_key, peak, prefixed, schedule,
+    small, source, source_key,
 };
 pub(crate) use tessera_steps::{Crossing, Ring};
 pub use tessera_work::{Load, Ops};
@@ -142,7 +141,7 @@ fn pack(
     });
     let picked = if let Some(budget) = strip_budget {
         stripped = picked.clone();
-        schedule::strip_l2(&mut stripped, budget);
+        tessera_steps::strip_l2(&mut stripped, budget);
         &stripped
     } else {
         picked

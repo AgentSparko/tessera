@@ -1,9 +1,9 @@
 //! Joins rows of two inputs along the last axis.
 
-use crate::Source;
-use crate::form::Load as Stored;
-use crate::{Extent, Kernel};
-use tessera_codegen::prelude::*;
+use crate::form::plan_entry;
+use tessera_steps::form::Load as Stored;
+use tessera_steps::prelude::*;
+use tessera_steps::{Extent, Source};
 
 /// One thread per output element or quad.
 #[kernel]
@@ -58,16 +58,16 @@ fn join(
 }
 
 /// Each output row: a `left` row, then a `right` row.
-#[derive(Clone, Copy, Debug, Kernel)]
+#[derive(Clone, Copy, Debug, tessera_kernel_macro::Kernel)]
 #[launch(
     join(self.a_form, self.b_form, self.out_form, self.wide()),
-    crate = crate,
+    crate = tessera_steps,
     threads = self.rows.times(self.thread_stride().unwrap_or(0)),
     sizes = [self.left, self.right],
     accepts = join_accepts,
     emits = join_emits,
     source = join_source,
-    source_key = crate::source_key((
+    source_key = tessera_steps::source_key((
         self.a_form.name(),
         self.b_form.name(),
         self.out_form.name(),
@@ -132,6 +132,6 @@ fn join_source(k: &Join) -> Source {
     let wide = k.wide();
     let suffix = if wide { "_x4" } else { "" };
     let forms = [k.a_form.name(), k.b_form.name(), k.out_form.name()];
-    let entry = crate::form::plan_entry(&format!("join{suffix}"), &forms);
+    let entry = plan_entry(&format!("join{suffix}"), &forms);
     Source::named(join_ir(k.a_form, k.b_form, k.out_form, wide), entry)
 }

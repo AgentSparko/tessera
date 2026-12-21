@@ -13,18 +13,7 @@ use crate::{KeptInfo, pack_shape};
 use crate::{Kernel, KernelRef};
 use std::collections::HashMap;
 use tessera_graph::NodeId;
-
-pub const QSA_SCREEN_TAG: u32 = 0x4000_0000;
-
-/// Companion screen kept index for QSA `block_cache` slot `bk`.
-pub fn qsa_screen_kept(bk: u32) -> u32 {
-    debug_assert!(bk & QSA_SCREEN_TAG == 0);
-    bk | QSA_SCREEN_TAG
-}
-
-pub(crate) fn qsa_kept_order(i: u32) -> (u32, u8) {
-    (i & !QSA_SCREEN_TAG, u8::from(i & QSA_SCREEN_TAG != 0))
-}
+use tessera_steps::QSA_SCREEN_TAG;
 
 /// Extra output `(len, form, packed_shape, target)` for `Emit::op`.
 pub(crate) type OutputSpec = (usize, &'static dyn Load, (u8, [u32; 4]), Option<Val>);

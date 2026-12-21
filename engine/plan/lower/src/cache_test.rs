@@ -36,11 +36,11 @@ pub fn scale_add_device() -> Device {
 #[cfg(test)]
 mod tests {
     use super::scale_add_device;
-    use crate::assign::scratch_bytes;
     use crate::cache::Cache;
     use crate::{Limits, Platform, Wants, assign, lower, schedule, select};
     use std::sync::Arc;
     use tessera_graph::DimName::{Context, Rows, Segments};
+    use tessera_steps::assign::scratch_bytes;
     use tessera_testkit::graphs::{push_node, scale_add_chain};
 
     #[test]

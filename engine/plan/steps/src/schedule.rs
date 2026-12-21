@@ -1,7 +1,7 @@
 //! Flat op-value liveness metadata and greedy topological ordering.
 
 /// Precomputed flat op-value indices shared across greedy scheduling passes.
-pub struct OpMeta {
+pub(crate) struct OpMeta {
     pub val_len: Vec<isize>,
     pub init_readers: Vec<usize>,
     all_reads: Vec<u32>,

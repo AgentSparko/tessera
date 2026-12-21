@@ -4,7 +4,7 @@ use crate::kernel::{Kernel, RowPlan, pick_strip_rows};
 use tessera_codegen::form::Load as Form;
 
 /// Compact op view for strip-region discovery.
-pub struct StripOp<'a> {
+pub(crate) struct StripOp<'a> {
     pub zone: u32,
     pub plan: Option<RowPlan>,
     pub kernel: Option<&'a dyn Kernel>,
@@ -33,7 +33,7 @@ impl<'a> StripOp<'a> {
 }
 
 /// Compact value view for strip-region discovery.
-pub struct StripVal {
+pub(crate) struct StripVal {
     pub bytes: usize,
     pub len: usize,
     pub temp: bool,
@@ -575,7 +575,7 @@ pub(crate) enum StripEmit {
 }
 
 /// Full rewrite plan for all L2-strip regions.
-pub struct StripPlan {
+pub(crate) struct StripPlan {
     pub(crate) emits: Vec<StripEmit>,
     pub(crate) edges: Vec<(usize, usize)>,
     pub(crate) interior: Vec<bool>,
@@ -643,7 +643,7 @@ impl StripPlan {
 }
 
 /// Discovers L2-strip regions and builds their expanded strip schedules.
-pub fn build_strip_plan(
+pub(crate) fn build_strip_plan(
     ops: &[StripOp<'_>],
     vals: &[StripVal],
     budget: usize,

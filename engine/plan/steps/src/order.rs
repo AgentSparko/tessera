@@ -1,10 +1,11 @@
 //! Orders ops so the fewest temporary elements are live.
 
-use crate::assign::{assign_waves, scratch_bytes};
+use crate::assign::{CopyKernel, Packing, assign, scratch_bytes};
+use crate::selected::{Home, Op, Selected, Val, Value};
 use crate::pack_shape;
-use crate::select::{Home, Op, Selected, Val, Value};
+use crate::schedule::OpMeta;
+use crate::strip::{StripOp, StripVal, build_strip_plan};
 use std::collections::VecDeque;
-use tessera_steps::{OpMeta, StripOp, StripVal, build_strip_plan};
 
 /// A value's length when it lives in temporaries, else 0.
 fn temp_len(v: &Value) -> usize {
@@ -20,12 +21,12 @@ fn distinct_base<'a>(s: &'a Selected, reads: &'a [Val]) -> impl Iterator<Item = 
 
 /// Runs the ready op that grows live memory least.
 pub fn schedule(s: &Selected) -> Vec<usize> {
-    order(s, false)
+    order(s, None)
 }
 
 /// Runs ready ops in concurrent waves with low growth.
-pub fn schedule_waves(s: &Selected) -> Vec<usize> {
-    order(s, true)
+pub fn schedule_waves(s: &Selected, copy: CopyKernel) -> Vec<usize> {
+    order(s, Some(copy))
 }
 
 fn link(after: &mut [Vec<usize>], waiting: &mut [usize], from: usize, to: usize) {
@@ -132,11 +133,16 @@ fn earliest_allowed(
     earliest
 }
 
-fn packed_scratch(s: &Selected, order: &[usize], waves: bool) -> usize {
-    if waves {
-        assign_waves(s, order).scratch()
-    } else {
-        scratch_bytes(s, order)
+fn packed_scratch(s: &Selected, order: &[usize], waves: Option<CopyKernel>) -> usize {
+    match waves {
+        Some(copy) => {
+            let how = Packing {
+                waves: true,
+                ..Packing::default()
+            };
+            assign(s, order, how, copy).scratch()
+        }
+        None => scratch_bytes(s, order),
     }
 }
 
@@ -217,7 +223,7 @@ fn op_meta(s: &Selected) -> OpMeta {
     )
 }
 
-fn order(s: &Selected, waves: bool) -> Vec<usize> {
+fn order(s: &Selected, waves: Option<CopyKernel>) -> Vec<usize> {
     // Track RAW, WAR, and WAW edges for shared kept buffers.
     let mut last_writer = vec![None::<usize>; s.values.len()];
     let mut readers_since = vec![Vec::<usize>::new(); s.values.len()];
@@ -294,7 +300,7 @@ fn order(s: &Selected, waves: bool) -> Vec<usize> {
     let meta = op_meta(s);
     let greedy = |earliest: Option<&[u32]>| {
         let (a, w, c, e) = (&after, &waiting, &is_comm, &early);
-        meta.greedy_order(waves, a, w, c, e, &weight_only, &next_strip, earliest)
+        meta.greedy_order(waves.is_some(), a, w, c, e, &weight_only, &next_strip, earliest)
     };
     let base = greedy(None);
     if !allowed.iter().any(|&ok| ok) {
@@ -359,7 +365,7 @@ pub fn peak(s: &Selected, order: &[usize]) -> usize {
 }
 
 /// Splits L2-spilling row-independent clusters into L2-resident strips.
-pub(crate) fn strip_l2(s: &mut Selected, budget: usize) {
+pub fn strip_l2(s: &mut Selected, budget: usize) {
     let vals: Vec<_> = s
         .values
         .iter()
