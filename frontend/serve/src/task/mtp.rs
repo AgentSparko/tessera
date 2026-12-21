@@ -55,14 +55,14 @@ struct BuiltIn {
     open: fn(&Load, Settings, Option<usize>) -> Result<(), String>,
 }
 
-crate::adopt! {
+tessera_frontend_registry::registry! {
     /// Every built-in drafter linked into this server.
-    static BUILT_IN: Detect<BuiltIn>, key |b| b.name;
+    static BUILT_IN: Detect<BuiltIn>;
 }
 
-crate::scatter! {
-    #[scatter(BUILT_IN)]
-    static HY4_DFLY: BuiltIn = BuiltIn {
+tessera_frontend_registry::register! {
+    [BUILT_IN]: Detect<BuiltIn>,
+    "DFly" => BuiltIn {
         name: "DFly",
         auto_ok: false,
         found: |o| {
@@ -70,12 +70,12 @@ crate::scatter! {
                 .map_err(|e| e.to_string())
         },
         open: |load, settings, depth| open_hy4_dfly(load, settings, depth.unwrap_or(1)),
-    };
+    }
 }
 
-crate::scatter! {
-    #[scatter(BUILT_IN)]
-    static DS41_DSPARK: BuiltIn = BuiltIn {
+tessera_frontend_registry::register! {
+    [BUILT_IN]: Detect<BuiltIn>,
+    "DSpark" => BuiltIn {
         name: "DSpark",
         auto_ok: true,
         found: |o| {
@@ -83,7 +83,7 @@ crate::scatter! {
                 .map_err(|e| e.to_string())
         },
         open: |load, settings, cap| super::draft::open_dflash(load, settings, &load.options.model, cap),
-    };
+    }
 }
 
 /// Collects backtick and tool-call marker tokens for adaptive mode tracking.
@@ -116,7 +116,7 @@ fn built_in(o: &Options) -> Result<Option<&'static BuiltIn>, String> {
     let mut held: Vec<&'static BuiltIn> = Vec::new();
     for b in BUILT_IN.iter() {
         if (b.found)(o)? {
-            held.push(b);
+            held.push(&b.value);
         }
     }
     match held.as_slice() {
