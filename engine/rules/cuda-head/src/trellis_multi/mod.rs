@@ -27,7 +27,7 @@ tessera_lower::knob_table! {
     target_groups = 96, chip "sm_121";
     target_groups = 188, rows 9..=16, chip "sm_120";
     max_rows = 16, knob 0..=64;
-    max_rows = 40, chip "sm_121";
+    max_rows = 24, chip "sm_121";
     splits, knob 1..=64, unset;
     max_splits = 16, knob 1..=64;
     max_splits = 28, chip "sm_120";

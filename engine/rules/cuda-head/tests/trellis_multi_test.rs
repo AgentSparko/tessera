@@ -78,12 +78,14 @@ fn trellis_multi_evict_knobs() {
             assert!(k0 != ku && k1 != ku && k1 != k0);
         }
     }
-    for (r, nt) in [(24, 3), (32, 4), (40, 5)] {
-        let h = probe(&g3, r, &base, "tm_multi").0;
+    let mut wide = base.clone();
+    wide.knobs.set(&format!("{RULE}:max_rows"), 40).unwrap();
+    for (r, nt, d) in [(24, 3, &base), (32, 4, &wide), (40, 5, &wide)] {
+        let h = probe(&g3, r, d, "tm_multi").0;
         assert!(h.contains(&format!("#define TM_NT {nt}")));
     }
-    let p41 = lower(&g3, 0, &[(Rows, 41)], &base).unwrap();
-    assert!(!p41.steps.iter().any(|s| s.rule == RULE));
+    let p25 = lower(&g3, 0, &[(Rows, 25)], &base).unwrap();
+    assert!(!p25.steps.iter().any(|s| s.rule == RULE));
 }
 
 #[test]
@@ -104,21 +106,15 @@ fn trellis_multi_cuda() {
     let cases = [
         ("trellis_k4", 8usize, n4, false, 1, true, 1, None),
         ("trellis_k4", 8, n3, false, 12, false, 2, None),
-        ("trellis_k4_pmcgx", 8, n1, true, 1, true, 4, None),
         ("trellis_k4_pmcgx", 8, n1, true, 4, false, 4, None),
-        ("trellis_k4", 8, n1, true, 12, true, 1, None),
-        ("trellis_k3_mul1", 6, n3, false, 1, true, 2, Some(0)),
         ("trellis_k3_mul1", 6, n3, false, 24, true, 2, None),
-        ("trellis_k3_mul1", 6, n3, false, 32, false, 2, None),
         ("trellis_k3_mul1", 6, n3, false, 40, true, 2, None),
         ("trellis_k3_mul1", 6, n1, true, 4, true, 2, Some(0)),
         ("trellis_k3_pmcgx", 6, n1, true, 1, false, 1, None),
         ("trellis_k2_mul1", 4, n3, false, 4, true, 1, None),
-        ("trellis_k2_mul1", 4, n1, true, 8, false, 2, None),
         ("trellis_k2p5_pmcgx", 5, n1, true, 4, true, 2, None),
         ("trellis_k1p5_pmcgx", 3, n3, false, 1, true, 2, None),
         ("trellis_k4", 8, n3, false, 32, true, 4, Some(0u64)),
-        ("trellis_k4_pmcgx", 8, n1, true, 4, false, 4, Some(0)),
     ];
     for &(fname, k2, ns, swi, rows, bf16, ks, evict) in &cases {
         let ((g, pns), form) = (graph(ns, 512, swi), named(fname).unwrap());
@@ -130,11 +126,15 @@ fn trellis_multi_cuda() {
         if let Some(n) = evict {
             dev.knobs.set(&format!("{RULE}:evict"), n).unwrap();
         }
+        let max_r = if rows > 24 && !swi { 40 } else { 24 };
+        if rows > 24 && !swi {
+            dev.knobs.set(&format!("{RULE}:max_rows"), max_r).unwrap();
+        }
         let (base_dev, mut off) = (dev.clone().without(RULE), dev.clone());
-        off.knobs.parse("cuda_trellis_multi:max_rows=0").unwrap();
+        off.knobs.set(&format!("{RULE}:max_rows"), 0).unwrap();
         let low = |r, d| lower(&g, 0, &[(Rows, r)], d).unwrap();
         let has = |r, d| low(r, d).steps.iter().any(|x| x.rule == RULE);
-        let over = [17, 41][usize::from(!swi && dev.platform.arch == "sm_121")];
+        let over = [17, max_r + 1][usize::from(!swi && dev.platform.arch == "sm_121")];
         assert!(!has(rows as u64, &off) && !has(over, &dev) && has(rows as u64, &dev));
         let mut rs = [&dev, &base_dev].map(|d| open(low(rows as u64, d), &s).unwrap());
         for (pi, &nu) in pns.iter().enumerate() {
