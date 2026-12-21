@@ -43,6 +43,8 @@ tessera_lower::knob_table! {
     kernel "dualhead" as Share;
     // Expected candidate share per input row, per mille.
     cand = 2, knob 0..=1000;
+    // Minimum BF16 rows for tensor-core screening (33 disables).
+    mma_rows = 8, knob 1..=33;
 }
 
 tessera_lower::kernel_module! {
@@ -51,8 +53,8 @@ tessera_lower::kernel_module! {
     rule = "cuda_screened_head",
     over = [
         rows = 4, rows 3..=4, chip "sm_121";
-        warps = 16, rows 3..=8, chip "sm_121";
-        vrows = 2, rows 3..=8, chip "sm_121";
+        warps = 16, rows 3..=7, chip "sm_121";
+        vrows = 2, rows 3..=7, chip "sm_121";
     ],
 }
 
@@ -131,6 +133,7 @@ struct Head {
     n: usize,
     k: usize,
     x_bf16: bool,
+    mma: bool,
     exact: bool,
     post: Post,
     /// Expected candidate share per row, per mille.
@@ -164,8 +167,22 @@ impl Head {
         }
     }
 
+    fn use_mma(&self) -> bool {
+        self.mma && matches!(self.stage, Stage::Screen(_) | Stage::ScreenAb)
+    }
+
     fn entry(&self) -> &'static str {
-        &self.name()["cuda_".len()..]
+        if self.use_mma() {
+            match (self.stage, self.rows) {
+                (Stage::Screen(_), ..=16) => "dh_screen_mma",
+                (Stage::Screen(_), _) => "dh_screen_mma2",
+                (Stage::ScreenAb, ..=16) => "dh_screen_ab_mma",
+                (Stage::ScreenAb, _) => "dh_screen_ab_mma2",
+                _ => unreachable!(),
+            }
+        } else {
+            &self.name()["cuda_".len()..]
+        }
     }
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
@@ -185,12 +202,19 @@ impl Head {
 
     fn needs(&self) -> Needs {
         let norms = match self.stage {
-            Stage::Screen(_) | Stage::ScreenAb => self.rows * self.k / 32 * 4,
+            Stage::Screen(_) | Stage::ScreenAb => self.rows * self.k / 32 * 2,
             _ => 0,
+        };
+        let static_smem = if self.use_mma() {
+            let max_r = if self.rows <= 16 { 16 } else { 32 };
+            self.tune.warps() * (8 * 33 + 8 * 7 + max_r * 2) * 4 + max_r * 4
+        } else {
+            0
         };
         Needs {
             dynamic_shared: norms,
-            ..PORT.module.needs(0, self.threads())
+            bf16_tile: self.use_mma(),
+            ..PORT.module.needs(static_smem, self.threads())
         }
     }
 
@@ -220,31 +244,43 @@ impl Head {
         let (group, unroll) = (self.tune.rows() as f64, self.tune.unroll() as f64);
         // Each row group rereads the records, and shares their loads.
         let (sweeps, shared) = ((rows / group).ceil(), rows.min(group));
+        let screen_load = |written| {
+            if self.use_mma() {
+                let groups_k = (self.k / 32) as f64;
+                let nv_tiles = (self.tune.tile() / self.tune.warps() / 8).max(1) as f64;
+                let m_blocks = self.rows.div_ceil(16) as f64;
+                (
+                    tiles,
+                    vec![x, records],
+                    written,
+                    nv_tiles * groups_k * m_blocks,
+                    Ops {
+                        bf16_flops: 256.0,
+                        float: 8.0,
+                        decode: 8.0,
+                        loads: 2.0,
+                        held: 64.0,
+                        ..Ops::default()
+                    },
+                )
+            } else {
+                (
+                    tiles,
+                    vec![x, records * sweeps],
+                    written,
+                    warp_rows / vrows * chunks * rows,
+                    Ops {
+                        float: 10.0 * vrows,
+                        loads: x_loads + vrows / shared,
+                        held: 2.0 * vrows * group + 3.0 * vrows * unroll + 96.0,
+                        ..Ops::default()
+                    },
+                )
+            }
+        };
         let (groups, reads, written, trips, trip) = match self.stage {
-            Stage::Screen(floors) => (
-                tiles,
-                vec![x, records * sweeps],
-                bounds + if floors { pairs } else { 0.0 },
-                warp_rows / vrows * chunks * rows,
-                Ops {
-                    float: 10.0 * vrows,
-                    loads: x_loads + vrows / shared,
-                    held: 2.0 * vrows * group + 3.0 * vrows * unroll + 96.0,
-                    ..Ops::default()
-                },
-            ),
-            Stage::ScreenAb => (
-                tiles,
-                vec![x, records * sweeps],
-                2.0 * bounds + pairs,
-                warp_rows / vrows * chunks * rows,
-                Ops {
-                    float: 10.0 * vrows,
-                    loads: x_loads + vrows / shared,
-                    held: 2.0 * vrows * group + 3.0 * vrows * unroll + 96.0,
-                    ..Ops::default()
-                },
-            ),
+            Stage::Screen(floors) => screen_load(bounds + if floors { pairs } else { 0.0 }),
+            Stage::ScreenAb => screen_load(2.0 * bounds + pairs),
             Stage::Seed => (
                 self.rows,
                 vec![x, 2.0 * rows * k, pairs],
@@ -345,7 +381,12 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
         return None;
     }
     let tune = port.tune(&tree.knobs, &target(tree, rows));
-    let share = Share::of(&tree.knobs).cand();
+    let knobs = Share::of(&tree.knobs);
+    let share = knobs.cand();
+    let mma = x_bf16
+        && rows >= knobs.mma_rows()
+        && tune.warps() <= 16
+        && tessera_device::sm_arch(&tree.chip).is_some_and(|v| v >= 80);
     // MTP drafts read tapped rows and skip the exact rescore.
     let exact = !matches!(tree.g.nodes[tree.node(x).from.0 as usize].op, Op::Input { entry, port }
         if tree.g.entries[entry as usize].inputs[port as usize].role == Role::Taps);
@@ -356,6 +397,7 @@ fn screened(tree: &Tree, mat: T, port: &'static base::Port) -> Option<([T; 3], H
         n,
         k,
         x_bf16,
+        mma,
         exact,
         post: Post::none(),
         share,
