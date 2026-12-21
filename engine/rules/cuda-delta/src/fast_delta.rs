@@ -361,7 +361,7 @@ fn rec_defs(v_tile: usize, bound: Option<(&'static str, usize)>) -> Vec<(&'stati
     order = Order::PerConfig,
     accepts = rec_accepts,
     emits = rec_emits,
-    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, if self.v_tile == 16 { 24256 } else { 32128 }, 128) },
+    needs = Needs { fp16_tile: true, ..needs(Backend::Cuda, if self.v_tile == 16 { 23616 } else { 30848 }, 128) },
     source = delta_source("tessera_fast_delta_rec", rec_defs(self.v_tile, self.bound)),
     launches = rec_launches,
     load = rec_load,
