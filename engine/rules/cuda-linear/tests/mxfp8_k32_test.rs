@@ -690,4 +690,23 @@ fn mxfp8_k32_knobs_scope() {
             [e128, e64]
         );
     }
+    // mxint8 disables MK_BLACKWELL on sm_121, so Tc/Mm128Tc report non-blackwell SMEM.
+    let i8 = named("mxint8").expect("mxint8 form");
+    let dev_i8 = Device::default()
+        .on(cuda_platform("sm_121", "NVIDIA GB10"))
+        .pinned(Pins::all(F32_FORM).pin("up", i8).pin("w", i8))
+        .with_compute(Compute::Bf16);
+    for (g, r, bw_smem, i8_smem) in [
+        (&g_mm_wide, 24u64, 37_632usize, 38_144usize),
+        (&g_mm_wide, 65, 46_336, 47_360),
+        (&g_hc, 64, 37_632, 38_144),
+        (&g_hc, 65, 46_336, 47_360),
+    ] {
+        let s_fp8 = step(g, r, &base);
+        let s_i8 = step(g, r, &dev_i8);
+        assert_eq!(s_fp8.kernel.needs().group_bytes, bw_smem);
+        assert_eq!(s_i8.kernel.needs().group_bytes, i8_smem);
+        assert!(step_text(&s_i8).contains("#define W_I8 1"));
+        assert_ne!(s_fp8.kernel.load_key(), s_i8.kernel.load_key());
+    }
 }

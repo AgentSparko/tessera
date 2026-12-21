@@ -29,6 +29,7 @@ pub(super) struct DownAddSite {
     pub x: T,
     pub w: T,
     pub res: T,
+    pub m: usize,
     pub n: usize,
     pub k: usize,
     pub io_flags: u32,
@@ -204,7 +205,7 @@ pub(super) fn match_situ(tree: &Tree, at: T, max_rows: usize) -> Option<SituSite
     })
 }
 
-/// Matches unscaled single-row SiTU-fed `Add(Matmul, residual)` choices at `at`.
+/// Matches unscaled `M <= 8` SiTU-fed `Add(Matmul, residual)` choices at `at`.
 pub(super) fn match_down_adds(tree: &Tree, at: T) -> Vec<DownAddSite> {
     let node = tree.node(at);
     if node.term != Term::Stage(Stage::Add) {
@@ -240,9 +241,13 @@ pub(super) fn match_down_adds(tree: &Tree, at: T) -> Vec<DownAddSite> {
         let [x, w] = mat_node.args[..] else {
             continue;
         };
-        if !tree.leaf(w) || match_situ(tree, x, 1).is_none() {
+        if !tree.leaf(w) {
             continue;
         }
+        let Some(situ) = match_situ(tree, x, MAX_SITU_M) else {
+            continue;
+        };
+        let m = situ.m;
         let Some(x_bf16) = form_bf16(tree.node(x).form) else {
             continue;
         };
@@ -250,13 +255,18 @@ pub(super) fn match_down_adds(tree: &Tree, at: T) -> Vec<DownAddSite> {
         let [n, k] = w_node.shape[..] else {
             continue;
         };
-        if tree.elements(x) != k || tree.elements(res_t) != n || tree.elements(at) != n {
+        if tree.node(x).shape.last() != Some(&k)
+            || tree.node(at).shape.last() != Some(&n)
+            || tree.elements(x) != m * k
+            || tree.elements(res_t) != m * n
+            || tree.elements(at) != m * n
+        {
             continue;
         }
-        if w_node.form.name() != "mxfp8" {
+        let Some(kind) = WeightKind::from_form(w_node.form).filter(|k| k.is_mx8()) else {
             continue;
-        }
-        if check_situ_bounds(WeightKind::Mxfp8, 1, n, k).is_none() {
+        };
+        if check_situ_bounds(kind, m, n, k).is_none() {
             continue;
         }
         let io_flags = u32::from(x_bf16)
@@ -267,6 +277,7 @@ pub(super) fn match_down_adds(tree: &Tree, at: T) -> Vec<DownAddSite> {
             x,
             w,
             res: res_t,
+            m,
             n,
             k,
             io_flags,

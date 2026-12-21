@@ -98,20 +98,22 @@ fn mxfp8_small_batch_smem() {
         (2048, 576, 16, R16_SK, sm + 16); (768, 4096, 8, R8, sm256);
         (768, 256, 8, R8_SK, sm256 + 16)
     ] {
-        let plan = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
-        let step = &plan.steps[0];
-        assert_eq!(step.kernel.source().entry(), want);
-        assert_eq!(step.kernel.needs().group_bytes, smem);
+        let p = lower(&linear(&rows, k, n), 0, &[(Rows, m)], &dev).unwrap();
+        let k = &p.steps[0].kernel;
+        assert_eq!((k.source().entry(), k.needs().group_bytes), (want, smem));
     }
+    let dev_i8 = dev.clone().pinned(Pins::all(named("mxint8").unwrap()));
     for (n, want, smem) in [
         (2048u64, "tessera_mm_mxfp8_r8_m2", sm256),
         (768, "tessera_mm_mxfp8_r8_m2_sk", sm256 + 16),
     ] {
         let g = multi_graph(&rows, 768, &[n, n], None, false);
-        let plan = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
-        let step = find_multi(&plan).unwrap();
-        assert_eq!(step.kernel.source().entry(), want);
-        assert_eq!(step.kernel.needs().group_bytes, smem);
+        let p = lower(&g, 0, &[(Rows, 8)], &dev).unwrap();
+        let pi = lower(&g, 0, &[(Rows, 8)], &dev_i8).unwrap();
+        let (st, si) = (find_multi(&p).unwrap(), find_multi(&pi).unwrap());
+        let (k, ki) = (&st.kernel, &si.kernel);
+        assert_eq!((k.source().entry(), k.needs().group_bytes), (want, smem));
+        assert!(k.load_key() != ki.load_key() && fixed_meta(si).1.contains("W_I8 1"));
     }
 }
 #[test]

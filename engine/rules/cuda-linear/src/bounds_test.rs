@@ -108,6 +108,11 @@ fn mxfp8_decode_rejects_wrap() {
     assert!(dec::check_bounds(1, dec::MAX_N + 1, 2048).is_none());
     assert!(dec::check_bounds(1, 2048, dec::MAX_K + 1).is_none());
     assert!(dec::check_bounds(4, 2048, 8192).is_some());
+    assert!(dec::check_bounds(4, 7168, 576).is_some());
+    assert!(dec::check_bounds(4, 7168, 608).is_some());
+    assert!(dec::check_bounds(4, 7168, 896).is_some());
+    assert!(dec::check_bounds(1, 256, 320).is_none());
+    assert!(dec::check_bounds(1, 7168, 540).is_none());
 }
 
 #[test]
