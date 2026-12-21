@@ -82,6 +82,15 @@ fn decode_cursor(r: &mut Reader) -> Option<(u64, u64)> {
     Some((s0 | (s1 << 32), p0 | (p1 << 32)))
 }
 
+/// Reads record count bounded by remaining payload bytes.
+fn wire_count(r: &mut Reader, min_record_bytes: usize) -> Result<usize, Error> {
+    let count = r.u32().ok_or(Error::Wire)? as usize;
+    if count > r.0.len() / min_record_bytes {
+        return Err(Error::Wire);
+    }
+    Ok(count)
+}
+
 fn encode_opt_head(w: &mut Writer, head: Option<&Head>) {
     match head {
         Some(h) => {
@@ -246,7 +255,7 @@ pub fn sync_prefill(
     if r.u32() != Some(PREFILL_TAG) {
         return Err(Error::Wire);
     }
-    let count = r.u32().ok_or(Error::Wire)? as usize;
+    let count = wire_count(&mut r, 32)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let (anchor, emitted, flags) = (
@@ -348,7 +357,7 @@ pub fn sync_outcomes(
     if r.u32() != Some(OUTCOME_TAG) {
         return Err(Error::Wire);
     }
-    let count = r.u32().ok_or(Error::Wire)? as usize;
+    let count = wire_count(&mut r, 40)?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let accepted = r.u32().ok_or(Error::Wire)? as usize;
@@ -663,3 +672,6 @@ pub fn run_guided_head(
         p_off: 0,
     })
 }
+
+#[cfg(test)]
+mod wire_test;

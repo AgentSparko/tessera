@@ -2,6 +2,8 @@
 
 /// Chooses the retained run to end, by slot.
 pub trait Evict: Send {
+    /// Clones the eviction policy for a pool snapshot.
+    fn clone_box(&self) -> Box<dyn Evict>;
     /// The run at `at` became retained.
     fn retained(&mut self, at: usize);
     /// A new run shares the rows of `at`.
@@ -12,8 +14,14 @@ pub trait Evict: Send {
     fn victim(&mut self) -> Option<usize>;
 }
 
+impl Clone for Box<dyn Evict> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
 /// Ends the run retained first.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Oldest {
     /// Each slot's retirement number. Zero: not retained.
     stamps: Vec<u64>,
@@ -21,6 +29,10 @@ pub struct Oldest {
 }
 
 impl Evict for Oldest {
+    fn clone_box(&self) -> Box<dyn Evict> {
+        Box::new(self.clone())
+    }
+
     fn retained(&mut self, at: usize) {
         if self.stamps.len() <= at {
             self.stamps.resize(at + 1, 0);

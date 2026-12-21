@@ -21,10 +21,52 @@ fn copy_pair(
     save: bool,
 ) -> Result<bool, Error> {
     let (tb, db) = bytes.split_at_mut(split);
-    if !target.copy_mark(slot, upto, tb, save)? {
+    if save {
+        // Saving only downloads state without mutating live slots.
+        if !target.copy_mark(slot, upto, tb, true)? {
+            return Ok(false);
+        }
+        return drafter.copy_mark(slot, upto, db, true);
+    }
+
+    // Snapshot both sides before uploading so restores roll back.
+    let mut target_backup = vec![0u8; tb.len()];
+    let mut drafter_backup = vec![0u8; db.len()];
+    if !target.copy_mark(slot, upto, &mut target_backup, true)? {
         return Ok(false);
     }
-    drafter.copy_mark(slot, upto, db, save)
+    if !drafter.copy_mark(slot, upto, &mut drafter_backup, true)? {
+        return Ok(false);
+    }
+
+    let target_res = target.copy_mark(slot, upto, tb, false);
+    let drafter_res = drafter.copy_mark(slot, upto, db, false);
+    let target_touched = !matches!(&target_res, Ok(false));
+    let drafter_touched = !matches!(&drafter_res, Ok(false));
+    let result = match (target_res, drafter_res) {
+        (Ok(true), Ok(true)) => Ok(true),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Ok(false),
+    };
+    if result.as_ref().is_ok_and(|&ok| ok) || (!target_touched && !drafter_touched) {
+        return result;
+    }
+
+    let target_back = if target_touched {
+        target.copy_mark(slot, upto, &mut target_backup, false)
+    } else {
+        Ok(true)
+    };
+    let drafter_back = if drafter_touched {
+        drafter.copy_mark(slot, upto, &mut drafter_backup, false)
+    } else {
+        Ok(true)
+    };
+    match (target_back, drafter_back) {
+        (Ok(true), Ok(true)) => result,
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Err(Error::Stateful),
+    }
 }
 
 impl BatchMtp<'_> {

@@ -17,6 +17,19 @@ fn admission_counts_worst() {
 }
 
 #[test]
+fn pool_snapshot_roundtrip() {
+    let mut pool = Pool::new(4, 2, Box::new(Oldest::default()));
+    let run = pool.reserve(T, 1, 2).unwrap();
+    let snapshot = pool.clone();
+    let before = snapshot.digest();
+    pool.widen(run, 4).unwrap();
+    pool.grow(run, 4).unwrap();
+    assert_ne!(pool.digest(), before);
+    pool = snapshot;
+    assert_eq!(pool.digest(), before);
+}
+
+#[test]
 fn shared_writes_copy() {
     let mut pool = Pool::new(8, 2, Box::new(Oldest::default()));
     let a = pool.reserve(T, 3, 6).unwrap();

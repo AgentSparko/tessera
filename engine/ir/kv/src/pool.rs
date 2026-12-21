@@ -42,6 +42,7 @@ pub enum Error {
     TierFull,
 }
 
+#[derive(Clone)]
 struct Run {
     tag: Tag,
     pages: Vec<u32>,
@@ -51,7 +52,7 @@ struct Run {
     retained: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Slot {
     generation: u32,
     run: Option<Run>,
@@ -71,6 +72,7 @@ pub struct Stats {
 }
 
 /// Pages and their holders. Equal calls give equal pools.
+#[derive(Clone)]
 pub struct Pool {
     page: usize,
     /// Each page's holders: live runs, then retained runs.

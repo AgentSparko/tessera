@@ -1,4 +1,6 @@
-use super::{BridgeConfig, Config, MarkovConfig, TargetSpec, stepper, stepper_host_embed};
+use super::{
+    BridgeConfig, Config, MarkovConfig, TargetSpec, default_layers, stepper, stepper_host_embed,
+};
 use tessera_graph::{Op, Parts, Placement, Role, Stage};
 use tessera_models_core::dflash_shard;
 use tessera_models_core::keys::{Keys, Offered};
@@ -25,6 +27,8 @@ fn parse(json: &str, target: &TargetSpec) -> Result<Config, String> {
 
 #[test]
 fn speculators_dspark() {
+    assert!(default_layers(u64::MAX, u64::MAX).is_empty() && default_layers(4, 5).is_empty());
+    assert_eq!(default_layers(36, 5), vec![1, 9, 17, 25, 33]);
     let kimi = kimi_target();
     let cfg = parse(KIMI_DSPARK, &kimi).unwrap();
     assert_eq!(cfg.target_layers, vec![75, 79, 83, 87, 91]);

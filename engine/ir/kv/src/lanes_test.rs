@@ -32,6 +32,18 @@ fn tracks_dirty_ranges() {
     assert_eq!(leader.pending(), vec![(10, &[0][..])]);
 }
 
+#[test]
+fn snapshot_restores_page_tables() {
+    let mut lanes = Lanes::new(16, 16, 2, 12);
+    let _ = lanes.take_dirty();
+    let snapshot = lanes.snapshot();
+    lanes.set(1, &[0, 0, 7]);
+    assert!(!lanes.pending().is_empty());
+    lanes.restore(snapshot);
+    assert!(lanes.pending().is_empty());
+    assert!(lanes.take_dirty().is_empty());
+}
+
 /// A split table of `vram` pages, holding `ahead` steps free.
 fn tiered(vram: usize, ahead: usize) -> Lanes {
     let mut lanes = Lanes::new_split(16, 2 * PAGES, 2, vram, PAGES);

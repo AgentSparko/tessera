@@ -315,7 +315,7 @@ pub struct Config {
 
 /// Evenly spaced 0-based target layer indices for `draft_layers`.
 pub fn default_layers(target_layers: u64, draft_layers: u64) -> Vec<u64> {
-    if draft_layers == 0 || target_layers == 0 {
+    if draft_layers == 0 || target_layers == 0 || draft_layers > target_layers {
         return Vec::new();
     }
     if draft_layers == 1 {
@@ -325,7 +325,13 @@ pub fn default_layers(target_layers: u64, draft_layers: u64) -> Vec<u64> {
     let end = target_layers.saturating_sub(3).max(start);
     let span = (end - start) as f64;
     let denom = (draft_layers - 1) as f64;
-    let mut out = Vec::with_capacity(draft_layers as usize);
+    let Ok(cap) = usize::try_from(draft_layers) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(cap).is_err() {
+        return Vec::new();
+    }
     for i in 0..draft_layers {
         let pos = start + ((i as f64 * span) / denom).round() as u64;
         out.push(pos);

@@ -13,7 +13,7 @@ pub mod uring_pool;
 
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};
-pub use lanes::Lanes;
+pub use lanes::{Lanes, LanesSnapshot};
 pub use pool::{Error, PageCopy, Pool, RunId, Stats, Tag};
 pub use prefix::Prefixes;
 pub use reuse::{Begin, Why, begin};

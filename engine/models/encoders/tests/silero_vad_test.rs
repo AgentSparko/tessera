@@ -77,6 +77,24 @@ fn config_and_framing() {
 }
 
 #[test]
+fn invalid_stft_geometry() {
+    let mut cfg = Config::release();
+    cfg.stft_hop = 0;
+    assert_eq!(cfg.stft_frames(), 0);
+    assert!(frame_pcm(&cfg, &[0.0; CONTEXT_SAMPLES], &[0.0; WINDOW_SAMPLES]).is_empty());
+
+    cfg = Config::release();
+    cfg.stft_filter = cfg.context_samples * 2 + cfg.window_samples + 1;
+    assert_eq!(cfg.stft_frames(), 0);
+    assert!(frame_pcm(&cfg, &[0.0; CONTEXT_SAMPLES], &[0.0; WINDOW_SAMPLES]).is_empty());
+
+    cfg = Config::release();
+    assert!(frame_pcm(&cfg, &[], &[]).is_empty());
+    cfg.context_samples = u64::MAX;
+    assert_eq!(cfg.stft_frames(), 0);
+}
+
+#[test]
 fn graph_matches_ref() {
     let cfg = Config::release();
     let g = program(&cfg);

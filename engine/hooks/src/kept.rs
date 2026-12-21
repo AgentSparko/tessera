@@ -223,6 +223,12 @@ impl SnapTrack {
 
 pub(crate) use crate::slot_snaps::{ExactSlot, match_exact};
 
+/// Pool and lane-count state changed by `Kept::grow`.
+pub struct KeptGrowSnapshot {
+    pool: Pool,
+    laned: Option<Vec<usize>>,
+}
+
 /// Dense: each slot is one page of `context` rows.
 pub struct Kept {
     pub(crate) pool: Pool,
@@ -259,6 +265,20 @@ pub struct Kept {
 }
 
 impl Kept {
+    /// Captures the state changed by a paged grow operation.
+    pub fn grow_snapshot(&self) -> KeptGrowSnapshot {
+        KeptGrowSnapshot {
+            pool: self.pool.clone(),
+            laned: self.laned.clone(),
+        }
+    }
+
+    /// Restores a snapshot captured by `grow_snapshot`.
+    pub fn restore_grow(&mut self, snapshot: KeptGrowSnapshot) {
+        self.pool = snapshot.pool;
+        self.laned = snapshot.laned;
+    }
+
     pub fn new(slots: usize, context: usize) -> Self {
         Self {
             pool: Pool::new(slots, context, Box::new(Oldest::default())),

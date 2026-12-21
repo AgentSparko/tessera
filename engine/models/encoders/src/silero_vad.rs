@@ -77,7 +77,7 @@ impl Config {
             ch.get(2).copied().unwrap_or(def.enc_channels[2]),
             ch.get(3).copied().unwrap_or(def.enc_channels[3]),
         ];
-        Self {
+        let cfg = Self {
             sample_rate: keys.or(&["sample_rate"], def.sample_rate),
             window_samples: keys.or(&["window_size_samples"], def.window_samples),
             context_samples: keys.or(&["context_size_samples"], def.context_samples),
@@ -86,7 +86,17 @@ impl Config {
             enc_channels,
             enc_kernel: keys.or(&["encoder_kernel_size"], def.enc_kernel),
             hidden: keys.or(&["hidden_size"], def.hidden),
+        };
+        if cfg.stft_hop == 0 {
+            keys.misfit("stft_hop_length", "must be nonzero");
         }
+        if cfg.stft_filter == 0 || cfg.stft_frames() == 0 {
+            keys.misfit("stft_filter_length", "must fit the padded input");
+        }
+        if cfg.context_samples > 0 && cfg.window_samples == 0 {
+            keys.misfit("window_size_samples", "must be nonzero with context");
+        }
+        cfg
     }
 
     /// Frequency bins produced by the STFT basis (`filter / 2 + 1`).
@@ -96,8 +106,16 @@ impl Config {
 
     /// Number of overlapping STFT frames per chunk.
     pub fn stft_frames(&self) -> u64 {
-        let total = self.context_samples + self.window_samples + self.context_samples;
-        (total - self.stft_filter) / self.stft_hop + 1
+        let total = self
+            .context_samples
+            .checked_add(self.window_samples)
+            .and_then(|n| n.checked_add(self.context_samples));
+        match (total, self.stft_filter, self.stft_hop) {
+            (Some(total), filter, hop) if filter > 0 && hop > 0 && filter <= total => {
+                (total - filter) / hop + 1
+            }
+            _ => 0,
+        }
     }
 
     fn dims(&self) -> Vec<Dim> {
@@ -123,25 +141,69 @@ impl Config {
     }
 }
 
-/// Prepends `context`, right-reflects `64` samples, and slices `[4, 256]`.
+/// Frames `context` and `pcm` into `[4, 256]` STFT windows.
 pub fn frame_pcm(c: &Config, context: &[f32], pcm: &[f32]) -> Vec<f32> {
-    let ctx = c.context_samples as usize;
-    let win = c.window_samples as usize;
-    let filt = c.stft_filter as usize;
-    let hop = c.stft_hop as usize;
-    let frames = c.stft_frames() as usize;
-    let n = ctx + win;
-    let mut buf = Vec::with_capacity(n + ctx);
+    let (Ok(ctx), Ok(win), Ok(filt), Ok(hop)) = (
+        usize::try_from(c.context_samples),
+        usize::try_from(c.window_samples),
+        usize::try_from(c.stft_filter),
+        usize::try_from(c.stft_hop),
+    ) else {
+        return Vec::new();
+    };
+    let frames = c.stft_frames();
+    if frames == 0 || filt == 0 || hop == 0 {
+        return Vec::new();
+    }
+    if ctx > 0 && win == 0 {
+        return Vec::new();
+    }
+    let Ok(frames) = usize::try_from(frames) else {
+        return Vec::new();
+    };
+    let Some(n) = ctx.checked_add(win) else {
+        return Vec::new();
+    };
+    let Some(cap) = n.checked_add(ctx) else {
+        return Vec::new();
+    };
+    if context.len() < ctx || pcm.len() < win {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(cap).is_err() {
+        return Vec::new();
+    }
     buf.extend_from_slice(&context[..ctx]);
     buf.extend_from_slice(&pcm[..win]);
     // Matches PyTorch ReflectionPad1d((0, ctx)): mirrors excluding endpoint.
     for i in 0..ctx {
-        buf.push(buf[n - 2 - i]);
+        let Some(idx) = i.checked_add(2).and_then(|v| n.checked_sub(v)) else {
+            return Vec::new();
+        };
+        let Some(&v) = buf.get(idx) else {
+            return Vec::new();
+        };
+        buf.push(v);
     }
-    let mut out = Vec::with_capacity(frames * filt);
+    let Some(out_cap) = frames.checked_mul(filt) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_cap).is_err() {
+        return Vec::new();
+    }
     for t in 0..frames {
-        let start = t * hop;
-        out.extend_from_slice(&buf[start..start + filt]);
+        let Some(start) = t.checked_mul(hop) else {
+            return Vec::new();
+        };
+        let Some(end) = start.checked_add(filt) else {
+            return Vec::new();
+        };
+        let Some(slice) = buf.get(start..end) else {
+            return Vec::new();
+        };
+        out.extend_from_slice(slice);
     }
     out
 }

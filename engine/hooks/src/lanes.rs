@@ -2,7 +2,7 @@
 
 use crate::{Error, Kept};
 use tessera_engine_comm::{Reader, Writer};
-pub use tessera_kv::Lanes;
+pub use tessera_kv::{Lanes, LanesSnapshot};
 use tessera_kv::{PageCopy, RunId};
 use tessera_lower::{Device, Plan, Recipe};
 

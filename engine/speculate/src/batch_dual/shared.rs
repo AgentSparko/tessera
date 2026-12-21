@@ -198,6 +198,28 @@ fn dual_with_growth_taps<P: KeptPeer>(
     }
 }
 
+type KeptCopySnapshot = (
+    Option<tessera_engine_hooks::KeptGrowSnapshot>,
+    Option<tessera_engine_hooks::LanesSnapshot>,
+    Option<tessera_engine_hooks::LanesSnapshot>,
+);
+
+fn restore_kept_snapshot(
+    core: &mut BatchCore<'_>,
+    peer: &mut impl KeptPeer,
+    (kept, target, peer_lanes): KeptCopySnapshot,
+) {
+    if let (Some(snapshot), Some(kept)) = (kept, core.kept.as_mut()) {
+        kept.restore_grow(snapshot);
+    }
+    if let (Some(snapshot), Some(lanes)) = (target, core.target.lanes_mut()) {
+        lanes.restore(snapshot);
+    }
+    if let (Some(snapshot), Some(lanes)) = (peer_lanes, peer.peer_lanes_mut()) {
+        lanes.restore(snapshot);
+    }
+}
+
 fn sync_kept_copies(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
@@ -208,23 +230,45 @@ fn sync_kept_copies(
         Option<&mut Lanes>,
     ) -> Result<Vec<tessera_kv::PageCopy>, Error>,
 ) -> Result<(), Error> {
-    dual_with_growth_taps(core, peer, live_taps, |core, peer| {
-        let (Some(kept), Some(page)) = (&mut core.kept, core.target.lanes().map(|l| l.page)) else {
-            return Ok(());
-        };
-        let copies = grow(
-            kept,
-            core.target.lanes_mut().expect("target lanes"),
-            peer.peer_lanes_mut(),
-        )?;
-        if !copies.is_empty() {
-            core.target.copy_kept_pages(page, &copies, None)?;
-            if peer.peer_lanes().is_some() {
-                peer.peer_copy_pages(page, &copies)?;
+    let mut rollback = None;
+    let res = dual_with_growth_taps(core, peer, live_taps, |core, peer| {
+        rollback = Some((
+            core.kept.as_ref().map(Kept::grow_snapshot),
+            core.target.lanes().map(Lanes::snapshot),
+            peer.peer_lanes().map(Lanes::snapshot),
+        ));
+        let res: Result<(), Error> = (|| {
+            let (Some(kept), Some(page)) =
+                (&mut core.kept, core.target.lanes().map(|l| l.page))
+            else {
+                return Ok(());
+            };
+            let copies = grow(
+                kept,
+                core.target.lanes_mut().expect("target lanes"),
+                peer.peer_lanes_mut(),
+            )?;
+            if !copies.is_empty() {
+                core.target.copy_kept_pages(page, &copies, None)?;
+                if peer.peer_lanes().is_some() {
+                    peer.peer_copy_pages(page, &copies)?;
+                }
             }
+            Ok(())
+        })();
+        if res.is_err()
+            && let Some(snapshot) = rollback.take()
+        {
+            restore_kept_snapshot(core, peer, snapshot);
         }
-        Ok(())
-    })
+        res
+    });
+    if res.is_err()
+        && let Some(snapshot) = rollback
+    {
+        restore_kept_snapshot(core, peer, snapshot);
+    }
+    res
 }
 
 pub(crate) fn dual_ensure_pages(

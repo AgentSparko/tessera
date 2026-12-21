@@ -710,6 +710,9 @@ pub fn decode_forks(bytes: &[u8]) -> Option<Vec<BeamFork>> {
         let pos_offset = u16::from_le_bytes(take(2, &mut at)?.try_into().ok()?) as usize;
         let root_lp = f32::from_le_bytes(take(4, &mut at)?.try_into().ok()?);
         let n_seed = take(1, &mut at)?[0] as usize;
+        if n_seed == 0 {
+            return None;
+        }
         let mut seed = Vec::with_capacity(n_seed);
         for _ in 0..n_seed {
             seed.push(u32::from_le_bytes(take(4, &mut at)?.try_into().ok()?));
@@ -839,6 +842,9 @@ pub fn build_tree(
     };
 
     for (fork, (f_ids, f_lps)) in plan.forks.iter().zip(p2_out) {
+        if fork.seed.is_empty() {
+            continue;
+        }
         if fork.is_chain {
             let need = fork.seed.len();
             if p1_len < need || avail <= need || f_ids.len() < need {

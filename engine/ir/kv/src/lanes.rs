@@ -313,6 +313,7 @@ impl TierMap {
 }
 
 /// One page table with a dirty entry range per slot.
+#[derive(Clone)]
 struct Table {
     entries: Vec<u32>,
     dirty: Vec<Range<usize>>,
@@ -419,6 +420,12 @@ impl Table {
     }
 }
 
+/// A snapshot of the page tables changed by `Lanes::set`.
+pub struct LanesSnapshot {
+    table: Table,
+    index_table: Option<Table>,
+}
+
 /// Each slot's lane names its pages, in order.
 pub struct Lanes {
     /// Rows per page.
@@ -433,6 +440,20 @@ pub struct Lanes {
 }
 
 impl Lanes {
+    /// Captures the page tables before a transactional page update.
+    pub fn snapshot(&self) -> LanesSnapshot {
+        LanesSnapshot {
+            table: self.table.clone(),
+            index_table: self.index_table.clone(),
+        }
+    }
+
+    /// Restores a snapshot captured by `snapshot`.
+    pub fn restore(&mut self, snapshot: LanesSnapshot) {
+        self.table = snapshot.table;
+        self.index_table = snapshot.index_table;
+    }
+
     /// Page table for `slots`, backed by `pool` physical pages.
     pub fn new(page: usize, entries: usize, slots: usize, pool: usize) -> Self {
         let pool = pool.max(1);

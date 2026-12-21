@@ -212,6 +212,9 @@ impl Vae {
         decode: &mut dyn FnMut(&Cube) -> Result<Cube, E>,
     ) -> Result<Cube, E> {
         let (frames, chunk) = (self.ratio[1], self.chunk());
+        if frames == 0 || chunk == 0 {
+            return self.clip(&z.part(1, 0..0), decode);
+        }
         let pre = (frames - self.clip % frames) % frames;
         let overlap_tokens = (chunk - self.drop % chunk) % chunk;
         let overlap_frames = (overlap_tokens * frames).saturating_sub(pre);
@@ -219,6 +222,10 @@ impl Vae {
         let pad = (chunk - tokens % chunk) % chunk;
         let kept = usize::from(self.drop > 0);
         let chunks = (tokens + pad) / chunk - kept;
+        if z.dims[1] == 0 || chunks == 0 {
+            // Decode an empty tile when no complete chunk exists.
+            return self.clip(&z.part(1, 0..0), decode);
+        }
         let mut z = z.clone();
         if pad > 0 {
             let last = z.part(1, z.dims[1] - 1..z.dims[1]);
@@ -263,3 +270,6 @@ impl Vae {
         Ok(video)
     }
 }
+
+#[cfg(test)]
+mod decode_test;

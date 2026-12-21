@@ -1,9 +1,39 @@
 //! Unit tests for `dflash_beam` config, planning, and tree selection.
 
 use crate::dflash_beam::{
-    BatchGeom, BeamCfg, BeamOutputs, build_tree, decode_draft, decode_forks, encode_draft,
-    encode_forks, plan_batch_pages, plan_pass2,
+    BatchGeom, BeamCfg, BeamFork, BeamOutputs, BeamPlan, build_tree, decode_draft, decode_forks,
+    encode_draft, encode_forks, plan_batch_pages, plan_pass2,
 };
+
+#[test]
+fn rejects_empty_seeds() {
+    let fork = BeamFork {
+        seed: Vec::new(),
+        pos_offset: 1,
+        root_lp: 0.0,
+        is_chain: false,
+    };
+    assert_eq!(decode_forks(&encode_forks(&[fork])), None);
+    for is_chain in [false, true] {
+        let plan = BeamPlan {
+            forks: vec![BeamFork {
+                seed: Vec::new(),
+                pos_offset: 1,
+                root_lp: 0.0,
+                is_chain,
+            }],
+        };
+        let tree = build_tree(
+            1,
+            &[5],
+            Some(&[-0.1]),
+            &plan,
+            &[(vec![6], Some(vec![-0.1]))],
+            2,
+        );
+        assert_eq!(tree.best_linear, vec![5]);
+    }
+}
 
 #[test]
 fn beam_plan_and_tree() {

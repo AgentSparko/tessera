@@ -410,7 +410,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(end);
         }
-        let filled = mtp_row_bucket(m).min(ctx);
+        let filled = mtp_row_bucket(m).min(ctx).max(m);
         let mut tok_buf = Vec::with_capacity(filled);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
@@ -550,7 +550,7 @@ impl MtpDrafter {
             }
             max_end = max_end.max(pos as usize + 1);
         }
-        let filled = mtp_row_bucket(m).min(ctx);
+        let filled = mtp_row_bucket(m).min(ctx).max(m);
         let mut pos_buf = Vec::with_capacity(filled);
         let mut slot_buf = Vec::with_capacity(filled);
         let mut scale_buf = Vec::with_capacity(filled);

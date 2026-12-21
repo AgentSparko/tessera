@@ -711,8 +711,8 @@ pub(crate) fn run_dflash_req(
     let mapped = drafter.agree_solo_cfg(target, lim, bad)?;
     check_solo_pair(target, drafter.tap_width(), None, None, false)?;
     pol.suffix = pol.suffix.when(!req.guided && req.request.min_tokens == 0);
+    drafter.drain_overlap()?;
     drop_all_stages(drafter);
-    let _ = drafter.drain_overlap();
     drafter.ttt.reset_slot(0);
     if let Some(k) = kept.as_deref_mut()
         && k.admit(target, &req.request)? > 0
@@ -726,7 +726,7 @@ pub(crate) fn run_dflash_req(
         k.retire(target, res.is_ok());
     }
     let timing = ctx.timing;
-    let _ = drafter.drain_overlap();
+    drafter.drain_overlap()?;
     drop_all_stages(drafter);
     drafter.ttt.reset_slot(0);
     let stats = res?;

@@ -79,12 +79,12 @@ impl Drafter {
 
     /// Waits on lane 0 for any in-flight overlapped `ctx_pre` work.
     pub fn drain_overlap(&mut self) -> Result<(), Error> {
+        if self.overlap.pending_done {
+            self.core.runner.wait_lane(0, OVERLAP_EV_DONE)?;
+            self.overlap.pending_done = false;
+        }
         self.overlap.prep = None;
         self.overlap.launched = false;
-        if self.overlap.pending_done {
-            self.overlap.pending_done = false;
-            self.core.runner.wait_lane(0, OVERLAP_EV_DONE)?;
-        }
         Ok(())
     }
 
