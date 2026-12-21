@@ -62,27 +62,34 @@ enum HhMode {
     Wide128N16,
 }
 
+const HH_ENTRIES: [[&str; 9]; 2] = [
+    [
+        "cuda_delta_hh_one128",
+        "cuda_delta_hh_dec128",
+        "cuda_delta_hh_wide128",
+        "cuda_delta_hh_128",
+        "cuda_delta_hh_64",
+        "cuda_delta_hh_wy",
+        "cuda_delta_hh_one128_n16",
+        "cuda_delta_hh_dec128_n16",
+        "cuda_delta_hh_wide128_n16",
+    ],
+    [
+        "cuda_delta_hh_one128_bf16",
+        "cuda_delta_hh_dec128_bf16",
+        "cuda_delta_hh_wide128_bf16",
+        "cuda_delta_hh_128_bf16",
+        "cuda_delta_hh_64_bf16",
+        "cuda_delta_hh_wy",
+        "cuda_delta_hh_one128_n16_bf16",
+        "cuda_delta_hh_dec128_n16_bf16",
+        "cuda_delta_hh_wide128_n16_bf16",
+    ],
+];
+
 impl HhMode {
     fn entry(self, bf16: bool) -> &'static str {
-        match (bf16, self) {
-            (_, Self::Wy128) => "cuda_delta_hh_wy",
-            (false, Self::One128) => "cuda_delta_hh_one128",
-            (false, Self::Dec128) => "cuda_delta_hh_dec128",
-            (false, Self::Wide128) => "cuda_delta_hh_wide128",
-            (false, Self::Chunk128) => "cuda_delta_hh_128",
-            (false, Self::Chunk64) => "cuda_delta_hh_64",
-            (false, Self::One128N16) => "cuda_delta_hh_one128_n16",
-            (false, Self::Dec128N16) => "cuda_delta_hh_dec128_n16",
-            (false, Self::Wide128N16) => "cuda_delta_hh_wide128_n16",
-            (true, Self::One128) => "cuda_delta_hh_one128_bf16",
-            (true, Self::Dec128) => "cuda_delta_hh_dec128_bf16",
-            (true, Self::Wide128) => "cuda_delta_hh_wide128_bf16",
-            (true, Self::Chunk128) => "cuda_delta_hh_128_bf16",
-            (true, Self::Chunk64) => "cuda_delta_hh_64_bf16",
-            (true, Self::One128N16) => "cuda_delta_hh_one128_n16_bf16",
-            (true, Self::Dec128N16) => "cuda_delta_hh_dec128_n16_bf16",
-            (true, Self::Wide128N16) => "cuda_delta_hh_wide128_n16_bf16",
-        }
+        HH_ENTRIES[usize::from(bf16)][self as usize]
     }
 
     fn group(self) -> [usize; 2] {
