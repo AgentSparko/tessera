@@ -655,6 +655,7 @@ fn row1_knobs() {
         "conv_silu_rms_cuda:min_blocks=0",
         "conv_silu_rms_cuda:min_blocks=17",
         "conv_silu_rms_cuda:tri=2",
+        "conv_silu_rms_cuda:fast_math=2",
     ];
     common::assert_bad_knobs(&dev, &bad);
     let kt = |g, sz, nm| common::KnobTarget::new(g, sz, &dev, Backend::Cuda, rule, nm);
@@ -670,6 +671,16 @@ fn row1_knobs() {
     let fsrc = |s: &tessera_lower::Step| common::fixed_src(s.kernel.source(), Backend::Cuda);
     assert_eq!(&*c1.kernel.entry(), "cf_row1_commit");
     assert!(!fsrc(c0).starts_with("#define CF_MIN_BLOCKS"));
+    assert!(!fsrc(c0).contains("#define CF_FAST_MATH 1\n"));
+    assert!(fsrc(&p0.steps[0]).contains("#define CF_FAST_MATH 1\n"));
+    let p_no_fm = lower(
+        &g1,
+        0,
+        &sz_pk,
+        &common::with_knobs(&dev, &["conv_silu_rms_cuda:fast_math=0"]),
+    )
+    .unwrap();
+    assert!(!fsrc(&p_no_fm.steps[0]).contains("#define CF_FAST_MATH 1\n"));
     assert!(fsrc(c1).starts_with("#define CF_MIN_BLOCKS 4\n"));
     assert_ne!(c0.kernel.load_key(), c1.kernel.load_key());
     // Tri conv honors min_blocks and tri=0 disables tri fusion.
