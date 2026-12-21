@@ -84,8 +84,18 @@ pub fn dense_mode(tree: &Tree, mm: T, d: &Dense, mx8: bool) -> u32 {
         let t = MmaA8::at(&tree.knobs, target);
         [t.a8(), t.a8_scale()]
     };
+    let act = tree.act_dtypes.dense;
+    let on = match act {
+        tessera_lower::form::ActDtype::Int8 => [1, on[1]],
+        tessera_lower::form::ActDtype::Fp16
+        | tessera_lower::form::ActDtype::Fp8
+        | tessera_lower::form::ActDtype::Fp4 => [0, on[1]],
+        tessera_lower::form::ActDtype::Auto => on,
+    };
     // MXFP8 tiles need sm_120 or later.
-    let mx8_tile = mx8 && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let mx8_tile = mx8
+        && act != tessera_lower::form::ActDtype::Int8
+        && sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let ok = [
         d.turned() && !mx8_tile,
         tree.compute_at(mm) == Compute::Bf16,

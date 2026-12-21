@@ -25,12 +25,23 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     }
     let tgt = crate::plan_target(tree, m.rows);
     let tune = PrefillMoeTune::at(&tree.knobs, tgt);
-    let fp8_cost = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
+    let act = tree.act_dtypes.moe;
+    let fp8_cost =
+        sm_arch(&tree.chip).is_some_and(|v| v >= 120) && act != tessera_lower::form::ActDtype::Fp16;
     let allow_f16 = tune.mx8_f16() != 0
         && (!matches!(m.gbook, 3 | 5) && !matches!(m.ubook, 3 | 5)
             || (m.gk2, m.gbook) == (m.uk2, m.ubook));
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let mx8 = fp8_cost && pf_mx8_codes(&codes, allow_f16);
+    let q7x_act = if mx8 && codes.iter().all(|&(_, b)| is_q7x(b)) {
+        match act {
+            tessera_lower::form::ActDtype::Fp4 => 1u8,
+            tessera_lower::form::ActDtype::Int8 => 2u8,
+            _ => 0u8,
+        }
+    } else {
+        0u8
+    };
     let set_in = |kernel, k| tree.knobs.lookup_at(kernel, k, &tgt).is_some();
     let is_set = |k| set_in("picked_trellis_moe_prefill", k);
     let rpe = if mx8 {
@@ -135,6 +146,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         first: m.down.first,
         bm,
         mx8,
+        q7x_act,
         down_opts: 0,
         flags,
         min_blocks,

@@ -6,7 +6,7 @@ use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{is_k2_form, is_q7x, max_tiles, meta_len};
 use tessera_device::{Backend, cuda_rule, f32_only, needs, sm_arch};
 use tessera_graph::{Act, Op, Order, Select, Stage};
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{ActDtype, Load as Stored};
 use tessera_lower::sites::Coded;
 use tessera_lower::{
     Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
@@ -866,12 +866,14 @@ fn propose_relu2_prefill(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let a8_ok = |k2, book, k| {
         tessera_cuda_trellis_a8::mode([1, 1], &tree.chip, [k2, book], [true, true], k) != 0
     };
-    let a8 = tune.a8() != 0 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
-    let mx8_f16 = tune.mx8_f16() != 0;
+    let act = tree.act_dtypes.moe;
+    let want_a8 = act == ActDtype::Int8 || (act == ActDtype::Auto && tune.a8() != 0);
+    let a8 = want_a8 && a8_ok(m.uk2, m.ubook, m.up.k) && a8_ok(m.dk2, m.dbook, m.down.k);
     let mx8 = !a8
+        && act != ActDtype::Fp16
         && sm_arch(&tree.chip).is_some_and(|v| v >= 120)
-        && relu2_mx8_ok(m.uk2, m.ubook, mx8_f16)
-        && relu2_mx8_ok(m.dk2, m.dbook, mx8_f16);
+        && relu2_mx8_ok(m.uk2, m.ubook, tune.mx8_f16() != 0)
+        && relu2_mx8_ok(m.dk2, m.dbook, tune.mx8_f16() != 0);
     let bm = match (mx8, tune.bm()) {
         (true, Some(v)) if v >= 128 => 128,
         (true, None) if m.total_rows >= whole.saturating_mul(tune.bm128_rows_per_expert()) => 128,

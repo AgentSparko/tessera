@@ -175,12 +175,18 @@ fn attach(o: &Options, cfg: Option<&KvConfig>, eng: &mut Engine) -> Result<bool,
 /// Builds a drafter recipe, keeping model-pinned BF16 KV.
 pub(super) fn draft_recipe(o: &Options, pins: Pins, base: Recipe) -> Recipe {
     let dtypes = o.draft_dtypes();
-    tessera_engine::draft_recipe(base, pins, o.kv_dtype.as_deref(), &dtypes, o.draft_knobs())
+    o.apply_act(tessera_engine::draft_recipe(
+        base,
+        pins,
+        o.kv_dtype.as_deref(),
+        &dtypes,
+        o.draft_knobs(),
+    ))
 }
 
 /// The lowering choices, with the model's pins by default.
 pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
-    tessera_engine::lower_recipe(
+    o.apply_act(tessera_engine::lower_recipe(
         o.lower.as_ref(),
         pins,
         o.lower_kept,
@@ -189,7 +195,7 @@ pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
         o.require_favored,
         &o.dtypes,
         o.knobs(),
-    )
+    ))
 }
 
 /// Loads optional user weight-name rules from `settings`.

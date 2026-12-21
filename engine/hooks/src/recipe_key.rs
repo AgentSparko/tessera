@@ -28,6 +28,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         weights,
         activations,
         act_mode,
+        act_dtypes,
         kept: kept_form,
         kept_mode,
         outputs,
@@ -61,6 +62,9 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         ActMode::Default | ActMode::Pinned => 0,
         ActMode::Native => 1,
     });
+    if !act_dtypes.is_auto() {
+        push_str(&mut out, &act_dtypes.format_spec());
+    }
     push_str(&mut out, kept_form.name());
     out.push(match kept_mode {
         ActMode::Default | ActMode::Pinned => 0,

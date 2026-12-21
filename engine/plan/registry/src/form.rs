@@ -62,6 +62,109 @@ pub enum ActMode {
     Native,
 }
 
+/// Quantized matmul activation preference for trellis kernels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ActDtype {
+    #[default]
+    Auto,
+    Fp16,
+    Fp8,
+    Int8,
+    Fp4,
+}
+
+impl ActDtype {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "fp16" | "f16" | "bf16" => Ok(Self::Fp16),
+            "fp8" | "mxfp8" | "mx8" => Ok(Self::Fp8),
+            "int8" | "s8" | "a8" | "q8" => Ok(Self::Int8),
+            "fp4" | "mxfp4" | "mx4" => Ok(Self::Fp4),
+            other => Err(format!(
+                "unknown activation dtype `{other}` (use auto, fp16, fp8, int8, fp4)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Fp16 => "fp16",
+            Self::Fp8 => "fp8",
+            Self::Int8 => "int8",
+            Self::Fp4 => "fp4",
+        }
+    }
+}
+
+/// Global and per-scope (`moe` / `dense`) activation dtype preferences.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct ActDtypes {
+    pub dense: ActDtype,
+    pub moe: ActDtype,
+}
+
+impl ActDtypes {
+    pub fn is_auto(self) -> bool {
+        self.dense == ActDtype::Auto && self.moe == ActDtype::Auto
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut out = Self::default();
+        for part in spec.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                return Err("empty entry in --act-dtype".into());
+            }
+            if let Some((scope, val)) = item.split_once('=') {
+                let d = ActDtype::parse(val)?;
+                match scope.trim().to_ascii_lowercase().as_str() {
+                    "moe" => out.moe = d,
+                    "dense" => out.dense = d,
+                    other => {
+                        return Err(format!(
+                            "unknown --act-dtype scope `{other}` (use moe or dense)"
+                        ));
+                    }
+                }
+            } else {
+                let d = ActDtype::parse(item)?;
+                out.dense = d;
+                out.moe = d;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn overlay(self, over: Self) -> Self {
+        Self {
+            dense: if over.dense != ActDtype::Auto {
+                over.dense
+            } else {
+                self.dense
+            },
+            moe: if over.moe != ActDtype::Auto {
+                over.moe
+            } else {
+                self.moe
+            },
+        }
+    }
+
+    pub fn format_spec(self) -> String {
+        if self.dense == self.moe {
+            self.dense.name().into()
+        } else if self.dense == ActDtype::Auto {
+            format!("moe={}", self.moe.name())
+        } else if self.moe == ActDtype::Auto {
+            format!("dense={}", self.dense.name())
+        } else {
+            format!("dense={},moe={}", self.dense.name(), self.moe.name())
+        }
+    }
+}
+
 /// The form of weights, activations, kept rows and outputs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pins {
@@ -71,6 +174,8 @@ pub struct Pins {
     pub activations: &'static dyn Load,
     /// How default float activations resolve on a device.
     pub act_mode: ActMode,
+    /// Quantized matmul activation preferences (`dense` and `moe`).
+    pub act_dtypes: ActDtypes,
     /// The form of kept rows (KV cache).
     pub kept: &'static dyn Load,
     /// How default kept rows resolve on a device.
@@ -113,6 +218,7 @@ impl Pins {
             weights,
             activations: F32_FORM,
             act_mode: ActMode::Default,
+            act_dtypes: ActDtypes::default(),
             kept: F32_FORM,
             kept_mode: ActMode::Default,
             outputs: F32_FORM,
@@ -245,7 +351,14 @@ impl Pins {
         for (site, form) in over.sites {
             self = self.site(site, form);
         }
+        self.act_dtypes = self.act_dtypes.overlay(over.act_dtypes);
         self.spots.extend(over.spots);
+        self
+    }
+
+    /// Sets quantized matmul activation preferences (`dense` and `moe`).
+    pub fn with_act_dtypes(mut self, act_dtypes: ActDtypes) -> Self {
+        self.act_dtypes = self.act_dtypes.overlay(act_dtypes);
         self
     }
 
@@ -378,6 +491,8 @@ struct PinNames {
     sites: BTreeMap<Site, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     named: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act_dtypes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     spots: Vec<SpotNames>,
 }
@@ -414,6 +529,7 @@ impl Serialize for Pins {
             outputs: self.outputs.name().into(),
             sites: site_map(&self.sites),
             named: self.named.iter().map(named).collect(),
+            act_dtypes: (!self.act_dtypes.is_auto()).then(|| self.act_dtypes.format_spec()),
             spots: self
                 .spots
                 .iter()
@@ -468,6 +584,9 @@ impl<'de> Deserialize<'de> for Pins {
             } else {
                 pins.kept(kept(kv)?)
             };
+        }
+        if let Some(spec) = text.act_dtypes.as_deref() {
+            pins = pins.with_act_dtypes(ActDtypes::parse(spec).map_err(err)?);
         }
         for (site, name) in text.sites {
             pins = pins.site(site, store(&name)?);

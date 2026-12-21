@@ -429,6 +429,7 @@ pub(crate) fn check_draft_lower(lower: Option<&tessera_engine::Recipe>) -> Resul
 
 /// Safe `[serve]` flags allowed unconditionally in remote recipes.
 pub const REMOTE_ALLOW: &[&str] = &[
+    "act_dtype",
     "allow_weight_streaming",
     "attic",
     "bounded_kv",

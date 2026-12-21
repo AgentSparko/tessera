@@ -183,6 +183,10 @@
           "takes": true
         },
         {
+          "flag": "--act-dtype",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },
@@ -618,6 +622,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -1135,6 +1143,10 @@
           "takes": true
         },
         {
+          "flag": "--act-dtype",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },
@@ -1648,6 +1660,10 @@
         },
         {
           "flag": "--kv-dtype",
+          "takes": true
+        },
+        {
+          "flag": "--act-dtype",
           "takes": true
         },
         {
@@ -2339,6 +2355,10 @@
               "takes": true
             },
             {
+              "flag": "--act-dtype",
+              "takes": true
+            },
+            {
               "flag": "--kv-cache-tokens",
               "takes": true
             },
@@ -2812,6 +2832,7 @@
   ],
   "recipe": {
     "remote_allow": [
+      "act_dtype",
       "allow_weight_streaming",
       "attic",
       "bounded_kv",

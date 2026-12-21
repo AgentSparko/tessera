@@ -72,7 +72,14 @@ constexpr u32 PF_HAS_SIGNS_OUT = 1u << 0u, PF_SIGNS_OUT_BF16 = 1u << 1u, PF_DOWN
 
 static __device__ __forceinline__ void pf_store_frag(u32* tile, u32 row, u32 lane, bool valid, const float v[4]) {
 #if PF_MX8
-    (void)valid; trellis::store_bfrag_mx8(tile, row, lane, v);
+    (void)valid;
+#if defined(PF_Q7X_ACT) && PF_Q7X_ACT == 1
+    trellis::store_bfrag_mx4(tile, row, lane, v);
+#elif defined(PF_Q7X_ACT) && PF_Q7X_ACT == 2
+    trellis::store_bfrag_s8(tile, row, lane, v);
+#else
+    trellis::store_bfrag_mx8(tile, row, lane, v);
+#endif
 #else
     if (valid) trellis::store_bfrag(tile, row, lane, v); else { float z[4] = {}; trellis::store_bfrag(tile, row, lane, z); }
 #endif
