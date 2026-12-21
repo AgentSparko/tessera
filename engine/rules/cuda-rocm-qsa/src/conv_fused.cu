@@ -10,6 +10,9 @@ constexpr u32 CF_THREADS = 32u;
 #ifndef CF_MIN_BLOCKS
 #define CF_MIN_BLOCKS 8
 #endif
+#ifndef CF_FAST_MATH
+#define CF_FAST_MATH 0
+#endif
 #if defined(TESSERA_HIP) && defined(CF_WAVES)
 #define CF_BOUNDS __launch_bounds__(CF_THREADS) __attribute__((amdgpu_waves_per_eu(CF_WAVES, 16)))
 #elif defined(TESSERA_HIP)
@@ -68,7 +71,13 @@ struct Tap4<false> {
     }
 };
 
-TESSERA_FN float apply_silu(float v) { return v / (1.0f + expf(-v)); }
+TESSERA_FN float apply_silu(float v) {
+#if defined(TESSERA_CUDA) && CF_FAST_MATH
+    return __fmul_rn(v, __frcp_rn(1.0f + __expf(-v)));
+#else
+    return v / (1.0f + expf(-v));
+#endif
+}
 
 TESSERA_FN float4 add_bias4(float4 s, const u8* bias, u32 c, u32 bm) {
     if (bm == 0u) return s;
@@ -84,7 +93,7 @@ TESSERA_FN float4 add_bias4(float4 s, const u8* bias, u32 c, u32 bm) {
 }
 
 template <bool POST_RMS>
-TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
+TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim, float inv_rms) {
     float4 y = make_float4(
         apply_silu(sum.x), apply_silu(sum.y), apply_silu(sum.z), apply_silu(sum.w));
     if constexpr (!POST_RMS) return y;
@@ -96,7 +105,7 @@ TESSERA_FN float4 finish_post(float4 sum, float eps, float scale, u32 rms_dim) {
         ss += prim::wave_xor_f32(ss, off);
 #endif
     }
-    float inv = rsqrtf(ss / float(rms_dim) + eps);
+    float inv = rsqrtf(ss * inv_rms + eps);
     return make_float4(
         __fmul_rn(__fmul_rn(y.x, inv), scale), __fmul_rn(__fmul_rn(y.y, inv), scale),
         __fmul_rn(__fmul_rn(y.z, inv), scale), __fmul_rn(__fmul_rn(y.w, inv), scale));
@@ -131,6 +140,7 @@ TESSERA_FN void row1_fused_impl(
     u32 s = slots[0], c = (cta_x * WARP_SZ + threadIdx.x) << 2u;
     if (s >= seqs || c >= width) return;
     u32 pos = positions[0], hist = (taps - 1u) * dilation;
+    float inv_rms = POST_RMS ? (1.0f / float(rms_dim)) : 0.0f;
     u64 base = (u64(s) * hist) * width + c;
     float4 cur = prim::load_io4<IO_BF16>(x, u64(c)), sum = zero4();
     if (taps == 4u) {
@@ -143,7 +153,7 @@ TESSERA_FN void row1_fused_impl(
         taps4.load(w, c);
         sum = taps4.sum(h0, h1, h2, cur);
         if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-        prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
+        prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms));
         if constexpr (!PEEK) {
             if (dilation == 1u) {
                 st_f4(keep + base, h1); st_f4(keep + base + width, h2); st_f4(keep + base + 2ull * width, cur);
@@ -159,48 +169,62 @@ TESSERA_FN void row1_fused_impl(
     }
     sum = fma_tap4<W_BF16>(sum, cur, w, c, taps, taps - 1u);
     if constexpr (HAS_BIAS) sum = add_bias4(sum, bias, c, b_mode);
-    prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim));
+    prim::store_io4<IO_BF16>(out, u64(c), finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms));
     if constexpr (!PEEK) {
         shift_history(state, keep, base, width, hist, pos, cur);
     }
 }
 
-#if defined(TESSERA_HIP)
 // Padding repeats the last row.
-TESSERA_FN u32 dense_rows(const u32* slots, const u32* positions, u32 rows) {
-    if (!rows) return 0;
+TESSERA_FN u32 dense_rows(const u32* slots, const u32* positions, u32 rows, u32 seqs, u32& s0) {
+    if (!rows || gridDim.y < 2u) return 0u;
+    s0 = slots[0];
+    if (s0 >= seqs || slots[rows - 1u] != s0) return 0u;
     u64 start = positions[0], last = positions[rows - 1u];
-    if (last < start || last - start >= rows) return 0;
+    if (last < start || last - start >= rows) return 0u;
     u32 count = u32(last - start + 1u);
-    if (count < 3u * gridDim.y) return 0;
+    if (count < 6u) return 0u;
     for (u64 b = 0; b < rows; b += WARP_SZ) {
         u64 r = b + threadIdx.x;
         u64 pos = r < count ? start + r : last;
-        if (__builtin_amdgcn_ballot_w32(r < rows && (slots[r] != 0u || positions[r] != pos))) return 0;
+        bool bad = r < rows && (slots[r] != s0 || positions[r] != pos);
+#if defined(TESSERA_CUDA)
+        if (__ballot_sync(0xFFFFFFFFu, bad)) return 0u;
+#else
+        if (__builtin_amdgcn_ballot_w32(bad)) return 0u;
+#endif
     }
     return count;
 }
 
-template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool PEEK>
+template <bool W_BF16, bool POST_RMS, bool IO_BF16, bool HAS_BIAS, bool PEEK>
 TESSERA_FN void dense_tile(
     const float* x, const u8* w, const float* state, float* out, float* keep,
-    float eps, float scale, u32 rows, u32 width, u32 rms_dim, u32 c, u32 pos, u32 count) {
-    if (c >= width) return;
-    u64 first = u64(count) * blockIdx.y / gridDim.y;
-    u64 end = u64(count) * (blockIdx.y + 1u) / gridDim.y;
+    float eps, float scale, u32 rows, u32 width, u32 rms_dim, u32 c, u32 s0, u32 pos, u32 count,
+    const u8* bias, u32 b_mode) {
+    u32 ay = min(gridDim.y, count / 3u);
+    if (blockIdx.y >= ay || c >= width) return;
+    u64 base = (u64(s0) * 3ull) * width + c;
+    u64 first = u64(count) * blockIdx.y / ay;
+    u64 end = u64(count) * (blockIdx.y + 1u) / ay;
+    float inv_rms = POST_RMS ? (1.0f / float(rms_dim)) : 0.0f;
     auto history = [&](u32 j) {
         if (first) return prim::load_io4<IO_BF16>(x, (first - 3u + j) * width + c);
-        return pos ? ld_f4(state + u64(j) * width + c) : zero4();
+        return pos ? ld_f4(state + base + u64(j) * width) : zero4();
     };
     float4 h0 = history(0), h1 = history(1), h2 = history(2);
     Tap4<W_BF16> taps4;
     taps4.load(w, c);
+    float4 bv = zero4();
+    if constexpr (HAS_BIAS) bv = add_bias4(zero4(), bias, c, b_mode);
     float4 y = zero4();
     for (u64 r = first; r < end; ++r) {
         u64 off = r * width + c;
         float4 cur = prim::load_io4<IO_BF16>(x, off);
         float4 sum = taps4.sum(h0, h1, h2, cur);
-        y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
+        if constexpr (HAS_BIAS)
+            sum = make_float4(sum.x + bv.x, sum.y + bv.y, sum.z + bv.z, sum.w + bv.w);
+        y = finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms);
         prim::store_io4<IO_BF16>(out, off, y);
         h0 = h1; h1 = h2; h2 = cur;
     }
@@ -210,10 +234,9 @@ TESSERA_FN void dense_tile(
     // Only the first tile reads and replaces in-place history.
     if (!PEEK && !first) {
         for (u64 j = 0; j < 3u; ++j)
-            st_f4(keep + j * width + c, prim::load_io4<IO_BF16>(x, (count - 3u + j) * width + c));
+            st_f4(keep + base + j * width, prim::load_io4<IO_BF16>(x, (count - 3u + j) * width + c));
     }
 }
-#endif
 
 // Commits only the final three history rows for slot `s`.
 template <bool IO_BF16>
@@ -274,19 +297,24 @@ TESSERA_FN void rows_fused_impl(
     const u32* __restrict__ positions, const float* state, float* __restrict__ out, float* keep,
     float eps, float scale, u32 rows, u32 seqs, u32 width, u32 rms_dim, u32 cta_x, u32 s,
     const u8* __restrict__ bias = nullptr, u32 b_mode = 0u) {
-#if defined(TESSERA_HIP)
-    if constexpr (!HAS_BIAS && !COMMIT) {
-        u32 count = gridDim.y > seqs ? dense_rows(slots, positions, rows) : 0u;
+    if constexpr (!COMMIT) {
+#if defined(TESSERA_CUDA)
+        bool try_dense = gridDim.y > 1u;
+#else
+        bool try_dense = !HAS_BIAS && gridDim.y > seqs;
+#endif
+        u32 s0 = 0u;
+        u32 count = try_dense ? dense_rows(slots, positions, rows, seqs, s0) : 0u;
         if (count) {
-            dense_tile<W_BF16, POST_RMS, IO_BF16, PEEK>(
+            dense_tile<W_BF16, POST_RMS, IO_BF16, HAS_BIAS, PEEK>(
                 x, w, state, out, keep, eps, scale, rows, width, rms_dim,
-                (cta_x * WARP_SZ + threadIdx.x) << 2u, positions[0], count);
+                (cta_x * WARP_SZ + threadIdx.x) << 2u, s0, positions[0], count, bias, b_mode);
             return;
         }
     }
-#endif
     if (s >= seqs) return;
     u32 lane = threadIdx.x, c = (cta_x * WARP_SZ + lane) << 2u, prev = 0u;
+    float inv_rms = POST_RMS ? (1.0f / float(rms_dim)) : 0.0f;
     bool on = c < width, seen = false;
     u64 base = (u64(s) * 3ull) * width + c;
 #if defined(TESSERA_HIP)
@@ -331,7 +359,7 @@ TESSERA_FN void rows_fused_impl(
                 float4 sum = taps4.sum(h0, h1, h2, cur);
                 if constexpr (HAS_BIAS)
                     sum = make_float4(sum.x + bv.x, sum.y + bv.y, sum.z + bv.z, sum.w + bv.w);
-                y = finish_post<POST_RMS>(sum, eps, scale, rms_dim);
+                y = finish_post<POST_RMS>(sum, eps, scale, rms_dim, inv_rms);
                 if (on) prim::store_io4<IO_BF16>(out, off, y);
             }
             h0 = h1; h1 = h2; h2 = cur; prev = pos; seen = true;
