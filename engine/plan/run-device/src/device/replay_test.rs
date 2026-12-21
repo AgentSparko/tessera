@@ -722,11 +722,9 @@ fn validate_plan_paged() {
     let r = Runner::<TinyDevice>::new(plan.clone(), &stream_settings(4096, false)).unwrap();
     assert!(r.pager.is_some());
     let (vram, held) = (r.pager.as_ref().unwrap().vram_bytes(), r.base.held.total());
-    let mut raw = plan.clone();
+    let (mut raw, scratch) = (plan.clone(), page_plan(Plan::fresh(), 1024, 2000));
     raw.id = Plan::fresh();
-    r.validate_plan(&raw).unwrap();
-    let scratch = page_plan(Plan::fresh(), 1024, 2000);
-    r.validate_plan(&scratch).unwrap();
+    assert!(r.validate_plan(&raw).is_ok() && r.validate_plan(&scratch).is_ok());
     let big = page_plan(Plan::fresh(), 8192, 8192);
     let raw_sum: u64 = big.buffers.iter().map(|&b| b as u64).sum();
     let err = r.validate_plan(&big).unwrap_err();
@@ -740,6 +738,12 @@ fn validate_plan_paged() {
     assert_eq!(p.cached_size(raw.id), None);
     assert_eq!(p.cached_size(scratch.id), None);
     assert_eq!(p.cached_size(big.id), None);
+    let mut s = stream_settings(4096, false);
+    s.memory_reserve = 512;
+    let rr = Runner::<TinyDevice>::new(plan, &s).unwrap();
+    let (b, rp) = (&rr.base, rr.pager.as_ref().unwrap());
+    assert!(b.avail_budget() == Some(3584) && b.reserve == 512 && b.reserve_charged == 512);
+    assert!(rp.vram_bytes() < p.vram_bytes() && b.held.total() + rp.vram_bytes() <= 3584);
 }
 fn small_runner(memory: u64) -> Runner<TinyDevice> {
     let plan = make_plan(vec![64], Vec::new());

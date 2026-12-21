@@ -9,9 +9,9 @@ use super::generate::{
     VISION_PATH, agree_verdict, check_lowering, config_with_vision, kv_ready_with, ready_ranks,
     resolve_kv, warm_spec_cap,
 };
-use super::tune::{ReloadMode, Served, Tuner, reopen};
-use super::{Flag, Load, phase};
-use crate::lower::{ReloadPlan, only_live_spec, reload_plan, without_spec};
+use super::tune::{ReloadMode, Served, Tuner};
+use super::{DraftSwap, Flag, Load, phase, rebudget_pair, try_draft_swap};
+use crate::lower::{ReloadPlan, only_live_spec, reload_plan};
 use crate::ranks::{Grids, Links};
 use crate::start::Options;
 use std::sync::Arc;
@@ -22,9 +22,9 @@ use tessera_engine::kv::KvConfig;
 use tessera_engine::note;
 use tessera_engine::progress::Progress;
 use tessera_engine::{
-    BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, Drafter, DualSelector,
-    DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins, Place,
-    PleConfig, Probe, Recipe, Settings, SpecLen,
+    BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftAllowance, Drafter,
+    DualSelector, DualSpeculate, Engine, Graph, Knobs, ModeTokens, MtpDrafter, MtpSpeculate, Pins,
+    Place, PleConfig, Probe, Recipe, Settings, SpecLen,
 };
 use tessera_tasks::Generate;
 
@@ -272,10 +272,13 @@ fn open_hy4_dfly(load: &Load, settings: Settings, depth: usize) -> Result<(), St
         Ok(d)
     })?;
     let (o, s) = (load.options, &settings);
-    let res = (o.slots * (pair.draft_k + 1), drafter.held_bytes(), |p| {
-        drafter.peak_bytes(p)
-    });
-    let (mut engine, target, recipe) = open_target(
+    let res = (
+        o.slots * (pair.draft_k + 1),
+        drafter.held_bytes(),
+        drafter.attic_bytes(),
+        |p| drafter.peak_bytes(p),
+    );
+    let (mut engine, target, recipe, _) = open_target(
         load,
         target_links,
         pair.target,
@@ -382,6 +385,7 @@ struct Kept<'a> {
     draft_recipe: Recipe,
     draft_custom: bool,
     mtp_kv: Option<KvConfig>,
+    reserved: DraftAllowance,
     layer: &'a Layer,
 }
 
@@ -490,71 +494,92 @@ fn serve_mtp(
             only_live_spec(&kept.recipe, &asked.recipe),
             asked.draft.is_some(),
         );
+        let (mut opt_drafter, mut rollback_err) = (Some(drafter), None);
         if !asked.force
             && matches!(plan, ReloadPlan::DraftOnly | ReloadPlan::DraftThenLive)
-            && let Some(next_draft) = asked.draft
+            && let Some(next_draft) = &asked.draft
         {
-            drop(drafter);
-            let open_d = |r: &Recipe| {
-                let mut d = open_mtp_at(o, None, kept.layer, r, settings)?;
-                if prefix_marks(o) > 0 && !d.marks_fit() {
-                    return Err("--prefix-marks needs dense one-rank state".into());
+            drop(opt_drafter.take());
+            let swap = try_draft_swap(
+                (&kept.draft_recipe, next_draft),
+                (settings, o.max_batch_rows, kept.reserved),
+                |r| {
+                    let d = open_mtp_at(o, None, kept.layer, r, settings)?;
+                    if prefix_marks(o) > 0 && !d.marks_fit() {
+                        return Err("--prefix-marks needs dense one-rank state".into());
+                    }
+                    Ok(d)
+                },
+                (MtpDrafter::attic_bytes, |d: &MtpDrafter, pre| {
+                    d.peak_bytes(depth, pre)
+                }),
+                |d| {
+                    if let Some(cfg) = &kept.mtp_kv {
+                        attach_mtp_kv(&engine, d, cfg)?;
+                    }
+                    warm_mtp(o, d, max_mtp)
+                },
+            )?;
+            match swap {
+                DraftSwap::Kept(d, d_now, err) => {
+                    (drafter, kept.draft_recipe) = (d, *d_now);
+                    if err.is_none() {
+                        kept.draft_custom = !reset;
+                    }
+                    tuner.mark_draft(kept.draft_custom);
+                    let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
+                    if applied_target {
+                        engine.set_knobs(&asked.recipe.shape);
+                        kept.recipe = asked.recipe;
+                    }
+                    let target_arg = applied_target.then_some((&engine, &kept.recipe));
+                    let draft_arg =
+                        Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
+                    tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
+                    continue;
                 }
-                if let Some(cfg) = &kept.mtp_kv {
-                    attach_mtp_kv(&engine, &mut d, cfg)?;
-                }
-                warm_mtp(o, &mut d, max_mtp)?;
-                Ok(d)
-            };
-            let (d, d_now, err) = reopen(&kept.draft_recipe, next_draft, open_d)?;
-            (drafter, kept.draft_recipe) = (d, d_now);
-            if err.is_none() {
-                kept.draft_custom = !reset;
+                DraftSwap::Rebudget(orig_err) => rollback_err = orig_err,
             }
-            tuner.mark_draft(kept.draft_custom);
-            let applied_target = err.is_none() && plan == ReloadPlan::DraftThenLive;
-            if applied_target {
-                engine.set_knobs(&asked.recipe.shape);
-                kept.recipe = asked.recipe;
-            }
-            let target_arg = applied_target.then_some((&engine, &kept.recipe));
-            let draft_arg = Some((Probe::for_draft(drafter.probe_parts()), &kept.draft_recipe));
-            tuner.loaded_pair(target_arg, draft_arg, start.elapsed().as_secs_f64(), err);
-            continue;
         }
         let parked_profile: Option<tessera_engine::ParkedProfile> =
             engine.park_profile().map_err(|e| e.to_string())?;
         let mut saved = engine.take_host_kv();
-        drop((engine, drafter));
+        drop((engine, opt_drafter));
         let explicit_draft = asked.draft.as_ref();
-        let mut fallback = false;
-        let open = |r: &Recipe| {
-            let fb = fallback;
-            fallback = true;
-            let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
-            let mut engine = open_engine(o, None, parts, r, settings, None)?;
-            let dr = if fb {
-                kept.draft_recipe.clone()
-            } else if let Some(dr) = explicit_draft {
-                dr.clone()
-            } else if !kept.draft_custom {
-                let mut inherited = kept.draft_recipe.clone();
-                inherited.shape = without_spec(&r.shape);
-                inherited
-            } else {
-                kept.draft_recipe.clone()
-            };
-            let mut drafter = open_mtp_at(o, None, kept.layer, &dr, settings)?;
-            let mtp_kv = engine.with_host_kv(&mut saved, |e| {
-                ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
-            })?;
-            check_mtp_marks(o, &mut engine, &mut drafter)?;
-            warm_mtp(o, &mut drafter, max_mtp)?;
-            Ok((engine, drafter, dr, mtp_kv))
-        };
-        let (now, dr, mtp_kv, err);
-        ((engine, drafter, dr, mtp_kv), now, err) = reopen(&kept.recipe, asked.recipe, open)?;
-        (kept.recipe, kept.draft_recipe, kept.mtp_kv) = (now, dr, mtp_kv);
+        let rebuilt = rebudget_pair(
+            (&kept.recipe, asked.recipe),
+            (&kept.draft_recipe, explicit_draft, kept.draft_custom),
+            rollback_err,
+            |r, dr| {
+                let parts = (&kept.graph, &kept.weights, kept.ple.as_ref());
+                let mut drafter = open_mtp_at(o, None, kept.layer, dr, settings)?;
+                let (mut engine, reserved) = tessera_engine::open_target_with_reserve(
+                    settings,
+                    o.max_batch_rows,
+                    |pre| drafter.peak_bytes(depth, pre),
+                    drafter.held_bytes(),
+                    drafter.attic_bytes(),
+                    |tset| open_engine(o, None, parts, r, tset, None),
+                )?;
+                let mtp_kv = engine.with_host_kv(&mut saved, |e| {
+                    ready_mtp_kv(o, settings, e, &mut drafter, &Progress::default())
+                })?;
+                check_mtp_marks(o, &mut engine, &mut drafter)?;
+                warm_mtp(o, &mut drafter, max_mtp)?;
+                Ok((engine, drafter, mtp_kv, reserved))
+            },
+        )?;
+        let (now, dr, mtp_kv, reserved, err);
+        (engine, drafter, mtp_kv, now, dr, reserved, err) = (
+            rebuilt.engine,
+            rebuilt.drafter,
+            rebuilt.extra,
+            rebuilt.recipe,
+            rebuilt.draft_recipe,
+            rebuilt.reserved,
+            rebuilt.err,
+        );
+        (kept.recipe, kept.draft_recipe, kept.mtp_kv, kept.reserved) = (now, dr, mtp_kv, reserved);
         if err.is_none() && explicit_draft.is_some() {
             kept.draft_custom = !reset;
         }
@@ -684,8 +709,10 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
     let (mut drafter, draft_recipe) = open_mtp(o, draft_links, &layer, &settings)?;
     let s = &settings;
     let (v, held) = (o.slots.saturating_mul(depth + 1), drafter.held_bytes());
-    let res = (v, held, |pre| drafter.peak_bytes(depth, pre));
-    let (mut engine, mut target, recipe) =
+    let res = (v, held, drafter.attic_bytes(), |pre| {
+        drafter.peak_bytes(depth, pre)
+    });
+    let (mut engine, mut target, recipe, reserved) =
         open_target(load, target_links, target, s, &Knobs::default(), res, None)?;
     let mtp_kv = ready_mtp_kv(o, &settings, &mut engine, &mut drafter, &o.progress)?;
     check_mtp_marks(o, &mut engine, &mut drafter)?;
@@ -715,6 +742,7 @@ pub(super) fn open(load: &Load, settings: Settings) -> Result<(), String> {
         draft_recipe: draft_recipe.clone(),
         draft_custom,
         mtp_kv,
+        reserved,
         layer: &layer,
     });
     let generate = front(load, b.mode, &engine, target, &settings)?;
@@ -793,19 +821,20 @@ fn open_dual(load: &Load, settings: Settings) -> Result<(), String> {
         (o.slots == 1).then_some(o.max_model_len),
     );
     let held = drafter.held_bytes().saturating_add(mtp.held_bytes());
+    let attic = drafter.attic_bytes().saturating_add(mtp.attic_bytes());
     let peak = |pre| {
         let cap = solo.or(pre);
         drafter
             .peak_bytes(cap.map(|c| c.max(v)))
             .saturating_add(mtp.peak_bytes(max_k, cap))
     };
-    let (mut engine, target, recipe) = open_target(
+    let (mut engine, target, recipe, _) = open_target(
         load,
         target_links,
         combined,
         &settings,
         &spec_defaults,
-        (v, held, peak),
+        (v, held, attic, peak),
         None,
     )?;
     let _ = ready_mtp_kv(o, &settings, &mut engine, &mut mtp, &o.progress)?;

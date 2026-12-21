@@ -227,6 +227,12 @@ pub struct Settings {
     pub memory: Memory,
     /// Live-byte ledger shared across runners under these settings.
     pub ledger: Ledger,
+    /// Bytes held back from the memory budget for a drafter.
+    pub memory_reserve: u64,
+    /// Portion of `memory_reserve` already resident in host RAM.
+    pub memory_held: u64,
+    /// Portion of `memory_reserve` backed by the drafter's carveout lease.
+    pub memory_reserve_attic: u64,
     /// Weights may page from the host or load by stage.
     pub weight_streaming: bool,
     /// Paged weights copy to VRAM ahead of their reader.
@@ -304,6 +310,9 @@ impl Default for Settings {
             verbs: None,
             memory: Memory::Device,
             ledger: Ledger::default(),
+            memory_reserve: 0,
+            memory_held: 0,
+            memory_reserve_attic: 0,
             weight_streaming: false,
             weight_staging: false,
             reads: Reads::Cached,

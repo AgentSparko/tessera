@@ -7,14 +7,7 @@ use tessera_lower::{Dtype, Knobs, Pins, Recipe, Settings, kept_row_widths};
 use tessera_run::sizer;
 
 /// Staging knobs for a target alongside a drafter.
-pub fn draft_knobs(
-    ranked: bool,
-    budgeted: bool,
-    max_batch_rows: Option<usize>,
-    verify_rows: usize,
-    held_bytes: u64,
-    peak: impl FnOnce(Option<usize>) -> u64,
-) -> Knobs {
+pub fn draft_knobs(max_batch_rows: Option<usize>, verify_rows: usize) -> Knobs {
     let mut defaults = Knobs::default();
     let pre = max_batch_rows.is_none().then_some(FAST_MAX_ROWS);
     if let Some(rows) = pre {
@@ -22,16 +15,6 @@ pub fn draft_knobs(
     }
     if verify_rows > 0 {
         let _ = defaults.set("batch:verify_rows", verify_rows as u64);
-    }
-    if ranked && budgeted {
-        let reserve = peak(pre.or(max_batch_rows)).div_ceil(1 << 20);
-        let held = held_bytes / (1 << 20);
-        if reserve > 0 {
-            let _ = defaults.set("batch:reserve_mib", reserve);
-            if held > 0 {
-                let _ = defaults.set("batch:held_mib", held.min(reserve));
-            }
-        }
     }
     defaults
 }

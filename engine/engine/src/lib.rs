@@ -32,6 +32,7 @@ pub use guide::{
 };
 pub use owned::parse_spec_defaults;
 pub use ranks::ParkedProfile;
+pub use reserve::{DraftAllowance, check_draft_peak, open_target_with_reserve};
 pub use sample::Sampling;
 pub use schedule::{Batch, Fair, LiveId, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
@@ -493,6 +494,18 @@ impl Engine {
     /// The backend and hardware under the runner.
     pub fn device(&self) -> String {
         self.runner.device()
+    }
+
+    /// Bytes reserved from the runner budget for a co-resident drafter.
+    #[cfg(test)]
+    pub(crate) fn memory_reserve(&self) -> u64 {
+        self.runner.base().reserve
+    }
+
+    /// Remaining memory budget in bytes, if bounded.
+    #[cfg(test)]
+    pub(crate) fn memory_budget(&self) -> Option<u64> {
+        self.runner.base().avail_budget()
     }
 
     /// The resolved activation storage form name.

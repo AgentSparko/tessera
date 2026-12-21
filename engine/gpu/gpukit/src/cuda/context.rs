@@ -396,6 +396,13 @@ impl Api for Driver {
         PROGRAMMATIC.with(|p| p.set(on));
     }
 
+    fn attic_bytes(&self, own: &Own, ptr: u64) -> u64 {
+        own.attic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .carve_of(ptr)
+    }
+
     fn alloc_kept(&self, own: &Own, device: c_int, size: usize) -> Result<u64, Error> {
         let cfg = crate::attic::current();
         if cfg.is_some() {

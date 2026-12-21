@@ -67,6 +67,10 @@ pub trait Device: Clone + Send + Sync + 'static {
     fn alloc_kept(&self, size: usize) -> Result<u64, Error> {
         self.alloc(size)
     }
+    /// Carveout bytes backing `ptr`, or zero.
+    fn attic_bytes(&self, _ptr: u64) -> u64 {
+        0
+    }
     /// Skipped when the context is already gone.
     fn free(&self, ptr: u64);
     /// Device bytes free now, where the backend can tell.
@@ -596,6 +600,8 @@ pub struct DeviceBuffer<D: Device> {
     host: Option<NonNull<u8>>,
     /// Runner fence synchronized before host-mapped access.
     fence: Option<Arc<QueueFence>>,
+    /// Carveout bytes backing this allocation.
+    attic: u64,
 }
 
 // The host address is plain memory the buffer owns.
@@ -611,17 +617,20 @@ impl<D: Device> DeviceBuffer<D> {
             size,
             host: None,
             fence: None,
+            attic: 0,
         })
     }
 
     /// Allocates one device buffer for kept KV rows.
     pub fn kept(ctx: &D, size: usize) -> Result<Self, Error> {
+        let ptr = ctx.alloc_kept(size)?;
         Ok(Self {
-            ptr: ctx.alloc_kept(size)?,
+            ptr,
             ctx: ctx.clone(),
             size,
             host: None,
             fence: None,
+            attic: ctx.attic_bytes(ptr).min(size as u64),
         })
     }
 
@@ -634,7 +643,13 @@ impl<D: Device> DeviceBuffer<D> {
             size,
             host: NonNull::new(host as *mut u8),
             fence: None,
+            attic: 0,
         })
+    }
+
+    /// Carveout bytes backing this buffer.
+    pub fn attic_bytes(&self) -> u64 {
+        self.attic
     }
 
     /// Attaches a runner queue fence to this buffer.

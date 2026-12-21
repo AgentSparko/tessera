@@ -205,6 +205,11 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     }
 
     pub(crate) fn sync_ledger(&self) {
-        self.base.sync_ledger(self.extra_bytes());
+        let attic = if self.base.device_memory {
+            tessera_run::Run::attic_bytes(self)
+        } else {
+            0
+        };
+        self.base.sync_ledger_net(self.extra_bytes(), attic);
     }
 }

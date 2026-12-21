@@ -494,6 +494,10 @@ impl<A: Api> Device for Context<A> {
         })
     }
 
+    fn attic_bytes(&self, ptr: u64) -> u64 {
+        self.0.api.attic_bytes(&self.0.own, ptr)
+    }
+
     fn free_memory(&self) -> Option<u64> {
         // Integrated devices count reclaimable host pages as used.
         if A::describe(self).integrated {
@@ -761,5 +765,19 @@ impl<A: Api> crate::launch::Apart for Apart<A> {
             self.ctx.drain_if_retired(a);
             Ok(())
         })
+    }
+}
+
+/// Bytes a second from clock in kHz and bus bits.
+pub(crate) fn bandwidth(clock_khz: i32, bus_bits: i32) -> f64 {
+    // Memory moves on both clock edges.
+    2.0 * clock_khz as f64 * 1e3 * bus_bits as f64 / 8.0
+}
+
+/// A device's memory. Integrated devices may use all host memory.
+pub(crate) fn device_memory(total: u64, integrated: bool) -> u64 {
+    match integrated {
+        true => total.max(crate::platform::host_memory()),
+        false => total,
     }
 }

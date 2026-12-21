@@ -577,6 +577,7 @@ pub(crate) trait Vmm {
 struct Span {
     total: usize,
     carve: usize,
+    credit: usize,
     parts: Vec<usize>,
 }
 
@@ -585,7 +586,12 @@ struct Span {
     not(any(feature = "cuda", all(test, target_os = "linux"))),
     allow(dead_code)
 )]
-fn map_span<V: Vmm>(vmm: &V, fd: i32, plan: SpanPlan, gran: usize) -> Result<(u64, Span), String> {
+fn map_span<V: Vmm>(
+    vmm: &V,
+    fd: i32,
+    (plan, bytes): (SpanPlan, usize),
+    gran: usize,
+) -> Result<(u64, Span), String> {
     let imported = vmm.import_fd(fd);
     wire::close_fd(fd);
     let hc = imported?;
@@ -647,6 +653,7 @@ fn map_span<V: Vmm>(vmm: &V, fd: i32, plan: SpanPlan, gran: usize) -> Result<(u6
         Span {
             total: plan.total,
             carve: plan.carve,
+            credit: plan.carve.min(bytes),
             parts,
         },
     ))
@@ -760,7 +767,7 @@ impl Session {
             }
         };
         self.rem = self.rem.saturating_sub(plan.carve as u64);
-        match map_span(vmm, fd, plan, gran) {
+        match map_span(vmm, fd, (plan, bytes), gran) {
             Ok((va, span)) => {
                 self.borrowed += plan.carve as u64;
                 self.spans.insert(va, span);
@@ -829,6 +836,12 @@ impl Session {
             self.borrowed = 0;
         }
         self.reset();
+    }
+
+    /// Carveout logical bytes at `ptr`, or zero.
+    #[cfg(any(feature = "cuda", all(test, target_os = "linux")))]
+    pub(crate) fn carve_of(&self, ptr: u64) -> u64 {
+        self.spans.get(&ptr).map_or(0, |s| s.credit as u64)
     }
 
     #[cfg(all(test, target_os = "linux"))]
