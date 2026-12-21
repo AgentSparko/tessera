@@ -10,6 +10,12 @@ use tessera_lower::{
 /// The standalone top-k declines wider rows.
 const TOPK_MAX_WIDTH: usize = 2048;
 
+tessera_lower::knob_table! {
+    kernel "route" as PlanTune;
+    wide4_min_rows = 0, knob 0..=4096;
+    wide4_min_rows = 384, chip "sm_121";
+}
+
 tessera_lower::kernel_base! {
     kernel "route";
     abstract {
@@ -61,14 +67,19 @@ struct RouteSpec {
 impl RouteSpec {
     fn load_key(&self) -> u64 {
         let s = self;
-        let flags = u16::from(s.has_bias)
-            | (u16::from(s.bias_bf16) << 1)
-            | (u16::from(s.add_bf16) << 2)
-            | (u16::from(s.scores_bf16) << 3)
-            | (u16::from(s.unit_bf16) << 4)
-            | (u16::from(s.out_bf16) << 5)
-            | (u16::from(s.write_ids) << 6)
-            | (u16::from(s.route_mode) << 8);
+        let bits = [
+            s.has_bias,
+            s.bias_bf16,
+            s.add_bf16,
+            s.scores_bf16,
+            s.unit_bf16,
+            s.out_bf16,
+            s.write_ids,
+        ];
+        let mut flags = u16::from(s.route_mode) << 8;
+        for (i, &b) in bits.iter().enumerate() {
+            flags |= u16::from(b) << i;
+        }
         load_key((s.rows, s.width, s.k, flags))
     }
 
@@ -122,52 +133,55 @@ impl Route {
     }
 
     fn entry_idx(&self) -> usize {
+        let ext = usize::from(self.0.spec.extended_flags());
         if self.wave512() {
             2
         } else if self.wide() {
-            if self.0.spec.extended_flags() { 4 } else { 3 }
-        } else if self.0.spec.extended_flags() {
-            1
+            3 + ext
         } else {
-            0
+            ext
         }
     }
 
     fn threads(&self) -> usize {
-        if self.wave512() {
-            self.0.tune.wave512_warps() * LANES
-        } else if self.wide() {
-            self.0.tune.warps() * LANES
-        } else {
-            LANES
-        }
+        let w = match (self.wave512(), self.wide()) {
+            (true, _) => self.0.tune.wave512_warps(),
+            (_, true) => self.0.tune.warps(),
+            _ => 1,
+        };
+        w * LANES
     }
 
-    /// Small-width wide rows fit 4 register slots per thread.
+    /// Small-width wide rows fit register slots.
     fn wide_block(&self) -> bool {
+        let (s, w) = (&self.0.spec, self.0.tune.warps());
+        let cap = if w == 4 && (6..=16).contains(&s.k) {
+            1024
+        } else {
+            w * LANES * 4
+        };
         self.0.port.wide_block
             && self.wide()
-            && self.0.tune.warps() <= 32
-            && self.0.spec.width <= self.0.tune.warps() * LANES * 4
-            && self.0.spec.k <= self.0.tune.max_k()
+            && w <= 32
+            && s.width <= cap
+            && s.k <= self.0.tune.max_k()
     }
 
     /// Static shared memory of the selected entry.
     fn group_bytes(&self) -> usize {
-        let max_k = self.0.tune.max_k();
+        let (max_k, warps) = (self.0.tune.max_k(), self.0.tune.warps());
         if self.wave512() {
-            4 * max_k * 12 + 16
-        } else if self.wide() {
-            let warps = self.0.tune.warps();
-            let stream = (12 * warps + 8 * max_k).next_multiple_of(8);
-            if self.0.port.wide_block {
-                let blk = (warps * max_k * 12 + warps * 4).next_multiple_of(8);
-                blk.max(stream)
-            } else {
-                stream
-            }
+            return 4 * max_k * 12 + 16;
+        }
+        if !self.wide() {
+            return 0;
+        }
+        let stream = (12 * warps + 8 * max_k).next_multiple_of(8);
+        let blk = (warps * max_k * 12 + warps * 4).next_multiple_of(8);
+        if self.0.port.wide_block {
+            blk.max(stream)
         } else {
-            0
+            stream
         }
     }
 }
@@ -211,19 +225,20 @@ fn route_load(k: &Route, _: usize) -> Option<Load> {
     if s.has_bias {
         reads.push((if s.bias_bf16 { 2 } else { 4 } * s.width) as f64);
     }
-    let gate_b = match (s.route_mode, s.out_bf16) {
-        (0, _) => 0,
-        (_, true) => 2,
-        (_, false) => 4,
+    let gate_b = if s.route_mode == 0 {
+        0
+    } else if s.out_bf16 {
+        2
+    } else {
+        4
     };
-    let total_threads = s.rows
-        * if k.wave512() && !k.wave512_block() {
-            LANES
-        } else {
-            threads
-        };
+    let per_row = if k.wave512() && !k.wave512_block() {
+        LANES
+    } else {
+        threads
+    };
     Some(Load {
-        threads: total_threads,
+        threads: s.rows * per_row,
         group: threads,
         trips,
         reads,
@@ -243,26 +258,26 @@ fn route_launches(k: &Route, step: &Step) -> Vec<Launch> {
         step.out()
     };
     let mode_flags = usize::from(s.route_mode)
-        | (usize::from(s.scores_bf16) << 8)
-        | (usize::from(s.out_bf16) << 9)
-        | (usize::from(s.add_bf16) << 10)
-        | (usize::from(s.unit_bf16) << 11);
-    let args = vec![
+        | ((usize::from(s.scores_bf16)
+            | (usize::from(s.out_bf16) << 1)
+            | (usize::from(s.add_bf16) << 2)
+            | (usize::from(s.unit_bf16) << 3))
+            << 8);
+    let mut args = vec![
         step.read(0),
         bias,
         step.out(),
         out_ids,
         Arg::value(&s.route_scale),
-        Arg::count(s.rows),
-        Arg::count(s.width),
-        Arg::count(s.k),
-        Arg::count(s.first),
-        Arg::count(s.whole),
-        Arg::count(usize::from(s.has_bias)),
-        Arg::count(usize::from(s.bias_bf16)),
-        Arg::count(mode_flags),
-        Arg::count(usize::from(s.write_ids)),
     ];
+    args.extend([s.rows, s.width, s.k, s.first, s.whole].map(Arg::count));
+    let flags = [
+        s.has_bias.into(),
+        s.bias_bf16.into(),
+        mode_flags,
+        s.write_ids.into(),
+    ];
+    args.extend(flags.map(Arg::count));
     let across = if k.wave512() && !k.wave512_block() {
         s.rows.div_ceil(k.0.tune.wave512_warps())
     } else {
@@ -335,13 +350,7 @@ pub fn route_head(tree: &Tree, at: T) -> Option<RouteHead> {
     let node = tree.node(at);
     let out_bf16 = form_is_bf16(node.form.name())?;
     let (unit_id, scale) = match node.term {
-        Term::Stage(Stage::Scale(scale)) => {
-            let inner = node.args[0];
-            if tree.root(inner) {
-                return None;
-            }
-            (inner, scale)
-        }
+        Term::Stage(Stage::Scale(scale)) if !tree.root(node.args[0]) => (node.args[0], scale),
         Term::Stage(Stage::UnitSum | Stage::Softmax) => (at, 1.0f32),
         _ => return None,
     };
@@ -387,118 +396,110 @@ pub fn route_take(tree: &Tree, take_id: T) -> Option<RouteTake> {
     })
 }
 
-/// Matches fused unit-sum or softmax router patterns.
-fn match_fused_route(tree: &Tree, at: T, port: &'static Port, tune: Tune) -> Option<Vec<Draft>> {
-    let RouteHead {
-        out_bf16,
-        unit_bf16,
-        scale: route_scale,
-        post_softmax,
-        take: take_id,
-    } = route_head(tree, at)?;
-    let RouteTake {
-        scores,
-        ids,
-        top,
-        take_bf16,
-        scores_bf16,
-    } = route_take(tree, take_id)?;
-    if take_bf16 && !scores_bf16 {
-        return None;
-    }
-    let (rows, width, k) = (top.rows, top.width, top.k);
-    let bad = rows == 0
-        || width == 0
-        || k == 0
-        || k > tune.max_k()
-        || k > width
-        || top.first != 0
-        || top.whole != width;
-    if bad
-        || tree.elements(scores) != rows * width
-        || tree.node(scores).shape.last() != Some(&width)
+fn pick_tune(tree: &Tree, port: &'static Port, s: &RouteSpec) -> Tune {
+    let target = crate::plan_target(tree, s.rows);
+    let mut tune = port.tune(&tree.knobs, &target);
+    let wi = tessera_lower::module::at(&DEFINES, "warps");
+    let set = port
+        .module
+        .value(&port.defines[wi], &tree.knobs, &target)
+        .is_some_and(|v| v.1);
+    let min = PlanTune::at(&tree.knobs, target).wide4_min_rows();
+    let use_w4 = tree.chip.starts_with("sm_") && !set && min > 0 && tune.warps() == 8;
+    if use_w4
+        && s.rows >= min
+        && (513..=1024).contains(&s.width)
+        && (6..=16).contains(&s.k)
+        && !s.scores_bf16
     {
-        return None;
+        tune.0.0[wi] = Some(4);
     }
-    let bias = match_bias(tree, top.x, scores, top.width)?;
-    let (has_bias, bias_bf16, add_bf16, reads) = match bias {
-        Some((b, bf16, add_bf)) => (true, bf16, add_bf, vec![scores, b]),
-        None => (false, false, false, vec![scores]),
+    tune
+}
+
+/// Matches fused unit-sum or softmax router patterns.
+fn match_fused_route(tree: &Tree, at: T, port: &'static Port) -> Option<Vec<Draft>> {
+    let h = route_head(tree, at)?;
+    let t = route_take(tree, h.take)?;
+    let (rows, width, k) = (t.top.rows, t.top.width, t.top.k);
+    let max_k = port
+        .tune(&tree.knobs, &crate::plan_target(tree, rows))
+        .max_k();
+    let ok = !(t.take_bf16 && !t.scores_bf16)
+        && rows > 0
+        && width > 0
+        && k > 0
+        && k <= max_k
+        && k <= width
+        && t.top.first == 0
+        && t.top.whole == width
+        && tree.elements(t.scores) == rows * width
+        && tree.node(t.scores).shape.last() == Some(&width);
+    ok.then_some(())?;
+    let (has_bias, bias_bf16, add_bf16, reads) = match match_bias(tree, t.top.x, t.scores, width)? {
+        Some((b, bf16, add_bf)) => (true, bf16, add_bf, vec![t.scores, b]),
+        None => (false, false, false, vec![t.scores]),
     };
-    let write_ids = tree.root(ids);
+    let write_ids = tree.root(t.ids);
     let make = |spec: RouteSpec, reads: Vec<T>, choice: usize| {
-        let mut draft = Draft::new(
-            Route(Ported::new(spec, port, tune)),
-            reads,
-            top.rows * top.k,
-        )
-        .choice(choice);
+        let tune = pick_tune(tree, port, &spec);
+        let mut d =
+            Draft::new(Route(Ported::new(spec, port, tune)), reads, rows * k).choice(choice);
         if write_ids {
-            draft = draft.also(ids, top.rows * top.k);
+            d = d.also(t.ids, rows * k);
         }
-        draft
+        d
     };
     let spec = RouteSpec {
-        rows: top.rows,
-        width: top.width,
-        k: top.k,
-        first: top.first,
-        whole: top.whole,
+        rows,
+        width,
+        k,
+        first: t.top.first,
+        whole: t.top.whole,
         has_bias,
         bias_bf16,
         add_bf16,
-        scores_bf16,
-        unit_bf16,
-        out_bf16,
-        route_mode: if post_softmax { 2 } else { 1 },
+        scores_bf16: t.scores_bf16,
+        unit_bf16: h.unit_bf16,
+        out_bf16: h.out_bf16,
+        route_mode: if h.post_softmax { 2 } else { 1 },
         write_ids,
-        route_scale,
+        route_scale: h.scale,
     };
     let mut drafts = vec![make(spec, reads, 0)];
     // Absorb unbiased softmax before top-k under non-Exact compute.
-    if !post_softmax
+    if !h.post_softmax
         && !has_bias
-        && tree.node(scores).term == Term::Stage(Stage::Softmax)
-        && tree.compute_at(scores) != Compute::Exact
-        && let [logits] = tree.node(scores).args.as_slice()
+        && tree.node(t.scores).term == Term::Stage(Stage::Softmax)
+        && tree.compute_at(t.scores) != Compute::Exact
+        && let [logits] = tree.node(t.scores).args.as_slice()
         && let Some(logits_bf16) = form_is_bf16(tree.node(*logits).form.name())
-        && tree.elements(*logits) == top.rows * top.width
-        && tree.node(*logits).shape.last() == Some(&top.width)
+        && tree.elements(*logits) == rows * width
+        && tree.node(*logits).shape.last() == Some(&width)
     {
-        let fused_spec = RouteSpec {
-            scores_bf16: logits_bf16,
-            route_mode: 3,
-            ..spec
-        };
-        drafts.push(make(fused_spec, vec![*logits], 1));
+        let mut fused = spec;
+        fused.scores_bf16 = logits_bf16;
+        fused.route_mode = 3;
+        drafts.push(make(fused, vec![*logits], 1));
     }
     Some(drafts)
 }
 
 /// Drafts the router or top-k with `port`'s file.
 pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft>, String>> {
+    use Term::{Op as O, Stage as S};
     if !matches!(
         tree.node(at).term,
-        Term::Stage(Stage::Scale(_) | Stage::UnitSum | Stage::Softmax)
-            | Term::Op(Op::Select(Select::TopK { .. }))
+        S(Stage::Scale(_) | Stage::UnitSum | Stage::Softmax) | O(Op::Select(Select::TopK { .. }))
     ) {
         return None;
     }
-    let site: Option<sites::Top> = tree.site(at);
-    let target = crate::plan_target(tree, site.map_or(0, |top| top.rows));
-    let tune = port.tune(&tree.knobs, &target);
-    if let Some(drafts) = match_fused_route(tree, at, port, tune) {
+    if let Some(drafts) = match_fused_route(tree, at, port) {
         return Some(Ok(drafts));
     }
     let top: sites::Top = port.standalone.then(|| tree.site(at))??;
     if top.rows == 0 || top.width == 0 || top.k == 0 {
         return Some(Err("empty top_k dimensions".into()));
-    }
-    if top.k > tune.max_k() || top.width > TOPK_MAX_WIDTH {
-        return Some(Err(format!(
-            "width {} or k {} outside wave top_k",
-            top.width, top.k
-        )));
     }
     let Some(scores_bf16) = form_is_bf16(tree.node(top.x).form.name()) else {
         return Some(Err("route requires f32 or bf16 input".into()));
@@ -514,9 +515,13 @@ pub fn check(tree: &Tree, at: T, port: &'static Port) -> Option<Result<Vec<Draft
         route_scale: 1.0,
         ..Default::default()
     };
-    Some(Ok(vec![Draft::new(
-        Route(Ported::new(spec, port, tune)),
-        [top.x],
-        top.rows * top.k,
-    )]))
+    let tune = pick_tune(tree, port, &spec);
+    if top.k > tune.max_k() || top.width > TOPK_MAX_WIDTH {
+        return Some(Err(format!(
+            "width {} or k {} outside wave top_k",
+            top.width, top.k
+        )));
+    }
+    let r = Route(Ported::new(spec, port, tune));
+    Some(Ok(vec![Draft::new(r, [top.x], top.rows * top.k)]))
 }
