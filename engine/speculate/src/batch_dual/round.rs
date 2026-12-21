@@ -188,13 +188,15 @@ pub trait RoundDraft<'a>: SlotDraft<'a> {
         host: &mut Host,
     ) -> Res<Option<Self::Job>>;
     /// Prepares optional overlapped side-lane work before verify.
-    fn prep_overlap(_r: &mut Round<'a, Self>, _rows: &[Row]) -> Res<bool> {
+    fn prep_overlap(_r: &mut Round<'a, Self>, _spans: &[(usize, usize)]) -> Res<bool> {
         Ok(false)
     }
     /// Queues overlapped side-lane work once target taps complete.
-    fn on_taps(_draft: &mut Self, _addr: u64) -> Res<()> {
+    fn on_taps(_draft: &mut Self, _addr: u64, _elem_bytes: usize) -> Res<()> {
         Ok(())
     }
+    /// Captures overlap launch status after target verify completes.
+    fn after_verify_step(_draft: &mut Self) {}
     /// Monotonic count of cold events on the drafter runner.
     fn draft_cold(_r: &Round<'a, Self>) -> u64 {
         0
@@ -538,12 +540,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
                 Err(e) => return Err(e),
             }
         };
-        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &rows)?;
+        let armed = self.core.target.runner().supports_overlap() && D::prep_overlap(self, &spans)?;
         let cold0 = (self.core.target.runner().cold_events(), D::draft_cold(self));
         let started = Instant::now();
         let step = if armed {
             let draft = &mut self.draft;
-            let mut cb = |addr| D::on_taps(draft, addr);
+            let mut cb = |addr, elem| D::on_taps(draft, addr, elem);
             self.core
                 .target
                 .verify_rows_on_taps(&rows, &picks, Some(&mut cb))
@@ -551,6 +553,7 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
             self.core.target.step_verify_rows(&rows, &picks)
         };
         let (mut out, mut raw_taps) = sync_adopt(self.core.target, step)?;
+        D::after_verify_step(&mut self.draft);
         agree_taps(self.core.target, &mut raw_taps, self.cfg.tap_width)?;
         let (ranked, s_count) = (self.core.target.rank().is_some(), self.active.len());
         let rule = KeepRule::block(ranked, self.exact_reuse());

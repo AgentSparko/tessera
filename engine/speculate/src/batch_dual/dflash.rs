@@ -63,6 +63,7 @@ pub struct DFlash<'a> {
     draft_ctx: usize,
     block: usize,
     overlap: bool,
+    overlapped: bool,
     chain_cfg: [usize; 3],
     snaps: SlotSnaps,
     slot_floor: Vec<usize>,
@@ -87,6 +88,7 @@ impl<'a> Round<'a, DFlash<'a>> {
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
         let k = |name| self.core.target.knob("spec", name);
+        self.draft.overlap = k("dflash_overlap").unwrap_or(1) != 0;
         self.draft.chain_cfg = [
             k("draft_chain").unwrap_or(1).clamp(1, 3),
             k("chain_conf").unwrap_or(50).min(100),
@@ -300,6 +302,7 @@ impl<'a> Round<'a, DFlash<'a>> {
         cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
     ) -> Result<f64, Error> {
+        self.draft.overlapped = false;
         if jobs.is_empty() {
             self.draft.drafter.drain_overlap()?;
             self.warm_ple(finished);
@@ -308,12 +311,16 @@ impl<'a> Round<'a, DFlash<'a>> {
         self.warm_ple(finished);
         let t0 = Instant::now();
         let (tap_w, drafter) = (self.cfg.tap_width, &mut *self.draft.drafter);
-        let mut raw = if jobs.len() == 1 && jobs[0].d_old == jobs[0].d_new {
-            let j = &jobs[0];
+        let mut raw = if jobs.iter().all(|j| j.d_old == j.d_new) {
             let res = (|| {
-                let wants = drafter.draft_wants_for(j.gumbel.is_some(), j.gumbel.is_none());
-                let outs = drafter.run_cached_query(j.slot, j.anchor, j.d_new, wants)?;
-                drafter.read_draft_coupled(&outs, &[j.gumbel])
+                let gumbels: Vec<_> = jobs.iter().map(|j| j.gumbel).collect();
+                let wants = drafter.draft_wants_for(
+                    gumbels.iter().any(Option::is_some),
+                    gumbels.iter().any(Option::is_none),
+                );
+                let q_jobs: Vec<_> = jobs.iter().map(|j| (j.slot, j.anchor, j.d_new)).collect();
+                let outs = drafter.run_cached_query_batch(&q_jobs, wants)?;
+                drafter.read_draft_coupled(&outs, &gumbels)
             })();
             sync_adopt(self.core.target, res)?
         } else {
@@ -510,6 +517,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         r.retire_cancelled(p);
     }
     fn abort(r: &mut Round<'a, Self>) {
+        r.draft.overlapped = false;
         let _ = r.draft.drafter.drain_overlap();
         for item in &r.active {
             r.draft.drafter.drop_stage(item.seq.slot);
@@ -584,6 +592,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             draft_ctx,
             block,
             overlap: true,
+            overlapped: false,
             chain_cfg: [1, 50, 0],
             snaps: SlotSnaps::new(slots),
             slot_floor: vec![0; slots],
@@ -709,29 +718,35 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         );
         r.activate_prefill(act, pre.d_base, at, taps, host)
     }
-    fn prep_overlap(r: &mut Round<'a, Self>, rows: &[Row]) -> Res<bool> {
-        if !r.draft.overlap || r.core.draft_off || r.active.len() != 1 {
-            return Ok(false);
-        }
-        let item = &r.active[0];
-        let Some(d_start) = item.seq.start.checked_sub(item.d.d_base) else {
-            return Ok(false);
-        };
-        let cap = r.draft.drafter.overlap_rows();
-        if item.d.skip.d_ctx_pos != d_start
-            || !item.d.skip.staged.is_empty()
-            || rows.is_empty()
-            || rows.len() > cap
-            || d_start + cap > r.draft.draft_ctx
+    fn prep_overlap(r: &mut Round<'a, Self>, spans: &[(usize, usize)]) -> Res<bool> {
+        if !r.draft.overlap
+            || r.core.draft_off
+            || !r.draft.drafter.supports_overlap()
+            || r.active.is_empty()
         {
             return Ok(false);
         }
-        r.draft
-            .drafter
-            .prepare_ctx_pre(item.seq.slot, d_start, rows.len())
+        let mut prep_spans = Vec::with_capacity(r.active.len());
+        for (item, &(_, k)) in r.active.iter().zip(spans) {
+            let n_rows = 1 + k;
+            let Some(d_start) = item.seq.start.checked_sub(item.d.d_base) else {
+                return Ok(false);
+            };
+            if item.d.skip.d_ctx_pos != d_start
+                || !item.d.skip.staged.is_empty()
+                || d_start + n_rows + r.draft.block > r.draft.draft_ctx
+            {
+                return Ok(false);
+            }
+            prep_spans.push((item.seq.slot, d_start, n_rows));
+        }
+        r.draft.drafter.prepare_ctx_pre_batch(&prep_spans)
     }
-    fn on_taps(draft: &mut Self, addr: u64) -> Res<()> {
-        draft.drafter.queue_ctx_pre(addr)
+    fn on_taps(draft: &mut Self, addr: u64, elem_bytes: usize) -> Res<()> {
+        draft.drafter.queue_ctx_pre(addr, elem_bytes)
+    }
+    fn after_verify_step(draft: &mut Self) {
+        draft.overlapped = draft.drafter.take_overlap_launched();
     }
     fn draft_cold(r: &Round<'a, Self>) -> u64 {
         r.draft.drafter.cold_events()
@@ -886,12 +901,11 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         } else if ttt.active() {
             ttt.clear_cached([item.seq.slot]);
         }
-        let overlapped = i == 0 && r.draft.drafter.take_overlap_launched();
-        let at = if overlapped {
-            let d_new = r.active[0].seq.start - r.active[0].d.d_base;
+        let at = if r.draft.overlapped {
+            let d_new = r.active[i].seq.start - r.active[i].d.d_base;
             if d_new + r.draft.block <= r.draft.draft_ctx {
-                r.active[0].d.skip.d_ctx_pos = d_new;
-                (r.active[0].seq.start, v.off, 0)
+                r.active[i].d.skip.d_ctx_pos = d_new;
+                (r.active[i].seq.start, v.off, 0)
             } else {
                 r.draft.drafter.drain_overlap()?;
                 (v.old_start, v.off, 1 + v.accepted)

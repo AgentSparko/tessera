@@ -227,7 +227,6 @@ impl Release {
             Layout::Groups(g) => g.text_prefix(),
         }
     }
-
     fn experts_widths(&self) -> &experts::Widths {
         match &self.layout {
             Layout::Dense(d) => &d.experts,
@@ -366,8 +365,10 @@ impl Release {
         let replacement = Arc::new(File::open_with(path, self.reads)?);
         if self.overlay.is_some() {
             let base = self.open_shard(&stem)?;
+            let headers = overlay::is_headers(path)
+                || matches!(&self.at, Where::Dir(d) if overlay::is_headers(d));
             if let Some(ov) = &mut self.overlay {
-                ov.compose_vocab(&stem, &base, &replacement, path)?;
+                ov.compose_vocab(&stem, &base, &replacement, path, headers)?;
             }
         }
         let mut files = self.files.lock().expect("exlr8 files");
@@ -515,7 +516,7 @@ impl Release {
         Ok(())
     }
 
-    /// Packed expert codes, optionally sliced along axes.
+    /// Packed expert codes or routed scales, optionally sliced along axes.
     fn expert_codes(&self, layer: usize, local: &str, cut: experts::Cut) -> Result<Vec<u8>, Error> {
         let (shared, proj) = experts::target(local).ok_or_else(|| Error::Missing(local.into()))?;
         let width = self.expert_width(layer, shared, proj);
@@ -525,6 +526,11 @@ impl Release {
         })?;
         let mix = self.expert_mix(layer, proj).filter(|_| !shared);
         self.check_expert(layer, shared, proj, width, mix)?;
+        if crate::pack::is_routed_scale(local) {
+            return self.view(&experts::index_file(layer), |f| {
+                crate::pack::routed_scale(f, local, sizes, width, mix, cut)
+            });
+        }
         if let Some(each) = mix {
             let mut set = experts::Mixed::new(local, sizes, each, cut)?;
             for k in experts::distinct(each) {

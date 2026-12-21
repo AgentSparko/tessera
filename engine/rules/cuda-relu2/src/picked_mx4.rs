@@ -33,11 +33,15 @@ const DMIX_SMEM: usize = WARPS * 164 * 4;
 const TC_BM: usize = 16;
 const GRP_SMEM: usize = (WARPS * 272 + 4 * 16 + 16) * 4;
 const GU_TC_SMEM: usize = 2 * 16 * 68 * 4 * 2 + 2 * 16 * 64 * 2 + 16 * 12;
+const DGRP_BN128_THREADS: usize = 256;
+const DGRP_BN128_W_SMEM: usize = 8 * 16 * 18 * 17;
 const DGRP_TC_SMEM: usize = 16 * 576 * 2 + 4908 * 4 + 16 * 8;
 
-fn dgrp_smem(x_bf16: bool, tc: bool) -> usize {
+fn dgrp_smem(x_bf16: bool, tc: bool, bn128: bool) -> usize {
     if tc {
         DGRP_TC_SMEM
+    } else if bn128 {
+        4 * 576 * if x_bf16 { 2 } else { 4 } + DGRP_BN128_W_SMEM + 32
     } else {
         4 * 576 * if x_bf16 { 2 } else { 4 } + (WARPS * 164 + 4 * 64 + 16) * 4
     }
@@ -59,6 +63,7 @@ tessera_lower::knob_table! {
     dmix_min_rows = 16, knob 1..=4096;
     dmix_max_rpe = 4, knob 0..=64;
     dmix_max_rpe = 6, chip "sm_121";
+    dgrp_bn128 = 1, knob 0..=1;
     tc = 0, knob 0..=1;
     gu_tc = 0, knob 0..=1;
     evict, knob 0..=3, unset;
@@ -181,6 +186,7 @@ const F_K32: u8 = 1;
 const F_K18: u8 = 2;
 const F_ALIGN16: u8 = 4;
 const F_PLANAR: u8 = 8;
+const F_BN128: u8 = 16;
 
 fn pmx4_align16(count: usize, stride: usize, offset: usize, n: usize, k: usize) -> bool {
     let total = count
@@ -206,6 +212,7 @@ fn pmx4_source(
         ("PMX4_K18", usize::from((flags & F_K18) != 0)),
         ("PMX4_ALIGN16", usize::from((flags & F_ALIGN16) != 0)),
         ("PMX4_PLANAR", usize::from((flags & F_PLANAR) != 0)),
+        ("PMX4_DGRP_BN128", usize::from((flags & F_BN128) != 0)),
     ];
     if let Some(v) = mb {
         base.push(("PMX4_BLK", v as usize));
@@ -214,7 +221,10 @@ fn pmx4_source(
 }
 
 fn planar_align16(stride: usize, offset: usize, n: usize, k: usize) -> bool {
-    offset.saturating_add(n) <= stride && (stride * (k / 32)).is_multiple_of(16)
+    let kb = k / 32;
+    offset.saturating_add(n) <= stride
+        && (stride * kb).is_multiple_of(16)
+        && (offset * kb).is_multiple_of(16)
 }
 
 fn gu_source(k: &Pmx4Gu) -> Source {
@@ -279,8 +289,13 @@ fn dgrp_source(k: &Pmx4DownGrp) -> Source {
     } else {
         (!k.tc || k.n.is_multiple_of(64)) && pmx4_align16(k.count, k.stride, k.offset, k.n, k.k)
     };
-    let flags = down_flags(k18, aln, k.planar);
-    pmx4_source(entry, kind, k.evict, k.mb, k.x_bf16, k.y_bf16, flags)
+    let flags = down_flags(k18, aln, k.planar) | if k.bn128 { F_BN128 } else { 0 };
+    let mb = if k.bn128 {
+        k.mb.map(|v| v.min(2))
+    } else {
+        k.mb
+    };
+    pmx4_source(entry, kind, k.evict, mb, k.x_bf16, k.y_bf16, flags)
 }
 
 fn gu_launches(k: &Pmx4Gu, step: &Step) -> Vec<Launch> {
@@ -440,13 +455,17 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
     work = self.x_rows * self.top_k * self.n * self.k,
     accepts = dgrp_accepts,
     emits = form_bf16(form) == Some(self.y_bf16),
-    needs = needs(Backend::Cuda, dgrp_smem(self.x_bf16, self.tc), THREADS),
+    needs = needs(
+        Backend::Cuda,
+        dgrp_smem(self.x_bf16, self.tc, self.bn128),
+        if self.bn128 { DGRP_BN128_THREADS } else { THREADS },
+    ),
     order = Order::PerConfig,
     source = dgrp_source(self),
     launches = dgrp_launches,
     load = dgrp_load,
     load_key = load_key((
-        (self.tc, self.planar, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
+        (self.tc, self.planar, self.bn128, self.x_rows, self.top_k, self.n, self.k, self.count, self.stride, self.offset),
         (self.max_tiles, self.x_bf16, self.g_bf16, self.y_bf16, self.mb, self.evict),
     )),
     pdl,
@@ -455,6 +474,7 @@ fn dmix_load(k: &Pmx4DownMix, _: usize) -> Option<Load> {
 struct Pmx4DownGrp {
     tc: bool,
     planar: bool,
+    bn128: bool,
     x_rows: usize,
     top_k: usize,
     n: usize,
@@ -481,6 +501,8 @@ fn dgrp_accepts(k: &Pmx4DownGrp, input: usize, form: &dyn Stored) -> bool {
 }
 
 fn dgrp_launches(k: &Pmx4DownGrp, step: &Step) -> Vec<Launch> {
+    let threads = if k.bn128 { DGRP_BN128_THREADS } else { THREADS };
+    let cols = if k.bn128 { 128 } else { WARPS * 16 };
     let total_v4 = (k.x_rows * k.n) >> if k.y_bf16 { 3 } else { 2 };
     let z_counts = [
         k.n,
@@ -495,7 +517,7 @@ fn dgrp_launches(k: &Pmx4DownGrp, step: &Step) -> Vec<Launch> {
     let zero = Launch::plain(
         step,
         &z_counts,
-        Shape::grid((total_v4.div_ceil(THREADS), 1), THREADS),
+        Shape::grid((total_v4.div_ceil(threads), 1), threads),
     );
     let m_counts = [
         k.n,
@@ -510,7 +532,7 @@ fn dgrp_launches(k: &Pmx4DownGrp, step: &Step) -> Vec<Launch> {
     let main = Launch::plain(
         step,
         &m_counts,
-        Shape::grid((k.n.div_ceil(WARPS * 16), k.max_tiles), THREADS),
+        Shape::grid((k.n.div_ceil(cols), k.max_tiles), threads),
     );
     vec![zero, main]
 }
@@ -518,16 +540,24 @@ fn dgrp_launches(k: &Pmx4DownGrp, step: &Step) -> Vec<Launch> {
 fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
     let xb = if k.x_bf16 { 2 } else { 4 };
     let yb = if k.y_bf16 { 2 } else { 4 };
+    let threads = if k.bn128 { DGRP_BN128_THREADS } else { THREADS };
+    let cols = if k.bn128 { 128 } else { WARPS * 16 };
     let rows = k.x_rows * k.top_k;
     let active = rows.min(k.count);
     let bm = if k.tc { TC_BM } else { GRP_BM };
     let tiles = rows.div_ceil(bm).max(active);
     let w_row = (k.k / 32) * 17;
     Some(Load {
-        threads: k.n.div_ceil(WARPS * 16) * tiles * THREADS,
-        group: THREADS,
-        trips: (k.k as f64 / 512.0).max(1.0) * if k.tc { 1.0 } else { 2.0 },
-        trip: mx4_ops(if k.tc { 8.0 } else { 24.0 }),
+        threads: k.n.div_ceil(cols) * tiles * threads,
+        group: threads,
+        trips: (k.k as f64 / 512.0).max(1.0) * if k.tc || k.bn128 { 1.0 } else { 2.0 },
+        trip: mx4_ops(if k.tc {
+            8.0
+        } else if k.bn128 {
+            16.0
+        } else {
+            24.0
+        }),
         reads: vec![
             (active * k.n * w_row) as f64,
             (xb * rows * k.k) as f64,
@@ -535,7 +565,7 @@ fn dgrp_load(k: &Pmx4DownGrp, _: usize) -> Option<Load> {
         ],
         written: (yb * k.x_rows * k.n) as f64,
         flight: 256.0,
-        group_bytes: dgrp_smem(k.x_bf16, k.tc) as f64,
+        group_bytes: dgrp_smem(k.x_bf16, k.tc, k.bn128) as f64,
     })
 }
 
@@ -671,9 +701,11 @@ fn propose_down_mix(tree: &Tree, at: T, y_bf16: bool) -> Option<Vec<Draft>> {
         && u32::try_from(mlen).is_ok()
     {
         let group = Pmx4Group::new(site.rows, count, first, bm);
+        let bn128 = site.planar && !tc && tune.dgrp_bn128() != 0;
         let kern = Pmx4DownGrp {
             tc,
             planar: site.planar,
+            bn128,
             x_rows: m.x_rows,
             top_k: m.top_k,
             n,

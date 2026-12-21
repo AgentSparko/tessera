@@ -471,13 +471,14 @@ impl Overlay {
         base: &File,
         vocab: &File,
         vocab_path: &Path,
+        headers: bool,
     ) -> Result<(), Error> {
         let pairs = self.sorted_pairs(shard);
         if pairs.is_empty() {
             return Ok(());
         }
         let files = (&*self.file, base, vocab, vocab_path);
-        match shard::compose_vocab(shard, &pairs, files, |k| self.ensure_finite(k))? {
+        match shard::compose_vocab(shard, &pairs, files, headers, |k| self.ensure_finite(k))? {
             Some(file) => self.composed.insert(shard.into(), file),
             None => self.composed.remove(shard),
         };

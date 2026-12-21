@@ -199,16 +199,16 @@ static __device__ __forceinline__ void pf_fc1_wg2_bits(u32 ek, PF_WG2_HP) {
 
 template <u32 WW>
 static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
-    const float acc[PF_NT][4], const float* gate_sv, const float* up_sv, const float* down_su,
+    const float acc[PF_NT][4], const void* gate_sv, const void* up_sv, const void* down_su,
     float* down_pre, const pf_fc1_tile& pt, u32 c, u32 ffn, u32 flags, float up_cap,
     float gate_cap, u32 tid, u32 wg, u32 j, u32 lane, pf_fc1_wg2_smem<WW>& sm) {
     prim::block_sync();
     u32 chunks = ffn >> 7u, off_c = (c << 7u) + (lane << 2u);
     u64 ev_off = u64(pt.raw) * ffn + off_c;
     float gsv[4], usv[4], dsu[4];
-    trellis::load4(gate_sv + ev_off, gsv);
-    trellis::load4(up_sv + ev_off, usv);
-    trellis::load4(down_su + ev_off, dsu);
+    pf_load_scale4(gate_sv, ev_off, (flags >> PF_GSV_SHIFT) & 3u, gsv);
+    pf_load_scale4(up_sv, ev_off, (flags >> PF_USV_SHIFT) & 3u, usv);
+    pf_load_scale4(down_su, ev_off, (flags >> PF_DSU_SHIFT) & 3u, dsu);
     bool up_soft = (flags & PF_UP_SOFTCAP) != 0u, up_clamp = (flags & PF_UP_CLAMP) != 0u, up_bf16 = (flags & PF_UP_Y_BF16) != 0u;
     bool gate_soft = (flags & PF_GATE_SOFTCAP) != 0u, gate_clamp = (flags & PF_GATE_CLAMP) != 0u, inner_bf16 = (flags & PF_INNER_BF16) != 0u;
     float inv_ucap = up_soft ? (1.0f / up_cap) : 0.0f, inv_gcap = gate_soft ? (1.0f / gate_cap) : 0.0f;
@@ -267,8 +267,8 @@ static __device__ __forceinline__ void pf_fc1_wg2_epilogue(
 
 template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_fc1_wg2_fast(
-    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv,
-    const float* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
+    const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
+    const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
     float gate_cap, const pf_fc1_tile& pt, pf_fc1_wg2_smem<WW>& sm) {
     u32 tid = threadIdx.x, wg = tid >> 8u, wtid = tid & 255u, j = wtid >> 5u, lane = wtid & 31u;
     float acc[PF_NT][4] = {};
@@ -280,8 +280,8 @@ static __device__ __forceinline__ void pf_fc1_wg2_fast(
 
 template <u32 BOOK>
 static __device__ __forceinline__ void pf_fc1_wg2_same_book(
-    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv,
-    const float* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
+    const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
+    const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 flags, float up_cap,
     float gate_cap, const pf_fc1_tile& pt, pf_fc1_wg2_smem<trellis::runtime_words>& sm) {
     u32 tid = threadIdx.x, wg = tid >> 8u, wtid = tid & 255u, j = wtid >> 5u, lane = wtid & 31u;
     float acc[PF_NT][4] = {};
@@ -293,8 +293,8 @@ static __device__ __forceinline__ void pf_fc1_wg2_same_book(
 }
 
 static __device__ __forceinline__ void pf_fc1_wg2_gen(
-    const u8* gate_w, const u8* up_w, const float* gate_sv, const float* up_sv,
-    const float* down_su, float* down_pre, u32 hidden, u32 ffn, u32 gbook, u32 ubook,
+    const u8* gate_w, const u8* up_w, const void* gate_sv, const void* up_sv,
+    const void* down_su, float* down_pre, u32 hidden, u32 ffn, u32 gbook, u32 ubook,
     u32 flags, float up_cap, float gate_cap, const pf_fc1_tile& pt,
     pf_fc1_wg2_smem<trellis::runtime_words>& sm) {
     u32 tid = threadIdx.x, wg = tid >> 8u, wtid = tid & 255u, j = wtid >> 5u, lane = wtid & 31u;
@@ -323,7 +323,7 @@ template <> union alignas(16) pf_down_wg2_smem<0u> {
 
 template <u32 K2, u32 BOOK, u32 WW>
 static __device__ __forceinline__ void pf_down_wg2_body(
-    const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts,
+    const float* down_pre_f, const u8* down_w, const void* down_sv, const void* wts,
     const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags,
     const pf_down_tile& pt, pf_down_wg2_smem<WW>& sm, const pf_order& o) {
     constexpr u32 TB = trellis::tile_bytes_b<K2, BOOK>;
@@ -375,7 +375,7 @@ static __device__ __forceinline__ void pf_down_wg2_body(
     u64 fcast_off = fcast ? (u64(ob) * (o.rows / o.k_top) * 128ull + (lane << 2u)) : 0ull;
     float sc[4] = {};
     if (active_wg) {
-        trellis::load4(down_sv + u64(pt.raw) * n + base_col, sc);
+        pf_load_scale4(down_sv, u64(pt.raw) * n + base_col, (flags >> PF_DSV_SHIFT) & 3u, sc);
         if ((flags & PF_HAS_SIGNS_OUT) != 0u) {
             float sg[4];
             trellis::load_e4_as(signs_out, base_col, (flags & PF_SIGNS_OUT_BF16) != 0u, sg);
@@ -447,7 +447,7 @@ static __device__ __forceinline__ void pf_down_wg2_body(
     }
 }
 
-#define PF_DN_WG2_P const float* down_pre_f, const u8* down_w, const float* down_sv, const void* wts, const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags, const pf_down_tile& pt, pf_down_wg2_smem<2048u>& sm, const pf_order& o
+#define PF_DN_WG2_P const float* down_pre_f, const u8* down_w, const void* down_sv, const void* wts, const void* signs_out, float* out, u32 n, u32 ffn, u32 k_top, u32 flags, const pf_down_tile& pt, pf_down_wg2_smem<2048u>& sm, const pf_order& o
 #define PF_DN_WG2_A down_pre_f, down_w, down_sv, wts, signs_out, out, n, ffn, k_top, flags, pt, sm, o
 
 template <u32 K2, u32 BOOK>

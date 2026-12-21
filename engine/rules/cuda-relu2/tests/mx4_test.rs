@@ -707,6 +707,14 @@ fn ds41_mxfp4p_parity() {
             && has_e(&dev_d3, &g_lo, 640, "ds41_mx4_dmr128p_sq")
             && has_e(&dev_d3, &g_add, 64, "ds41_mx4_dmr128p_sq")
     );
+    let p_bn128 = lower(&g_lo, 0, &[(Rows, 5)], &dev_d).unwrap();
+    let d_bn128 = p_bn128.steps.last().unwrap();
+    assert_eq!(d_bn128.launches()[1].shape, Shape::grid((4, 30), 256));
+    let mut dev_bn64 = dev_d.clone();
+    dev_bn64.knobs.parse("cuda_ds41_pmx4:dgrp_bn128=0").unwrap();
+    let p_bn64 = lower(&g_lo, 0, &[(Rows, 5)], &dev_bn64).unwrap();
+    let d_bn64 = p_bn64.steps.last().unwrap();
+    assert_eq!(d_bn64.launches()[1].shape, Shape::grid((8, 30), 128));
     let mut p_d3u = Pins::all(mx4).activations(BF16_FORM).outputs(BF16_FORM);
     p_d3u.named.push(("wd".into(), mx4p));
     let mut dev_d3u = mx_dev("sm_121", mx4, Compute::Bf16).pinned(p_d3u);
@@ -734,6 +742,8 @@ fn ds41_mxfp4p_parity() {
         (1, 16, 1024, 10.0, false, false, true, false, 0),
         (5, 16, 512, 10.0, true, false, true, false, 0),
         (5, 8, 1024, 0.0, false, false, true, false, 0),
+        (5, 8, 544, 10.0, true, false, true, false, 0),
+        (5, 8, 544, 0.0, false, false, true, false, 0),
         (24, 32, 512, 10.0, true, false, true, false, 0),
         (64, 16, 512, 10.0, true, false, true, true, 0),
         (192, 16, 512, 0.0, true, true, true, false, 0),

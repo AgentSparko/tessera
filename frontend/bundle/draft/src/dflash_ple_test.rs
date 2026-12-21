@@ -49,10 +49,8 @@ fn target_vocab_resolution() {
     let over = put(drf.join(f), b"override-vocab");
     let hb = "8cdbbb887e6604579c05941332ebc06ccea9c25e1769ed663a3db2d28015ee31";
     let ho = "5e18054ddb1d27cab7a67ac326d1f29869915398aaed33f622bb960f6bef3447";
-    put(
-        tgt.join("hashes/dense/exlr8-vocab.safetensors.sha256"),
-        hb.as_bytes(),
-    );
+    let sc = tgt.join("hashes/dense/exlr8-vocab.safetensors.sha256");
+    put(sc, hb.as_bytes());
     let mk = |file: &str, sha256: &str, base_sha256: &str| TargetVocab {
         file: file.into(),
         sha256: sha256.into(),
@@ -60,10 +58,9 @@ fn target_vocab_resolution() {
     };
     assert_eq!(resolve(&tgt, &drf, &drf, &mk(f, ho, hb)).unwrap(), over);
     assert_eq!(std::fs::read(&base).unwrap(), b"stock-vocab");
-    let sub = drf.join("drafter");
+    let (sub, z) = (drf.join("drafter"), "0".repeat(64));
     put(sub.join(f), b"drafter-own-vocab");
     assert_eq!(resolve(&tgt, &sub, &drf, &mk(f, ho, hb)).unwrap(), over);
-    let z = "0".repeat(64);
     for (tv, w) in [
         (mk(f, ho, &z), "base"),
         (mk(f, &z, hb), "override"),
@@ -72,9 +69,19 @@ fn target_vocab_resolution() {
         let msg = resolve(&tgt, &drf, &drf, &tv).unwrap_err().to_string();
         assert!(msg.contains(w), "{msg}");
     }
-    let (h, n) = (d.join("hf-headers"), "exlr8-vocab.safetensors");
-    let v = put(h.join(n), b"header-only");
+    let (h, n, dr) = (d.join("hf-headers"), "exlr8-vocab.safetensors", "drafter");
+    let (v, a, b, c) = (put(h.join(n), b"h"), h.join("b"), h.join("r"), h.join("s"));
     assert_eq!(resolve(&h, &h, &h, &mk(n, &z, &z)).unwrap(), v);
+    put(a.join(dr).join(f), b"d");
+    for (r, w) in [
+        (&a, put(a.join(f), b"r")),
+        (&b, put(b.join(f), b"r")),
+        (&c, put(c.join(dr).join(f), b"s")),
+    ] {
+        assert_eq!(resolve(&h, &r.join(dr), r, &mk(f, &z, &z)).unwrap(), w);
+    }
+    let e = resolve(&h, &h.join(dr), &h, &mk(n, &z, &z)).unwrap_err();
+    assert!(e.to_string().contains("not found"), "{e}");
 }
 
 #[test]

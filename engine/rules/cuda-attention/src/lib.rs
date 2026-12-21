@@ -21,10 +21,21 @@ use tessera_lower::{
 pub const MLA_COMMON_CUH: &str = include_str!("mla_common.cuh");
 const KERNEL: &str = concat!(
     include_str!("mla.cu"),
-    "\n",
+    "
+",
     include_str!("mla32.cu"),
-    "\n",
-    include_str!("indexer.cu")
+    "
+",
+    include_str!("indexer.cu"),
+);
+const SMALL_INDEXER: &str = concat!(
+    include_str!("mla.cu"),
+    "
+",
+    include_str!("indexer.cu"),
+    "
+",
+    include_str!("indexer/small.cu"),
 );
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
@@ -111,6 +122,9 @@ impl AttendKind {
 const LOCAL: &[(&str, &str)] = &[("mla_common.cuh", MLA_COMMON_CUH)];
 
 tessera_device::device_module!(mla_source = Cuda("mla.cu", KERNEL, LOCAL));
+tessera_device::device_module!(
+    small_indexer_source = Cuda("small_indexer.cu", SMALL_INDEXER, LOCAL)
+);
 tessera_device::device_module!(mla64_source = Cuda("mla64.cu", KERNEL64, LOCAL));
 
 pub(crate) fn attend_entry(
@@ -119,6 +133,14 @@ pub(crate) fn attend_entry(
     defs: impl IntoIterator<Item = (&'static str, usize)>,
 ) -> Source {
     let base = if wide { mla64_source() } else { mla_source() };
+    cuda_entry(entry, base, defs)
+}
+
+fn cuda_entry(
+    entry: &'static str,
+    base: &'static str,
+    defs: impl IntoIterator<Item = (&'static str, usize)>,
+) -> Source {
     let text = tessera_device::cuda_prefixed(base, defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),

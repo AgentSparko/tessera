@@ -234,8 +234,8 @@ pub trait SoloDraft {
     /// Toggles caller-managed dynamic pool mode on the drafter.
     fn set_managed_pool(&mut self, _managed: bool) {}
 
-    /// Takes the tap address when verify taps are ready.
-    fn on_taps(&mut self, _addr: u64) -> Result<(), Error> {
+    /// Takes `(tap_addr, elem_bytes)` when verify taps are ready.
+    fn on_taps(&mut self, _addr: u64, _elem_bytes: usize) -> Result<(), Error> {
         Ok(())
     }
 
@@ -745,7 +745,7 @@ fn run_solo_inner<D: SoloDraft>(
                 && target.runner().supports_overlap()
                 && (sampling || has_spec || guided.is_none())
                 && drafter.prep_overlap(target, &state, start, verify.len())?;
-            let mut cb = |addr| drafter.on_taps(addr);
+            let mut cb = |addr, elem| drafter.on_taps(addr, elem);
             let tcb = armed.then_some(&mut cb as tessera_engine_hooks::TapCb<'_>);
             let verify_t0 = Instant::now();
             let (v, pr, nt) = (&verify, &pick_rows, need_taps);

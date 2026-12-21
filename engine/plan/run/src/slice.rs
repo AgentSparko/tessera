@@ -434,23 +434,29 @@ pub fn tap_split(plan: &Plan, slot: Slot) -> Option<usize> {
     (split > fwd.start && split < fwd.end).then_some(split)
 }
 
-/// Runs `runner.plan().forward()`, firing `on_taps(addr)` once `tap_slot` is ready.
+/// Runs `runner.plan().forward()`, firing `on_taps(addr, elem_bytes)` once `tap_slot` is ready.
 pub fn run_with_taps<E: From<Error>>(
     runner: &mut dyn Run,
     tap_slot: Option<Slot>,
-    mut on_taps: impl FnMut(u64) -> Result<(), E>,
+    mut on_taps: impl FnMut(u64, usize) -> Result<(), E>,
 ) -> Result<(), E> {
     let fwd = runner.plan().forward();
     let split = tap_slot
-        .filter(|s| s.form.name() == "f32" && runner.supports_overlap())
-        .and_then(|s| Some((tap_split(runner.plan(), s)?, runner.address(s)?)));
-    let Some((mid, addr)) = split else {
+        .filter(|s| matches!(s.form.name(), "f32" | "bf16") && runner.supports_overlap())
+        .and_then(|s| {
+            Some((
+                tap_split(runner.plan(), s)?,
+                runner.address(s)?,
+                s.form.bytes(1),
+            ))
+        });
+    let Some((mid, addr, elem)) = split else {
         runner.submit(fwd)?;
         return Ok(());
     };
     runner.queue(fwd.start..mid)?;
     runner.record_lane(0, OVERLAP_EV_TAPS)?;
-    let cb = on_taps(addr);
+    let cb = on_taps(addr, elem);
     let tail = runner.submit(mid..fwd.end);
     cb?;
     tail?;

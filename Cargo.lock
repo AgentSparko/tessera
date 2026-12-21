@@ -2978,6 +2978,7 @@ dependencies = [
  "serde",
  "sha2",
  "tessera-automod",
+ "tessera-codegen",
  "tessera-engine-comm",
  "tessera-engine-settings",
  "tessera-graph",

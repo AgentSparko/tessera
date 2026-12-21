@@ -620,13 +620,19 @@ fn check_vocab_compose(dir: &Path) {
     write(&dense(&bd, "dense-000"), &d0);
     mkb(&dense(&bd, "vocab"), bw0.clone(), bn0.clone());
     write_overlay(&bd, "ov", &EMPTY, &[bf16t("vocab.norm.weight", &bon)]);
-    let tv_bf = dir.join("tv-bf16.st");
+    let (tv_bf, hd) = (dir.join("tv-bf16.st"), dir.join("hf-headers"));
     mkb(&tv_bf, flip(&bw0, &bsg, 4, 2), flip(&bn0, &bsg, 1, 2));
     let bp = exlr8::open_manifest_vocab(&bd, Some("ov"), None).unwrap();
     let bc = exlr8::open_manifest_vocab(&bd, Some("ov"), Some(&tv_bf)).unwrap();
     assert!(bc.raw_location(nm).unwrap().is_none());
     assert_eq!(bc.floats(nm).unwrap(), [-2.0, 1.5, 1.0, 0.25]);
     assert_eq!(mv(&bc, 4, 4, &bx), mv(&bp, 4, 4, &bx));
+    let (ok, bad, z) = (hd.join("ok.st"), hd.join("bad.st"), vec![0u8; out * inp]);
+    mk(&ok, &be, &z, &bs, Some(&bck2), &fnm);
+    write(&bad, &[("norm.weight", "BF16", vec![inp], fnm)]);
+    assert!(open("both", Some(&ok)).is_ok());
+    let em = open("both", Some(&bad)).err().unwrap();
+    assert!(em.to_string().contains("absent from"), "{em}");
 }
 /// Tests `matrices` metadata and `int8 gG` dense matrices.
 fn check_int8(dir: &Path) {

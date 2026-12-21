@@ -810,6 +810,7 @@ pub(crate) fn compose_vocab(
     shard: &str,
     pairs: &[(&str, &str)],
     (ov_file, base, vocab, vocab_path): (&File, &File, &File, &Path),
+    headers: bool,
     mut ensure_finite: impl FnMut(&str) -> Result<(), Error>,
 ) -> Result<Option<Arc<File>>, Error> {
     let vp = vocab_path.display();
@@ -822,6 +823,9 @@ pub(crate) fn compose_vocab(
         }
         if v_dt != base.dtype(stored) || v_sh != base.shape(stored) {
             return Err(err("shape or dtype mismatch in"));
+        }
+        if headers {
+            continue;
         }
         let data_diff = base.bytes(stored)? != vocab.bytes(stored)?;
         let mut cksum_diff = false;

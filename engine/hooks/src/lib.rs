@@ -489,7 +489,7 @@ pub fn mtp_buckets(cap: usize) -> Vec<usize> {
 }
 
 /// Callback fired with the device tap address once taps finish.
-pub type TapCb<'a> = &'a mut dyn FnMut(u64) -> Result<(), Error>;
+pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {

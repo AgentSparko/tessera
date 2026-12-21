@@ -1,13 +1,16 @@
 //! Fused CUDA decode rotated trellis MoE for non-gated ReLU^2 blocks.
 
 use super::moe_decode::{
-    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_FIXED_MIX, DEC_GATE_CLAMP,
-    DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX,
-    DEC_OUT_BF16, DEC_PLAIN_RELU2, DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP,
-    DEC_UP_SOFTCAP, DEC_UP_Y_BF16, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
+    DEC_BM, DEC_COMPACT_ONE, DEC_DOWN_COMPACT_ONE, DEC_DOWN_Y_BF16, DEC_DSU_SHIFT, DEC_DSV_SHIFT,
+    DEC_FIXED_MIX, DEC_GATE_CLAMP, DEC_GATE_SOFTCAP, DEC_GROUPED, DEC_GSU_SHIFT, DEC_GSV_SHIFT,
+    DEC_HAS_SIGNS_IN, DEC_HAS_SIGNS_OUT, DEC_INNER_BF16, DEC_NO_MIX, DEC_OUT_BF16, DEC_PLAIN_RELU2,
+    DEC_SIGNS_IN_BF16, DEC_SIGNS_OUT_BF16, DEC_UP_CLAMP, DEC_UP_SOFTCAP, DEC_UP_Y_BF16,
+    DEC_USU_SHIFT, DEC_USV_SHIFT, DEC_W_BF16, DEC_X_BF16, DEC_X_ROUND_BF16, DecDown, DecFc1,
     DecKnobs, DecodeMoeTune, MoeChain, btab_chunk_words, decode_slots, decode_takes,
 };
-use super::{BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis};
+use super::{
+    BLOCK, CodedChain, cast_kernel, coded_compute, group_draft, parse_trellis, scale_mode,
+};
 use tessera_device::trellis_form::global_experts;
 use tessera_lower::sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
@@ -26,11 +29,17 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
     let plain = dc.mix.is_none();
     let bit = |on: bool, f: u32| if on { f } else { 0 };
     let compact_one = tune.compact_one() != 0;
+    let sm = |t: T, shift: u32| scale_mode(tree.node(t).form.name()) << shift;
     let mut fc1_flags = bit(plain, DEC_PLAIN_RELU2)
         | bit(dc.grouped, DEC_GROUPED)
         | bit(c.x_bf16, DEC_X_BF16)
         | bit(c.down.x_bf16, DEC_INNER_BF16)
-        | bit(compact_one, DEC_COMPACT_ONE);
+        | bit(compact_one, DEC_COMPACT_ONE)
+        | sm(c.gate_reads[3], DEC_GSU_SHIFT)
+        | sm(c.gate_reads[4], DEC_GSV_SHIFT)
+        | sm(c.up_reads[3], DEC_USU_SHIFT)
+        | sm(c.up_reads[4], DEC_USV_SHIFT)
+        | sm(c.down_reads[3], DEC_DSU_SHIFT);
     if let Some((_, sg_bf16)) = c.signs_in {
         fc1_flags |= DEC_HAS_SIGNS_IN
             | bit(sg_bf16, DEC_SIGNS_IN_BF16)
@@ -58,7 +67,8 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             (plain && c.down.y_bf16) || (fixed_mix && out_bf16),
             DEC_OUT_BF16,
         )
-        | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16);
+        | bit(matches!(dc.mix, Some((true, _))), DEC_W_BF16)
+        | sm(c.down_reads[4], DEC_DSV_SHIFT);
     let out_len = if plain {
         c.total_rows * c.out_dim
     } else {

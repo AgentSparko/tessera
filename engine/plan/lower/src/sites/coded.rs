@@ -261,7 +261,7 @@ impl Coded {
             if !tree.leaf(t)
                 || node.shape.len() != 2
                 || node.shape[1] != width
-                || node.form.name() != "f32"
+                || !matches!(node.form.name(), "f32" | "f16" | "b128_f16")
             {
                 return None;
             }

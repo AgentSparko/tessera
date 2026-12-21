@@ -24,12 +24,13 @@ constexpr u32 DEC_X_BF16 = 1u << 1u, DEC_HAS_SIGNS_IN = 1u << 2u, DEC_SIGNS_IN_B
 constexpr u32 DEC_X_ROUND_BF16 = 1u << 4u, DEC_UP_SOFTCAP = 1u << 5u, DEC_UP_Y_BF16 = 1u << 6u;
 constexpr u32 DEC_GATE_SOFTCAP = 1u << 7u, DEC_INNER_BF16 = 1u << 8u, DEC_PLAIN_RELU2 = 1u << 9u;
 constexpr u32 DEC_UP_CLAMP = 1u << 10u, DEC_GATE_CLAMP = 1u << 11u, DEC_COMPACT_ONE = 1u << 12u;
+constexpr u32 DEC_GSU_SHIFT = 13u, DEC_GSV_SHIFT = 15u, DEC_USU_SHIFT = 17u, DEC_USV_SHIFT = 19u, DEC_DSU_SHIFT = 21u;
 #endif
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 constexpr u32 DEC_HAS_SIGNS_OUT = 1u << 3u, DEC_SIGNS_OUT_BF16 = 1u << 4u;
 constexpr u32 DEC_DOWN_Y_BF16 = 1u << 5u, DEC_W_BF16 = 1u << 6u, DEC_NO_MIX = 1u << 7u;
 constexpr u32 DEC_OUT_BF16 = 1u << 8u, DEC_DOWN_COMPACT_ONE = 1u << 9u;
-constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_ZERO_PHASE = 1u << 24u;
+constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_DSV_SHIFT = 11u, DEC_ZERO_PHASE = 1u << 24u;
 #endif
 }  // namespace
 
@@ -61,6 +62,21 @@ TESSERA_SM70_U1
     t.flush_add(acc[0], lane);
 }
 #endif
+
+static __device__ __forceinline__ void dec_load_scale4(const void* p, u64 off, u32 mode, float dst[4]) {
+    if (mode == 2u) {
+        float s = prim::from_fp16(reinterpret_cast<const u16*>(p)[off >> 7u]);
+        dst[0] = dst[1] = dst[2] = dst[3] = s;
+    } else if (mode == 1u) {
+        uint2 h = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + off);
+        dst[0] = prim::from_fp16(u16(h.x));
+        dst[1] = prim::from_fp16(u16(h.x >> 16u));
+        dst[2] = prim::from_fp16(u16(h.y));
+        dst[3] = prim::from_fp16(u16(h.y >> 16u));
+    } else {
+        trellis::load4(reinterpret_cast<const float*>(p) + off, dst);
+    }
+}
 
 template <u32 K2, u32 BOOK>
 static __device__ __forceinline__ void dec_mma_compact(
@@ -207,7 +223,7 @@ static __device__ __forceinline__ void dec_load_mid(
 }
 
 static __device__ __noinline__ void dec_fc1_prep(
-    const float* gate_sv, const float* up_sv, const float* down_su, const float* mid_part,
+    const void* gate_sv, const void* up_sv, const void* down_su, const float* mid_part,
     u32* down_btab, u32 total_rows, u32 ffn, u32 sk, u32 flags, float up_cap, float gate_cap,
     u32 c, u32 mat_id, u32 slot, u32 raw, u32 row0, u32 nr, u32* sm_btab, float sm_out[8][128]) {
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, chunks = ffn >> 7u;
@@ -219,15 +235,16 @@ static __device__ __noinline__ void dec_fc1_prep(
     if (j < nr) {
         u64 row = u64(row0) + j;
         u32 base = (c << 7u) + (lane << 2u);
+        u64 sv_off = u64(raw) * ffn + base;
         bool in_bf16 = (flags & DEC_INNER_BF16) != 0u;
         float dsu[4];
-        trellis::load4(down_su + u64(raw) * ffn + base, dsu);
+        dec_load_scale4(down_su, sv_off, (flags >> DEC_DSU_SHIFT) & 3u, dsu);
         if (plain) {
             u64 g0 = ((u64(c) * total_rows + row) * sk) * 128u + (lane << 2u);
             float gv[4], gsc[4];
             dec_load_mid(mid_part, sm_out, g0, j, lane, sk, reuse, gv);
             trellis::wht128(gv, trellis::INV_SQRT128);
-            trellis::load4(gate_sv + u64(raw) * ffn + base, gsc);
+            dec_load_scale4(gate_sv, sv_off, (flags >> DEC_GSV_SHIFT) & 3u, gsc);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) {
                 float r = fmaxf(gv[i] * gsc[i], 0.0f), act = r * r;
@@ -242,8 +259,8 @@ static __device__ __noinline__ void dec_fc1_prep(
             dec_load_mid(mid_part, sm_out, u0, j, lane, sk, reuse && mat_id != 0u, uv);
             trellis::wht128(gv, trellis::INV_SQRT128);
             trellis::wht128(uv, trellis::INV_SQRT128);
-            trellis::load4(gate_sv + u64(raw) * ffn + base, gsc);
-            trellis::load4(up_sv + u64(raw) * ffn + base, usc);
+            dec_load_scale4(gate_sv, sv_off, (flags >> DEC_GSV_SHIFT) & 3u, gsc);
+            dec_load_scale4(up_sv, sv_off, (flags >> DEC_USV_SHIFT) & 3u, usc);
 #pragma unroll
             for (u32 i = 0u; i < 4u; i++) { gv[i] *= gsc[i]; uv[i] *= usc[i]; }
             if ((flags & DEC_UP_SOFTCAP) != 0u) {
@@ -290,7 +307,7 @@ static __device__ __noinline__ void dec_fc1_prep(
 }
 
 static __device__ __forceinline__ void dec_fc1_arrive(
-    const float* gate_sv, const float* up_sv, const float* down_su, const float* mid_part,
+    const void* gate_sv, const void* up_sv, const void* down_su, const float* mid_part,
     u32* down_btab, u32* cnt, u32 total_rows, u32 ffn, u32 sk, u32 flags, float up_cap,
     float gate_cap, u32 c, u32 mat_id, u32 slot, u32 raw, u32 row0, u32 nr, u32* sm_btab,
     float sm_out[8][128], u32& sm_last) {
@@ -312,7 +329,7 @@ static __device__ __forceinline__ void dec_fc1_arrive(
 
 template <u32 K2, u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_fc1_body(
-    const void* x, const void* signs_in, const u8* w, const u8* mat, const float* su,
+    const void* x, const void* signs_in, const u8* w, const u8* mat, const void* su,
     float* mid_part, u32 total_rows, u32 hidden, u32 ffn, u32 repeat, u32 sk, u32 flags, u32 c,
     u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, const u32 sm_rids[8],
     dec_fc1_smem<WT_WORDS>& sm) {
@@ -337,7 +354,8 @@ static __device__ __forceinline__ void dec_fc1_body(
         const u8* gb = mat + local * TB + u64(k_start) * sG;
         trellis::word_map wm = trellis::book_map_b<K2, BOOK>(lane);
 
-        const float* sur = su + u64(raw) * hidden;
+        u64 su_row = u64(raw) * hidden;
+        u32 su_mode = (flags >> (mat_id ? DEC_USU_SHIFT : DEC_GSU_SHIFT)) & 3u;
         bool c_one = (flags & DEC_COMPACT_ONE) != 0u && nr == 1u;
         u32 step_k = c_one ? DEC_COMPACT_CHUNK : CHUNK;
         constexpr bool Q7X = (BOOK == trellis::BOOK_Q7X);
@@ -356,7 +374,7 @@ static __device__ __forceinline__ void dec_fc1_body(
             if (sub < nb && r_base < nr) {
                 u32 col = ((c0 + sub) << 7u) + (lane << 2u);
                 float su4[4], sg4[4];
-                trellis::load4(sur + col, su4);
+                dec_load_scale4(su, su_row + col, su_mode, su4);
                 if (has_sg) trellis::load_e4_as(signs_in, col, sg_bf16, sg4);
                 for (u32 r = r_base; r < nr; r += wpb) {
                     u32 xr = (grouped ? sm_rids[r] : slot) / repeat;
@@ -415,7 +433,7 @@ static __device__ __forceinline__ void dec_fc1_body(
 template <u32 K2, u32 BOOK>
 struct dec_fc1_run {
     static __device__ __noinline__ void run(
-        const void* x, const void* signs_in, const u8* w, const u8* mat, const float* su,
+        const void* x, const void* signs_in, const u8* w, const u8* mat, const void* su,
         float* mid_part, u32 total_rows, u32 hidden, u32 ffn, u32 repeat, u32 sk, u32 flags, u32 c,
         u32 mat_id, u32 sk_idx, u32 slot, u32 raw, u32 row0, u32 nr, const u32 sm_rids[8],
         dec_fc1_smem<trellis::runtime_words>& sm) {
@@ -426,17 +444,17 @@ struct dec_fc1_run {
 };
 
 #define DEC_FC1_ARGS                                                                             \
-    const void* x, const u32* meta, const u8* gate_w, const float* gate_su, const float* gate_sv,\
-    const u8* up_w, const float* up_su, const float* up_sv, const float* down_su,                \
+    const void* x, const u32* meta, const u8* gate_w, const void* gate_su, const void* gate_sv,  \
+    const u8* up_w, const void* up_su, const void* up_sv, const void* down_su,                   \
     const void* signs_in, u32* down_btab, float* mid_part, u32* cnt, u32 total_rows, u32 hidden, \
     u32 ffn, u32 count, u32 repeat, u32 first, u32 sk, u32 gk2, u32 gbook, u32 uk2, u32 ubook,   \
     u32 flags, float up_cap, float gate_cap
 
 static __device__ __forceinline__ bool dec_fc1_setup(
-    const u32* meta, const u8* gate_w, const float* gate_su, const u8* up_w, const float* up_su,
+    const u32* meta, const u8* gate_w, const void* gate_su, const u8* up_w, const void* up_su,
     u32 total_rows, u32 hidden, u32 ffn, u32 count, u32 first, u32 sk, u32 gk2, u32 gbook, u32 uk2,
     u32 ubook, u32 flags, u32& c, u32& mat_id, u32& sk_idx, u32& slot, u32& book, const u8*& w,
-    const float*& su, u32 sm_rids[8], dec_slot& ds) {
+    const void*& su, u32 sm_rids[8], dec_slot& ds) {
     u32 chunks = ffn >> 7u;
     bool plain = (flags & DEC_PLAIN_RELU2) != 0u;
     u32 n_cm = plain ? chunks : (chunks * 2u);
@@ -459,7 +477,7 @@ static __device__ __forceinline__ bool dec_fc1_setup(
     extern "C" __global__ __launch_bounds__(DEC_THREADS, BLK) void NAME(DEC_FC1_ARGS) {          \
         TESSERA_PDL(); (void)gk2; (void)gbook; (void)uk2; (void)ubook;                           \
         __shared__ dec_fc1_smem<WW> sm; __shared__ u32 sm_rids[8]; __shared__ u32 sm_last;       \
-        u32 c, mat_id, sk_idx, slot, book; const u8* w; const float* su; dec_slot ds;            \
+        u32 c, mat_id, sk_idx, slot, book; const u8* w; const void* su; dec_slot ds;             \
         if (!dec_fc1_setup(meta, gate_w, gate_su, up_w, up_su, total_rows, hidden, ffn, count,   \
                            first, sk, GK2, GBOOK, UK2, UBOOK, flags, c, mat_id, sk_idx, slot,    \
                            book, w, su, sm_rids, ds)) return;                                    \
@@ -685,7 +703,7 @@ static __device__ __forceinline__ void dec_down_mma(
 }
 
 static __device__ __forceinline__ void dec_down_epilogue(
-    const float acc[1][4], const float* down_sv, const void* signs_out, const void* wts,
+    const float acc[1][4], const void* down_sv, const void* signs_out, const void* wts,
     float* out, void* pick_buf, u32* cnt, u32 out_dim, u32 k_top, u32 flags, u32 slot, u32 ob,
     u32 raw, u32 nr, const u32 sm_rids[8], u32 j, u32 lane, float sm_out[8][128]) {
     dec_stage_acc(acc, nr, j, lane, sm_out);
@@ -694,7 +712,7 @@ static __device__ __forceinline__ void dec_down_epilogue(
     float v[4], sv[4];
     trellis::load4(&sm_out[j][lane << 2u], v);
     trellis::wht128(v, trellis::INV_SQRT128);
-    trellis::load4(down_sv + u64(raw) * out_dim + base, sv);
+    dec_load_scale4(down_sv, u64(raw) * out_dim + base, (flags >> DEC_DSV_SHIFT) & 3u, sv);
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) v[i] *= sv[i];
     if ((flags & DEC_HAS_SIGNS_OUT) != 0u) {
@@ -737,7 +755,7 @@ static __device__ __forceinline__ void dec_down_epilogue(
 
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_body(
-    const u32* down_btab, const u8* down_w, const u8* mat, const float* down_sv, const void* wts,
+    const u32* down_btab, const u8* down_w, const u8* mat, const void* down_sv, const void* wts,
     const void* signs_out, float* out, void* pick_buf, u32* cnt, u32 out_dim, u32 ffn, u32 k_top,
     u32 flags, u32 ob0, bool has1, u32 slot, u32 raw, u32 nr, const u32 sm_rids[8],
     dec_down_smem<WT_WORDS>& sm) {
@@ -854,7 +872,7 @@ struct dec_down_run {
     template <u32 K2, u32 BOOK>
     struct at {
         static __device__ __noinline__ void run(
-            const u32* down_btab, const u8* down_w, const u8* mat, const float* down_sv,
+            const u32* down_btab, const u8* down_w, const u8* mat, const void* down_sv,
             const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,
             u32 out_dim, u32 ffn, u32 k_top, u32 flags, u32 ob0, bool has1, u32 slot, u32 raw,
             u32 nr, const u32 sm_rids[8], dec_down_smem<trellis::runtime_words>& sm) {
@@ -866,7 +884,7 @@ struct dec_down_run {
 };
 
 #define DEC_DOWN_ARGS                                                                            \
-    const u32* down_btab, const u32* meta, const u8* down_w, const float* down_sv,               \
+    const u32* down_btab, const u32* meta, const u8* down_w, const void* down_sv,                \
     const void* wts, const void* signs_out, float* out, void* pick_buf, u32* cnt,                \
     u32 total_rows, u32 out_dim, u32 ffn, u32 count, u32 k_top, u32 first, u32 k2, u32 book,     \
     u32 flags

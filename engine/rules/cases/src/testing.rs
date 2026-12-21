@@ -22,7 +22,7 @@ pub use kit::{
     fixed_src, gpu_runs, grid, has_step, head_rows, logits, m4_pro, m5_max, mock_platform, retyped,
     rounded, rows_times, rule_step, run_floats, run_on, run_step, test_platform, to_f32, tuned,
 };
-pub use parity::{cuda_gpu, gap, names};
+pub use parity::{check_compact_parity, compact_scale_pins, cuda_gpu, gap, names};
 
 use case::Case;
 

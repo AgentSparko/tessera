@@ -536,8 +536,8 @@ impl SoloDraft for DFlashCtx<'_> {
         self.dr.set_managed_pool(managed);
     }
 
-    fn on_taps(&mut self, addr: u64) -> Result<(), Error> {
-        self.dr.queue_ctx_pre(addr)
+    fn on_taps(&mut self, addr: u64, elem_bytes: usize) -> Result<(), Error> {
+        self.dr.queue_ctx_pre(addr, elem_bytes)
     }
 
     fn split_spec(

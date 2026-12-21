@@ -12,7 +12,7 @@ use super::{
     Pick, cast_kernel, dtr_needs, elem, group_draft, is_q7x, max_tiles, meta_len, mx8_codes,
     pre_len, pre_needs, sm_arch, wide_k2_def,
 };
-use crate::{U32_MOST, cuda_rule, f32_only};
+use crate::{U32_MOST, cuda_rule, f32_only, scale_accepts, scale_elem_bytes, scale_mode};
 use tessera_device::io::{BLOCK, THREADS, x_accepts};
 use tessera_device::trellis_form::{global_experts, is_batched, pick_pf_bm};
 use tessera_graph::Order;
@@ -23,6 +23,11 @@ const PF_BM_DEFAULT: usize = 64;
 const PF_X_BF16: u32 = 1 << 0;
 const PF_HAS_SIGNS_IN: u32 = 1 << 1;
 const PF_SIGNS_IN_BF16: u32 = 1 << 2;
+const PF_GSU_SHIFT: u32 = 4;
+const PF_USU_SHIFT: u32 = 6;
+const PF_GSV_SHIFT: u32 = 6;
+const PF_USV_SHIFT: u32 = 8;
+const PF_DSU_SHIFT: u32 = 10;
 const PF_HAS_SIGNS_OUT: u32 = 1 << 0;
 const PF_SIGNS_OUT_BF16: u32 = 1 << 1;
 const PF_W_BF16: u32 = 1 << 3;
@@ -30,6 +35,7 @@ const PF_ORDER: u32 = 1 << 6;
 const PF_OUT_BF16: u32 = 1 << 7;
 const PF_FCAST: u32 = 1 << 8;
 const PF_BF16_DIRECT: u32 = 1 << 10;
+const PF_DSV_SHIFT: u32 = 11;
 const PF_ZERO_PHASE: u32 = 1 << 24;
 tessera_device::device_module!(
     moe_prefill_source,
@@ -193,7 +199,8 @@ fn prep2_accepts(p: &PfPrep2, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => x_accepts(p.b.has(PF_X_BF16), form),
         1 => form.name() == "u32",
-        2 | 3 => form.name() == "f32",
+        2 => scale_accepts(p.b.flags, PF_GSU_SHIFT, form),
+        3 => scale_accepts(p.b.flags, PF_USU_SHIFT, form),
         4 if p.b.has(PF_HAS_SIGNS_IN) => x_accepts(p.b.has(PF_SIGNS_IN_BF16), form),
         _ => false,
     }
@@ -222,8 +229,8 @@ fn prep2_load(p: &PfPrep2, _: usize) -> Option<Load> {
     let mut reads = vec![
         (elem(p.b.has(PF_X_BF16)) * (p.b.rows / p.repeat) * p.hidden) as f64,
         (4 * meta_len(p.b.rows, p.b.count, p.b.bm)) as f64,
-        (4 * p.b.count * p.hidden) as f64,
-        (4 * p.b.count * p.hidden) as f64,
+        scale_elem_bytes(p.b.flags, PF_GSU_SHIFT) * (p.b.count * p.hidden) as f64,
+        scale_elem_bytes(p.b.flags, PF_USU_SHIFT) * (p.b.count * p.hidden) as f64,
     ];
     if p.b.has(PF_HAS_SIGNS_IN) {
         reads.push((elem(p.b.has(PF_SIGNS_IN_BF16)) * p.hidden) as f64);
@@ -350,11 +357,15 @@ fn fc1_accepts(k: &PfFc1, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
         0 if k.fuse_prep != 0 => x_accepts((k.prep_flags & PF_X_BF16) != 0, form),
+        0 => f == "f32",
         1 => f == "u32",
         2 => f == k.forms.0.name(),
+        3 => scale_accepts(k.b.flags, PF_GSV_SHIFT, form),
         4 => f == k.forms.1.name(),
-        0 | 3 | 5 | 6 => f == "f32",
-        7 | 8 if k.fuse_prep != 0 => f == "f32",
+        5 => scale_accepts(k.b.flags, PF_USV_SHIFT, form),
+        6 => scale_accepts(k.b.flags, PF_DSU_SHIFT, form),
+        7 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_GSU_SHIFT, form),
+        8 if k.fuse_prep != 0 => scale_accepts(k.prep_flags, PF_USU_SHIFT, form),
         9 if k.fuse_prep != 0 && (k.prep_flags & PF_HAS_SIGNS_IN) != 0 => {
             x_accepts((k.prep_flags & PF_SIGNS_IN_BF16) != 0, form)
         }
@@ -406,14 +417,16 @@ fn fc1_load(k: &PfFc1, _: usize) -> Option<Load> {
         x_read as f64,
         (4 * meta_len(k.b.rows, k.b.count, k.b.bm)) as f64,
         k.forms.0.bytes(tiles * k.ffn * k.hidden) as f64,
-        (4 * tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_GSV_SHIFT) * (tiles * k.ffn) as f64,
         k.forms.1.bytes(tiles * k.ffn * k.hidden) as f64,
-        (4 * tiles * k.ffn) as f64,
-        (4 * tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_USV_SHIFT) * (tiles * k.ffn) as f64,
+        scale_elem_bytes(k.b.flags, PF_DSU_SHIFT) * (tiles * k.ffn) as f64,
     ];
     if fused {
-        let su = (4 * k.b.count * k.hidden) as f64;
-        reads.extend([su, su]);
+        reads.extend([
+            scale_elem_bytes(k.prep_flags, PF_GSU_SHIFT) * (k.b.count * k.hidden) as f64,
+            scale_elem_bytes(k.prep_flags, PF_USU_SHIFT) * (k.b.count * k.hidden) as f64,
+        ]);
         if (k.prep_flags & PF_HAS_SIGNS_IN) != 0 {
             reads.push((elem((k.prep_flags & PF_SIGNS_IN_BF16) != 0) * k.hidden) as f64);
         }
@@ -497,9 +510,10 @@ struct PfDown {
 fn down_accepts(k: &PfDown, input: usize, form: &dyn Stored) -> bool {
     let f = form.name();
     match input {
-        0 | 3 => f == "f32",
+        0 => f == "f32",
         1 => f == "u32",
         2 => f == k.down_form.name(),
+        3 => scale_accepts(k.b.flags, PF_DSV_SHIFT, form),
         4 => x_accepts(k.b.has(PF_W_BF16), form),
         5 if k.b.has(PF_HAS_SIGNS_OUT) => x_accepts(k.b.has(PF_SIGNS_OUT_BF16), form),
         _ => false,
@@ -574,7 +588,7 @@ fn down_load(k: &PfDown, _: usize) -> Option<Load> {
         (if k.b.mx8 { 1 } else { 2 } * packed_rows * k.ffn) as f64,
         (4 * meta_len(k.b.rows, k.b.count, k.b.bm)) as f64,
         k.down_form.bytes(tiles * k.out_dim * k.ffn) as f64,
-        (4 * tiles * k.out_dim) as f64,
+        scale_elem_bytes(k.b.flags, PF_DSV_SHIFT) * (tiles * k.out_dim) as f64,
         (bpe(PF_W_BF16) * local_rows) as f64,
     ];
     if k.b.has(PF_HAS_SIGNS_OUT) {

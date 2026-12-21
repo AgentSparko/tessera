@@ -1,11 +1,12 @@
 //! Fused weighted-RMS depth attention residual and output RMSNorm rule.
 
 use crate::kit::{flag_bf16, flag_bytes, form_bf16, plan_target};
-use tessera_graph::{Op, Order, Stage, View};
+use tessera_graph::{DType, Op, Order, Stage, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
+use tessera_lower::kernels::GatherRows;
 use tessera_lower::{
-    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Shape, Source, Step, T, Term, Tree,
-    define_prefix, load_key, prefixed,
+    Arg, Backend, Draft, Extent, GUESS, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
+    Tree, define_prefix, load_key, prefixed,
 };
 
 const LANES: usize = 32;
@@ -23,6 +24,7 @@ tessera_lower::knob_table! {
     cache, knob 0..=16, unset;
     warps, knob 1..=32, unset;
     min_groups, knob 1..=4, unset;
+    gather_last = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -287,6 +289,15 @@ fn kar_load(k: &KimiAttnRes, _: usize) -> Option<Load> {
     })
 }
 
+struct GatherLast {
+    last_gr: T,
+    inner_last: T,
+    len: usize,
+    start: usize,
+    wire: DType,
+    bf16: bool,
+}
+
 struct KarSite {
     outer: Extent,
     prev: usize,
@@ -299,6 +310,7 @@ struct KarSite {
     res_proj: T,
     out_norm: Option<T>,
     flags: u8,
+    gathered: Option<GatherLast>,
 }
 
 fn peel_concat(
@@ -390,6 +402,74 @@ fn match_score_branch(
     Some((norm, proj, eps))
 }
 
+fn match_gathered_last(
+    tree: &Tree,
+    c1: T,
+    last: T,
+    outer_ext: &[Extent],
+    width: usize,
+) -> Option<((T, T, f32), GatherLast)> {
+    if outer_ext.is_empty() {
+        return None;
+    }
+    let c1n = tree.node(c1);
+    if c1n.extents.len() != outer_ext.len() + 1
+        || &c1n.extents[..outer_ext.len()] != outer_ext
+        || *c1n.extents.last()? != Extent::Fixed(1)
+    {
+        return None;
+    }
+    let (c1_gr, last_gr) = (strip_reshapes(tree, c1)?, strip_reshapes(tree, last)?);
+    if tree.outputs.iter().any(|&(o, _)| o == c1_gr) {
+        return None;
+    }
+    let (cn, ln) = (tree.node(c1_gr), tree.node(last_gr));
+    if cn.term != Term::Stage(Stage::GatherRows) || ln.term != Term::Stage(Stage::GatherRows) {
+        return None;
+    }
+    let ([inner_c1], [inner_last]) = (cn.args.as_slice(), ln.args.as_slice()) else {
+        return None;
+    };
+    form_bf16(plain(cn.form))?;
+    form_bf16(plain(ln.form))?;
+    let il_node = tree.node(*inner_last);
+    form_bf16(plain(il_node.form))?;
+    let il_ext = &il_node.extents;
+    if il_ext.len() != outer_ext.len() + 1 || *il_ext.last()? != Extent::Fixed(width) {
+        return None;
+    }
+    let inner_outer = &il_ext[..outer_ext.len()];
+    if inner_outer[1..] != outer_ext[1..] {
+        return None;
+    }
+    let (ranks, rank, _) = tree.overlap_info(1024, 1)?;
+    let (row_first, row_count) = tessera_graph::Parts::even(ranks).rows(ln.shape[0], rank);
+    let w_tail: usize = ln.shape[1..].iter().product();
+    if row_count == 0
+        || il_node.shape.first() != Some(&row_count)
+        || tree.elements(*inner_last) != row_count * w_tail
+    {
+        return None;
+    }
+    let wire = tree.wire(last_gr)?;
+    let len = tree.elements(last_gr);
+    let start = row_first * w_tail;
+    let bf16 = il_node.form.name() == "bf16" && ln.form.name() == "bf16";
+    let want_src = strip_reshapes(tree, *inner_last)?;
+    let branch = match_score_branch(tree, *inner_c1, want_src, inner_outer, 1, width)?;
+    Some((
+        branch,
+        GatherLast {
+            last_gr,
+            inner_last: *inner_last,
+            len,
+            start,
+            wire,
+            bf16,
+        },
+    ))
+}
+
 fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
     let at_node = tree.node(at);
     let out_bf16 = form_bf16(writable(at_node.form))?;
@@ -479,7 +559,13 @@ fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
         return None;
     };
     let (rn0, rp0, eps0) = match_score_branch(tree, c0, joined, outer_ext, prev, width)?;
-    let (rn1, rp1, eps1) = match_score_branch(tree, c1, last, outer_ext, 1, width)?;
+    let (gathered, (rn1, rp1, eps1)) =
+        if let Some(m) = match_score_branch(tree, c1, last, outer_ext, 1, width) {
+            (None, m)
+        } else {
+            let (m, g) = match_gathered_last(tree, c1, last, outer_ext, width)?;
+            (Some(g), m)
+        };
     if rn0 != rn1 || rp0 != rp1 || eps0 != eps1 {
         return None;
     }
@@ -506,6 +592,7 @@ fn match_site(tree: &Tree, at: T) -> Option<KarSite> {
         res_proj: rp0,
         out_norm,
         flags,
+        gathered,
     })
 }
 
@@ -514,6 +601,9 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
     let target = plan_target(tree, site.outer.most());
     let tune = port.tune(&tree.knobs, &target);
     let v8_tune = KarV8Tune::at(&tree.knobs, target);
+    if site.gathered.is_some() && v8_tune.gather_last() == 0 {
+        return None;
+    }
     let legacy_tuned = tune.warps() != 16 || tune.trips() != 4 || tune.min_groups() != 1;
     let v8 = (!legacy_tuned).then(|| pick_v8(&site, &v8_tune)).flatten();
     let kernel = KimiAttnRes {
@@ -526,10 +616,30 @@ fn propose(tree: &Tree, at: T, port: &'static base::Port) -> Option<Result<Vec<D
         tune,
         v8,
     };
+    let out_len = site.outer.most() * site.width;
+    if let Some(g) = site.gathered {
+        let gr = GatherRows {
+            len: g.len,
+            start: g.start,
+            wire: g.wire,
+            bf16: g.bf16,
+        };
+        let mut d0 = Draft::new(gr, [Read::Node(g.inner_last)], g.len);
+        d0.writes = Some(g.last_gr);
+        let mut reads = vec![
+            Read::Node(site.joined),
+            Read::Draft(0),
+            Read::Node(site.res_norm),
+            Read::Node(site.res_proj),
+        ];
+        if let Some(on) = site.out_norm {
+            reads.push(Read::Node(on));
+        }
+        return Some(Ok(vec![d0, Draft::new(kernel, reads, out_len)]));
+    }
     let mut reads = vec![site.joined, site.last, site.res_norm, site.res_proj];
     if let Some(on) = site.out_norm {
         reads.push(on);
     }
-    let out_len = site.outer.most() * site.width;
     Some(Ok(vec![Draft::new(kernel, reads, out_len)]))
 }
