@@ -127,6 +127,31 @@ static __device__ __forceinline__ void dtr_kloop(
         auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
 #endif
         trellis::kloop_q7x_pre<K2, NT, BS, (DTR_MX8 != 0), BW>(gb, sG, blk_per, active_ti, j, lane, wm, btab, acc, lx, pre);
+#if !defined(PTR_PREFILL) && DTR_MX8
+    } else if constexpr (BOOK == trellis::BOOK_MUL1 && BS == 2u && (K2 == 4u || K2 == 6u || K2 == 8u)) {
+        if constexpr (K2 == 4u) {
+            auto lx = [&](u32* dst, u32 blk) { load_x(dst, blk, 0u); };
+            trellis::kloop_k2_mul1_mx8<NT>(gb, sG, blk_per, active_ti, j, lane, false, btab, acc, lx, pre);
+        } else {
+            constexpr u32 TB = 16u * K2, STEP = 256u * K2, HALF = 128u * K2;
+            const u8* wg = gb + j * TB + (lane << 2u); u64 pol = trellis::w_cache_pol(false);
+            load_x(btab[0], 0u, 0u); matmul::cp_commit();
+            u32 raw0[4], raw1[4]; bool w_ok = (K2 == 8u) || (lane < 24u);
+#pragma unroll
+            for (u32 p = 0u; p < 4u; p++) {
+                raw0[p] = w_ok ? trellis::ld_w_u32(wg + p * STEP, pol) : 0u;
+                raw1[p] = w_ok ? trellis::ld_w_u32(wg + p * STEP + HALF, pol) : 0u;
+            }
+            for (u32 c0 = 0u; c0 < blk_per; c0++) {
+                u32 bst = c0 & 1u; bool has_nxt = (c0 + 1u < blk_per);
+                matmul::cp_wait0(); prim::block_sync();
+                if (has_nxt) { load_x(btab[bst ^ 1u], c0 + 1u, 0u); matmul::cp_commit(); wg += sG; }
+                pre(c0, acc);
+                if constexpr (K2 == 6u) trellis::run_mma_k3_mul1_mx8<NT, true>(wg, has_nxt, pol, btab[bst], lane, wm, active_ti, raw0, raw1, acc);
+                else trellis::run_mma_k4_mul1_mx8<NT, true>(wg, has_nxt, pol, btab[bst], lane, wm, active_ti, raw0, raw1, acc);
+            }
+        }
+#endif
     } else {
 #if defined(PTR_PREFILL)
     if constexpr (BS == 1u) {
@@ -347,7 +372,8 @@ DTR_PRE_DEF(dtr_pre_k4_t16s, 16u, true, false, DTR_T16_BLK)
 DTR_PRE_DEF(dtr_pre_k4_t16r, 16u, false, true, DTR_T16_BLK)
 #endif
 #if !defined(PRE_ONLY_DTR_K4)
-#if defined(PRE_ONLY_BOOK) && PRE_ONLY_BOOK == 6 && defined(PRE_ONLY_K2)
+#if defined(PRE_ONLY_BOOK) && defined(PRE_ONLY_K2) \
+    && (PRE_ONLY_BOOK == 6 || (DTR_MX8 && PRE_ONLY_BOOK == 1 && (PRE_ONLY_K2 == 4 || PRE_ONLY_K2 == 6 || PRE_ONLY_K2 == 8)))
 #define DTR_PK2_W 0u
 #elif defined(PRE_ONLY_K2) && PRE_ONLY_K2 > 8
 #define DTR_PK2_W 3072u
