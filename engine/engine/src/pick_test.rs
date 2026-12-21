@@ -82,7 +82,7 @@ fn launch_short_ids() {
                 .map(drop)
         }
         _ => {
-            let mut cb = |_: u64| if fail_cb { panic!("short tap") } else { Ok(()) };
+            let mut cb = |_: u64, _: usize| if fail_cb { panic!("short tap") } else { Ok(()) };
             let head = (Head::Full(None), false);
             e.tapped(
                 &rows,

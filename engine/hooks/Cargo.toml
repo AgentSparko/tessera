@@ -22,4 +22,5 @@ thiserror = "2"
 sha2 = "0.11"
 
 [dev-dependencies]
+tessera-codegen = { workspace = true }
 tessera-testkit = { workspace = true }

@@ -592,9 +592,7 @@ pub(super) fn open_dflash(
     } else {
         0
     };
-    let dual_arx = o.slots == 1
-        && tree_budget <= 1
-        && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
+    let dual_arx = tree_budget <= 1 && o.knobs().get("spec", "dflash_overlap").unwrap_or(1) != 0;
     let bounded = super::bounded::draft_config(load, tree_budget)?;
     let b = begin_inner(load, &settings, (false, dual_arx, false))?;
     let dedicated_sum = matches!(&b.links, Some((_, Grids::DualSums(..), _)));
