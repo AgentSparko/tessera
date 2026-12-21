@@ -137,7 +137,7 @@ fn pack(
         };
         match L2StripTune::at(&device.knobs, t).budget_mib() {
             Some(m) => (m > 0).then_some(m << 20),
-            None => tessera_steps::strip::known_cache(&p.backend, &p.name),
+            None => tessera_sim::known_cache(&p.backend, &p.name),
         }
     });
     let picked = if let Some(budget) = strip_budget {

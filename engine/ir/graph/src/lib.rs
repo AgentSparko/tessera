@@ -23,5 +23,5 @@ pub use shard::{
 };
 pub use stages::{Lower, Pin, STAGES, Stage, Takes};
 pub use trim::trim;
-pub use types::{DType, EpPart, Outer, Placement, TensorType};
+pub use types::{DType, EpPart, Outer, Placement, TensorType, ZoneKind};
 pub use verify::{VerifyError, verify};

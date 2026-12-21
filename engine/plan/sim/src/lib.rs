@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 
 pub use cost::{Cost, FIXED, Sample, Timings};
 pub use known::{generic, known, m3_pro};
+
+/// Measured L2 cache bytes for a known hardware model.
+pub fn known_cache(backend: &str, name: &str) -> Option<usize> {
+    let chip = known(&format!("{backend} {name}"))?;
+    let c = chip.constants().iter().find(|(n, _)| *n == "cache")?.1;
+    (c.value > 0.0).then_some(c.value as usize)
+}
 pub use pool::{Fit, Pool};
 pub use zone::{Cluster, Link, Zone, ZoneKind};
 

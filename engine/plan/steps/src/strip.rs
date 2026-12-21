@@ -3,13 +3,6 @@
 use crate::kernel::{Kernel, RowPlan, pick_strip_rows};
 use tessera_codegen::form::Load as Form;
 
-/// Measured L2 cache bytes for a known hardware model.
-pub fn known_cache(backend: &str, name: &str) -> Option<usize> {
-    let chip = tessera_sim::known(&format!("{backend} {name}"))?;
-    let c = chip.constants().iter().find(|(n, _)| *n == "cache")?.1;
-    (c.value > 0.0).then_some(c.value as usize)
-}
-
 /// Compact op view for strip-region discovery.
 pub struct StripOp<'a> {
     pub zone: u32,

@@ -2,15 +2,7 @@
 
 use crate::Tag;
 use serde::{Deserialize, Serialize};
-
-/// The hardware a zone is.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ZoneKind {
-    Gpu,
-    Cpu,
-    /// A box holding other zones.
-    Host,
-}
+pub use tessera_graph::ZoneKind;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Zone {

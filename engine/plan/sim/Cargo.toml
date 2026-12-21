@@ -9,4 +9,5 @@ description = "Analytic models of GPUs: what a launch should cost"
 [dependencies]
 tessera-automod = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+tessera-graph = { workspace = true }
 tessera-work = { workspace = true }
