@@ -69,12 +69,14 @@ fn knobs_and_bounds() {
         crate::mxfp8_decode::SRC,
         crate::mxfp8_k32::SRC,
         crate::mxfp8_prefill::SRC,
+        crate::mxint8_soa::SRC,
         crate::mxfp8_narrow::SRC,
     ];
     assert!(srcs.into_iter().all(|s| bare_bounds(s, Backend::Cuda) == 0));
     let mut kn = tessera_lower::Knobs::default();
     let bad = [
         ("cuda_mxfp8_decode:evict", 3),
+        ("cuda_mxint8_soa:evict", 3),
         ("cuda_mm_mxfp8_prefill:mm128_min_blocks", 3),
         ("cuda_mm_bf16_n256:red_min_blocks", 7),
         ("mxfp8_narrow:min_narrow_k", 128),
@@ -113,6 +115,11 @@ fn mxfp8_decode_rejects_wrap() {
     assert!(dec::check_bounds(4, 7168, 896).is_some());
     assert!(dec::check_bounds(1, 256, 320).is_none());
     assert!(dec::check_bounds(1, 7168, 540).is_none());
+    assert!(crate::mxint8_soa::check_bounds(0, 2048, 320).is_none());
+    assert!(crate::mxint8_soa::check_bounds(5, 2048, 320).is_none());
+    assert!(crate::mxint8_soa::check_bounds(3, 4096, 32).is_none());
+    assert!(crate::mxint8_soa::check_bounds(3, 4096, 320).is_some());
+    assert!(crate::mxint8_soa::check_bounds(3, 2560, 4096).is_some());
 }
 
 #[test]

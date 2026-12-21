@@ -103,6 +103,7 @@ fn is_repackable_into(name: &str, target: &str) -> bool {
     }
     matches!(name, "bf16" | "f32" | "f16" | "fp8_g128")
         || (name == "mxfp8" && matches!(target, "ec_mxfp8" | "mxfp8p"))
+        || (name == "mxint8" && target == "mxint8_soa")
 }
 
 /// Resolves checkpoint pins, upgrading selected float weights.
@@ -240,11 +241,13 @@ impl Stream for RepackStream {
     }
 }
 
-fn keep_float(path: &[PathSeg]) -> bool {
+fn is_router(path: &[PathSeg]) -> bool {
     matches!(path.last(), Some(PathSeg::Field(f)) if f == "router")
-        || path
-            .iter()
-            .any(|seg| matches!(seg, PathSeg::Field(f) if f == "overlay"))
+}
+
+fn is_overlay(path: &[PathSeg]) -> bool {
+    path.iter()
+        .any(|s| matches!(s, PathSeg::Field(f) if f == "overlay"))
 }
 
 pub fn is_head(path: &[PathSeg]) -> bool {
@@ -256,6 +259,8 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
         "mxfp8" | "mxint8" | "q8_0" | "rocmfp4" | "rocmfp4_fast" | "rocmfp2" => {
             Repack::body(form).ok_or(format!("{form} form unavailable").into())
         }
+        "mxint8_soa" => Repack::named("mxint8_soa", [16, 64], 64)
+            .ok_or("mxint8_soa form unavailable".into()),
         "ec_mxfp8" | "mxfp8p" => {
             Repack::chunked(form).ok_or(format!("{form} weight form unavailable").into())
         }
@@ -264,10 +269,21 @@ fn weight_repack(form: &str) -> Result<Repack, Failure> {
             Repack::named("mxfp4p", [96, 512], 512).ok_or("mxfp4p weight form unavailable".into())
         }
         other => Err(format!(
-            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, q8_0, ec_mxfp8, int4_g32, mxfp4p, rocmfp4, rocmfp4_fast, or rocmfp2)"
+            "unsupported --weight-dtype `{other}` (use mxfp8, mxfp8p, mxint8, mxint8_soa, q8_0, ec_mxfp8, int4_g32, mxfp4p, rocmfp4, rocmfp4_fast, or rocmfp2)"
         )
         .into()),
     }
+}
+
+fn router_repack(form: &str) -> Result<Repack, Failure> {
+    match form {
+        "mxfp8" | "mxint8" => Repack::named(form, [1, 32], 32),
+        "mxint8_soa" => Repack::named("mxint8_soa", [1, 64], 64),
+        other => named(other)
+            .filter(|f| f.packs())
+            .and_then(|f| Repack::named(other, [1, f.align().max(1)], 0)),
+    }
+    .ok_or_else(|| format!("unsupported router dtype `{form}`").into())
 }
 
 /// Head repack policy for a named weight form.
@@ -650,8 +666,7 @@ fn repack_graph(
     graph: &Graph,
     weights: crate::Weights,
     pins: Option<Pins>,
-    weight: Option<&str>,
-    head: Option<&str>,
+    (weight, head, router): (Option<&str>, Option<&str>, Option<&str>),
     parts: &Parts,
     moe: MoeShard,
 ) -> Result<(crate::Weights, Pins), Failure> {
@@ -660,9 +675,11 @@ fn repack_graph(
         .map(parse_weight_repacks)
         .transpose()?
         .unwrap_or_default();
-    let fallback = dense
-        .filter(|w| matches!(w.form.name(), "ec_mxfp8" | "mxfp8p"))
-        .and_then(|_| Repack::body("mxfp8"));
+    let fallback = match dense.map(|w| w.form.name()) {
+        Some("ec_mxfp8" | "mxfp8p") => Repack::body("mxfp8"),
+        Some("mxint8_soa") => Repack::body("mxint8"),
+        _ => None,
+    };
     let head = match head {
         None | Some("native") => None,
         Some(form) => Some(head_repack(form)?),
@@ -670,6 +687,7 @@ fn repack_graph(
     let head_fallback = head
         .filter(|h| h.form.name() == "mxfp8p")
         .and_then(|_| Repack::mxfp8());
+    let router = router.map(router_repack).transpose()?;
     let want_p8 = dense.is_some_and(|w| w.form.name() == "mxfp8p");
     let matmuls = dense.map(|_| graph.matmul_weights());
     let direct = want_p8.then(|| {
@@ -720,7 +738,10 @@ fn repack_graph(
         if is_head(path) && head.is_some() {
             return [head, head_fallback];
         }
-        if is_head(path) || !keep_float(path) {
+        if is_router(path) {
+            return [router, None];
+        }
+        if is_head(path) || !is_overlay(path) {
             pick_w(idx, path)
         } else {
             [None, None]
@@ -730,26 +751,27 @@ fn repack_graph(
 
 /// Repacks float weights, keeping native floats in quantized checkpoints.
 pub(crate) fn repack_weights(
-    mut bundle: crate::Bundle,
+    bundle: crate::Bundle,
     weight: Option<&str>,
     head: Option<&str>,
     parts: &Parts,
     moe: MoeShard,
 ) -> Result<crate::Bundle, Failure> {
-    if weight.is_none() && (head.is_none() || head == Some("native")) {
+    repack_bundle(bundle, (weight, head, None), parts, moe)
+}
+
+/// Repacks bundle weights with optional `router` quant opt-in.
+pub(crate) fn repack_bundle(
+    mut bundle: crate::Bundle,
+    forms: (Option<&str>, Option<&str>, Option<&str>),
+    parts: &Parts,
+    moe: MoeShard,
+) -> Result<crate::Bundle, Failure> {
+    if forms.0.is_none() && (forms.1.is_none() || forms.1 == Some("native")) && forms.2.is_none() {
         return Ok(bundle);
     }
-    let (weights, pins) = repack_graph(
-        &bundle.graph,
-        bundle.weights,
-        bundle.pins,
-        weight,
-        head,
-        parts,
-        moe,
-    )?;
-    bundle.weights = weights;
-    bundle.pins = Some(pins);
+    let (w, p) = repack_graph(&bundle.graph, bundle.weights, bundle.pins, forms, parts, moe)?;
+    (bundle.weights, bundle.pins) = (w, Some(p));
     Ok(bundle)
 }
 
@@ -765,8 +787,7 @@ pub fn repack_hidden(
         &hidden.graph,
         hidden.weights,
         Some(hidden.pins),
-        Some(form),
-        None,
+        (Some(form), None, None),
         &Parts::even(1),
         MoeShard::Ep,
     )?;
@@ -877,32 +898,6 @@ pub(crate) fn run_chunks<S: Send>(
     });
 }
 
-/// Packs a `[r_cnt, c_cnt]` window into `ec_mxfp8` without f32 staging.
-fn repack_ec_mxfp8(src: Source<'_>, stride: usize, [r0, r_cnt, c0, c_cnt]: [usize; 4]) -> Vec<u8> {
-    if let Some(raw) = src.slice_mxfp8(stride, [r0, r_cnt, c0, c_cnt]) {
-        return tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt);
-    }
-    let row_out = (c_cnt / 32) * 33;
-    let mut raw = vec![0u8; r_cnt * row_out];
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .min(r_cnt);
-    let tile = (r_cnt / (threads * 4)).clamp(1, 64);
-    run_chunks(
-        &mut raw,
-        tile * row_out,
-        threads,
-        || (),
-        |_, ci, chunk| {
-            let start_r = r0 + ci * tile;
-            for (dr, row_dst) in chunk.chunks_exact_mut(row_out).enumerate() {
-                src.pack_mxfp8_row(start_r + dr, c0, stride, c_cnt, row_dst);
-            }
-        },
-    );
-    tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt)
-}
-
 /// Packs a `[r_cnt, c_cnt]` window into `target` in parallel.
 fn repack_2d(
     src: Source<'_>,
@@ -913,17 +908,25 @@ fn repack_2d(
     if r_cnt == 0 || c_cnt == 0 {
         return Vec::new();
     }
-    if target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK) {
-        return repack_ec_mxfp8(src, stride, [r0, r_cnt, c0, c_cnt]);
+    let ec = target.name() == "ec_mxfp8" && c_cnt.is_multiple_of(tessera_engine::ec_mxfp8::CHUNK);
+    if ec || (target.name() == "mxint8_soa" && c_cnt.is_multiple_of(32)) {
+        let base = if ec { "mxfp8" } else { "mxint8" };
+        let win = [r0, r_cnt, c0, c_cnt];
+        let raw = src.slice_mx33(base, stride, win).unwrap_or_else(|| {
+            std::borrow::Cow::Owned(repack_2d(src, stride, win, named(base).expect(base)))
+        });
+        return if ec {
+            tessera_engine::ec_mxfp8::pack_mxfp8(&raw, r_cnt, c_cnt)
+        } else {
+            tessera_engine::mxint8_soa::pack_mxint8(&raw, r_cnt, c_cnt)
+        };
     }
     if target.name() == "mxfp8p"
         && let Some(mx) = named("mxfp8")
     {
-        if let Some(raw) = src.slice_mxfp8(stride, [r0, r_cnt, c0, c_cnt]) {
-            return to_planar(&raw, r_cnt * c_cnt);
-        }
-        let blocks = repack_2d(src, stride, [r0, r_cnt, c0, c_cnt], mx);
-        return to_planar(&blocks, r_cnt * c_cnt);
+        let win = [r0, r_cnt, c0, c_cnt];
+        let raw = src.slice_mx33("mxfp8", stride, win).unwrap_or_else(|| std::borrow::Cow::Owned(repack_2d(src, stride, win, mx)));
+        return to_planar(&raw, r_cnt * c_cnt);
     }
     if target.bytes(0) != 0 || !c_cnt.is_multiple_of(target.block()) {
         let mut all = vec![0.0f32; r_cnt * c_cnt];

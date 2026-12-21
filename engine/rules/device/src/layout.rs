@@ -203,6 +203,7 @@ const HEAD_KINDS: &[Kind] = &[
     ("FORM_INT4_BF16", &tessera_mem::screen::Int4Bf16, 41),
     ("FORM_INT4_SCREEN", &tessera_mem::screen::Screen, 42),
     ("FORM_EC_MXFP8", &tessera_mem::ec_mxfp8::EcMxfp8, 48),
+    ("FORM_MXINT8_SOA", &tessera_mem::mxint8_soa::Mxint8Soa, 71),
 ];
 const ROCMFPX_KINDS: &[Kind] = &[
     ("FORM_ROCMFP4", &tessera_mem::rocmfpx::ROCMFP4, 57),

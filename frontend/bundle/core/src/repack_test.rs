@@ -1,4 +1,4 @@
-use crate::repack::{self, MatrixDims, repack_weights};
+use crate::repack::{self, MatrixDims, repack_bundle, repack_weights};
 use crate::{Bundle, Stream, Weights};
 use std::sync::Barrier;
 use tessera_engine::decoder::{Config, stepper};
@@ -332,14 +332,15 @@ fn repacks_moe_modes() {
     let mut cfg = KCfg::kimi_k31_small();
     cfg.stack = Stack::sized([64, 512, 2, 4, 128, 512], 1, 16);
     (cfg.routed_hidden, cfg.experts, cfg.layers) = (512, 4, vec![Mixing::Kda; 2]);
-    let b = bundle_of(
-        kstep::<Moe>(&cfg),
-        Weights::Streamed(Box::new(NoStream(Vec::new()))),
-    );
-    let ec = repack_weights(b, Some("ec_mxfp8"), None, &Parts::even(1), MoeShard::Ep).unwrap();
+    let (p1, ep) = (Parts::even(1), MoeShard::Ep);
+    let mk = || {
+        bundle_of(
+            kstep::<Moe>(&cfg),
+            Weights::Streamed(Box::new(NoStream(vec![]))),
+        )
+    };
     let res = [f("layers"), PathSeg::Index(1), f("attn_res")];
     let o = [f("layers"), PathSeg::Index(1), f("kda"), f("o")];
-    assert_eq!(forms(&ec, [&res, &o]), ["bf16", "ec_mxfp8"]);
     // Dual weight-dtype repacks mxfp4p experts and mxfp8p dense.
     let (mx4, mx8) = (named("mxfp4").unwrap(), named("mxfp8").unwrap());
     let mut cfg2 = KCfg::kimi_k31_small();
@@ -391,6 +392,29 @@ fn repacks_moe_modes() {
         forms(&dout, [&w_bf16, &w_wo_a, &w_wo_b]),
         ["bf16", "mxfp8p", "mxfp8p"]
     );
+    let rtr = [f("layers"), PathSeg::Index(1), f("moe"), f("router")];
+    let ec = repack_weights(mk(), Some("ec_mxfp8"), None, &p1, ep).unwrap();
+    assert_eq!(forms(&ec, [&res, &o, &rtr]), ["bf16", "ec_mxfp8", "bf16"]);
+    for (rf, want) in [
+        (None, "bf16"),
+        (Some("mxint8"), "mxint8"),
+        (Some("mxfp8"), "mxfp8"),
+        (Some("mxint8_soa"), "mxint8_soa"),
+        (Some("q8_0"), "q8_0"),
+    ] {
+        let out = repack_bundle(mk(), (Some("mxint8_soa"), None, rf), &p1, ep).unwrap();
+        assert_eq!(forms(&out, [&res, &o, &rtr]), ["bf16", "mxint8_soa", want]);
+    }
+    let (mx, soa, d) = (
+        named("mxint8").unwrap(),
+        named("mxint8_soa").unwrap(),
+        [16, 320],
+    );
+    let data: Vec<f32> = (0..5120).map(|i| (i as f32 - 2500.0) / 512.0).collect();
+    let (raw, t) = (mx.pack(&data), Tensor::f32(d.into(), data));
+    let a = pack_bytes(Weight::Floats(t), (None, d), None, soa);
+    let b = pack_bytes(Weight::Packed(mx, raw.clone()), (None, d), None, soa);
+    assert_eq!((&a, soa.unpack_all(&b)), (&b, mx.unpack_all(&raw)));
 }
 
 #[test]

@@ -21,7 +21,7 @@
 #endif
 #define MXD_NAR4_THREADS 128
 #ifndef MXD_NAR4_BLK
-#define MXD_NAR4_BLK 6
+#define MXD_NAR4_BLK 8
 #endif
 #define MXD_NAR8_THREADS 256
 #ifndef MXD_NAR8_BLK
@@ -185,6 +185,12 @@ TESSERA_FN float mxd_epi(float v, u32 mode, const mma::o_t* __restrict__ other, 
 #endif
     u32 c = epi::code(mode);
     float o = epi::per_out(c) ? mma::load_o(other, u64(r) * u64(n) + u64(row)) : (epi::per_col(c) ? mma::load_o(other, u64(row)) : 0.0f);
+#if defined(MXD_ACT_BF16)
+    if (c == EPI_SILU_MUL) {
+        float a = __uint_as_float(u32(mma::f32_to_bf16(epi::silu(v))) << 16u);
+        return a * o;
+    }
+#endif
     return epi::apply(v, c, o);
 #endif
 }
@@ -246,7 +252,7 @@ TESSERA_FN void mxd_row_accum(float acc[M], u32* sm_u32, const mma::x_t* __restr
     u32 tail_lanes = (mis == 0u) ? 1u : 2u;
     const u8* sm_u8 = reinterpret_cast<const u8*>(sm_u32);
 #if defined(X_BF16)
-    constexpr u32 UNR = 2u;
+    constexpr u32 UNR = (M >= 3u && PREFETCH) ? 1u : 2u;
 #else
     constexpr u32 UNR = 1u;
 #endif

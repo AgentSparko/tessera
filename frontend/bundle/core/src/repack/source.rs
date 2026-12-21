@@ -31,16 +31,17 @@ fn unpack_fp8_g128_slice(bytes: &[u8], mut first: usize, mut dst: &mut [f32]) {
 }
 
 impl<'a> Source<'a> {
-    /// Slices raw `mxfp8` blocks when the source is already `mxfp8`.
-    pub(super) fn slice_mxfp8(
+    /// Slices raw 33-byte MX blocks when already `want`.
+    pub(super) fn slice_mx33(
         &self,
+        want: &str,
         stride: usize,
         [r0, r_cnt, c0, c_cnt]: [usize; 4],
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         let Source::Form(f, b) = *self else {
             return None;
         };
-        if f.name() != "mxfp8" || !c0.is_multiple_of(32) || !stride.is_multiple_of(32) {
+        if f.name() != want || !c0.is_multiple_of(32) || !stride.is_multiple_of(32) {
             return None;
         }
         let row_out = (c_cnt / 32) * 33;

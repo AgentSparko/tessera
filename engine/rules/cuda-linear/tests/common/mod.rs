@@ -28,6 +28,7 @@ pub enum Epi {
     Add,
     AddRms,
     SigMul,
+    SiluMul,
 }
 
 /// Matmul with `w` `[n, k]`, bounded rows, then `epi`.
@@ -41,7 +42,7 @@ pub fn lin_graph(bound: u64, n: u64, k: u64, dt: DType, epi: Epi) -> Graph {
         role: Role::Logits,
         ty: TensorType::new(vec![Rows.into(), d.into()], dt),
     };
-    if matches!(epi, Epi::Add | Epi::AddRms | Epi::SigMul) {
+    if matches!(epi, Epi::Add | Epi::AddRms | Epi::SigMul | Epi::SiluMul) {
         let [x, r] = m.entry(EntryKind::Forward, [pt(k), pt(n)]);
         let mm = x.matmul(&w);
         return match epi {
@@ -50,6 +51,7 @@ pub fn lin_graph(bound: u64, n: u64, k: u64, dt: DType, epi: Epi) -> Graph {
                 let h = mm.add(&r);
                 m.finish([(Role::Logits, &h.rms(1e-5)), (Role::Logits, &h)])
             }
+            Epi::SiluMul => m.finish([(Role::Logits, &mm.act(Act::Silu).mul(&r))]),
             _ => m.finish([(Role::Logits, &mm.act(Act::Sigmoid).mul(&r))]),
         };
     }
