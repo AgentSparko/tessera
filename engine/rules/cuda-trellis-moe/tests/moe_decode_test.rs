@@ -288,6 +288,49 @@ fn decode_moe_knobs() {
     d_ev.knobs.parse(ev_r4).unwrap();
     assert!(!prefix(&low(&g, 1, &d_ev), s_u[0]).contains("DEC_EVICT"));
     assert!(all_ev(&low(&g, 4, &d_ev), "#define DEC_EVICT 0"));
+    // Q7X SMEM, fast math, and fused gate+up knobs on sm_121.
+    let mut d121_q = dev_knobs(&[("fc1_split_k", 1), ("fc1_gu_min_blocks", 3)]);
+    d121_q.platform.arch = "sm_121".into();
+    d121_q.pins = moe_pins("trellis_k1_q7x", false);
+    let p_q1 = low(&g, 1, &d121_q);
+    assert_eq!(
+        plan_entries(&p_q1),
+        ["dec_fc1_k1_q7x_v3", "dec_down_s_k1_q7x_v3"]
+    );
+    assert!(has_def(
+        &p_q1,
+        "dec_fc1_k1_q7x_v3",
+        "#define DEC_Q7X_SMEM 1"
+    ));
+    assert!(has_def(
+        &p_q1,
+        "dec_fc1_k1_q7x_v3",
+        "#define DEC_FAST_MATH 1"
+    ));
+    assert!(has_def(
+        &p_q1,
+        "dec_down_s_k1_q7x_v3",
+        "#define DEC_Q7X_SMEM 1"
+    ));
+    let p_q2 = low(&g, 2, &d121_q);
+    assert_eq!(
+        plan_entries(&p_q2),
+        ["ptr_group", "dec_fc1_gu_k1_q7x_v3", "dec_down_s_k1_q7x_v3"]
+    );
+    assert!(has_def(
+        &p_q2,
+        "dec_fc1_gu_k1_q7x_v3",
+        "#define DEC_FC1_GU_BLK 3"
+    ));
+    assert!(p_q2.steps[1].also.is_empty());
+    set_dec(&mut d121_q, &[("q7x_smem", 0), ("fast_math", 0)]);
+    let p_q0 = low(&g, 2, &d121_q);
+    assert_eq!(
+        plan_entries(&p_q0),
+        ["ptr_group", "dec_fc1_k1_q7x_v3", "dec_down_s_k1_q7x_v3"]
+    );
+    assert!(!prefix(&p_q0, "dec_fc1_k1_q7x_v3").contains("DEC_Q7X_SMEM"));
+    assert!(!prefix(&p_q0, "dec_fc1_k1_q7x_v3").contains("DEC_FAST_MATH"));
 }
 #[test]
 fn decode_moe_cuda_parity() {
@@ -519,7 +562,11 @@ fn decode_splitk_cuda() {
     let mut rng = Noise(0x5B17_C0DE);
     let cfg = moe_spec([8, 4, 640, 256], [true, true], None, false);
     let g = moe_graph(cfg, None);
-    for fname in ["trellis_k3_pmcgx", "trellis_k1p5_pmul1x_f16"] {
+    for fname in [
+        "trellis_k3_pmcgx",
+        "trellis_k1p5_pmul1x_f16",
+        "trellis_k1_q7x",
+    ] {
         let weights = MoeFix::make(cfg, fname, 1, false, [0.5; 3], &mut rng);
         let ref_w = &weights.ref_w;
         for m in [1usize, 4] {

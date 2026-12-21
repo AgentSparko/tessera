@@ -49,7 +49,17 @@ pub(crate) const DEC_DSV_SHIFT: u32 = 11;
 const DEC_ZERO_PHASE: u32 = 1 << 24;
 tessera_device::device_module!(
     moe_decode_source,
-    moe_decode_source_with = Cuda("moe_decode.kernel", MOE_DECODE)
+    moe_decode_source_with = Cuda(
+        "moe_decode.kernel",
+        MOE_DECODE,
+        &[
+            (
+                "moe_decode_common.cuh",
+                include_str!("moe_decode_common.cuh")
+            ),
+            ("moe_decode_gu.cuh", include_str!("moe_decode_gu.cuh")),
+        ]
+    )
 );
 tessera_lower::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
@@ -71,6 +81,10 @@ tessera_lower::knob_table! {
     fc1_split_k_wide = 0, knob 0..=8;
     atomic_mix = 0, knob 0..=1;
     compact_one = 1, knob 0..=1;
+    q7x_smem = 0, knob 0..=1;
+    fast_math = 0, knob 0..=1;
+    fused_gu_min_rows, knob 1..=U32_MOST, unset;
+    fc1_gu_min_blocks, knob 1..=16, unset;
     evict, knob 0..=1, unset;
     batch_sk_lo = 768, knob 0..=16384;
     batch_sk_hi = 1536, knob 0..=32768;
@@ -96,6 +110,9 @@ tessera_lower::knob_table! {
     fc1_split_k_wide = 6, chip "sm_121";
     sk_cap_rows = 2, chip "sm_121";
     wide_min_blocks = 2, chip "sm_121";
+    q7x_smem = 1, chip "sm_121";
+    fast_math = 1, chip "sm_121";
+    fused_gu_min_rows = 2, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
@@ -104,9 +121,12 @@ pub(crate) struct DecKnobs {
     evict: Option<usize>,
     k3_blk: Option<usize>,
     fc1_k3_blk: Option<usize>,
+    fc1_gu_blk: Option<usize>,
     pmcgx_blk: Option<usize>,
     gen_blk: Option<usize>,
     wide_blk: Option<usize>,
+    pub(crate) q7x_smem: bool,
+    pub(crate) fast_math: bool,
 }
 impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
@@ -115,13 +135,19 @@ impl DecKnobs {
             evict: tune.evict(),
             k3_blk: tune.k3_min_blocks(),
             fc1_k3_blk: tune.fc1_k3_min_blocks(),
+            fc1_gu_blk: tune.fc1_gu_min_blocks(),
             pmcgx_blk: tune.pmcgx_min_blocks(),
             gen_blk: tune.gen_min_blocks(),
             wide_blk: tune.wide_min_blocks(),
+            q7x_smem: tune.q7x_smem() != 0,
+            fast_math: tune.fast_math() != 0,
         }
     }
     /// The minimum-blocks define and knob of `p` as `kind`.
     fn blk(self, kind: usize, p: Pick) -> (&'static str, Option<usize>) {
+        if kind == 4 {
+            return ("DEC_FC1_GU_BLK", self.fc1_gu_blk);
+        }
         let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
         match (kind == 1, p.book, p.k2) {
@@ -146,6 +172,12 @@ impl DecKnobs {
         }
         if let Some(ev) = self.evict {
             defs.push(("DEC_EVICT", ev));
+        }
+        if self.q7x_smem && p.book == 6 {
+            defs.push(("DEC_Q7X_SMEM", 1));
+        }
+        if self.fast_math && matches!(kind, 1 | 4) {
+            defs.push(("DEC_FAST_MATH", 1));
         }
     }
 }
@@ -308,8 +340,30 @@ fn dec_source(kind: usize, p: Pick, codes: &[(u32, u32)], knobs: DecKnobs) -> So
     moe_decode_source_with(p.entry, defs)
 }
 
+fn q7x_pick_smem(mut p: Pick, slot: usize, q7x_smem: bool) -> Pick {
+    if q7x_smem
+        && p.book == 6
+        && let Some(k2) = p.k2
+    {
+        p.smem = dec_smem(128 * k2)[slot];
+    }
+    p
+}
 fn fc1_pick(k: &DecFc1) -> Pick {
-    dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)])
+    if k.fused_gu {
+        let entry = match k.gk2 {
+            3 => "dec_fc1_gu_k0p75_q7x_v3",
+            4 => "dec_fc1_gu_k1_q7x_v3",
+            _ => "dec_fc1_gu_k1p25_q7x_v3",
+        };
+        let smem = dec_smem(128 * k.gk2 as usize)[0] + 96;
+        return Pick::new(entry, smem, k.gbook, Some(k.gk2));
+    }
+    q7x_pick_smem(
+        dec_pick(0, &[(k.gk2, k.gbook), (k.uk2, k.ubook)]),
+        0,
+        k.knobs.q7x_smem,
+    )
 }
 
 /// Fused decode split-K rotated trellis gate, up, and SwiGLU prep.
@@ -317,12 +371,12 @@ fn fc1_pick(k: &DecFc1) -> Pick {
 #[launch(
     name = "picked_trellis_dec_fc1",
     order = Order::PerConfig,
-    source = dec_source(1, fc1_pick(self), &[(self.gk2, self.gbook), (self.uk2, self.ubook)], self.knobs),
+    source = dec_source(if self.fused_gu { 4 } else { 1 }, fc1_pick(self), &[(self.gk2, self.gbook), (self.uk2, self.ubook)], self.knobs),
     launches = fc1_launches,
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -344,6 +398,7 @@ pub(crate) struct DecFc1 {
     pub(crate) max_slots: usize,
     pub(crate) local_slots: usize,
     pub(crate) split_k: usize,
+    pub(crate) fused_gu: bool,
     pub(crate) gk2: u32,
     pub(crate) gbook: u32,
     pub(crate) uk2: u32,
@@ -378,25 +433,40 @@ fn fc1_accepts(k: &DecFc1, input: usize, form: &dyn Stored) -> bool {
     }
 }
 fn fc1_launches(k: &DecFc1, step: &Step) -> Vec<Launch> {
+    let scale_at = |read_idx: usize, sf_idx: usize, dim: usize| {
+        Arg::at(step.reads[read_idx], k.scale_firsts[sf_idx] * dim)
+    };
+    let sg_idx = if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
+        9
+    } else {
+        0
+    };
     let mut args = vec![
         step.read(0),
         step.read(1),
         step.read(2),
-        Arg::at(step.reads[3], k.scale_firsts[0] * k.hidden),
-        Arg::at(step.reads[4], k.scale_firsts[1] * k.ffn),
+        scale_at(3, 0, k.hidden),
+        scale_at(4, 1, k.ffn),
         step.read(5),
-        Arg::at(step.reads[6], k.scale_firsts[2] * k.hidden),
-        Arg::at(step.reads[7], k.scale_firsts[3] * k.ffn),
-        Arg::at(step.reads[8], k.scale_firsts[4] * k.ffn),
-        step.read(if (k.flags & DEC_HAS_SIGNS_IN) != 0 {
-            9
-        } else {
-            0
-        }),
+        scale_at(6, 2, k.hidden),
+        scale_at(7, 3, k.ffn),
+        scale_at(8, 4, k.ffn),
+        step.read(sg_idx),
         step.out(),
-        step.out_at(1),
-        step.out_at(2),
     ];
+    if k.fused_gu {
+        for n in [k.total_rows, k.hidden, k.ffn, k.count, k.repeat, k.first] {
+            args.push(Arg::count(n));
+        }
+        args.extend([
+            Arg::value(&k.flags),
+            Arg::value(&k.up_cap),
+            Arg::value(&k.gate_cap),
+        ]);
+        let shape = Shape::grid((k.ffn / BLOCK, k.max_slots), THREADS);
+        return crate::one_launch(args, shape);
+    }
+    args.extend([step.out_at(1), step.out_at(2)]);
     let counts = [
         k.total_rows,
         k.hidden,
@@ -433,7 +503,11 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     } else {
         4 * k.total_rows
     };
-    let mid_bytes = (4 * mats * k.split_k * slots * k.ffn) as f64;
+    let mid_bytes = if k.fused_gu {
+        0.0
+    } else {
+        (4 * mats * k.split_k * slots * k.ffn) as f64
+    };
     let mid_dram = if plain { mid_bytes } else { 0.0 };
     let btab_bytes = (4 * slots * chunks * bwords) as f64;
     let su_bpe = scale_elem_bytes(k.flags, DEC_GSU_SHIFT)
@@ -470,7 +544,8 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     } else {
         slots
     };
-    let threads = chunks * mats * k.split_k * active_slots * THREADS;
+    let cta_mats = if k.fused_gu { 1 } else { mats };
+    let threads = chunks * cta_mats * k.split_k * active_slots * THREADS;
     let trips = (k.hidden / BLOCK).div_ceil(k.split_k) as f64;
     let mut load = Load {
         threads,
@@ -489,7 +564,8 @@ fn fc1_load(k: &DecFc1, _: usize) -> Option<Load> {
     Some(load)
 }
 fn down_pick(k: &DecDown) -> Pick {
-    dec_pick(1 + usize::from(k.dual_ob), &[(k.dk2, k.dbook)])
+    let slot = 1 + usize::from(k.dual_ob);
+    q7x_pick_smem(dec_pick(slot, &[(k.dk2, k.dbook)]), slot, k.knobs.q7x_smem)
 }
 /// Fused decode trellis down projection, rows or atomic mix.
 #[derive(Clone, Copy, Debug, Kernel)]

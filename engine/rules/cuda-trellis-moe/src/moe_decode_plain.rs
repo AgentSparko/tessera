@@ -143,6 +143,13 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
         let mut fc1_reads = base_fc1_reads.clone();
         fc1_reads[1] = ids_read;
         let (g, u, d) = (c.gate, c.up, c.down);
+        let fused_gu = !plain
+            && sk == 1
+            && knobs.q7x_smem
+            && c.gbook == 6
+            && (c.gk2, c.gbook) == (c.uk2, c.ubook)
+            && matches!(c.gk2, 3..=5)
+            && tune.fused_gu_min_rows().is_some_and(|v| c.rows >= v);
         let fc1 = DecFc1 {
             rows: c.rows,
             total_rows: c.total_rows,
@@ -160,6 +167,7 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
                 .min(dc.max_slots)
                 .max(1),
             split_k: sk,
+            fused_gu,
             gk2: c.gk2,
             gbook: c.gbook,
             uk2: c.uk2,
@@ -171,12 +179,13 @@ pub(crate) fn emit_decode_drafts(tree: &Tree, dc: DecodeChain, tune: &DecodeMoeT
             up_form: c.up.form,
             knobs,
         };
-        drafts.push(
-            Draft::new(fc1, fc1_reads, btab_len)
+        let mut fc1_draft = Draft::new(fc1, fc1_reads, btab_len);
+        if !fused_gu {
+            fc1_draft = fc1_draft
                 .scratch(mats * sk * c.total_rows * c.gate.n)
-                .counters(dc.max_slots * chunks)
-                .choice(way),
-        );
+                .counters(dc.max_slots * chunks);
+        }
+        drafts.push(fc1_draft.choice(way));
         local += 1;
 
         let down_idx = local;
