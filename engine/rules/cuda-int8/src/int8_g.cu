@@ -42,6 +42,10 @@
 #define I8G_SM_CS 0u
 #endif
 
+#ifndef I8G_SM_HALF_X
+#define I8G_SM_HALF_X 0u
+#endif
+
 #ifndef I8G_TAIL
 #define I8G_TAIL 0
 #endif
@@ -508,6 +512,7 @@ TESSERA_FN float4 i8g_ld_cg4(const float* p) {
 
 constexpr u32 SM_SW_N = (I8G_SM_CS == 0u) ? 2u : 1u;
 constexpr u32 SM_SW_S = (I8G_SM_CS == 2u) ? (2u * CB) : RS;
+constexpr u32 SM_SX_W = I8G_SM_HALF_X ? 32u : 64u;
 
 template <bool WIDE> struct i8g_cs_vec { using type = uint2; };
 template <> struct i8g_cs_vec<true> { using type = uint4; };
@@ -562,16 +567,18 @@ template <u32 MT, u32 RK_W>
 union alignas(16) i8g_sm_buf {
     struct {
         u8 sw[SM_SW_N][SM_N][SM_SW_S];
-        u32 sx[MT][64u];
+        u32 sx[MT][SM_SX_W];
     } k;
     float out[RK_W * MT][SM_S];
 };
 
 template <u32 MT, u32 THREADS>
-TESSERA_FN void i8g_load_xs(u32 (*sx)[64u], const mma::x_t* x, u32 r0, u32 m, u32 k, u32 at,
+TESSERA_FN void i8g_load_xs(u32 (*sx)[SM_SX_W], const mma::x_t* x, u32 r0, u32 m, u32 k, u32 at,
                             u32 tid) {
-    for (u32 i = tid; i < MT * 16u; i += THREADS) {
-        u32 r = i >> 4u, chunk = i & 15u;
+    constexpr u32 NC = SM_SX_W >> 2u;
+    constexpr u32 NSH = I8G_SM_HALF_X ? 3u : 4u;
+    for (u32 i = tid; i < MT * NC; i += THREADS) {
+        u32 r = i >> NSH, chunk = i & (NC - 1u);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (r0 + r < m && (!I8G_TAIL || at + (chunk << 3u) < k)) {
             const mma::x_t* p = x + u64(r0 + r) * k + at + (chunk << 3u);
@@ -593,7 +600,7 @@ TESSERA_FN void i8g_load_xs(u32 (*sx)[64u], const mma::x_t* x, u32 r0, u32 m, u3
 }
 
 template <u32 K0, u32 NK, u32 MI, u32 SW_S>
-TESSERA_FN void i8g_stage_s(const u8 (*sw)[SW_S], u32 sw_off, const u32 (*sx)[64u],
+TESSERA_FN void i8g_stage_s(const u8 (*sw)[SW_S], u32 sw_off, const u32 (*sx)[SM_SX_W],
                             const u32 (&sh)[2], u32 n_base, u32 m_base, u32 lane,
                             float (&acc)[MI][4]) {
     u32 g = lane >> 2u, t = lane & 3u;
@@ -603,14 +610,19 @@ TESSERA_FN void i8g_stage_s(const u8 (*sw)[SW_S], u32 sw_off, const u32 (*sx)[64
     u32 s_lo = 0u, s_hi = 0u;
 #pragma unroll
     for (u32 kl = 0u; kl < NK; kl++) {
-        u32 kk = K0 + kl;
+        u32 kk = K0 + kl, xk = I8G_SM_HALF_X ? kl : kk;
         u32 fb[MI][2];
 #pragma unroll
         for (u32 h = 0u; h < MI / 2u; h++) {
             u32 mr = m_base + (h << 4u) + lb_row, f[4];
-            lu_ldm4(f, &sx[mr][(((kk << 1u) | lb_half) ^ (mr & 7u)) << 2u]);
+            lu_ldm4(f, &sx[mr][(((xk << 1u) | lb_half) ^ (mr & 7u)) << 2u]);
             fb[h * 2u][0] = f[0]; fb[h * 2u][1] = f[1];
             fb[h * 2u + 1u][0] = f[2]; fb[h * 2u + 1u][1] = f[3];
+        }
+        if constexpr ((MI & 1u) != 0u) {
+            u32 mr = m_base + ((MI - 1u) << 3u) + (lane & 7u), f2[2];
+            mma::ldmatrix_x2(f2, &sx[mr][(((xk << 1u) | lb_half) ^ (mr & 7u)) << 2u]);
+            fb[MI - 1u][0] = f2[0]; fb[MI - 1u][1] = f2[1];
         }
         u32 c = (kk << 4u) + (t << 1u), sb = c / I8G_G * BLK;
         u32 b0 = sb + 2u + c % I8G_G, b1 = b0 + 8u;
@@ -656,8 +668,14 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
         row_sh[0] = u32((r_lo * row_bytes) & 7u);
         row_sh[1] = u32(((r_lo + 8u) * row_bytes) & 7u);
     }
-    auto run_stage = [&](const u8 (*sw)[SM_SW_S], u32 sw_off, const u32 (&sh)[2]) {
-        if constexpr (RK_W == 2u) {
+    auto run_stage = [&](const u8 (*sw)[SM_SW_S], u32 sw_off, u32 xk0, const u32 (&sh)[2]) {
+        if constexpr (I8G_SM_HALF_X) {
+            i8g_stage_s<0u, 4u, MI, SM_SW_S>(sw, sw_off, sm.k.sx, sh, n_base, m_base, lane, acc);
+            prim::block_sync();
+            i8g_load_xs<MT, THREADS>(sm.k.sx, x, r0, m, k, xk0 + 64u, tid);
+            prim::block_sync();
+            i8g_stage_s<4u, 4u, MI, SM_SW_S>(sw, sw_off, sm.k.sx, sh, n_base, m_base, lane, acc);
+        } else if constexpr (RK_W == 2u) {
             if (wk == 0u) i8g_stage_s<0u, 4u, MI, SM_SW_S>(sw, sw_off, sm.k.sx, sh, n_base, m_base, lane, acc);
             else i8g_stage_s<4u, 4u, MI, SM_SW_S>(sw, sw_off, sm.k.sx, sh, n_base, m_base, lane, acc);
         } else {
@@ -679,12 +697,12 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
             if (ch + 1u < ch1) {
                 i8g_fetch_cs<SM_N, THREADS, WIDE>(wr, w, n0, n, row_bytes, ch + 1u, tid);
             }
-            run_stage(sm.k.sw[0], 0u, sh);
+            run_stage(sm.k.sw[0], 0u, base_k, sh);
             if constexpr (WIDE) {
                 prim::block_sync();
                 i8g_load_xs<MT, THREADS>(sm.k.sx, x, r0, m, k, base_k + 128u, tid);
                 prim::block_sync();
-                run_stage(sm.k.sw[0], CB, sh);
+                run_stage(sm.k.sw[0], CB, base_k + 128u, sh);
             }
             if (ch + 1u < ch1) prim::block_sync();
         }
@@ -706,7 +724,7 @@ TESSERA_FN void i8g_sm(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, u32 n
                     sh[1] = (row_sh[1] + ch_sh) & 7u;
                 }
             }
-            run_stage(sm.k.sw[cur], 0u, sh);
+            run_stage(sm.k.sw[cur], 0u, ch << 7u, sh);
             if (ch + 1u < ch1) prim::block_sync();
         }
     }
@@ -820,6 +838,7 @@ TESSERA_FN void i8g_sm_call(const mma::x_t* x, const u8* w, mma::y_t* y, u32 m, 
 
 I8G_SM(tessera_i8g_sm16, tessera_i8g_sm16_sk, 16u, 1u, 2u)
 I8G_SM(tessera_i8g_sm32, tessera_i8g_sm32_sk, 32u, 2u, 1u)
+I8G_SM(tessera_i8g_sm48, tessera_i8g_sm48_sk, 48u, 2u, 1u)
 I8G_SM(tessera_i8g_sm64, tessera_i8g_sm64_sk, 64u, 2u, 1u)
 #undef I8G_SM
 

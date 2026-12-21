@@ -42,6 +42,7 @@ fn check(set: &Settings, rng: &mut Noise, k: usize, n: usize, name: &str, g: usi
         (12, true),
         (24, false),
         (48, true),
+        (64, true),
         (70, false),
         (130, true),
     ] {
@@ -117,6 +118,23 @@ fn int8_g_parity() {
                 "k={k} cs={cs:?}"
             ),
         }
+    }
+    for (r, n, entry, half) in [
+        (48u64, 7168usize, "tessera_i8g_sm48", false),
+        (64, 7168, "tessera_i8g_sm64", true),
+        (64, 3072, "tessera_i8g_sm64_sk", false),
+    ] {
+        let p = lower(&graph(3072, n, false), 0, &[(Rows, r)], &q8_dev(None)).unwrap();
+        let step = p.steps.iter().find(|s| s.rule == "cuda_int8_g").unwrap();
+        let Source::Fixed {
+            entry: got, text, ..
+        } = step.kernel.source()
+        else {
+            panic!("expected fixed source");
+        };
+        let src = text.0[Backend::Cuda as usize];
+        assert_eq!(got, entry, "r={r} n={n}");
+        assert_eq!(src.contains("#define I8G_SM_HALF_X 1"), half, "r={r} n={n}");
     }
     let cuda = |s: &Settings| picked() == Some(Backend::Cuda) && s.gpu() == Some(Backend::Cuda);
     let Some(set) = runs().into_iter().find(cuda) else {
