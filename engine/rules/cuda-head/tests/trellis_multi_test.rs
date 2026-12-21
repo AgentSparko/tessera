@@ -63,14 +63,14 @@ fn trellis_multi_evict_knobs() {
     };
     let (g1, _) = graph(&[256], 512, true);
     let (g3, _) = graph(&[256, 256, 512], 512, false);
-    for (g, w) in [(g1, "tm_swiglu"), (g3, "tm_multi")] {
+    for (g, w) in [(&g1, "tm_swiglu"), (&g3, "tm_multi")] {
         for (ks, dir) in [(2u64, 0u8), (4, 1)] {
             let mut d = base.clone();
             d.knobs.set(&format!("{RULE}:splits"), ks).unwrap();
-            let (pu, ku) = probe(&g, 1, &d, w);
+            let (pu, ku) = probe(g, 1, &d, w);
             let mut ev = |v| {
                 d.knobs.set(&format!("{RULE}:evict"), v).unwrap();
-                probe(&g, 1, &d, w)
+                probe(g, 1, &d, w)
             };
             let ((p0, k0), (p1, k1)) = (ev(0), ev(1));
             assert!(pu.contains(&format!("#define TM_DIRECT {dir}")) && !pu.contains("TM_EVICT"));
@@ -78,6 +78,12 @@ fn trellis_multi_evict_knobs() {
             assert!(k0 != ku && k1 != ku && k1 != k0);
         }
     }
+    for (r, nt) in [(24, 3), (32, 4), (40, 5)] {
+        let h = probe(&g3, r, &base, "tm_multi").0;
+        assert!(h.contains(&format!("#define TM_NT {nt}")));
+    }
+    let p41 = lower(&g3, 0, &[(Rows, 41)], &base).unwrap();
+    assert!(!p41.steps.iter().any(|s| s.rule == RULE));
 }
 
 #[test]
@@ -101,18 +107,18 @@ fn trellis_multi_cuda() {
         ("trellis_k4_pmcgx", 8, n1, true, 1, true, 4, None),
         ("trellis_k4_pmcgx", 8, n1, true, 4, false, 4, None),
         ("trellis_k4", 8, n1, true, 12, true, 1, None),
-        ("trellis_k3_mul1", 6, n3, false, 1, true, 2, None),
-        ("trellis_k3_mul1", 6, n3, false, 12, false, 2, None),
-        ("trellis_k3_mul1", 6, n1, true, 4, true, 2, None),
+        ("trellis_k3_mul1", 6, n3, false, 1, true, 2, Some(0)),
+        ("trellis_k3_mul1", 6, n3, false, 24, true, 2, None),
+        ("trellis_k3_mul1", 6, n3, false, 32, false, 2, None),
+        ("trellis_k3_mul1", 6, n3, false, 40, true, 2, None),
+        ("trellis_k3_mul1", 6, n1, true, 4, true, 2, Some(0)),
         ("trellis_k3_pmcgx", 6, n1, true, 1, false, 1, None),
         ("trellis_k2_mul1", 4, n3, false, 4, true, 1, None),
         ("trellis_k2_mul1", 4, n1, true, 8, false, 2, None),
         ("trellis_k2p5_pmcgx", 5, n1, true, 4, true, 2, None),
         ("trellis_k1p5_pmcgx", 3, n3, false, 1, true, 2, None),
-        ("trellis_k4", 8, n3, false, 4, true, 4, Some(0u64)),
+        ("trellis_k4", 8, n3, false, 32, true, 4, Some(0u64)),
         ("trellis_k4_pmcgx", 8, n1, true, 4, false, 4, Some(0)),
-        ("trellis_k3_mul1", 6, n3, false, 1, true, 2, Some(0)),
-        ("trellis_k3_mul1", 6, n1, true, 4, true, 2, Some(0)),
     ];
     for &(fname, k2, ns, swi, rows, bf16, ks, evict) in &cases {
         let ((g, pns), form) = (graph(ns, 512, swi), named(fname).unwrap());
@@ -128,7 +134,8 @@ fn trellis_multi_cuda() {
         off.knobs.parse("cuda_trellis_multi:max_rows=0").unwrap();
         let low = |r, d| lower(&g, 0, &[(Rows, r)], d).unwrap();
         let has = |r, d| low(r, d).steps.iter().any(|x| x.rule == RULE);
-        assert!(!has(rows as u64, &off) && !has(17, &dev) && has(rows as u64, &dev));
+        let over = [17, 41][usize::from(!swi && dev.platform.arch == "sm_121")];
+        assert!(!has(rows as u64, &off) && !has(over, &dev) && has(rows as u64, &dev));
         let mut rs = [&dev, &base_dev].map(|d| open(low(rows as u64, d), &s).unwrap());
         for (pi, &nu) in pns.iter().enumerate() {
             let (n, bi) = (nu as usize, (pi * 3) as u32);

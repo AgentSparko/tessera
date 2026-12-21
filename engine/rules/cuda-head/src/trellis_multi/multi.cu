@@ -48,7 +48,11 @@ union alignas(16) tm_smem {
     float out[8u * TM_NT][128];
 };
 #else
-using tm_smem = trellis::stage_smem<float[8u * TM_NT][128], 256u * TM_K2>;
+constexpr u32 TM_BTAB = (TM_NT > 4u) ? (TM_NT * 512u) : 2048u;
+union alignas(16) tm_smem {
+    struct { u32 btab[TM_BTAB]; u32 wtiles[256u * TM_K2]; } k;
+    float out[8u * TM_NT][128];
+};
 #endif
 
 #if TM_SWIGLU && !TM_SPLIT && TM_DIRECT && TM_K2 == 8u
@@ -136,7 +140,7 @@ static __device__ __forceinline__ void tm_mma_tile(
                                         [&](u32 r) { return r0 + r; }, sm.k.btab);
         }, dst_acc);
 #else
-        constexpr u32 CHUNK = 4u / NT;
+        constexpr u32 CHUNK = (NT >= 4u) ? 1u : (4u / NT);
         constexpr bool EVICT = TM_EVICT != 0;
         bool aligned = (reinterpret_cast<u64>(gb) & 15ull) == 0ull;
         u32 nw[trellis::blk_regs<K2>]; trellis::blk_load_k2<K2, EVICT>(gb, tid, aligned, nw);
@@ -232,6 +236,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_multi(
     const u8* w2, const float* su2, const float* sv2, trellis::y_t* y2, u32 n2,
     const u8* w3, const float* su3, const float* sv3, trellis::y_t* y3, u32 n3,
     float* part, u32* cnt, u32 m, u32 k, u32 ks) {
+    TESSERA_PDL();
     __shared__ tm_smem sm;
 #if TM_SPLIT
     __shared__ u32 is_last;
@@ -279,6 +284,7 @@ extern "C" __global__ __launch_bounds__(TM_THREADS, TM_MIN_BLK) void tm_swiglu(
     const u8* wg, const float* sug, const float* svg,
     const u8* wu, const float* suu, const float* svu,
     trellis::y_t* out, float* part, u32* cnt, u32 m, u32 n, u32 k, u32 ks) {
+    TESSERA_PDL();
     __shared__ tm_smem sm;
 #if TM_SPLIT
     __shared__ u32 is_last;

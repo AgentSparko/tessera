@@ -26,12 +26,14 @@ tessera_lower::knob_table! {
     target_groups = 288, knob 1..=1024;
     target_groups = 96, chip "sm_121";
     target_groups = 188, rows 9..=16, chip "sm_120";
-    max_rows = 16, knob 0..=16;
+    max_rows = 16, knob 0..=64;
+    max_rows = 40, chip "sm_121";
     splits, knob 1..=64, unset;
     max_splits = 16, knob 1..=64;
     max_splits = 28, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, rows 9..=16, chip "sm_121";
+    min_blocks = 2, rows 17..=40, chip "sm_121";
     evict, knob 0..=1, unset;
 }
 
@@ -62,6 +64,7 @@ tessera_lower::knob_table! {
         ),
         self.form.name(),
     )),
+    pdl,
     unproven,
 )]
 struct TrellisMulti {
@@ -91,7 +94,23 @@ impl TrellisMulti {
     }
 
     fn direct(self) -> bool {
-        self.k2 == 8 && self.k / BLOCK == self.ks
+        self.tile <= 16 && self.k2 == 8 && self.k / BLOCK == self.ks
+    }
+}
+
+fn pick_tile(m: usize, swiglu: bool) -> usize {
+    if m <= 8 {
+        8
+    } else if m <= 16 || swiglu {
+        16
+    } else if m <= 24 {
+        24
+    } else if m <= 32 {
+        32
+    } else if m <= 40 {
+        40
+    } else {
+        48
     }
 }
 
@@ -99,7 +118,10 @@ fn tm_needs(k: &TrellisMulti) -> Needs {
     let base = if k.direct() {
         DIRECT_SMEM
     } else {
-        (2048 + 256 * k.k2 as usize) * 4
+        let btab = (k.tile / 8).max(4) * 512;
+        let k_bytes = (btab + 256 * k.k2 as usize) * 4;
+        let out_bytes = k.tile * 128 * 4;
+        k_bytes.max(out_bytes)
     };
     let smem = base + usize::from(k.ks > 1) * 4;
     Needs {
@@ -323,7 +345,7 @@ fn match_swiglu(tree: &Tree, at: T, tune: MultiTune<'_>, max_rows: usize) -> Opt
         {
             continue;
         }
-        let tile = if gd.m <= 8 { 8 } else { 16 };
+        let tile = pick_tile(gd.m, true);
         let ks = pick_ks(2 * gd.n, gd.k, tune);
         let kernel = TrellisMulti {
             swiglu: true,
@@ -401,13 +423,13 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if max_rows == 0 {
         return None;
     }
-    if let Some(d) = match_swiglu(tree, at, tune, max_rows) {
+    if let Some(d) = match_swiglu(tree, at, tune, max_rows.min(16)) {
         return Some(vec![d]);
     }
     let group = find_group(tree, at, max_rows)?;
     let total_n: usize = group.iter().map(|(_, d, _, _)| d.n).sum();
     let (_, first, _, _) = group[0];
-    let tile = if first.m <= 8 { 8 } else { 16 };
+    let tile = pick_tile(first.m, false);
     let ks = pick_ks(total_n, first.k, tune);
     let mut ns = [0; MAX_OUTS];
     let mut reads = Vec::with_capacity(1 + 3 * group.len());
